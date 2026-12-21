@@ -49,6 +49,7 @@ test {
     _ = relaunch;
     _ = media;
     _ = @import("input_test.zig");
+    _ = @import("overlay_guard_test.zig");
     _ = i18n;
 }
 
@@ -220,7 +221,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try s.decoder.feed(&s, "\r");
     try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
     try t.expectEqual(@as(usize, 0), s.editor.cursor);
-    try t.expectEqual(.help, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .help);
     try s.decoder.feed(&s, "q\x1b[A");
     try t.expectEqualStrings("/help", s.editor.bytes.items);
 }
@@ -437,7 +438,7 @@ test "Ctrl+P in the Ctrl+O viewer opens the logs on the last call it shows" {
     }
     s.overlay = overlays.transcript(&s.view);
     try s.decoder.feed(&s, "\x10");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try t.expectEqual(1, s.overlay.?.logs.picker.selected);
 }
 
@@ -477,12 +478,12 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
         .ms = 7,
     } });
     try s.decoder.feed(&s, "\x10b");
-    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .pager);
     try t.expectEqualStrings("first full output\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "q/logs\r");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "\rb");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
 
@@ -497,32 +498,32 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
         .ms = 5,
     } });
     try s.decoder.feed(&s, "draft\x10");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try t.expectEqual(1, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings("last inline\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "\x1bb\x1b\x7f");
-    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .pager);
     try s.decoder.feed(&s, "\x7f\x1b[A\r");
-    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .pager);
     try t.expect(s.overlay.?.pager.archive != null);
     try t.expectEqualStrings("first full output\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try t.expectEqual(0, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "\r\x1b");
     try s.decoder.expire(&s);
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try t.expectEqual(0, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     try t.expectEqualStrings("draft", s.editor.bytes.items);
     s.editor.clear(s.a);
     try s.decoder.feed(&s, "/pager\r");
-    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .pager);
     try t.expectEqualStrings("last inline\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "\rq");
     try t.expect(s.overlay == null and s.editor.bytes.items.len == 0);
     history.home(&s.view);
@@ -995,7 +996,8 @@ test "overlay y copies selection or loaded body, never steals a search or paste"
             .pager => .{ .pager = .{} },
             else => unreachable,
         };
-        const o = &@field(s.overlay.?, @tagName(kind)).text;
+        const panel = &s.overlay.?;
+        const o = &@field(panel.*, @tagName(kind)).text;
         const text = "abc xyz\ntail\n\treal    spaces\n";
         try o.body.replace(s.a, text);
         try o.body.layout(s.a, 4);
@@ -1153,7 +1155,7 @@ test "ordered starts repair missing or out-of-order ready calls, anchors and ope
             s.view.end();
         } else try s.decoder.feed(&s, "\x10");
         try s.decoder.feed(&s, "cy");
-        try t.expectEqual(.command, std.meta.activeTag(s.overlay.?));
+        try t.expect(s.overlay.? == .command);
         const raw = try proto.clipboard(s.a, calls[1].args.command);
         defer s.a.free(raw);
         try t.expectEqualStrings(raw, s.view.pending.items);
@@ -1275,7 +1277,7 @@ test "log filters restore original ordinal, query, issues and scroll position fr
         try s.decoder.feed(&s, if (i == 0) "b" else "\x1b");
         try s.decoder.expire(&s);
         try s.overlay.?.render(&s.view, a, w, pal);
-        try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+        try t.expect(s.overlay.? == .logs);
         try t.expectEqualStrings("apple", s.overlay.?.logs.filter.query.line.text());
         try t.expect(s.overlay.?.logs.only);
         try t.expectEqual(7, s.overlay.?.logs.picker.list.top);
@@ -1293,7 +1295,7 @@ test "log filters restore original ordinal, query, issues and scroll position fr
     try s.decoder.expire(&s);
     try t.expectEqualStrings("apple", s.overlay.?.logs.filter.query.line.text());
     try s.decoder.feed(&s, "/no-match\r\rc\x1b[F");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.overlay.?.render(&s.view, a, w, pal);
     try t.expectEqual(0, s.overlay.?.logs.picker.selection.port.total);
     try s.decoder.feed(&s, "/#12\rc");
@@ -1320,14 +1322,14 @@ test "a filtered log list follows reordered starts and changes membership on rol
     try t.expectEqual(1, s.overlay.?.command.call.raw);
     try t.expectEqualStrings("job B", s.overlay.?.command.text.body.text.items);
     try s.decoder.feed(&s, "b/live\r\r");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try Worker.observe(&s, .{ .tool_preview = .{ .id = "a", .text = "live", .total = 4 } });
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings("live", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b/job B\r\x1b[H");
     try Worker.observe(&s, .rollback);
     try s.decoder.feed(&s, "\rc");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "/\rfc");
     try t.expectEqualStrings("job A", s.overlay.?.command.text.body.text.items);
 }
@@ -4227,12 +4229,6 @@ test "hidden header typing stays out of composer, undo, history, clipboard and v
     try t.expectEqual(0, s.editor.undo.items.len);
     try t.expectEqual(0, s.editor.kills.items.len);
     try t.expectEqual(0, s.editor.pastes.items.len);
-}
-
-test "redraw and progress polling never unwrap the secret-bearing overlay by value" {
-    for ([_][]const u8{ @embedFile("app.zig"), @embedFile("worker.zig") }) |source| {
-        try std.testing.expect(std.mem.find(u8, source, "= s.overlay orelse") == null);
-    }
 }
 
 test "terminal handback wipes open settings before suspension or exit joins" {
