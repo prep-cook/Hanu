@@ -50,6 +50,7 @@ editor: Editor = .{},
 request: u64 = 0,
 loan: ?[]u8 = null,
 received: usize = 0,
+read_buf: [8192]u8 = undefined,
 decoder: framing.Decoder = .{},
 paste_overlay: ?u64 = null,
 worker: ?Io.Future(void) = null,
@@ -165,8 +166,21 @@ pub fn event(s: *App, e: framing.Event) !void {
             s.paste_overlay = if (s.overlay != null) s.opened.load(.monotonic) else null;
             if (s.paste_overlay == null) s.editor.startPaste();
         },
+        .invalid_text => {
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            if (s.overlay) |*o| if (o.* == .settings) o.settings.config.rejectHiddenInput();
+        },
         .paste_end => {
-            if (s.paste_overlay == null) try s.editor.endPaste(s.a);
+            if (s.paste_overlay) |opening| {
+                if (s.decoder.paste_changed) {
+                    try s.view.mutex.lock(s.io);
+                    defer s.view.mutex.unlock(s.io);
+                    if (s.opened.load(.monotonic) == opening) {
+                        if (s.overlay) |*o| if (o.* == .settings) o.settings.config.rejectHiddenInput();
+                    }
+                }
+            } else try s.editor.endPaste(s.a);
             s.paste_overlay = null;
         },
         .cursor_position => |p| s.caret = .{ p.row, p.col },
@@ -192,7 +206,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var move: ?rt.MoveToken = null;
             var picked: ?Sessions.Action = null;
             var config_request: ?Config.Request = null;
-            var kept = std.heap.ArenaAllocator.init(s.a);
+            var kept = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
                 try s.view.mutex.lock(s.io);
@@ -354,10 +368,11 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // Keyboard, resize and phase changes wake poll without waiting for this timeout.
     s.poll_wait = false;
     if (s.view.status == .working) {
-        const overlay = s.overlay orelse return if (s.view.reduced_motion) 1000 else View.frame_ms;
+        if (s.overlay == null) return if (s.view.reduced_motion) 1000 else View.frame_ms;
+        const overlay = &s.overlay.?;
         // A final delta inside the worker's coalescing window sends no wake.
         // Flush it once in viewers that show the stream, without running the spinner.
-        if (overlay == .transcript or overlay == .logs) {
+        if (overlay.* == .transcript or overlay.* == .logs) {
             const left = s.next_stream_frame - Io.Clock.awake.now(s.io).toMilliseconds();
             if (left > 0) return @intCast(left);
         }
@@ -399,8 +414,8 @@ fn pump(s: *App, ready: term.Ready) !bool {
         s.repaint = true;
     }
     if (!ready.tty) return true;
-    var buf: [8192]u8 = undefined;
-    const got = s.tty.read(&buf) catch |err| switch (@as(anyerror, err)) {
+    const buf = &s.read_buf;
+    const got = s.tty.read(buf) catch |err| switch (@as(anyerror, err)) {
         error.EndOfStream, error.InputOutput => 0,
         else => return err,
     };
@@ -409,6 +424,7 @@ fn pump(s: *App, ready: term.Ready) !bool {
         s.quitting = true;
         return false;
     }
+    defer std.crypto.secureZero(u8, buf[0..got]);
     try s.decoder.feed(s, buf[0..got]);
     s.esc_at = Io.Clock.awake.now(s.io).toMilliseconds() + @as(i64, if (s.decoder.len == 1 and s.decoder.buf[0] == 27) 25 else 500);
     return true;

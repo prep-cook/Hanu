@@ -1075,7 +1075,7 @@ test "Stats copy notices take priority over the close hint from 26 columns" {
     defer u.deinit();
     _ = try statsWindow(a, 60, &u);
     for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }) |lang| {
-        const words = @import("../i18n.zig").of(lang).settings;
+        const words = &@import("../i18n.zig").of(lang).settings;
         for (26..45) |cols| {
             const small = try testWindow(a, @intCast(cols), 20);
             for ([_][]const u8{ words.copy_sent, words.copy_large, words.loading, words.empty_range, words.stats_failed }) |notice| {
@@ -1224,4 +1224,101 @@ test "Models copy includes a lone active day and refuses oversized daily rows wi
     const plain = try copied(a, ui.pending.items);
     try testing.expectEqual(7, mem.count(u8, plain, "\tatlas\t"));
     try testing.expect(has(plain, "2024-10-03\tatlas\t9\n2024-10-04\tatlas\t0"));
+}
+
+test "masked collection rows survive narrow and short resizes without painting secrets" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    defer panel.deinit();
+    panel.config.rows = &.{.{ .key = "mcp_servers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "demo", .command = "/很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑", .bindings = "KEY=MCP_KEY", .args = true }} }};
+    _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+    _ = panel.key(.{ .codepoint = 'e' }, false);
+    for (0..3) |_| _ = panel.key(.{ .codepoint = v.Key.down }, false);
+    _ = panel.key(.{ .codepoint = '[', .text = "[\"secret\"]" }, true);
+    for ([_]u16{ 120, 60, 1, 19, 95, 96, 60, 120 }) |cols| {
+        for ([_]u16{ 1, 3, 7, 9, 20 }) |height| {
+            const win = try testWindow(a, cols, height);
+            try panel.render(a, win, theme.palette(.main), .{ .lang = .@"zh-CN" });
+            var masked = false;
+            for (0..height) |y| {
+                const line = try rowText(a, win, @intCast(y));
+                try testing.expect(!has(line, "secret"));
+                if (has(line, "*****")) masked = true;
+                if (cols >= 60) try testing.expect(theme.width(line) <= cols - 2);
+            }
+            if (cols >= 60 and height == 20) try testing.expect(masked);
+        }
+    }
+}
+
+test "MCP hints show binding separation and literal arguments in every locale" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    defer panel.deinit();
+    panel.config.rows = &.{.{ .key = "mcp_servers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "demo", .command = "/opt/demo", .args = true }} }};
+    _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+    _ = panel.key(.{ .codepoint = 'e' }, false);
+    for (std.enums.values(m.Language)) |lang| {
+        const win = try testWindow(a, 60, 20);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        try testing.expect(has(try rowText(a, win, 13), "A=MCP_A B=MCP_B"));
+        if (lang == .en) try testing.expect(has(try rowText(a, win, 15), "Blank keeps current value"));
+        try testing.expect(has(try rowText(a, win, 15), "[\"--port\",\"8080\"]"));
+    }
+}
+
+test "collection previews in the split list use effective counts instead of clipped JSON" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    defer panel.deinit();
+    var rows = [_]@import("config.zig").Row{.{ .key = "extra_headers", .value = "{\"X-Foo\":\"<hidden>\",\"X-Two\":\"<hidden>\"}", .source = "env", .collection = true }};
+    panel.config.rows = &rows;
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][]const u8{ "2 items", "2 項", "2 项" }) |lang, expected| {
+        const win = try testWindow(a, 120, 40);
+        rows[0].effective_count = 2;
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const line = try rowText(a, win, 5);
+        try testing.expect(has(line[0..48], expected) and !has(line[0..48], "{"));
+    }
+    const win = try testWindow(a, 60, 20);
+    rows[0].effective_count = 1;
+    try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
+    try testing.expect(has(try rowText(a, win, 5), "1 item "));
+    rows[0].effective_count = 0;
+    try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
+    try testing.expect(has(try rowText(a, win, 5), "0 items"));
+}
+
+test "collection forms separate fields when tall and keep every field when compact" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "mcp_servers", "extra_headers" }, [_]usize{ 4, 2 }) |key, count| {
+        var panel: Settings = .{ .tab = .config };
+        defer panel.deinit();
+        panel.config.rows = &.{.{ .key = key, .value = "{}", .source = "user", .collection = true }};
+        _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+        _ = panel.key(.{ .codepoint = 'a' }, false);
+        for (0..count) |_| {
+            _ = panel.key(.{ .codepoint = 'x' }, false);
+            _ = panel.key(.{ .codepoint = v.Key.down }, false);
+        }
+        for ([_]u16{ 40, @intCast(7 + 2 * count), 40 }, [_]u16{ 3, 2, 3 }) |height, stride| {
+            const win = try testWindow(a, 120, height);
+            try panel.render(a, win, theme.palette(.main), .{ .lang = .@"zh-TW" });
+            for (0..count) |i| {
+                const y: u16 = 5 + @as(u16, @intCast(i)) * stride;
+                const label = try rowText(a, win, y);
+                try testing.expect(theme.width(label) > 53);
+                if (i != 0 and stride == 3) try testing.expect(theme.width(try rowText(a, win, y - 1)) <= 53);
+                try testing.expect(mem.endsWith(u8, try rowText(a, win, y + 1), if (i == count - 1) "*****" else "x"));
+            }
+        }
+    }
 }

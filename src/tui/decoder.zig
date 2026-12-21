@@ -52,6 +52,8 @@ pub const Event = union(enum) {
     keyboard,
     paste_start,
     paste_end,
+    /// A character discarded or replaced during ordinary input.
+    invalid_text,
     /// A user key with no binding; it only ends the editor's edit chains.
     unbound,
     query,
@@ -63,6 +65,9 @@ pub const Decoder = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
     pasting: bool = false,
+    /// The composer normalizes pasted controls. A hidden field must reject
+    /// the entire paste if any byte was omitted or replaced.
+    paste_changed: bool = false,
     cr: bool = false,
     parser: v.Parser = .{},
     skip: enum { none, csi, string } = .none,
@@ -83,6 +88,7 @@ pub const Decoder = struct {
     fn seq(s: *Decoder, h: anytype, b: []const u8) !void {
         if (mem.eql(u8, b, "\x1b[200~")) {
             try h.event(.paste_start);
+            s.paste_changed = false;
             s.pasting = true;
             s.cr = false;
             return;
@@ -152,8 +158,10 @@ pub const Decoder = struct {
                     try h.event(.paste_end);
                     return end.len;
                 }
+                s.paste_changed = true;
                 return 1;
             }
+            if (ch < 32 or ch == 127) s.paste_changed = true;
             if (ch == '\r' or ch == '\n') {
                 const ignore = s.cr and ch == '\n';
                 s.cr = ch == '\r';
@@ -238,20 +246,28 @@ pub const Decoder = struct {
             return 2;
         }
         const n = std.unicode.utf8ByteSequenceLength(ch) catch {
+            if (s.pasting) s.paste_changed = true else try h.event(.invalid_text);
             try s.key(h, .{ .codepoint = 0xfffd, .text = "�" });
             return 1;
         };
         if (n > b.len) return 0;
         const cp = std.unicode.utf8Decode(b[0..n]) catch {
+            if (s.pasting) s.paste_changed = true else try h.event(.invalid_text);
             try s.key(h, .{ .codepoint = 0xfffd, .text = "�" });
             return 1;
         };
         // vaxis reports 0x1c-0x1f as bare codepoints. 0x1f is Ctrl+_ (also Ctrl+/ and Ctrl+7).
         if (ch >= 0x1c and ch < 32) {
-            if (ch == 0x1f) try s.key(h, .{ .codepoint = '_', .mods = .{ .ctrl = true } }) else try h.event(.unbound);
+            if (ch == 0x1f) try s.key(h, .{ .codepoint = '_', .mods = .{ .ctrl = true } }) else {
+                try h.event(.invalid_text);
+                try h.event(.unbound);
+            }
             return 1;
         }
-        if (cp > 127 and cp <= 159) return n;
+        if (cp > 127 and cp <= 159) {
+            if (s.pasting) s.paste_changed = true else try h.event(.invalid_text);
+            return n;
+        }
         if (ch == '\n') {
             try s.key(h, .{ .codepoint = v.Key.enter });
             return 1;
@@ -267,6 +283,10 @@ pub const Decoder = struct {
     }
 
     pub fn feed(s: *Decoder, h: anytype, bytes: []const u8) !void {
+        // A single read may contain an entire hidden field. Keep only the
+        // incomplete escape or UTF-8 sequence needed for the next read.
+        defer std.crypto.secureZero(u8, s.buf[s.len..]);
+        errdefer s.len = 0;
         const holding = holds(h);
         var rest = bytes;
         while (rest.len != 0) {
@@ -296,7 +316,9 @@ pub const Decoder = struct {
     }
 
     pub fn expire(s: *Decoder, h: anytype) !void {
+        defer std.crypto.secureZero(u8, &s.buf);
         s.discard_mouse = false;
+        if (!s.pasting and s.len != 0 and s.buf[0] >= 128) try h.event(.invalid_text);
         if (!s.pasting and s.len == 1 and s.buf[0] == 27) try s.key(h, .{ .codepoint = v.Key.escape });
         s.len = 0;
     }

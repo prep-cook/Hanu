@@ -49,6 +49,7 @@ test {
     _ = relaunch;
     _ = media;
     _ = @import("input_test.zig");
+    _ = @import("overlay_guard_test.zig");
     _ = i18n;
 }
 
@@ -220,7 +221,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try s.decoder.feed(&s, "\r");
     try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
     try t.expectEqual(@as(usize, 0), s.editor.cursor);
-    try t.expectEqual(.help, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .help);
     try s.decoder.feed(&s, "q\x1b[A");
     try t.expectEqualStrings("/help", s.editor.bytes.items);
 }
@@ -437,7 +438,7 @@ test "Ctrl+P in the Ctrl+O viewer opens the logs on the last call it shows" {
     }
     s.overlay = overlays.transcript(&s.view);
     try s.decoder.feed(&s, "\x10");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try t.expectEqual(1, s.overlay.?.logs.picker.selected);
 }
 
@@ -477,12 +478,12 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
         .ms = 7,
     } });
     try s.decoder.feed(&s, "\x10b");
-    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .pager);
     try t.expectEqualStrings("first full output\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "q/logs\r");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "\rb");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
 
@@ -497,32 +498,32 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
         .ms = 5,
     } });
     try s.decoder.feed(&s, "draft\x10");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try t.expectEqual(1, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings("last inline\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "\x1bb\x1b\x7f");
-    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .pager);
     try s.decoder.feed(&s, "\x7f\x1b[A\r");
-    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .pager);
     try t.expect(s.overlay.?.pager.archive != null);
     try t.expectEqualStrings("first full output\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try t.expectEqual(0, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "\r\x1b");
     try s.decoder.expire(&s);
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try t.expectEqual(0, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     try t.expectEqualStrings("draft", s.editor.bytes.items);
     s.editor.clear(s.a);
     try s.decoder.feed(&s, "/pager\r");
-    try t.expectEqual(.pager, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .pager);
     try t.expectEqualStrings("last inline\n", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "\rq");
     try t.expect(s.overlay == null and s.editor.bytes.items.len == 0);
     history.home(&s.view);
@@ -995,7 +996,8 @@ test "overlay y copies selection or loaded body, never steals a search or paste"
             .pager => .{ .pager = .{} },
             else => unreachable,
         };
-        const o = &@field(s.overlay.?, @tagName(kind)).text;
+        const panel = &s.overlay.?;
+        const o = &@field(panel.*, @tagName(kind)).text;
         const text = "abc xyz\ntail\n\treal    spaces\n";
         try o.body.replace(s.a, text);
         try o.body.layout(s.a, 4);
@@ -1153,7 +1155,7 @@ test "ordered starts repair missing or out-of-order ready calls, anchors and ope
             s.view.end();
         } else try s.decoder.feed(&s, "\x10");
         try s.decoder.feed(&s, "cy");
-        try t.expectEqual(.command, std.meta.activeTag(s.overlay.?));
+        try t.expect(s.overlay.? == .command);
         const raw = try proto.clipboard(s.a, calls[1].args.command);
         defer s.a.free(raw);
         try t.expectEqualStrings(raw, s.view.pending.items);
@@ -1275,7 +1277,7 @@ test "log filters restore original ordinal, query, issues and scroll position fr
         try s.decoder.feed(&s, if (i == 0) "b" else "\x1b");
         try s.decoder.expire(&s);
         try s.overlay.?.render(&s.view, a, w, pal);
-        try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+        try t.expect(s.overlay.? == .logs);
         try t.expectEqualStrings("apple", s.overlay.?.logs.filter.query.line.text());
         try t.expect(s.overlay.?.logs.only);
         try t.expectEqual(7, s.overlay.?.logs.picker.list.top);
@@ -1293,7 +1295,7 @@ test "log filters restore original ordinal, query, issues and scroll position fr
     try s.decoder.expire(&s);
     try t.expectEqualStrings("apple", s.overlay.?.logs.filter.query.line.text());
     try s.decoder.feed(&s, "/no-match\r\rc\x1b[F");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.overlay.?.render(&s.view, a, w, pal);
     try t.expectEqual(0, s.overlay.?.logs.picker.selection.port.total);
     try s.decoder.feed(&s, "/#12\rc");
@@ -1320,14 +1322,14 @@ test "a filtered log list follows reordered starts and changes membership on rol
     try t.expectEqual(1, s.overlay.?.command.call.raw);
     try t.expectEqualStrings("job B", s.overlay.?.command.text.body.text.items);
     try s.decoder.feed(&s, "b/live\r\r");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try Worker.observe(&s, .{ .tool_preview = .{ .id = "a", .text = "live", .total = 4 } });
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings("live", s.overlay.?.pager.text.body.text.items);
     try s.decoder.feed(&s, "b/job B\r\x1b[H");
     try Worker.observe(&s, .rollback);
     try s.decoder.feed(&s, "\rc");
-    try t.expectEqual(.logs, std.meta.activeTag(s.overlay.?));
+    try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "/\rfc");
     try t.expectEqualStrings("job A", s.overlay.?.command.text.body.text.items);
 }
@@ -4199,4 +4201,227 @@ test "Config suspends previews on tab switch and discards without touching live 
     try t.expect(s.overlay == null);
     try t.expectEqual(m.Language.en, s.view.lang);
     try t.expectEqualStrings("main", s.view.ui.active.name.text());
+}
+
+test "hidden header typing stays out of composer, undo, history, clipboard and viewers" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    const Fixture = struct {
+        fn apply(_: *const anyopaque, _: A, _: App.Config.Request) !App.Config.Result {
+            return .{ .version = null, .rows = &.{.{ .key = "extra_headers", .collection = true, .value = "{}", .source = "default" }} };
+        }
+    };
+    s.config = .{ .ctx = &s, .apply = Fixture.apply };
+    try s.decoder.feed(&s, "/config\r\raX-Test\x1b[Bfixture-header-Y6r3K\x0f\x10\x12\x14");
+    const c = &s.overlay.?.settings.config;
+    try t.expectEqualStrings("fixture-header-Y6r3K", c.hidden.line.text());
+    try t.expect(std.mem.find(u8, &s.decoder.buf, "fixture-header-Y6r3K") == null);
+    try s.decoder.feed(&s, "\x07");
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, "aX-Test\x1b[B\x1b[200~fixture-header-Y6r3K\x1b[201~\t");
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, "\x1b[Z\x03");
+    try t.expect(s.overlay == null);
+    try t.expectEqualStrings("", s.editor.bytes.items);
+    try t.expectEqual(0, s.editor.history.items.len);
+    try t.expectEqual(0, s.editor.undo.items.len);
+    try t.expectEqual(0, s.editor.kills.items.len);
+    try t.expectEqual(0, s.editor.pastes.items.len);
+}
+
+test "terminal handback wipes open settings before suspension or exit joins" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var buffer: [8192]u8 = undefined;
+    const saved = capture(&tty, &buffer);
+    defer tty.writer().* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, tty.writer());
+    for (0..4) |reason| {
+        var s = testApp(undefined);
+        defer s.view.deinit();
+        defer Worker.stop(&s);
+        s.terminal = &vx;
+        s.tty = &tty;
+        s.held = true;
+        var bytes = "y4zD7m2Q".*;
+        var secret: App.Config.Secret = .{ .bytes = &bytes };
+        s.overlay = .{ .settings = .{ .tab = .config } };
+        const c = &s.overlay.?.settings.config;
+        c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "X", .secret = &secret }} }};
+        try t.expect(c.hidden.line.insert("y4zD7m2Q"));
+        s.quitting = reason == 1;
+        Signals.exit.store(reason >= 2, .release);
+        Signals.hangup.store(reason == 3, .release);
+        try t.expectEqual(reason != 0, Terminal.signaled(&s));
+        Terminal.release(&s);
+        try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+        try t.expect(std.mem.allEqual(u8, &bytes, 0));
+        try t.expect(c.require_secret and secret.missing);
+    }
+}
+
+test "hidden paste refuses controls and malformed UTF-8 instead of storing a modified value" {
+    const t = std.testing;
+    for ([_][]const u8{ "\t", "\x00", "\x1b", "\x7f", "\xc2\x81", "\xff", "\n", "\r\n" }) |bad| {
+        var s = testApp(undefined);
+        defer s.view.deinit();
+        defer Worker.stop(&s);
+        s.overlay = .{ .settings = .{ .tab = .config } };
+        const c = &s.overlay.?.settings.config;
+        c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+        try s.decoder.feed(&s, "\raX-Test\x1b[B\x1b[200~left");
+        try s.decoder.feed(&s, bad);
+        try s.decoder.feed(&s, "right\x1b[201~");
+        try t.expectEqual(App.Config.Action.none, c.key(.{ .codepoint = v.Key.enter }, false));
+        try t.expect(c.notice != .none and c.hidden.line.len == 0);
+        try s.decoder.feed(&s, "\x15\x1b[200~  exact漢  \x1b[201~");
+        try t.expectEqualStrings("  exact漢  ", c.hidden.line.text());
+    }
+}
+
+test "pump wipes the terminal read as soon as the decoder accepts it" {
+    const t = std.testing;
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.tty = &tty;
+    s.held = true;
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+    const bytes = "\raX-Test\x1b[BKz9Qw7Bn2Lc5Vg6D\x1b[5;1R";
+    _ = std.os.linux.write(tty.pipe_write, bytes, bytes.len);
+    try t.expect(try s.awaitCaret(500) != null);
+    try t.expectEqualStrings("Kz9Qw7Bn2Lc5Vg6D", c.hidden.line.text());
+    try t.expect(std.mem.allEqual(u8, s.read_buf[0..bytes.len], 0));
+}
+
+fn failedHiddenInsert(bad: []const u8, erase: bool) !void {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+    try s.decoder.feed(&s, "\raX-Test\x1b[B\x1b[200~prefix");
+    try s.decoder.feed(&s, bad);
+    try s.decoder.feed(&s, "suffix\x1b[201~");
+    try t.expectEqual(App.Config.Notice.hidden_limit, c.notice);
+    if (erase) try s.decoder.feed(&s, "\x7f");
+    // Backspace must not turn a failed paste into a valid, truncated change.
+    try t.expectEqual(App.Config.Action.none, c.key(.{ .codepoint = v.Key.enter }, false));
+    try t.expect(c.require_secret and c.hidden.line.len == 0);
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    if (!erase) try s.decoder.feed(&s, "\x15");
+    try s.decoder.feed(&s, "\x1b[200~replacement\x1b[201~");
+    try t.expectEqualStrings("replacement", c.hidden.line.text());
+    try t.expectEqual(App.Config.Action.stage, c.key(.{ .codepoint = v.Key.enter }, false));
+}
+
+test "oversize hidden paste cannot be shortened into a valid value" {
+    try failedHiddenInsert(&@as([8193]u8, @splat('v')), true);
+}
+
+test "Unicode line separators invalidate the whole hidden paste" {
+    try failedHiddenInsert("\u{2028}", true);
+    try failedHiddenInsert("\u{2029}", false);
+}
+
+test "hidden Backspace and Delete wipe the vacated bytes immediately" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+    try s.decoder.feed(&s, "\raX-Test\x1b[Babc漢\x7f");
+    try t.expectEqualStrings("abc", c.hidden.line.text());
+    try t.expect(std.mem.allEqual(u8, c.hidden.line.buf[3..6], 0));
+    try s.decoder.feed(&s, "\x02\x1b[3~");
+    try t.expectEqualStrings("ab", c.hidden.line.text());
+    try t.expectEqual(0, c.hidden.line.buf[2]);
+}
+
+test "failed stage releases both the request and the rejected result without secret bytes" {
+    const t = std.testing;
+    const Fixture = struct {
+        const token = "Qx4fLa0HjUm6";
+        const rejected = "MvX0eZp2FgbQ";
+        fn apply(ctx: *const anyopaque, a: A, req: App.Config.Request) !App.Config.Result {
+            const storage: *const [32768]u8 = @ptrCast(ctx);
+            const value = req.changes[0].entries.?[0].secret.?.bytes;
+            try t.expectEqualStrings(token, value);
+            _ = try a.dupe(u8, rejected);
+            try t.expect(std.mem.find(u8, storage, token) != null);
+            try t.expect(std.mem.find(u8, storage, rejected) != null);
+            return error.InvalidBinding;
+        }
+    };
+    // This allocator returns arena pages without poisoning their bytes.
+    var storage: [32768]u8 = @splat(0);
+    var backing = std.heap.FixedBufferAllocator.init(&storage);
+    var s = testApp(undefined);
+    s.a = backing.allocator();
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.config = .{ .ctx = &storage, .apply = Fixture.apply };
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+    try s.decoder.feed(&s, "\raX-Test\x1b[B" ++ Fixture.token ++ "\r");
+    try t.expectEqual(App.Config.Notice.bad_binding, c.notice);
+    try t.expect(std.mem.find(u8, &storage, Fixture.token) == null);
+    try t.expect(std.mem.find(u8, &storage, Fixture.rejected) == null);
+}
+
+fn rejectOrdinary(bad: []const u8, clear: []const u8) !void {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "X-Test" }} }};
+    try s.decoder.feed(&s, "\re\x1b[Babc");
+    try s.decoder.feed(&s, bad);
+    const notice = c.notice;
+    try s.decoder.feed(&s, "def");
+    const enter: v.Key = .{ .codepoint = v.Key.enter };
+    try t.expectEqual(App.Config.Action.none, c.key(enter, false));
+    try t.expect(notice == .hidden_limit or notice == .bad_paste);
+    try s.decoder.feed(&s, "\x1b[3~\x1b[A\t\x1b[Z\x1b[200~later\x1b[201~");
+    try t.expectEqual(notice, c.notice);
+    try t.expectEqual(App.Config.Action.none, c.key(enter, false));
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, clear);
+    try t.expectEqual(App.Config.Action.none, c.key(enter, false));
+    try t.expect(c.mode == .entry and c.require_secret and c.hidden.line.len == 0);
+    try s.decoder.feed(&s, "fresh");
+    try t.expectEqualStrings("fresh", c.hidden.line.text());
+    try t.expectEqual(App.Config.Action.stage, c.key(enter, false));
+}
+
+test "ordinary overflow latches rejection until Backspace" {
+    try rejectOrdinary(&@as([8194]u8, @splat('x')), "\x7f");
+}
+
+test "ordinary line separators latch rejection until Ctrl+U" {
+    try rejectOrdinary("\u{2028}", "\x15");
+    try rejectOrdinary("\u{2029}", "\x15");
+}
+
+test "ordinary C1 and malformed bytes cannot disappear from hidden input" {
+    for ([_][]const u8{ "\xc2\x81", "\x81", "\xff", "\x1d" }) |bad| try rejectOrdinary(bad, "\x7f");
 }

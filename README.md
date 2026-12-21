@@ -26,6 +26,8 @@ Run `hanu status` to check the [key source](docs/en/guide/configuration.md) with
 
 In chat, `/status` shows the running session and key source. `/config` shows effective values and their sources. Press `[` or `]` to choose User or Project, `Enter` to edit, then `Ctrl+S` to review and `Enter` to save. `/usage` opens the session meter. Press `Tab` there for machine-wide Stats. Use `[` or `]` to switch between Overview and Models, `r` to change the range and `Esc` to close.
 
+Edit `skills_dirs` in either scope. For `extra_headers` and `mcp_servers`, choose User. In [each list](docs/en/design/5.2-tui.md#editing-settings), use `a` to add, `e` to edit and `d` to remove. Press `Ctrl+G` to return to the main list. Hanu masks header values and MCP arguments on screen but saves them as plaintext in `config.json`.
+
 ```sh
 hanu                                    # Start TUI in default agent role; accepts an optional first message
 hanu advisor                            # Start TUI in Advisor role (~/.config/hanu/advisor.md, background tasks on Responses)

@@ -228,6 +228,12 @@ pub fn Terminal(comptime App: type) type {
             // At exit the worker may still publish until shutdown joins it.
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
+            // The TTY reaches this point on suspend and all shutdown paths,
+            // before output or worker joins can block. Signal handlers never touch App.
+            if (s.overlay) |*o| if (o.* == .settings) o.settings.config.suspendSecrets();
+            std.crypto.secureZero(u8, &s.read_buf);
+            std.crypto.secureZero(u8, &s.decoder.buf);
+            s.decoder.len = 0;
             Handback.lock();
             defer Handback.unlock();
             if (Handback.recovered) return;

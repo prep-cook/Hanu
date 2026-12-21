@@ -18,6 +18,9 @@ pub fn Edit(comptime config: type) type {
             name: []const u8,
             /// Null removes this field from the target, restoring inheritance.
             text: ?[]const u8,
+            preserve_entries: bool = false,
+            /// For each new directory, its position in the original file, if any.
+            path_indices: ?[]const ?usize = null,
         };
 
         target: Target,
@@ -61,7 +64,11 @@ pub fn Edit(comptime config: type) type {
             const old = try original(arena, io, project, path, access);
             var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old orelse "{}", .{ .parse_numbers = false });
             if (root != .object) return error.InvalidConfig;
+            var preserve = false;
+            var members: Members = .{};
             for (changes) |change| {
+                preserve = preserve or change.preserve_entries;
+                if (change.path_indices) |indices| members.path_indices = indices;
                 const k = schema.findKey(change.name) orelse return error.UnknownKey;
                 if (k.user_only and target == .project) return error.UserOnlyKey;
                 const section, const name = mem.cutScalar(u8, k.name, '.') orelse .{ "", k.name };
@@ -76,7 +83,13 @@ pub fn Edit(comptime config: type) type {
                     try fields.put(arena, name, try parseValue(arena, k, text));
                 } else _ = fields.orderedRemove(name);
             }
-            const bytes = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
+            var bytes: []const u8 = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
+            if (old) |original_bytes| if (preserve) {
+                try members.scan(arena, original_bytes, null);
+                var out: Io.Writer.Allocating = .init(arena);
+                try members.scan(arena, bytes, &out.writer);
+                bytes = out.written();
+            };
             if (bytes.len >= max_file) return error.InvalidConfig;
             var s: schema.Settings = .{};
             var layer: schema.Layer = .{};
@@ -137,3 +150,52 @@ fn parseValue(a: Allocator, k: schema.Key, text: []const u8) !std.json.Value {
         },
     };
 }
+
+// Match whole members by decoded key and value. Copy from the original only
+// after a match, including escapes, internal spacing and optional MCP fields.
+const Members = struct {
+    const Text = []const u8;
+    path_indices: ?[]const ?usize = null,
+    index: std.StringHashMapUnmanaged(Text) = .empty,
+
+    fn scan(m: *Members, a: Allocator, bytes: Text, out: ?*Io.Writer) !void {
+        var s = std.json.Scanner.initCompleteInput(a, bytes);
+        defer s.deinit();
+        const options: std.json.ParseOptions = .{ .allocate = .alloc_if_needed, .max_value_len = bytes.len, .parse_numbers = false };
+        _ = try s.next(); // Both inputs are parsed root objects.
+        var copied: usize = 0;
+        while (try s.peekNextTokenType() != .object_end) {
+            const key = try std.json.innerParse(Text, a, &s, options);
+            const token = try s.peekNextTokenType();
+            const list = mem.eql(u8, key, "skills_dirs") and token == .array_begin;
+            if (!list and !(token == .object_begin and (mem.eql(u8, key, "extra_headers") or mem.eql(u8, key, "mcp_servers")))) {
+                try s.skipValue();
+                continue;
+            }
+            _ = try s.next();
+            const end: std.json.TokenType = if (list) .array_end else .object_end;
+            var i: usize = 0;
+            while (try s.peekNextTokenType() != end) : (i += 1) {
+                const start = s.cursor;
+                const name = if (list) "" else try std.json.innerParse(Text, a, &s, options);
+                const value = try std.json.innerParse(std.json.Value, a, &s, options);
+                var position: ?usize = if (list) i else null;
+                if (list and out != null) if (m.path_indices) |indices| {
+                    if (i >= indices.len) return error.InvalidConfig;
+                    position = indices[i] orelse continue;
+                };
+                const id = try std.json.Stringify.valueAlloc(a, .{ key, name, position, value }, .{});
+                if (out) |writer| {
+                    const span = m.index.get(id) orelse continue;
+                    try writer.writeAll(bytes[copied..start]);
+                    try writer.writeAll(span);
+                    copied = s.cursor;
+                } else {
+                    try m.index.put(a, id, bytes[start..s.cursor]);
+                }
+            }
+            _ = try s.next();
+        }
+        if (out) |writer| try writer.writeAll(bytes[copied..]);
+    }
+};

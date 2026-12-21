@@ -8,7 +8,8 @@
 | L2 `engine` | Mailbox / steering | `256` events / `16` messages | Drop previews to reserve space for control and worker-exit events. Reject steering with a notice when full. |
 | Worker ledger | Reports per parent scan / file size | `256` / `4 KiB` | Read regular files without following symlinks. Invalid, oversized or unreadable reports make the sum unknown. On scan overflow, warn and set `ledger_truncated:true` in limit events and handoffs. Use the subtotal for soft limits. Treat it as unknown for hard limits. |
 | L3 headless JSON | Stdin lines / pending FIFO | `256 KiB` per line, `64 KiB` decoded user text / `16` lines plus one lookahead | Reject oversized input with a diagnostic. When full, hold the next non-cancel line without dropping it. |
-| L3 TUI | Config text field | `4096 B` on one line | Reject multiline or oversized input before staging. |
+| L3 TUI | Config text field | One line, `4096 B` public or `8192 B` masked | Reject multiline or oversized input before staging. Wipe masked buffers on discard, replacement, tab switch, save and terminal handback, including suspension and shutdown. Reject pasted controls and malformed UTF-8 rather than normalizing them. |
+| L3 config | Extra headers | `64` names, `8192 B` per name and value combined | Compare names without regard to ASCII case. Reject reserved names before staging. |
 | L3 `config` | Credentials file / key | `128 KiB` / `1`–`8192` visible ASCII bytes | Reject oversized reads and writes. Never include key bytes in diagnostics. |
 | L3 startup | Held log lines | `16` lines of `4224 B` | Allow a full `4096 B` HTTP destination. Count dropped lines. |
 | L3 heartbeat | Quiet interval / line | `1 s`–`1 h` / `256 B` | Skip stale turns, busy locks, buffered output or a failed zero-time `POLLOUT` check. Make one raw write without retry or descriptor mode change. |

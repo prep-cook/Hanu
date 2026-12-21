@@ -174,6 +174,7 @@ else
     m3 "$tui" language.py
     m3 "$tui" settings.py
     m3 "$tui" config.py
+    m3 "$tui" config_collections.py
     m3 "$tui" groups.py
 fi
 
