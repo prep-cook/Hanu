@@ -141,7 +141,9 @@ pub fn clean(value: Text, max: usize) bool {
     return true;
 }
 
-pub const validId = common.validModelId;
+pub fn validId(id: Text) bool {
+    return common.validModelId(id, .catalog);
+}
 
 fn text(a: A, v: V, secrets: common.Secrets, max: usize) !?Text {
     if (v == .null) return null;

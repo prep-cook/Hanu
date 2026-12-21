@@ -161,10 +161,16 @@ pub const Excerpt = struct {
 
 const model_id_limit = 256;
 
-pub fn validModelId(id: []const u8) bool {
+pub fn validModelId(id: []const u8, source: enum { catalog, served }) bool {
     if (id.len == 0 or id.len > model_id_limit or eq(u8, id, ".") or eq(u8, id, "..")) return false;
     var it = (std.unicode.Utf8View.init(id) catch return false).iterator();
-    while (it.nextCodepoint()) |cp| if (m.isControlOrLineBreak(cp) or m.isSpaceSeparator(cp)) return false;
+    while (it.nextCodepoint()) |cp| {
+        if (m.isControlOrLineBreak(cp) or m.isSpaceSeparator(cp)) return false;
+        if (source == .served) switch (cp) {
+            0x061c, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x2069 => return false,
+            else => {},
+        };
+    }
     return true;
 }
 
@@ -174,7 +180,7 @@ pub const ServedModel = struct {
     len: usize = 0,
 
     pub fn observe(self: *ServedModel, value: std.json.Value, secrets: Secrets) void {
-        if (value != .string or !validModelId(value.string) or secrets.reflected(value.string)) return;
+        if (value != .string or !validModelId(value.string, .served) or secrets.reflected(value.string)) return;
         self.len = value.string.len;
         @memcpy(self.bytes[0..self.len], value.string);
     }

@@ -474,10 +474,19 @@ test "plain stdout is only the final answer and remains empty on failure" {
 }
 
 test "headless budget and result distinguish the served model from the request" {
+    try expectServedModel(TestPeer.served("gpt-6.2-sol", ""), "gpt-6.2-sol");
+}
+
+test "headless budget and result treat a served model with controls as missing" {
+    inline for (.{ "\\u001b", "\\u007f", "\\u009b", "\\u202e", "\\u2066", "\\u061c", "\\u200f" }) |control| {
+        try expectServedModel(TestPeer.served("gpt" ++ control ++ "-fake", ""), null);
+    }
+}
+
+fn expectServedModel(reply: TestPeer.Reply, comptime expected: ?[]const u8) !void {
     const t = std.testing;
     const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
     defer stdin.close(t.io);
-    const reply = TestPeer.served("gpt-6.2-sol", "");
     for ([_]bool{ false, true }) |json| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -488,7 +497,7 @@ test "headless budget and result distinguish the served model from the request" 
         try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go", .json = json }, &.{reply}, 0);
         if (!json) {
             try t.expectEqualStrings("", out.written());
-            try t.expectEqual(2, std.mem.count(u8, err.written(), "requested=local served=gpt-6.2-sol"));
+            try t.expectEqual(2, std.mem.count(u8, err.written(), "requested=local served=" ++ (expected orelse "?")));
             continue;
         }
         var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
@@ -498,7 +507,8 @@ test "headless budget and result distinguish the served model from the request" 
             defer row.deinit();
             const fields = row.value.object.get("budget") orelse row.value.object.get("result") orelse continue;
             try t.expectEqualStrings("local", fields.object.get("requested_model").?.string);
-            try t.expectEqualStrings("gpt-6.2-sol", fields.object.get("model").?.string);
+            const model = fields.object.get("model").?;
+            if (expected) |name| try t.expectEqualStrings(name, model.string) else try t.expect(model == .null);
             found += 1;
         }
         try t.expectEqual(2, found);
