@@ -267,7 +267,12 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     _ = p.key(.{ .codepoint = 'o' }, &ids, null);
     try t.expect(p.follow);
     const w = try testWindow(a, 100, 12);
+    ui.ui.chat.home();
+    ui.ui.transcript.home();
     try p.paint(a, w, &ui, all, 110_000);
+    try t.expect(ui.current(&ui.ui.progress));
+    try t.expect(ui.ui.chat.anchor != null and ui.ui.transcript.anchor != null);
+    try t.expect(ui.ui.progress.anchor == null and ui.ui.progress.fold == .committed);
     var rows = try screenRows(a, w);
     // The header holds the line and its facts from the left margin; the keys
     // sit in the footer like every other panel's, `esc back` at the right margin.

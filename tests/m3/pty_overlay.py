@@ -10,6 +10,10 @@ def main():
     setup()
     cases={'bounded':check_bounded,'links':check_links,'selection':check_selection,'hierarchy':check_hierarchy,'reflow':check_reflow,'diff':check_diff,
            'signals':check_signals,'suspend':check_suspend,'hangup':check_hangup,'exec':check_exec}
+    if sys.argv[1:] == ['tmux']:
+        return check_tmux()
+    if sys.argv[1:] == ['panic']:
+        return check_panic()
     for name in sys.argv[1:] or cases:
         cases[name]()
 
@@ -707,6 +711,11 @@ def check_reflow():
         print('reflow: a resize during the caret wait still repaints', flush=True)
         at = t.submit('first')
         t.until(at, [b'a47'])
+        # Missing CPR on a taller screen forces a full reprint, not a guess.
+        t.miss_caret = True
+        before = len(t.raw)
+        check(44, 60, False)
+        assert not t.miss_caret and t.raw.count(b'\x1b[3J', before) == 1
         # A window drag: twenty widths 2 ms apart, read as a terminal would.
         at = len(t.raw)
         for k in range(20):
@@ -840,6 +849,79 @@ def reaped(pid, seconds=8):
         if got: return os.waitstatus_to_exitcode(status)
         time.sleep(.02)
     raise AssertionError('no exit')
+
+
+def check_tmux():
+    """Optional Linux check in a normal pane, using its native copy-mode search."""
+    def mux(*args):
+        return subprocess.check_output(['tmux', '-L', 'panel', *args], cwd=project, text=True, timeout=8)
+    def screen():
+        return mux('capture-pane', '-p')
+    def see(text):
+        wait(lambda: text in screen(), text)
+    def keys(*args):
+        mux('send-keys', *args)
+    marker = 'EARLY-UNIQUE-ANSWER'
+    answer_text = marker + '\n' + '\n'.join(f'line-{i}' for i in range(1500)) + '\nREPLAY-END'
+    with Lab('pane', lambda b, i, c: ([complete('1', answer(answer_text))], False)) as lab:
+        sid = lab.cli('-p', 'old', '--json-events')[0]['start']['session_id']
+        mux('new-session', '-d', '-x', '110', '-y', '32', 'bash --norc --noprofile -i')
+        try:
+            keys(f'{exe} --resume {sid}', 'Enter')
+            see('REPLAY-END')
+            see('Message Hanu')
+            start = time.monotonic()
+            for _ in range(5):
+                keys('C-o', 'Home'); see('Transcript'); see(marker)
+                keys('q', 'C-t', 'o'); see('read-only'); see('REPLAY-END')
+                keys('q'); see('Message Hanu')
+            print(f'tmux: five viewer/follow round trips on 1500 rows: {time.monotonic()-start:.3f}s', flush=True)
+            assert marker not in screen() and mux('capture-pane', '-p', '-S', '-').count(marker) == 1
+            mux('copy-mode'); keys('-X', 'search-backward', marker)
+            assert marker in mux('display-message', '-p', '#{copy_cursor_line}')
+            keys('-X', 'cancel')
+            for panel in (False, True):
+                if panel:
+                    keys('C-o'); see('Transcript')
+                keys('C-z'); see('Stopped')
+                tag = 'SHELL-OUTPUT-' + str(int(panel))
+                keys('bg', 'Enter', f'echo {tag}', 'Enter'); see(tag)
+                time.sleep(.2)
+                before = screen()
+                time.sleep(.4)
+                assert before == screen() and 'Transcript' not in before
+                keys('fg', 'Enter')
+                if panel:
+                    see('Transcript'); keys('q')
+                see('Message Hanu')
+                assert tag in mux('capture-pane', '-p', '-S', '-')
+            keys('C-c', 'C-c'); see('Hanu session ' + sid)
+        finally:
+            mux('kill-server')
+    print('PASS tmux: copy-mode search and chat/panel suspend, bg, fg', flush=True)
+
+
+def check_panic():
+    """The nightly-only executable panics immediately after rendering a panel."""
+    with Lab('panic', lambda b, i, c: ([complete('1', answer('PRIMARY-SENTINEL'))], False)):
+        term = Terminal('panel-panic')
+        try:
+            at = term.submit('test recovery')
+            term.until(at, [b'PRIMARY-SENTINEL'])
+            at = len(term.raw)
+            os.write(term.fd, b'\x0f')
+            term.until(at, [b'test panel panic'])
+            before = bytes(term.raw[at:]).split(b'test panel panic')[0]
+            assert before.index(b'Transcript') < before.index(b'\x1b[?1002;1003;1004;1006;1016l') < before.index(b'\x1b[?1049l')
+            assert cooked(term.fd)
+            assert term.screen.primary is None and 'PRIMARY-SENTINEL' in '\n'.join(term.screen.history())
+            wait(lambda: term.pump(.05) or term.closed, 'panic diagnostics and exit')
+            code = reaped(term.pid)
+            term.exited = True
+            assert code != 0
+        finally:
+            term._close()
+    print('PASS panel panic: restored primary sentinel, mouse off and cooked input', flush=True)
 
 
 def check_signals():
@@ -984,6 +1066,27 @@ def check_suspend():
             assert not cooked(term.fd), 'raw mode not taken back'
             assert sum(line.startswith('❯ Message Hanu') for line in term.screen.lines()) == 1, term.screen.lines()
             print('suspend: Ctrl+Z then fg redraws', flush=True)
+            # Repeat from the expanded viewer. The shell owns primary until fg.
+            at = len(term.raw)
+            os.write(term.fd, b'\x0f')
+            term.until(at, [b'Transcript'])
+            os.write(term.fd, b'\x1a')
+            term.until(at, [b'Stopped'])
+            assert term.screen.primary is None and BP_RESET in term.raw[at:]
+            at = len(term.raw)
+            os.write(term.fd, b'bg\r')
+            term.until(at, [term.prompt])
+            os.write(term.fd, b'echo PANEL-SHELL\r')
+            term.until(at, [b'PANEL-SHELL\r\n'])
+            term.pump(.3)
+            assert b'\x1b[?2026h' not in term.raw[at:]
+            at = len(term.raw)
+            os.write(term.fd, b'fg\r')
+            term.until(at, [b'Transcript'])
+            assert not cooked(term.fd) and term.screen.primary is not None
+            os.write(term.fd, b'q')
+            term.until(at, [b'Message Hanu'])
+            assert 'PANEL-SHELL' in '\n'.join(term.screen.history()) and term.screen.primary is None
             # SIGTERM in the background exits without touching the terminal, which the shell owns:
             # under `stty tostop` a restore, a notice or the exit line would stop Hanu with SIGTTOU.
             at = len(term.raw)

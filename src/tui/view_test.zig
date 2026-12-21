@@ -3142,3 +3142,77 @@ test "only the final group reports edits from a complete turn files record" {
         try t.expectEqualStrings(if (truncated) "● Ran tests, ran 1 shell command (ctrl+o to expand)" else "● Edited 1 file, ran tests, ran 1 shell command (ctrl+o to expand)", rows[last]);
     }
 }
+
+test "retry keeps the viewer byte position but cancels a selection in replaced text" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .read_images = false };
+    const vp = &view.ui.transcript;
+    const chat = &view.ui.chat;
+    const wide = try testWindow(a, 70, 12);
+    const narrow = try testWindow(a, 14, 6);
+    _ = try view.block(.user, "alpha", false);
+    _ = try view.block(.thought, "hidden", false);
+    _ = try view.block(.assistant, "界界界界界界界界\n\n| Key | 名 |\n|---|---|\n| 1 | 界 |\n\n![image](x.png)", false);
+    try projection.update(&view, .{ .text = "partial" });
+    try transcript.viewer(&view, vp, a, wide);
+    const row = view.blocks.items[3].first_row;
+    try transcript.paint(&view, chat, a, narrow, 0);
+    try t.expect(view.rows(vp).selectionRow(0) == null);
+    try transcript.viewer(&view, vp, a, wide);
+    try t.expectEqual(row, view.blocks.items[3].first_row);
+    vp.selection.range = .{ .anchor = .{ .row = row, .col = 2 }, .focus = .{ .row = row, .col = 6 } };
+    vp.anchor = .{ .block = 3, .serial = view.blocks.items[3].serial, .byte = 1 };
+    try projection.update(&view, .rollback);
+    try projection.update(&view, .{ .text = "replacement" });
+    try view.syncUi();
+    try transcript.copy(&view, vp);
+    try t.expectEqual(view.blocks.items[3].serial, vp.anchor.?.serial);
+    try t.expectEqual(1, vp.anchor.?.byte);
+    try t.expect(vp.selection.range == null and view.pending.items.len == 0);
+}
+
+test "reordered command anchors survive on hidden surfaces; history replacement clears all" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    for ([_][]const u8{ "a", "b" }) |id| try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    try view.syncUi();
+    const serial = view.callAt(0).serial;
+    const ports = [_]*@import("viewport.zig"){ &view.ui.chat, &view.ui.transcript, &view.ui.progress };
+    for (ports) |vp| vp.anchor = .{ .serial = serial, .block = 0, .on_command = true };
+    try projection.update(&view, .{ .tool_started = "b" });
+    try view.syncUi();
+    for (ports) |vp| try t.expect(vp.anchor.?.block == 1 and vp.anchor.?.on_command);
+    view.ui.commit = .{ .block = 1, .row = 2 };
+    view.changes.close = .progress;
+    try view.syncUi();
+    try t.expect(view.ui.chat.anchor != null and view.ui.transcript.anchor != null and view.ui.commit.row == 2);
+    view.clearHistory();
+    try view.syncUi();
+    for (ports) |vp| try t.expect(vp.anchor == null and vp.laid_blocks == 0);
+    try t.expect(view.ui.commit.block == 0 and view.ui.commit.row == 0);
+}
+
+test "a dirty Bash member invalidates the folded head but not its expanded sibling" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try runCall(&view, "a", "echo A", 0, "A");
+    try projection.update(&view, .{ .tool_call = .{ .call_id = "b", .args = .{ .command = "echo B" } } });
+    try projection.update(&view, .{ .tool_started = "b" });
+    const w = try testWindow(a, 40, 10);
+    try transcript.viewer(&view, &view.ui.transcript, a, w);
+    try transcript.followTail(&view, &view.ui.progress, a, w);
+    try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "B", .total = 1 } });
+    try view.syncUi();
+    try t.expectEqual(0, view.ui.progress.laid_blocks);
+    try t.expectEqual(1, view.ui.transcript.laid_blocks);
+}

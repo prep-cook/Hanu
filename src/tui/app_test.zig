@@ -2505,6 +2505,11 @@ test "Ctrl+Z suspends from an open overlay, never from a paste; fg starts a new 
     try s.decoder.feed(&s, "\x1b[200~\x1a\x1b[201~");
     try s.event(.{ .key = .{ .k = .{ .codepoint = 'z', .mods = .{ .ctrl = true } }, .pasted = true } });
     try t.expect(s.held and vx.state.alt_screen);
+    try s.decoder.feed(&s, "\x1b[<0;3;3M\x1b[<32;4;3M\x1b[<0;4;3m");
+    try t.expectEqualStrings(try proto.clipboard(a, "hi"), s.view.pending.items);
+    s.view.pending.clearRetainingCapacity();
+    // Handback must also commit a cell that arrived behind the viewer.
+    _ = try s.view.block(.effects, "later", false);
     try s.decoder.feed(&s, "\x1a");
     try t.expect(!s.held and !vx.state.alt_screen and s.overlay != null);
     try t.expect(s.region.tail.items.len != 0);
@@ -2514,6 +2519,10 @@ test "Ctrl+Z suspends from an open overlay, never from a paste; fg starts a new 
     _ = std.os.linux.write(tty.pipe_write, reply, reply.len);
     try Terminal.reacquire(&s);
     try t.expect(s.held and s.repaint and s.region.origin == 8 and s.region.tail.items.len == 0);
+    try Frame.paint(&s, a, tty.writer(), 40, 80, null);
+    s.view.pending.clearRetainingCapacity();
+    try s.decoder.feed(&s, "y");
+    try t.expectEqualStrings(try proto.clipboard(a, "hi"), s.view.pending.items);
 }
 
 test "Ctrl+Z ends decoding: a mode reply read in the same chunk changes nothing in the background" {
@@ -4597,4 +4606,277 @@ test "whole inline writer stream matches main before viewport extraction" {
         const stream = try inlineStream(ar.allocator(), size[0], size[1]);
         try std.testing.expectEqualSlices(u8, @embedFile(name), stream);
     }
+}
+
+test "viewer starts a drag on unchanged painted rows during streaming" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    try projection.update(&s.view, .{ .status = .{ .working = .{} } });
+    try projection.update(&s.view, .{ .user = "start\nalpha\nomega" });
+    try projection.update(&s.view, .{ .text = "partial" });
+    try s.decoder.feed(&s, "\x0f");
+    const win = try Frame.sheet(a, 24, 8);
+    try s.overlay.?.render(&s.view, a, win, s.view.palette());
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 3), "  alpha"));
+    s.view.pending.clearRetainingCapacity();
+    // Following the new tail would put a different line under the pointer.
+    try projection.update(&s.view, .{ .text = "\nmore" });
+    try s.decoder.feed(&s, "\x1b[<0;3;4M\x1b[<32;7;4M\x1b[<0;7;4m");
+    try t.expectEqualStrings(try proto.clipboard(a, "alpha"), s.view.pending.items);
+    // A second drag into the unpainted suffix must not copy even a prefix.
+    s.view.pending.clearRetainingCapacity();
+    try s.decoder.feed(&s, "\x1b[<0;3;5M\x1b[<32;7;7M\x1b[<0;7;7m");
+    try t.expectEqual(0, s.view.pending.items.len);
+    try t.expectEqualStrings("Selection cancelled: output changed", s.view.feedback.items);
+}
+
+test "chat still follows incoming rows after closing Transcript or Progress" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const body = try Frame.sheet(a, 30, 4);
+    const panel = try Frame.sheet(a, 48, 10);
+    for ([_][]const u8{ "\x0f\x1b[H", "\x14o" }) |open| {
+        var s = testApp(undefined);
+        defer s.view.deinit();
+        defer s.closeOverlay();
+        const chat = &s.view.ui.chat;
+        try projection.update(&s.view, .{ .user = "request" });
+        try projection.update(&s.view, .{ .text = "one\ntwo\nthree\nfour\nfive" });
+        try history.paint(&s.view, chat, a, body, 0);
+        try s.decoder.feed(&s, open);
+        try s.overlay.?.render(&s.view, a, panel, s.view.palette());
+        try projection.update(&s.view, .{ .text = "\nbehind panel" });
+        try s.decoder.feed(&s, "q");
+        try t.expect(s.overlay == null);
+        try s.view.syncUi();
+        try t.expect(chat.anchor == null);
+        try history.paint(&s.view, chat, a, body, 0);
+        try projection.update(&s.view, .{ .text = "\nafter close" });
+        body.clear();
+        try history.paint(&s.view, chat, a, body, 0);
+        try t.expectEqualStrings("  after close", try screenRow(a, body, 3));
+    }
+}
+
+test "viewer edge drags move one painted row despite new stream rows" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]bool{ false, true }) |upper| for ([_]usize{ 1, 2, 5 }) |added| {
+        var s = testApp(undefined);
+        defer s.view.deinit();
+        defer s.closeOverlay();
+        try projection.update(&s.view, .{ .user = "00\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13" });
+        try projection.update(&s.view, .{ .text = "tail" });
+        try s.decoder.feed(&s, "\x0f");
+        const win = try Frame.sheet(a, 24, 8);
+        const o = &s.overlay.?;
+        try o.render(&s.view, a, win, s.view.palette());
+        if (!upper) {
+            try o.scroll(&s.view, -4);
+            try o.render(&s.view, a, win, s.view.palette());
+        }
+        try t.expectEqualStrings(if (upper) "11" else "07", std.mem.sliceTo((try screenRow(a, win, 2))[2..], ' '));
+        try s.decoder.feed(&s, "\x1b[<0;3;4M");
+        for (0..added) |_| try projection.update(&s.view, .{ .text = "\nnew" });
+        try s.decoder.feed(&s, if (upper) "\x1b[<32;4;3M" else "\x1b[<32;4;7M");
+        try o.render(&s.view, a, win, s.view.palette());
+        try t.expectEqualStrings(if (upper) "10" else "08", std.mem.sliceTo((try screenRow(a, win, 2))[2..], ' '));
+    };
+}
+
+const ScrollChange = enum {
+    open,
+    preview,
+    resize_width,
+    resize_height,
+    stream,
+    retry,
+    surface_switch,
+    a_rewrap_and_resize,
+    b_toggle_thinking_at_end,
+    c_page_down_at_end,
+    d_retry_answer_as_thought,
+};
+
+const page_up = "\x1b[5~";
+const page_down = "\x1b[6~";
+const wheel_up = "\x1b[<64;4;3M";
+
+fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool) !@import("viewport.zig") {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const w = tty.writer();
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, w);
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.closeOverlay();
+    s.tty = &tty;
+    s.terminal = &vx;
+    s.held = true;
+    // The test TTY reports 80x40. Only the preceding frame has the old size.
+    const cols: u16 = if (change == .resize_width or change == .a_rewrap_and_resize) 32 else 80;
+    const rows: u16 = if (change == .resize_height or change == .a_rewrap_and_resize) 74 else 40;
+    try s.region.start(&vx, w, rows, cols, 0);
+    var text: std.ArrayList(u8) = .empty;
+    for (0..98) |n| try text.print(a, "a{d:0>2}{s}\n", .{ n, if (n < 17) " long enough to wrap at the old width" else "" });
+    if (change == .b_toggle_thinking_at_end) _ = try s.view.block(.thought, text.items, false);
+    const view = if (change == .preview) preview: {
+        s.overlay = .{ .sessions = try Sessions.init(s.a, &.{.{ .id = "other" }}, .{ .current = "me", .now_ms = 2 }) };
+        const picker = &s.overlay.?.sessions;
+        picker.mode = .preview;
+        const tv = try PanelIO.previewView(&s);
+        try picker.showTranscript("", "other", tv, cols, "");
+        break :preview tv;
+    } else viewer: {
+        try s.decoder.feed(&s, "\x0f");
+        break :viewer &s.view;
+    };
+    try projection.update(view, .{ .text = text.items });
+    if (change != .open and change != .preview and change != .c_page_down_at_end) try Frame.paint(&s, a, w, rows, cols, null);
+    switch (change) {
+        .open, .preview, .resize_width, .resize_height, .a_rewrap_and_resize => {},
+        .stream => try projection.update(&s.view, .{ .text = "new\nrows\n" }),
+        .surface_switch => try history.followTail(&s.view, &s.view.ui.progress, a, try Frame.sheet(a, 32, 8)),
+        .b_toggle_thinking_at_end => try s.decoder.feed(&s, "\x14"),
+        .c_page_down_at_end => try s.decoder.feed(&s, page_down),
+        .retry, .d_retry_answer_as_thought => {
+            try s.decoder.feed(&s, page_up);
+            try Frame.paint(&s, a, w, 40, 80, null);
+            try projection.update(&s.view, .rollback);
+            if (change == .d_retry_answer_as_thought) try projection.update(&s.view, .{ .reasoning = text.items });
+            try projection.update(&s.view, .{ .text = text.items });
+            if (change == .retry) try projection.update(&s.view, .{ .text = "extra\n" });
+        },
+    }
+    if (paint_between) try Frame.paint(&s, a, w, 40, 80, null);
+    if (paint_between and std.mem.startsWith(u8, key, wheel_up)) {
+        // Even an offscreen refresh needs to allocate a screen.
+        const saved = s.a;
+        var counted = t.FailingAllocator.init(saved, .{});
+        s.a = counted.allocator();
+        defer s.a = saved;
+        try s.decoder.feed(&s, key);
+        try t.expectEqual(0, counted.allocations);
+    } else try s.decoder.feed(&s, key);
+    const vp = view.ui.transcript;
+    try t.expect(history.ready(view, &vp));
+    try Frame.paint(&s, a, w, 40, 80, null);
+    try t.expectEqualDeep(vp, view.ui.transcript);
+    if (std.mem.eql(u8, key, page_up)) switch (change) {
+        .d_retry_answer_as_thought => try t.expectEqual(0, vp.selection.port.top),
+        .stream, .retry => {},
+        else => try t.expectEqualStrings("  a25", try screenRow(a, vx.window(), vp.selection.port.y)),
+    };
+    if (change == .retry and std.mem.eql(u8, key, page_down)) try t.expectEqual(61, vp.selection.port.top);
+    return vp;
+}
+
+test "transcript scroll matches a paint between the change and the key" {
+    for (std.enums.values(ScrollChange)) |change| {
+        for ([_][]const u8{ page_up, page_down, "\x1b[H", "\x1b[F", wheel_up }) |key| {
+            errdefer std.debug.print("change={t}, key={any}\n", .{ change, key });
+            try std.testing.expectEqualDeep(try scrollAfter(change, key, true), try scrollAfter(change, key, false));
+        }
+    }
+}
+
+test "twenty wheel steps on unchanged rows move sixty lines without a paint" {
+    const burst: [20][wheel_up.len]u8 = @splat(wheel_up.*);
+    const vp = try scrollAfter(.open, std.mem.asBytes(&burst), true);
+    try std.testing.expectEqual(1, vp.selection.port.top);
+}
+
+test "viewer parity: retry replaces a streamed thought with an answer at the same byte" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    var text: std.ArrayList(u8) = .empty;
+    for (0..96) |n| try text.print(a, "row {d}\n", .{n});
+    try projection.update(&s.view, .{ .reasoning = text.items });
+    try s.decoder.feed(&s, "\x0f");
+    const win = try Frame.sheet(a, 30, 9);
+    const o = &s.overlay.?;
+    try o.render(&s.view, a, win, s.view.palette());
+    try o.scroll(&s.view, -30);
+    try o.render(&s.view, a, win, s.view.palette());
+    try t.expect(std.mem.endsWith(u8, try screenRow(a, win, 2), "row 60"));
+    try projection.update(&s.view, .rollback);
+    for (96..116) |n| try text.print(a, "row {d}\n", .{n});
+    try projection.update(&s.view, .{ .text = text.items });
+    try o.render(&s.view, a, win, s.view.palette());
+    try t.expect(std.mem.endsWith(u8, try screenRow(a, win, 2), "row 60"));
+}
+
+test "viewer parity: an edge drag to the painted bottom follows new output" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    try projection.update(&s.view, .{ .user = "first\nsecond\nthird\nfourth\nfifth\nlast" });
+    try s.decoder.feed(&s, "\x0f");
+    const win = try Frame.sheet(a, 24, 8);
+    const o = &s.overlay.?;
+    try o.render(&s.view, a, win, s.view.palette());
+    try s.decoder.feed(&s, "\x1b[A");
+    try o.render(&s.view, a, win, s.view.palette());
+    try t.expectEqualStrings("  fifth", try screenRow(a, win, 6));
+    try s.decoder.feed(&s, "\x1b[<0;3;4M");
+    try projection.update(&s.view, .{ .text = "stream" });
+    try s.decoder.feed(&s, "\x1b[<32;4;7M");
+    try o.render(&s.view, a, win, s.view.palette());
+    try t.expect(std.mem.find(u8, try screenRow(a, win, 6), "stream") != null);
+}
+
+test "viewer parity: one Page Up from chat writes only the target frame" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const w = tty.writer();
+    const saved = capture(&tty, try a.alloc(u8, 128 * 1024));
+    defer w.* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, w);
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.closeOverlay();
+    s.tty = &tty;
+    s.terminal = &vx;
+    s.held = true;
+    try s.region.start(&vx, w, 40, 80, 0);
+    var text: std.ArrayList(u8) = .empty;
+    for (0..100) |n| try text.print(a, "row {d}\n", .{n});
+    try projection.update(&s.view, .{ .user = text.items });
+    const start = w.buffered().len;
+    try s.decoder.feed(&s, "\x1b[5~");
+    try Frame.paint(&s, a, w, 40, 80, null);
+    try t.expectEqual(1, std.mem.count(u8, w.buffered()[start..], v.ctlseqs.sync_set));
+    try t.expectEqualStrings("  row 27", try screenRow(a, vx.window(), 2));
 }

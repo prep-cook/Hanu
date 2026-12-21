@@ -2,7 +2,7 @@
 
 The picker is a bottom panel on the primary screen under a ▔ edge, with the
 session header still above it; `hanu --resume` without an id opens it at start."""
-import json, os, pathlib, subprocess, sys, termios, time
+import json, os, pathlib, subprocess, sys, termios, threading, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fixture
 from fixture import Lab, Terminal, answer, complete, setup, users, wait
@@ -24,7 +24,14 @@ def panel(lines):
 def main():
     setup()
 
+    release = threading.Event()
     def reply(body, i, conn):
+        if users(body)[-1] == 'ACTIVE':
+            def stream():
+                yield {'type': 'response.output_text.delta', 'delta': 'behind picker'}
+                release.wait(20)
+                yield complete(str(i), answer('PICKER-COMMIT'))
+            return stream(), False
         return [complete(str(i), answer('answer to ' + users(body)[-1]))], False
 
     with Lab('resume-picker', reply) as lab:
@@ -55,6 +62,26 @@ def main():
             _, lines = key(b' ', 'answer to FIRST')
             assert any('FIRST' in line and 'answer' not in line for line in lines) and lines[-1] == '  ↑/↓ to scroll · enter to resume · esc to go back', lines
             _, lines = key(b'\x1b', 'type to search')
+            panel(lines)
+            key(b'\x1b', 'Message Hanu')
+            at = term.submit('ACTIVE', 'working')
+            term.until(at, [b'behind picker'])
+            try:
+                key(b'/resume\r', 'Resume session')
+                assert term.screen.primary is None
+                key(b'alp ', 'answer to FIRST')
+                term.panel_sizes('answer to FIRST')
+            finally:
+                release.set()
+            term.until(at, [term.osc('done')])
+            assert 'PICKER-COMMIT' not in '\n'.join(term.screen.lines())
+            key(b'\x1b', 'Resume session')
+            assert term.screen.primary is None
+            key(b'\x1b', 'type to search')
+            os.write(term.fd, b'\x1b')
+            term.chat_return('PICKER-COMMIT')
+            term.repaint(32, 110, lambda lines: 'Message Hanu' in '\n'.join(lines))
+            _, lines = key(b'/resume\r', 'Resume session')
             panel(lines)
             # A search with no match says so; Esc clears it first.
             _, lines = key(b'zzz', 'No sessions match')

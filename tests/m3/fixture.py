@@ -460,6 +460,7 @@ class Terminal:
 
     def __init__(self, name, args=(), shell=False, *, nofile=None):
         self.raw = bytearray()
+        self.miss_caret = False
         self.screen = Screen(32, 110)
         self.exited = self.closed = False
         self.shell = shell
@@ -516,7 +517,11 @@ class Terminal:
             self.screen.resize(rows, cols)
         self.screen.feed(block)
         while self.screen.replies:
-            os.write(self.fd, self.screen.replies.pop(0))
+            reply = self.screen.replies.pop(0)
+            if self.miss_caret:
+                self.miss_caret = False
+            else:
+                os.write(self.fd, reply)
 
     def resize(self, rows, cols):
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
@@ -546,6 +551,24 @@ class Terminal:
             if self.closed or time.monotonic() >= end:
                 raise AssertionError(('missing repaint', rows, cols, s.lines()))
             self.pump(.05)
+
+    def panel_sizes(self, marker):
+        for rows, cols in ((36, 120), (36, 60), (12, 60), (32, 60)):
+            raw, lines = self.repaint(rows, cols, lambda lines: marker in '\n'.join(lines))
+            assert self.screen.primary is not None and '\x1b[3J' not in raw, lines
+
+    def chat_return(self, marker, draft=''):
+        def restored():
+            self.pump(.04)
+            s = self.screen
+            return (s.primary is None and not s.syncing and marker in '\n'.join(s.history())
+                    and s.lines()[s.y].startswith('❯ ' + (draft or 'Message Hanu')))
+        wait(restored, 'return to primary composer')
+        s = self.screen
+        assert s.x == 2 + len(draft), (s.y, s.x, s.lines())
+        assert '\n'.join(s.history()).count(marker) == 1, s.history()
+        assert self.raw.count(b'\x1b[?1002;1003;1004;1006h') == self.raw.count(b'\x1b[?1002;1003;1004;1006;1016l') > 0
+        assert b'\x1b[?1002' not in self.raw.split(b'\x1b[?1049l')[-1]
 
     def until(self, start, needles, seconds=12):
         end = time.monotonic() + seconds
