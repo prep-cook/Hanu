@@ -242,21 +242,27 @@ test "Stats: the heatmap, the totals, a share per model; r cycles the range" {
     try testing.expect(has(text, "Mon "));
     try testing.expect(has(text, "█"));
     const last_col = kit.item_x + 4 + weeks - 1;
-    try testing.expectEqualStrings("█", w.readCell(last_col, 9).?.char.grapheme); // Friday
-    try testing.expectEqualStrings(" ", w.readCell(last_col, 10).?.char.grapheme);
-    try testing.expectEqualStrings("░", w.readCell(last_col - 1, 7).?.char.grapheme);
+    try testing.expectEqualStrings("█", w.readCell(last_col, 11).?.char.grapheme); // Friday
+    try testing.expectEqualStrings(" ", w.readCell(last_col, 12).?.char.grapheme);
+    try testing.expectEqualStrings("░", w.readCell(last_col - 1, 9).?.char.grapheme);
     try testing.expect(has(text, "sessions 2 · active days 3 · total $20.4001*"));
+    try testing.expect(has(text, "current streak 1") and has(text, "longest streak 1"));
+    try testing.expect(has(text, "most active day 2024-10-04") and has(text, "longest session"));
+    try testing.expect(!has(text, "cache writes"));
+    _ = u.key(.{ .codepoint = ']' }, false);
+    try u.render(a, w, theme.palette(.main), .{});
     try testing.expectEqualStrings("  model                            in  cached   out      cost  share", try rowStarting(a, w, "model "));
     try testing.expectEqualStrings("  gpt-6.2-sol-with-a-long-name  12.3M    9.1M  1.2M  $20.4001   100%", try rowStarting(a, w, "gpt-"));
     try testing.expectEqualStrings("  other                          1.0k       0    10        —*      —", try rowStarting(a, w, "other "));
     try testing.expect(has(text, "* no price for other; set it in the model catalog"));
+    _ = u.key(.{ .codepoint = '[' }, false);
     _ = u.key(.{ .codepoint = 'r' }, false);
     try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
     const week = try screenText(a, w);
     try testing.expect(has(week, "this machine · 7d"));
     try testing.expect(has(week, "sessions 2 · active days 2"));
     try testing.expect(has(week, "█")); // the heatmap still shows 52 weeks
-    try testing.expectEqualStrings("░", w.readCell(last_col - 1, 7).?.char.grapheme);
+    try testing.expectEqualStrings("░", w.readCell(last_col - 1, 9).?.char.grapheme);
     // ←/→ switch tabs; Esc closes.
     _ = u.key(.{ .codepoint = v.Key.left }, false);
     try testing.expectEqual(Tab.usage, u.tab);
@@ -274,12 +280,15 @@ test "Stats below 60 columns drops the heatmap and wraps model names" {
     try testing.expect(!has(text, "Mon "));
     try testing.expect(!has(text, "█"));
     try testing.expect(has(text, "sessions 2"));
-    try testing.expect(has(text, "gpt-6.2-sol"));
-    try testing.expect(has(text, "long-name"));
-    try testing.expect(!has(text, kit.glyph.ellipsis));
+    _ = u.key(.{ .codepoint = ']' }, false);
+    try u.render(a, w, theme.palette(.main), .{});
+    const models = try screenText(a, w);
+    try testing.expect(has(models, "gpt-6.2-sol"));
+    try testing.expect(has(models, "long-name"));
+    try testing.expect(!has(models, kit.glyph.ellipsis));
     // Exact dollars keep a space from the column before.
-    try testing.expect(has(text, " $20.400100") or has(text, " $20.4001"));
-    try testing.expect(has(text, "12.3M"));
+    try testing.expect(has(models, " $20.400100") or has(models, " $20.4001"));
+    try testing.expect(has(models, "12.3M"));
     for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= 50);
 }
 
@@ -712,10 +721,17 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
                     }
                 },
                 .stats => {
-                    try testing.expectEqualStrings(gold.machine, try rowText(a, win, 2));
+                    try testing.expectEqualStrings(gold.machine, try rowText(a, win, 4));
+                    _ = panel.key(.{ .codepoint = ']' }, false);
+                    _ = panel.key(.{ .codepoint = v.Key.end }, false);
+                    try panel.render(a, win, pal, input);
+                    _ = panel.key(.{ .codepoint = '[' }, false);
                     const row = try rowStarting(a, win, "gpt-");
                     try testing.expect(!has(row, kit.glyph.ellipsis));
-                    try testing.expect(mem.endsWith(u8, row, "100%"));
+                    const end = mem.find(u8, row, kit.glyph.scrollbar) orelse row.len;
+                    const content = mem.trimEnd(u8, row[0..end], " ");
+                    try testing.expect(mem.endsWith(u8, content, "100%"));
+                    try testing.expect(theme.width(content) <= cols - 2);
                 },
             }
         }
@@ -894,4 +910,124 @@ test "Config explains zero by key and shows exact archive units without changing
     try testing.expectEqualStrings("  Before     1048577 B", try rowText(a, narrow, 11));
     try testing.expectEqualStrings("  Effective  20 GiB", try rowText(a, narrow, 13));
     try testing.expectEqualStrings("20 GiB", panel.config.input());
+}
+
+fn copied(a: A, osc: []const u8) ![]const u8 {
+    const prefix = "\x1b]52;c;";
+    try testing.expect(mem.startsWith(u8, osc, prefix) and mem.endsWith(u8, osc, "\x1b\\"));
+    const encoded = osc[prefix.len .. osc.len - 2];
+    const decoder = std.base64.standard.Decoder;
+    const bytes = try a.alloc(u8, try decoder.calcSizeForSlice(encoded));
+    try decoder.decode(bytes, encoded);
+    try testing.expect(std.unicode.utf8ValidateSlice(bytes) and !has(bytes, "\x1b") and !has(bytes, "\u{273b}"));
+    return bytes;
+}
+
+const copy_key: v.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
+
+test "Stats golden chart spans, margins, overlaps, ranking, exact copy and resize use one snapshot" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Cost order is deliberately different. All four models tie on tokens.
+    for ([_][]const u8{ "模型模型模型模型模型模型模型", "c", "b", "a" }, 0..) |model, i| {
+        try sessionLog(a, tmp.dir, try a.print("p/{d}", .{i}), model, &.{
+            response(now - 70 * ms_per_day, 7, 0, 3, if (i == 0) 50 else null),
+            response(now - 2 * ms_per_day, 1234567, 5, 2, 100),
+            response(now, 1234567, 5, 2, 100),
+        }, "");
+    }
+    const st = try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now);
+    var u: Settings = .{ .tab = .stats };
+    defer u.deinit();
+    u.stats.loaded(st);
+    const reads = st.reads;
+    var ui: @import("../view.zig") = .{ .a = a, .io = testing.io, .host = "host", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    const Keys = struct {
+        panel: *Settings,
+        view: *@import("../view.zig"),
+        pub fn event(self: @This(), e: @import("../decoder.zig").Event) !void {
+            if (e == .key) _ = try self.panel.keyWithView(self.view, e.key.k, e.key.pasted);
+        }
+    };
+    var decoder: @import("../decoder.zig").Decoder = .{};
+    u.cursor().top = 30;
+    _ = u.key(.{ .codepoint = ']' }, false);
+    try testing.expectEqual(0, u.cursor().top);
+    for ([_]u16{ 26, 27, 29, 30, 40, 60, 120, 60, 30 }, [_]u16{ 0, 0, 0, 20, 30, 50, 52, 50, 20 }) |cols, span| {
+        const w = try testWindow(a, cols, 70);
+        try u.render(a, w, theme.palette(.main), .{});
+        try testing.expectEqualStrings("  Overview · Models", try rowText(a, w, 2));
+        const text = try screenText(a, w);
+        try testing.expectEqual(span == 0, has(text, "too narrow"));
+        for (0..w.height) |y| {
+            const line = try rowText(a, w, @intCast(y));
+            try testing.expect(line.len == 0 or mem.startsWith(u8, line, "  "));
+            try testing.expect(theme.width(line) <= cols - 2);
+        }
+        if (span == 0) continue;
+        const top = try rowStarting(a, w, "1.2M│");
+        try testing.expectEqual(span + 8, theme.width(top));
+        const dates = try rowStarting(a, w, "09-");
+        if (span == 20) try testing.expectEqualStrings("        09-15          10-04", dates);
+        try testing.expect(mem.endsWith(u8, top, "⠉ ⠉"));
+        try testing.expectEqual(8, mem.count(u8, text, "│"));
+        ui.pending.clearRetainingCapacity();
+        try decoder.feed(&Keys{ .panel = &u, .view = &ui }, "\x13");
+        const plain = try copied(a, ui.pending.items);
+        try testing.expect(has(plain, "2024-10-02\ta\t1234569\n2024-10-02\tb\t1234569\n2024-10-02\tc\t1234569"));
+        try testing.expect(has(plain, "2024-10-03\ta\t0") and has(plain, "2024-10-04\tc\t1234569"));
+        try testing.expectEqual(span, mem.count(u8, plain, "\ta\t"));
+        try testing.expect(has(plain, "模型模型模型模型模型模型模型\t2469141\t10\t7"));
+    }
+    u.cursor().top = 25;
+    _ = u.key(.{ .codepoint = 'r' }, false);
+    try testing.expectEqual(0, u.cursor().top);
+    const wide = try testWindow(a, 120, 40);
+    try u.render(a, wide, theme.palette(.main), .{});
+    try testing.expectEqualStrings("   1.2M│⠉ ⠉", try rowStarting(a, wide, "1.2M│"));
+    try testing.expectEqualDeep(reads, st.reads);
+}
+
+test "Stats Overview writes coverage, copy refusal and sanitized reports" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: @import("../view.zig") = .{ .a = a, .io = testing.io, .host = "host", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var u: Settings = .{ .tab = .stats };
+    var st: rt.stats.Snapshot = .{ .arena = .init(a), .today = 20_000 };
+    u.stats.state = .loading;
+    _ = try u.keyWithView(&ui, copy_key, false);
+    u.stats.loaded(null);
+    _ = try u.keyWithView(&ui, copy_key, false);
+    u.stats.loaded(&st);
+    _ = try u.keyWithView(&ui, copy_key, false);
+    const sum = st.ranges.getPtr(.all);
+    sum.models = &.{.{ .model = "a\x1b[31m界", .totals = .{ .requests = 2 } }};
+    sum.totals.requests = 2;
+    _ = try u.keyWithView(&ui, copy_key, true);
+    try testing.expectEqual(0, ui.pending.items.len);
+    const w = try testWindow(a, 60, 20);
+    for ([_]u64{ 0, 1, 2 }, [_][]const u8{ "", "cache writes unknown", "cache writes 0" }) |reports, expected| {
+        sum.totals.write_reports = reports;
+        try u.render(a, w, theme.palette(.main), .{});
+        const text = try screenText(a, w);
+        try testing.expectEqual(reports != 0, has(text, "cache writes"));
+        try testing.expect(has(text, expected));
+        ui.pending.clearRetainingCapacity();
+        _ = try u.keyWithView(&ui, copy_key, false);
+        const plain = try copied(a, ui.pending.items);
+        try testing.expect(has(plain, "Overview") and has(plain, expected) and has(plain, "no price for a界"));
+    }
+    ui.pending.clearRetainingCapacity();
+    _ = u.key(.{ .codepoint = ']' }, false);
+    const big = try a.alloc(u8, 1024 * 1024);
+    @memset(big, 'a');
+    sum.models = &.{.{ .model = big, .totals = .{ .requests = 2 } }};
+    _ = try u.keyWithView(&ui, copy_key, false);
+    try testing.expectEqual(0, ui.pending.items.len);
 }

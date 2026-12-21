@@ -57,7 +57,17 @@ fn switchTab(s: *Settings, back: bool) Action {
     return if (s.tab == .usage and s.usage.mode == .agents) .agents else .none;
 }
 
+/// The overlay lends the locked view only for dispatch, never across frames.
+pub fn keyWithView(s: *Settings, ui: *@import("../view.zig"), k: v.Key, pasted: bool) !Action {
+    if (s.tab == .stats and !pasted and k.matchExact('s', .{ .ctrl = true })) {
+        s.stats.notice = try s.stats.copy(ui);
+        return .none;
+    }
+    return s.key(k, pasted);
+}
+
 pub fn key(s: *Settings, k: v.Key, pasted: bool) Action {
+    if (s.tab == .stats) s.stats.notice = null;
     if (!pasted) {
         if (k.matchExact(v.Key.escape, .{})) return .close;
         if (k.matchExact(v.Key.tab, .{ .shift = true }) or k.matchExact(v.Key.left, .{})) return s.switchTab(true);
@@ -80,6 +90,9 @@ pub fn key(s: *Settings, k: v.Key, pasted: bool) Action {
             list.top = 0;
             s.usage.mode = if (s.usage.mode == .session) .agents else .session;
             if (s.usage.mode == .agents) return .agents;
+        } else if (s.tab == .stats) {
+            list.top = 0;
+            s.stats.mode = if (s.stats.mode == .overview) .models else .overview;
         },
         'r' => switch (s.tab) {
             .usage => if (s.usage.mode == .agents) return .agents,
@@ -122,7 +135,10 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
             &.{ words.switch_tab, words.switch_view, words.refresh, words.scroll }
         else
             &.{ words.switch_tab, words.switch_view, words.scroll },
-        .stats => &.{ words.switch_tab, words.range, words.scroll },
+        .stats => if (s.stats.notice) |text| &.{text} else if (body.width < 80)
+            &.{ words.switch_view, words.range, words.stats_copy }
+        else
+            &.{ words.switch_tab, words.switch_view, words.range, words.stats_copy, words.scroll },
         else => &.{ words.switch_tab, words.scroll },
     };
     var n = keys.len;
@@ -131,11 +147,15 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
     if (win.height == 2) return;
     // Keep at least one scrollable row, even on very short screens.
     var top: u16 = if (win.height >= 4) 2 else 1;
-    if (s.tab == .usage and win.height >= 4) {
+    if ((s.tab == .usage or s.tab == .stats) and win.height >= 4) {
         const modes_y: u16 = if (win.height >= 5) 2 else 1;
-        tabs(pal, body, modes_y, &words.modes, @backingInt(s.usage.mode), .default);
+        if (s.tab == .stats)
+            tabs(pal, body, modes_y, &words.stats_modes, @backingInt(s.stats.mode), .default)
+        else
+            tabs(pal, body, modes_y, &words.modes, @backingInt(s.usage.mode), .default);
         top = @min(4, win.height - 2);
     }
+    if (s.tab == .stats) s.stats.width = body.width;
     const page = win.height - top - 1;
     var lines = try s.layout(a, body.width, input);
     var port = TextViewer.viewport(win, page, lines.len, x);

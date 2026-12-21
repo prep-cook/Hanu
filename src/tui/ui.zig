@@ -22,6 +22,18 @@ pub const glyph = struct {
     pub const ok = "✓";
     /// A pending todo item.
     pub const pending = "·";
+    pub const origin = "└";
+    /// Four subrows per cell. Masking preserves dots from other series.
+    pub const dots = [_]u8{ 0x09, 0x12, 0x24, 0xc0 };
+    const cells = blk: {
+        @setEvalBranchQuota(10000);
+        var encoded: [256][3]u8 = undefined;
+        for (&encoded, 0..) |*bytes, i| _ = std.unicode.utf8Encode(0x2800 + i, bytes) catch unreachable;
+        break :blk encoded;
+    };
+    pub fn braille(mask: u8) []const u8 {
+        return &cells[mask];
+    }
     pub const heat = [_][]const u8{ pending, "░", "▒", "▓", "█" };
     /// One cell of a progress bar.
     pub const bar = "━";
@@ -370,7 +382,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         glyph.prompt, glyph.assistant, glyph.call,    glyph.queued,    glyph.elbow,
         glyph.task,   glyph.warn,      glyph.thought, glyph.ok,        glyph.gutter,
         glyph.newest, glyph.more,      glyph.rule,    glyph.scrollbar, glyph.select,
-        glyph.bar,    glyph.edge,      glyph.minus,   glyph.still,
+        glyph.bar,    glyph.edge,      glyph.minus,   glyph.still,     glyph.origin,
     } ++ glyph.spinner[1..].*;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
@@ -417,6 +429,9 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "view.zig", @embedFile("view.zig") },
         .{ "worker.zig", @embedFile("worker.zig") },
     };
+    inline for (.{ @embedFile("i18n/en.zig"), @embedFile("i18n/zh_TW.zig"), @embedFile("i18n/zh_CN.zig"), @embedFile("panel/usage_test.zig") }) |source| {
+        try std.testing.expect(std.mem.find(u8, source, "\u{273b}") == null);
+    }
     // Unavoidable exceptions, by file and line content: none.
     const allowed = [_]struct { []const u8, []const u8 }{};
     var bad: usize = 0;

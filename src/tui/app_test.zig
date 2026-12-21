@@ -3675,6 +3675,13 @@ test "/usage Stats counts a fork prefix once and reopens from the private disk c
         try t.expectEqual(39, all.totals.cost_microusd);
         try t.expectEqual(opens, st.reads.opens);
         try t.expectEqual(opens == 0, st.reads.bytes == 0);
+        try t.expect(s.overlay.?.settings.stats.mode == .overview and s.overlay.?.settings.stats.range == .all);
+        const bytes = st.reads.bytes;
+        try s.decoder.feed(&s, "]r[rr]r");
+        try t.expect(s.overlay.?.settings.stats.mode == .models and s.overlay.?.settings.stats.range == .week);
+        try t.expect(s.overlay.?.settings.stats.state.ready == st);
+        try t.expectEqual(bytes, st.reads.bytes);
+        try t.expect(s.stats_load.token.load(.acquire) == null);
         try s.decoder.feed(&s, "q");
     }
     try cache.access(t.io, "usage-stats-v1.json", .{});

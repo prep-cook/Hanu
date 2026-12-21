@@ -13,9 +13,15 @@ const Table = report.Table;
 const dollars = report.dollars;
 const Stats = @This();
 const Range = rt.stats.Range;
+const Summary = rt.stats.Summary;
+const Doc = @import("../render_text.zig");
+const Writer = std.Io.Writer;
 
 state: union(enum) { idle, loading, ready: *rt.stats.Snapshot, failed } = .idle,
 range: Range = .all,
+mode: enum { overview, models } = .overview,
+width: u16 = 58,
+notice: ?[]const u8 = null,
 
 pub fn deinit(u: *Stats) void {
     if (u.state == .ready) u.state.ready.destroy();
@@ -50,7 +56,7 @@ pub fn level(n: u64, max: u64) u8 {
     return @intCast(@max(1, @min(4, q)));
 }
 
-/// The heatmap needs this many columns; narrower panels keep the table only.
+/// The heatmap needs this many columns; narrower panels keep the totals and records.
 pub const heat_width = 60;
 const heat_x = 4;
 
@@ -92,15 +98,88 @@ fn heatmap(l: *Lines, st: *const rt.stats.Snapshot, words: *const Words) !void {
     try l.blank();
 }
 
-pub fn lines(u: *const Stats, a: A, width: u16, words: *const Words) ![]const Line {
-    var l: Lines = .{ .a = a };
-    try l.put(words.machine, .muted);
-    try l.sep();
-    try l.put(switch (u.range) {
+fn rangeName(u: *const Stats, words: *const Words) []const u8 {
+    return switch (u.range) {
         .all => words.all_time,
         .week => "7d",
         .month => "30d",
-    }, .accent);
+    };
+}
+
+fn overview(l: *Lines, cols: u16, t: *const Summary, words: *const Words) !void {
+    const a = l.a;
+    const sum = t.totals;
+    const total = if (sum.priced == 0) "—" else try a.print("{s}{s}", .{ try dollars(a, sum.cost_microusd, sum.estimated), if (sum.priced < sum.requests) "*" else "" });
+    try l.metric(cols, words.sessions, .text, try a.print("{d}", .{t.sessions}));
+    try l.metric(cols, words.active_days, .text, try a.print("{d}", .{t.days.len}));
+    try l.metric(cols, words.total, .text, total);
+    try l.end();
+    if (sum.requests == 0) return l.say(words.empty_range, .subtle);
+    try l.metric(cols, "", .subtle, try a.print("{d} {s}", .{ sum.requests, if (sum.requests == 1) words.request else words.requests }));
+    try l.metric(cols, words.tokens, .subtle, try a.print("{d}", .{sum.tokens()}));
+    try l.end();
+    for (words.columns[0..3], [_]u64{ sum.input, sum.cached, sum.output }) |label, n| {
+        try l.metric(cols, label, .subtle, try a.print("{d}", .{n}));
+    }
+    try l.end();
+    if (sum.hasWrites()) {
+        try l.metric(cols, words.writes, .subtle, if (sum.writes()) |n| try a.print("{d}", .{n}) else words.unknown);
+        try l.end();
+    }
+    try l.blank();
+    try l.metric(cols, words.current_streak, .subtle, try a.print("{d}", .{t.current_streak}));
+    try l.metric(cols, words.longest_streak, .subtle, try a.print("{d}", .{t.longest_streak}));
+    try l.end();
+    if (t.longest_session) |session| {
+        const sec = session.duration_ms / 1000;
+        const days = if (sec < std.time.s_per_day) "" else try a.print("{d}d ", .{sec / std.time.s_per_day});
+        const time = try a.print("{s}{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{ days, sec / 3600 % 24, sec / 60 % 60, sec % 60, session.duration_ms % 1000 });
+        try l.pair(cols, theme.width(words.longest_session) - 1, words.longest_session, time);
+    }
+    if (t.most_active_day) |day| try l.pair(cols, theme.width(words.most_active) - 1, words.most_active, try date(a, day));
+}
+
+fn modelName(a: A, model: []const u8, words: *const Words) ![]const u8 {
+    return if (model.len == 0) words.unknown else try Doc.single(a, model);
+}
+
+fn tableFor(u: *const Stats, a: A, t: *const Summary, words: *const Words) !Table {
+    // Overview only needs the unpriced names, not every numeric cell.
+    if (u.mode == .overview) {
+        var notes_only = try Table.init(a, words, 0);
+        if (t.totals.priced == t.totals.requests) return notes_only;
+        for (t.models) |r| {
+            if (r.totals.priced == r.totals.requests) continue;
+            if (notes_only.unpriced.items.len != 0) try notes_only.unpriced.appendSlice(a, ", ");
+            try notes_only.unpriced.appendSlice(a, try modelName(a, r.model, words));
+        }
+        return notes_only;
+    }
+    var table = try Table.init(a, words, t.models.len);
+    for (t.models, 0..) |r, i| try table.row(a, i, .{
+        .model = if (r.model.len == 0) words.unknown else r.model,
+        .input = r.totals.input,
+        .cached = r.totals.cached,
+        .output = r.totals.output,
+        .requests = r.totals.requests,
+        .priced = r.totals.priced,
+        .cost = r.totals.cost_microusd,
+        .estimated = r.totals.estimated,
+    }, t.totals.cost_microusd);
+    return table;
+}
+
+fn notes(l: *Lines, cols: u16, table: Table, unreadable: usize) !void {
+    if (table.unpriced.items.len != 0 or unreadable != 0) try l.blank();
+    try table.priceNote(l, cols);
+    if (unreadable != 0) try l.say(try l.a.print("{d} {s}", .{ unreadable, if (unreadable == 1) table.words.unreadable else table.words.unreadable_many }), .muted);
+}
+
+pub fn lines(u: *const Stats, a: A, cols: u16, words: *const Words) ![]const Line {
+    var l: Lines = .{ .a = a };
+    try l.put(words.machine, .muted);
+    try l.sep();
+    try l.put(u.rangeName(words), .accent);
     try l.end();
     try l.blank();
     if (u.state != .ready) {
@@ -108,39 +187,225 @@ pub fn lines(u: *const Stats, a: A, width: u16, words: *const Words) ![]const Li
         return l.list.items;
     }
     const st = u.state.ready;
-    if (width >= heat_width) try heatmap(&l, st, words);
-    const t: *const rt.stats.Summary = st.summary(u.range);
-    const sum = t.totals;
-    const unpriced = sum.priced < sum.requests;
-    const total = if (sum.priced == 0) "—" else try a.print("{s}{s}", .{ try dollars(a, sum.cost_microusd, sum.estimated), if (unpriced) "*" else "" });
-    try l.metric(width, words.sessions, .text, try a.print("{d}", .{t.sessions}));
-    try l.metric(width, words.active_days, .text, try a.print("{d}", .{t.days.len}));
-    try l.metric(width, words.total, .text, total);
-    try l.end();
-    try l.blank();
-    var table = try Table.init(a, words, t.models.len);
-    if (t.models.len == 0) {
-        try l.say(words.empty_range, .subtle);
-    } else {
-        for (t.models, 0..) |r, i| try table.row(a, i, .{
-            .model = r.model,
-            .input = r.totals.input,
-            .cached = r.totals.cached,
-            .output = r.totals.output,
-            .requests = r.totals.requests,
-            .priced = r.totals.priced,
-            .cost = r.totals.cost_microusd,
-            .estimated = r.totals.estimated,
-        }, sum.cost_microusd);
-        try table.draw(&l, width, true);
+    const t = st.summary(u.range);
+    const table = try u.tableFor(a, t, words);
+    switch (u.mode) {
+        .overview => {
+            if (cols >= heat_width) try heatmap(&l, st, words);
+            try overview(&l, cols, t, words);
+        },
+        .models => {
+            if (cols < 26) {
+                try l.say(words.narrow, .subtle);
+            } else if (t.days.len < 2) {
+                try l.say(words.short_series, .subtle);
+            } else {
+                const chart = Chart.init(t, cols);
+                try chart.draw(&l, cols, words);
+            }
+            if (t.models.len == 0) try l.say(words.empty_range, .subtle) else try table.draw(&l, cols, true);
+        },
     }
-    if (unpriced or st.unreadable != 0) try l.blank();
-    try table.priceNote(&l, width);
-    if (st.unreadable != 0) try l.say(try a.print("{d} {s}", .{ st.unreadable, if (st.unreadable == 1) words.unreadable else words.unreadable_many }), .muted);
+    try notes(&l, cols, table, st.unreadable);
     return l.list.items;
 }
 
+fn calendar(day: i64) std.time.epoch.YearAndDay {
+    // The Gregorian calendar repeats every 400 years. Keep pre-epoch
+    // timestamps and large journal dates within EpochDay's unsigned year.
+    const d: std.time.epoch.EpochDay = .{ .day = @intCast(@mod(day, 146097)) };
+    return d.calculateYearDay();
+}
+
 fn month(day: i64) u8 {
-    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, day) * std.time.s_per_day) };
-    return es.getEpochDay().calculateYearDay().calculateMonthDay().month.numeric();
+    return calendar(day).calculateMonthDay().month.numeric();
+}
+
+fn date(a: A, day: i64) ![]const u8 {
+    const yd = calendar(day);
+    const md = yd.calculateMonthDay();
+    const year = @as(i64, yd.year) + @divFloor(day, 146097) * 400;
+    return a.print("{s}{d:0>4}-{d:0>2}-{d:0>2}", .{ if (year < 0) "-" else "", @abs(year), md.month.numeric(), @as(u8, md.day_index) + 1 });
+}
+
+/// Rank the full selection, not just the dates that fit. Resizing trims
+/// the oldest columns without changing either the legend or the table.
+const Chart = struct {
+    const tones = [_]report.Tone{ .accent, .warning, .text };
+    const height = 8;
+    const capacity = 52;
+    const Series = struct {
+        name: []const u8,
+        total: u64,
+        values: [capacity]u64 = @splat(0),
+    };
+    series: [3]Series = undefined,
+    count: usize = 0,
+    first: i64,
+    len: u16,
+    peak: u64 = 0,
+
+    fn init(t: *const Summary, cols: u16) Chart {
+        const last = t.days[t.days.len - 1].day;
+        const first = @max(t.days[0].day, last + 1 - @as(i64, @min(cols - 6, capacity)));
+        var chart: Chart = .{ .first = first, .len = @intCast(last + 1 - first) };
+        for (t.models) |r| {
+            const total = r.totals.tokens();
+            var at: usize = 0;
+            for (chart.series[0..chart.count]) |s| {
+                if (total > s.total or (total == s.total and mem.lessThan(u8, r.model, s.name))) break;
+                at += 1;
+            }
+            if (at == chart.series.len) continue;
+            chart.count = @min(chart.count + 1, chart.series.len);
+            mem.copyBackwards(Series, chart.series[at + 1 .. chart.count], chart.series[at .. chart.count - 1]);
+            chart.series[at] = .{ .name = r.model, .total = total };
+        }
+        var days = mem.reverseIterator(t.days);
+        while (days.next()) |day| {
+            if (day.day < first) break;
+            const x: usize = @intCast(day.day - first);
+            for (day.models) |r| for (chart.series[0..chart.count]) |*s| {
+                if (!mem.eql(u8, s.name, r.model)) continue;
+                s.values[x] = r.totals.tokens();
+                chart.peak = @max(chart.peak, s.values[x]);
+                break;
+            };
+        }
+        return chart;
+    }
+
+    fn draw(c: *const Chart, l: *Lines, cols: u16, words: *const Words) !void {
+        const a = l.a;
+        try l.put(words.daily, .subtle);
+        for (c.series[0..c.count], 0..) |*s, i| {
+            const label = try modelName(a, s.name, words);
+            if (theme.width(label) +| theme.width(kit.glyph.sep) > cols -| l.x) try l.end() else try l.sep();
+            try l.put(label, tones[i]);
+        }
+        try l.end();
+        var masks: [height][capacity]u8 = @splat(@splat(0));
+        var colors: [height][capacity]report.Tone = undefined;
+        for (c.series[0..c.count], 0..) |*s, i| {
+            for (s.values[0..c.len], 0..) |n, x| {
+                if (n == 0) continue;
+                const steps = height * 4 - 1;
+                const y: usize = @intCast(steps - (@as(u128, n) * steps + c.peak / 2) / c.peak);
+                // Merge subrows; the higher-ranked model owns the cell color.
+                if (masks[y / 4][x] == 0) colors[y / 4][x] = tones[i];
+                masks[y / 4][x] |= kit.glyph.dots[y % 4];
+            }
+        }
+        for (0..height) |y| {
+            if (y == 0 or y == height - 1 or (y == 4 and c.peak > 1)) {
+                const label = try axisLabel(a, if (y == 0) c.peak else if (y == 4) c.peak / 2 else 0);
+                try l.at(@intCast(5 - label.len), label, .muted, null);
+            }
+            try l.at(5, kit.glyph.gutter, .border, null);
+            for (masks[y][0..c.len], 0..) |mask, x| {
+                if (mask != 0) try l.at(@intCast(x + 6), kit.glyph.braille(mask), colors[y][x], null);
+            }
+            try l.end();
+        }
+        try l.at(5, kit.glyph.origin, .border, null);
+        for (0..c.len) |_| try l.put(kit.glyph.rule, .border);
+        try l.end();
+        const start = try date(a, c.first);
+        const end = try date(a, c.first + c.len - 1);
+        try l.at(6, start[start.len - 5 ..], .muted, null);
+        try l.at(6 + @max(6, c.len -| 5), end[end.len - 5 ..], .muted, null);
+        try l.end();
+    }
+};
+
+fn axisLabel(a: A, n: u64) ![]const u8 {
+    if (n < 1000) return a.print("{d}", .{n});
+    for ([_]u64{ 1_000_000_000, 1_000_000, 1000 }, "BMk") |unit, suffix| {
+        if (n < unit) continue;
+        const whole = n / unit;
+        if (whole > 9999) return "999B+";
+        if (whole >= 100) return a.print("{d}{c}", .{ whole, suffix });
+        return a.print("{d}.{d}{c}", .{ whole, (n % unit) / (unit / 10), suffix });
+    }
+    unreachable;
+}
+
+/// Export the selection, never the clipped viewport or rounded table counts.
+/// OSC 52 is queued only after the entire UTF-8 report fits the raw limit.
+pub fn copy(u: *const Stats, ui: *@import("../view.zig")) ![]const u8 {
+    const words = &@import("../i18n.zig").of(ui.lang).settings;
+    const st = switch (u.state) {
+        .idle, .loading => return words.loading,
+        .failed => return words.stats_failed,
+        .ready => |st| st,
+    };
+    const t = st.summary(u.range);
+    if (t.totals.requests == 0) return words.empty_range;
+    var arena = std.heap.ArenaAllocator.init(ui.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.fixed(try a.alloc(u8, @import("term_proto").max_clipboard));
+    u.writeReport(a, &out, st, t, words) catch |err| switch (err) {
+        error.WriteFailed => return words.copy_large,
+        else => return err,
+    };
+    try ui.enqueueCopy(out.buffered());
+    return words.copy_sent;
+}
+
+fn writeReport(u: *const Stats, a: A, out: *Writer, st: *const rt.stats.Snapshot, t: *const Summary, words: *const Words) !void {
+    try out.print("{s} · {s} · {s}\n", .{ words.stats_modes[@backingInt(u.mode)], words.machine, u.rangeName(words) });
+    const table = try u.tableFor(a, t, words);
+    switch (u.mode) {
+        .overview => {
+            var l: Lines = .{ .a = a };
+            try overview(&l, 120, t, words);
+            for (l.list.items) |line| {
+                var x: u16 = 0;
+                for (line) |part| {
+                    try out.splatByteAll(' ', part.x -| x);
+                    try out.writeAll(part.text);
+                    x = part.x + theme.width(part.text);
+                }
+                try out.writeByte('\n');
+            }
+            if (t.longest_session) |s| try out.print("{s}/{s}\n", .{ try Doc.single(a, s.project), try Doc.single(a, s.id) });
+            try out.print("\n{s} · {s}\n", .{ words.daily, words.all_time });
+            const first = firstDay(st.today);
+            for (st.summary(.all).days) |day| {
+                if (day.day < first or day.day > st.today) continue;
+                try out.print("{s}\t{d}\n", .{ try date(a, day.day), day.totals.tokens() });
+            }
+        },
+        .models => {
+            if (t.days.len >= 2) {
+                const chart = Chart.init(t, @max(26, u.width));
+                try out.print("{s}\n", .{words.daily});
+                var names: [3][]const u8 = undefined;
+                for (chart.series[0..chart.count], 0..) |*s, i| names[i] = try modelName(a, s.name, words);
+                for (0..chart.len) |x| {
+                    const day = try date(a, chart.first + @as(i64, @intCast(x)));
+                    for (chart.series[0..chart.count], 0..) |*s, i| try out.print("{s}\t{s}\t{d}\n", .{ day, names[i], s.values[x] });
+                }
+            } else try out.print("{s}\n", .{words.short_series});
+            try out.print("\n{s}", .{words.agent_columns[2]});
+            for (words.columns) |label| try out.print("\t{s}", .{label});
+            try out.writeByte('\n');
+            for (table.rows[1..], t.models) |row, model| {
+                const n = model.totals;
+                try out.print("{s}\t{d}\t{d}\t{d}\t{s}\t{s}\n", .{ row.get(.model), n.input, n.cached, n.output, row.get(.cost), row.get(.share) });
+            }
+        },
+    }
+    if (table.unpriced.items.len != 0) try out.print("{s}{s}{s}\n", .{ words.price_note, table.unpriced.items, words.price_help });
+    if (st.unreadable != 0) try out.print("{d} {s}\n", .{ st.unreadable, if (st.unreadable == 1) words.unreadable else words.unreadable_many });
+}
+
+test "Stats axis labels fit five cells even at the counter limit" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    for ([_]u64{ 0, 999, 1600, 12345678, 9876543210, std.math.maxInt(u64) }, [_][]const u8{ "0", "999", "1.6k", "12.3M", "9.8B", "999B+" }) |n, label| {
+        try std.testing.expectEqualStrings(label, try axisLabel(ar.allocator(), n));
+    }
+    try std.testing.expectEqualStrings("1969-12-31", try date(ar.allocator(), -1));
 }
