@@ -143,6 +143,9 @@ smoke "$tui"
 "$python" -IB tests/ci/credentials.py "$headless"
 "$python" -IB tests/ci/doc_links.py
 "$python" -IB tests/ci/user_agent.py "$headless"
+if [[ -e .git ]]; then
+    ZIG_GLOBAL_CACHE_DIR=$H_OUT/global bash tests/ci/version.sh
+fi
 
 if [[ $os == Darwin ]]; then
     "$python" -IBu tests/ci/macos_smoke.py "$headless" "$tui"

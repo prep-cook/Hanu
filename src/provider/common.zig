@@ -161,11 +161,33 @@ pub const Excerpt = struct {
 
 const model_id_limit = 256;
 
-pub fn validModelId(id: []const u8) bool {
+pub fn validModelId(id: []const u8, source: enum { catalog, served }) bool {
     if (id.len == 0 or id.len > model_id_limit or eq(u8, id, ".") or eq(u8, id, "..")) return false;
     var it = (std.unicode.Utf8View.init(id) catch return false).iterator();
-    while (it.nextCodepoint()) |cp| if (m.isControlOrLineBreak(cp) or m.isSpaceSeparator(cp)) return false;
+    while (it.nextCodepoint()) |cp| {
+        if (m.isControlOrLineBreak(cp) or m.isSpaceSeparator(cp)) return false;
+        if (source == .served) switch (cp) {
+            0x061c, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x2069 => return false,
+            else => {},
+        };
+    }
     return true;
+}
+
+test "served model IDs reject every bidi control and keep their neighbours" {
+    const t = std.testing;
+    for ([_]u21{ 0x061c, 0x200e, 0x200f, 0x202a, 0x202e, 0x2066, 0x2069 }) |cp| {
+        var buf: [16]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, buf[4..]);
+        @memcpy(buf[0..4], "gpt-");
+        try t.expect(!validModelId(buf[0 .. 4 + n], .served));
+    }
+    for ([_]u21{ 0x061b, 0x061d, 0x200d, 0x2010, 0x2029, 0x202f, 0x2065, 0x206a }) |cp| {
+        var buf: [16]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, buf[4..]);
+        @memcpy(buf[0..4], "gpt-");
+        try t.expectEqual(validModelId(buf[0 .. 4 + n], .catalog), validModelId(buf[0 .. 4 + n], .served));
+    }
 }
 
 /// Display metadata only. Neither frame scratch nor the attempt arena survives a tool continuation.
@@ -174,7 +196,7 @@ pub const ServedModel = struct {
     len: usize = 0,
 
     pub fn observe(self: *ServedModel, value: std.json.Value, secrets: Secrets) void {
-        if (value != .string or !validModelId(value.string) or secrets.reflected(value.string)) return;
+        if (value != .string or !validModelId(value.string, .served) or secrets.reflected(value.string)) return;
         self.len = value.string.len;
         @memcpy(self.bytes[0..self.len], value.string);
     }
