@@ -174,6 +174,22 @@ pub fn validModelId(id: []const u8, source: enum { catalog, served }) bool {
     return true;
 }
 
+test "served model IDs reject every bidi control and keep their neighbours" {
+    const t = std.testing;
+    for ([_]u21{ 0x061c, 0x200e, 0x200f, 0x202a, 0x202e, 0x2066, 0x2069 }) |cp| {
+        var buf: [16]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, buf[4..]);
+        @memcpy(buf[0..4], "gpt-");
+        try t.expect(!validModelId(buf[0 .. 4 + n], .served));
+    }
+    for ([_]u21{ 0x061b, 0x061d, 0x200d, 0x2010, 0x2029, 0x202f, 0x2065, 0x206a }) |cp| {
+        var buf: [16]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, buf[4..]);
+        @memcpy(buf[0..4], "gpt-");
+        try t.expectEqual(validModelId(buf[0 .. 4 + n], .catalog), validModelId(buf[0 .. 4 + n], .served));
+    }
+}
+
 /// Display metadata only. Neither frame scratch nor the attempt arena survives a tool continuation.
 pub const ServedModel = struct {
     bytes: [model_id_limit]u8 = undefined,
