@@ -1075,7 +1075,7 @@ test "Stats copy notices take priority over the close hint from 26 columns" {
     defer u.deinit();
     _ = try statsWindow(a, 60, &u);
     for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }) |lang| {
-        const words = @import("../i18n.zig").of(lang).settings;
+        const words = &@import("../i18n.zig").of(lang).settings;
         for (26..45) |cols| {
             const small = try testWindow(a, @intCast(cols), 20);
             for ([_][]const u8{ words.copy_sent, words.copy_large, words.loading, words.empty_range, words.stats_failed }) |notice| {
