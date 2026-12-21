@@ -707,6 +707,23 @@ def selftest():
     check((s.lines(), s.scrollback), (['', 'alt'], []), 'alternate shrink never fills scrollback')
     s.feed(b'\x1b[?1049l')
     check((s.lines(), s.y, s.x), (['p', ''], 0, 1), 'primary grid resized while hidden')
+    # The Zig frame test compares every byte. Replay those same bytes through
+    # both screens here, including the cursor saved across each panel.
+    for rows, cols, expected in ((40, 120, '85c5f1d4cbb0a4f3975a5c4c423d9ba4ad5ad8fa1f7afadf310e370901716b12'), (20, 60, 'c8bcaaa58b9d3e4961369e9235dadf3cfed58678fe75e23b1b5b6d8e040a5915')):
+        data = (P(__file__).resolve().parents[2] / f'src/tui/fixtures/inline-{cols}x{rows}.vt').read_bytes()
+        screen = Screen(rows, cols)
+        screen.y = 2
+        digest = hashlib.sha256()
+        for marker, size in [(b'\x1b[?1049l', None)] * 3 + [
+                (b'\x1b[2J', (12, 48)), (b'\x1b[6n', (16, 48)), (b'\x1b[2J', (40, 80)), (None, None)]:
+            stop = data.index(marker, 1) if marker else len(data)
+            screen.feed(data[:stop])
+            data = data[stop:]
+            state = (screen.history(), screen.y, screen.x, screen.primary)
+            digest.update(json.dumps(state).encode())
+            if size:
+                screen.resize(*size)
+        check(digest.hexdigest(), expected, f'inline {cols}x{rows}')
     print('PASS: Screen selftest', flush=True)
 
 

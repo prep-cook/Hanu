@@ -574,6 +574,11 @@ pub fn relaunchOrSay(gpa: A, io: Io, cwd: []const u8, carry: relaunch.Carry, nex
     return 1;
 }
 
+pub fn writeExitLine(out: *Io.Writer, id: []const u8) void {
+    out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ id, id, id }) catch {};
+    out.flush() catch {};
+}
+
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {
     var started = false;
     // Log lines taken for the screen that no frame showed still reach stderr.
@@ -603,10 +608,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     var owned = false;
     defer {
         term.close(io, &tty);
-        if (started and owned) {
-            out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ opts.session_id, opts.session_id, opts.session_id }) catch {};
-            out.flush() catch {};
-        }
+        if (started and owned) writeExitLine(out, opts.session_id);
     }
     var vx = try term.init(io, gpa, base);
     defer term.deinit(&vx, gpa);

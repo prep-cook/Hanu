@@ -4473,3 +4473,116 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     try t.expectEqual(111, s.view.budget.soft_budget);
     try t.expectEqualDeep(s.view.budget, r.budget);
 }
+
+// Capture every writer byte, including OSC, synchronization, and mode changes.
+fn inlineFrame(s: *App, a: A, rows: u16, cols: u16, caret: ?[2]u16) !void {
+    const w = s.tty.writer();
+    try w.writeAll(s.view.pending.items);
+    s.view.pending.clearRetainingCapacity();
+    try Frame.paint(s, a, w, rows, cols, caret);
+    if (!s.view.ready) {
+        s.view.ready = true;
+        try s.view.emitStatus();
+        try w.writeAll(s.view.pending.items);
+        s.view.pending.clearRetainingCapacity();
+    }
+}
+
+fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
+    const t = std.testing;
+    var clock = t.io.vtable.*;
+    clock.now = struct {
+        fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+            return .fromNanoseconds(36000 * std.time.ns_per_s);
+        }
+    }.now;
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const w = tty.writer();
+    const saved = capture(&tty, try a.alloc(u8, 256 * 1024));
+    defer w.* = saved;
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, w);
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.closeOverlay();
+    s.terminal = &vx;
+    s.tty = &tty;
+    const view = &s.view;
+    view.io.vtable = &clock;
+    view.session_id = "inline-test";
+    view.reduced_motion = true;
+    _ = try view.block(.header, "", false);
+    try projection.update(view, .{ .cwd = "/project" });
+    try projection.update(view, .{ .status = .idle });
+    try Terminal.acquire(&s);
+    defer Terminal.release(&s);
+    try w.writeAll("\x1b[?u" ++ v.ctlseqs.cursor_position_request);
+    try s.region.start(&vx, w, rows, cols, 2);
+    try inlineFrame(&s, a, rows, cols, null);
+    try projection.update(view, .{ .status = .{ .working = .{} } });
+    try projection.update(view, .{ .user = "plain turn" });
+    try projection.update(view, .{ .text = "early answer" });
+    try inlineFrame(&s, a, rows, cols, null);
+    try projection.update(view, .{ .published = @fromBackingInt(1) });
+    try projection.update(view, .{ .answer = "early answer, complete" });
+    try projection.update(view, .{ .status = .{ .done = .{} } });
+    try inlineFrame(&s, a, rows, cols, null);
+    try projection.update(view, .{ .status = .{ .working = .{} } });
+    try projection.update(view, .{ .user = "run both" });
+    for ([_][]const u8{ "echo one", "echo two" }) |cmd| {
+        try projection.update(view, .{ .tool_call = .{ .call_id = cmd, .args = .{ .command = cmd } } });
+        try projection.update(view, .{ .tool_started = cmd });
+        try projection.update(view, .{ .tool_summary = .{ .id = cmd, .output = "out\n", .code = 0, .failed = false, .bytes = 4, .ms = 1 } });
+    }
+    try projection.update(view, .{ .published = @fromBackingInt(2) });
+    try projection.update(view, .{ .answer = "both finished" });
+    try projection.update(view, .{ .status = .{ .done = .{} } });
+    try inlineFrame(&s, a, rows, cols, null);
+    try s.decoder.feed(&s, "\x0f");
+    try inlineFrame(&s, a, rows, cols, null);
+    try s.decoder.feed(&s, "\x0f");
+    try inlineFrame(&s, a, rows, cols, null);
+    s.overlay = .{ .help = .{} };
+    try inlineFrame(&s, a, rows, cols, null);
+    try s.decoder.feed(&s, "q");
+    try inlineFrame(&s, a, rows, cols, null);
+
+    // The expanded viewer receives a new delta and publication before close.
+    try projection.update(view, .{ .status = .{ .working = .{} } });
+    try projection.update(view, .{ .user = "stream behind panel" });
+    try projection.update(view, .{ .text = "before open" });
+    try inlineFrame(&s, a, rows, cols, null);
+    try s.decoder.feed(&s, "\x0f");
+    try inlineFrame(&s, a, rows, cols, null);
+    try projection.update(view, .{ .text = "\nwhile open" });
+    try inlineFrame(&s, a, rows, cols, null);
+    try projection.update(view, .{ .published = @fromBackingInt(3) });
+    try projection.update(view, .{ .answer = "before open\nwhile open\npublished in viewer" });
+    try projection.update(view, .{ .status = .{ .done = .{} } });
+    try inlineFrame(&s, a, rows, cols, null);
+    try s.decoder.feed(&s, "q");
+    try inlineFrame(&s, a, rows, cols, null);
+
+    try inlineFrame(&s, a, 12, 48, null);
+    try w.writeAll(v.ctlseqs.cursor_position_request);
+    try inlineFrame(&s, a, 16, 48, .{ s.region.origin + vx.state.cursor.row, 0 });
+    // Match the vaxis test TTY size for release.
+    try inlineFrame(&s, a, 40, 80, null);
+    Terminal.release(&s);
+    Frame.printLate(&s);
+    App.writeExitLine(w, view.session_id);
+    return w.buffered();
+}
+
+test "whole inline writer stream matches main before viewport extraction" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    inline for (.{ .{ 40, 120 }, .{ 20, 60 } }) |size| {
+        const name = std.fmt.comptimePrint("fixtures/inline-{d}x{d}.vt", .{ size[1], size[0] });
+        const stream = try inlineStream(ar.allocator(), size[0], size[1]);
+        try std.testing.expectEqualSlices(u8, @embedFile(name), stream);
+    }
+}
