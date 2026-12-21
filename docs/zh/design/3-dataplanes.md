@@ -137,7 +137,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 - 通过谱系授权表解析引用。只将它们作为 `developer` 项发送，并附带固定警告和有界元数据（每项 `<= 1024 B`）。这些项绝不发送命令、原始分支名、cwd 或输出。实际用户消息跟在历史之后。
 - 运行中的任务若触及上限或发生 I/O 错误，下次允许发请求时附上 `[background_archive]`。这类通知与启动和完成通知共用 15 个名额。结算时，`[background_result]` 仍保留这些信息。截断本身不触发请求。
-- 启动结果、完成通知和请求摘要都报告运行中的任务数和 `memory: X GiB available of Y GiB`。Linux 读取 `MemAvailable` 和 `MemTotal`。若 cgroup v2 设有上限，Y 为 `memory.max`，X 取 `MemAvailable` 和 `max(0, memory.max − memory.current)` 中的较小值。macOS 用 `host_statistics64` 读取空闲、不活跃和可清除的页数，三者之和乘以页大小为 X，`hw.memsize` 为 Y。读不到的值显示为 `unknown`。模型自行判断是否继续，宿主不因内存余量拒绝任务或发出警告。
+- 启动结果、完成通知和请求摘要都报告运行中的任务数和 `memory: X GiB available of Y GiB`。Linux 读取 `MemAvailable` 和 `MemTotal`。若 cgroup v2 设有上限，Y 为 `memory.max`，X 取 `MemAvailable` 和 `max(0, memory.max − memory.current)` 中的较小值。macOS 用 `host_statistics64` 读取空闲、不活跃和可清除的页数，三者之和乘以页大小为 X，`hw.memsize` 为 Y。缺失的值显示为 `unknown`。模型自行判断是否继续，宿主不因内存余量拒绝任务或发出警告。
 - 启用后台任务时，每次 Responses 请求最多携带 16 条后台 `developer` 消息，每条最多 1,024 字节。其中一条摘要用 `[background] running: N` 报告仍在运行的进程数，包括正在停止的进程。暂存、就绪和结果未知的任务不计入。`[background_start]` 标明上一批启动的任务 ID。启动和终态通知共用其余 15 个名额。先校验所选谱系的全部引用，再选取最新的 15 条通知，按原顺序发送。超出时摘要另起一行显示“+N more, see `hanu task ls`”，N 是省略的通知数。每次重放都选最新的通知，较早的结果可能始终需要手动查询。即使没有运行数，只要省略了通知，就保留一条摘要显示省略数。宿主数据不可信，消息不含 shell 状态。
 - 同一逻辑请求重试时沿用已选的通知。WS 续传、全量重放、SSE 和恢复会话都遵守同一上限。续传时先校验历史只含工具输出，再将元数据附在必需的工具输出之后。所有工具输出、可编辑的 ID 行和日志结果均保留。省略通知不会触发额外请求。
 - 自动唤醒只发送闭合历史、`messages=[]`，且 WS 不带 `previous_response_id`。SSE 语义相同。绝不伪造用户行或 note 行。若提供方拒绝 `developer` 项，明确报错并解除自动唤醒武装，不换角色重试。

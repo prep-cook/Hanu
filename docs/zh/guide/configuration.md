@@ -43,7 +43,7 @@ Hanu 不自动修复凭据文件。环境变量中的有效密钥仍可使用。
 
 Hanu 启动时尝试将文件描述符软上限提高到硬上限，后台启动时预留 64 个描述符。`fd_headroom` 表示余量不足或未知。若 Bash 启动失败，任务结果会列出错误名，例如 `spawn_failed: SystemResources`。其他任务继续运行。
 
-启动结果、完成通知和请求摘要都报告运行中的任务数和 `memory: X GiB available of Y GiB`。Linux 读取 `MemAvailable` 和 `MemTotal`。若 cgroup v2 设有上限，Y 为 `memory.max`，X 取 `MemAvailable` 和 `max(0, memory.max − memory.current)` 中的较小值。macOS 用 `host_statistics64` 读取空闲、不活跃和可清除的页数，三者之和乘以页大小为 X，`hw.memsize` 为 Y。读不到的值显示为 `unknown`。模型自行判断是否继续，宿主不因内存余量拒绝任务或发出警告。
+启动结果、完成通知和请求摘要都报告运行中的任务数和 `memory: X GiB available of Y GiB`。Linux 读取 `MemAvailable` 和 `MemTotal`。若 cgroup v2 设有上限，Y 为 `memory.max`，X 取 `MemAvailable` 和 `max(0, memory.max − memory.current)` 中的较小值。macOS 用 `host_statistics64` 读取空闲、不活跃和可清除的页数，三者之和乘以页大小为 X，`hw.memsize` 为 Y。缺失的值显示为 `unknown`。模型自行判断是否继续，宿主不因内存余量拒绝任务或发出警告。
 
 Linux 后台 Bash 在运行命令前尝试将 `oom_score_adj` 设为当前值与 500 中较大者。所有后代进程（包括守护进程）都会继承此值。读写失败不影响启动。进程若收到 `SIGKILL`，结果记录信号 9，不推断原因。
 
