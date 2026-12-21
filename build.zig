@@ -104,6 +104,9 @@ pub fn build(b: *Build) void {
 fn revision(b: *Build) []const u8 {
     const release: []const u8 = @import("build.zig.zon").version;
     if (std.mem.indexOfScalar(u8, release, '-') == null) return release;
+    // Zig cannot track Git's ref storage or abbreviation rules. Rerun
+    // configure for pre-releases; the build steps still use their caches.
+    b.graph.poisonCache();
     var code: u8 = 0;
     const out = b.runAllowFail(&.{ "git", "-C", b.root.toString(b.allocator) catch return release, "rev-parse", "--short", "HEAD" }, &code, .ignore) catch return release;
     const hash = std.mem.trim(u8, out, " \n");
