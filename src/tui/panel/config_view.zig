@@ -87,7 +87,12 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     _ = kit.flushRight(pal, body, 2, hint, .{ .fg = pal.subtle }, end +| 2);
     if (bottom <= list_top + 1) return;
     const room = bottom - list_top - 1;
-    const detail_height = if (split) room else @min(room, @as(u16, if (c.mode == .entry) 10 else if (c.mode == .form or c.mode == .review or c.mode == .collection) 8 else 6));
+    const stacked: u16 = switch (c.mode) {
+        .entry => if (room >= 16 and c.fields() == 4) 12 else 10,
+        .form, .review, .collection => 8,
+        .list => 6,
+    };
+    const detail_height = if (split) room else @min(room, stacked);
     const list_height = if (split) room + @as(u16, @intFromBool(!wide_note)) else room -| (detail_height + 1);
     if (list_height > 0) {
         const list = win.child(.{ .width = if (split) list_width + 2 * x else win.width });
@@ -141,7 +146,10 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
         const key_width = if (width >= 32) start - x - 1 else width;
         _ = pal.write(win, y, x, try kit.cut(a, label, key_width), .{ .fg = if (r.pending()) pal.warning else if (r.locked(c.scope)) pal.subtle else pal.text, .bold = on, .bg = bg });
         if (width < 32) continue;
-        const value = if (r.collection) try a.print("[{d}]", .{r.effective_count}) else try display(a, w, r, r.value);
+        const value = if (r.collection)
+            try a.print("{d} {s}", .{ r.effective_count, if (r.effective_count == 1) w.item else w.items })
+        else
+            try display(a, w, r, r.value);
         _ = pal.write(win, y, start, try kit.cut(a, value, stop -| start), .{ .fg = pal.text, .bg = bg });
         _ = kit.flushRight(pal, win, y, r.source, .{ .fg = pal.subtle, .bg = bg }, stop);
     }
@@ -214,10 +222,13 @@ fn collection(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *cons
             2 => &.{ w.name, w.header_value },
             else => &.{ w.name, w.command, w.bindings, w.args },
         };
+        // Drop the gaps before scrolling any field out of view.
+        const spaced = height >= 3 * labels.len - 1;
         const slots = @max(1, height / 2);
         const first = c.focus + 1 -| slots;
         var y = top;
         for (labels[first..], first..) |label, i| {
+            if (spaced and i != first) y += 1;
             const active = i == c.focus;
             const hidden = i > 0 and i == labels.len - 1;
             if (height >= 2) {

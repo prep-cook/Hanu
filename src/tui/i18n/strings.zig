@@ -238,6 +238,8 @@ pub const Config = struct {
     remove: []const u8,
     reorder: []const u8,
     navigate: []const u8,
+    item: []const u8,
+    items: []const u8,
     no_entries: []const u8,
     path: []const u8,
     name: []const u8,

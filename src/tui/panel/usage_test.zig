@@ -1277,9 +1277,48 @@ test "collection previews in the split list use effective counts instead of clip
     const a = ar.allocator();
     var panel: Settings = .{ .tab = .config };
     defer panel.deinit();
-    panel.config.rows = &.{.{ .key = "extra_headers", .value = "{\"X-Foo\":\"<hidden>\",\"X-Two\":\"<hidden>\"}", .source = "env", .collection = true, .effective_count = 2 }};
-    const win = try testWindow(a, 120, 40);
+    var rows = [_]@import("config.zig").Row{.{ .key = "extra_headers", .value = "{\"X-Foo\":\"<hidden>\",\"X-Two\":\"<hidden>\"}", .source = "env", .collection = true }};
+    panel.config.rows = &rows;
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][]const u8{ "2 items", "2 項", "2 项" }) |lang, expected| {
+        const win = try testWindow(a, 120, 40);
+        rows[0].effective_count = 2;
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const line = try rowText(a, win, 5);
+        try testing.expect(has(line[0..48], expected) and !has(line[0..48], "{"));
+    }
+    const win = try testWindow(a, 60, 20);
+    rows[0].effective_count = 1;
     try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
-    const line = try rowText(a, win, 5);
-    try testing.expect(has(line, "[2]") and !has(line[0..48], "{"));
+    try testing.expect(has(try rowText(a, win, 5), "1 item "));
+    rows[0].effective_count = 0;
+    try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
+    try testing.expect(has(try rowText(a, win, 5), "0 items"));
+}
+
+test "collection forms separate fields when tall and keep every field when compact" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "mcp_servers", "extra_headers" }, [_]usize{ 4, 2 }) |key, count| {
+        var panel: Settings = .{ .tab = .config };
+        defer panel.deinit();
+        panel.config.rows = &.{.{ .key = key, .value = "{}", .source = "user", .collection = true }};
+        _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+        _ = panel.key(.{ .codepoint = 'a' }, false);
+        for (0..count) |_| {
+            _ = panel.key(.{ .codepoint = 'x' }, false);
+            _ = panel.key(.{ .codepoint = v.Key.down }, false);
+        }
+        for ([_]u16{ 40, @intCast(7 + 2 * count), 40 }, [_]u16{ 3, 2, 3 }) |height, stride| {
+            const win = try testWindow(a, 120, height);
+            try panel.render(a, win, theme.palette(.main), .{ .lang = .@"zh-TW" });
+            for (0..count) |i| {
+                const y: u16 = 5 + @as(u16, @intCast(i)) * stride;
+                const label = try rowText(a, win, y);
+                try testing.expect(theme.width(label) > 53);
+                if (i != 0 and stride == 3) try testing.expect(theme.width(try rowText(a, win, y - 1)) <= 53);
+                try testing.expect(mem.endsWith(u8, try rowText(a, win, y + 1), if (i == count - 1) "*****" else "x"));
+            }
+        }
+    }
 }
