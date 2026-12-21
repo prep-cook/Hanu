@@ -61,7 +61,8 @@ def main():
         keys(b'\x10\x12\x0f\x14\t\x1b[Z', 'Type masked values again')
         keys(b'\x1b[200~left\tright\x1b[201~\r', 'Paste rejected')
         assert user.read_bytes() == initial
-        keys(b'\x1b[200~' + TOKEN + b'\x1b[201~\r', 'Pending: 1')
+        keys(b'tail\r', 'Paste rejected')
+        keys(b'\x15\x1b[200~' + TOKEN + b'\x1b[201~\r', 'Pending: 1')
         keys(b'\t\x1b[Z' + BACK + b'\x13', 'Type masked values again')
         assert user.read_bytes() == initial
         keys(b'\re' + DOWN, 'Enter stage')

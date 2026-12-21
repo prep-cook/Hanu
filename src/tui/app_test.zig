@@ -4281,7 +4281,7 @@ test "hidden paste refuses controls and malformed UTF-8 instead of storing a mod
         try s.decoder.feed(&s, "right\x1b[201~");
         try t.expectEqual(App.Config.Action.none, c.key(.{ .codepoint = v.Key.enter }, false));
         try t.expect(c.notice != .none and c.hidden.line.len == 0);
-        try s.decoder.feed(&s, "\x1b[200~  exact漢  \x1b[201~");
+        try s.decoder.feed(&s, "\x15\x1b[200~  exact漢  \x1b[201~");
         try t.expectEqualStrings("  exact漢  ", c.hidden.line.text());
     }
 }
@@ -4323,6 +4323,7 @@ fn failedHiddenInsert(bad: []const u8, erase: bool) !void {
     try t.expectEqual(App.Config.Action.none, c.key(.{ .codepoint = v.Key.enter }, false));
     try t.expect(c.require_secret and c.hidden.line.len == 0);
     try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    if (!erase) try s.decoder.feed(&s, "\x15");
     try s.decoder.feed(&s, "\x1b[200~replacement\x1b[201~");
     try t.expectEqualStrings("replacement", c.hidden.line.text());
     try t.expectEqual(App.Config.Action.stage, c.key(.{ .codepoint = v.Key.enter }, false));
@@ -4383,4 +4384,44 @@ test "failed stage releases both the request and the rejected result without sec
     try t.expectEqual(App.Config.Notice.bad_binding, c.notice);
     try t.expect(std.mem.find(u8, &storage, Fixture.token) == null);
     try t.expect(std.mem.find(u8, &storage, Fixture.rejected) == null);
+}
+
+fn rejectOrdinary(bad: []const u8, clear: []const u8) !void {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "X-Test" }} }};
+    try s.decoder.feed(&s, "\re\x1b[Babc");
+    try s.decoder.feed(&s, bad);
+    const notice = c.notice;
+    try s.decoder.feed(&s, "def");
+    const enter: v.Key = .{ .codepoint = v.Key.enter };
+    try t.expectEqual(App.Config.Action.none, c.key(enter, false));
+    try t.expect(notice == .hidden_limit or notice == .bad_paste);
+    try s.decoder.feed(&s, "\x1b[3~\x1b[A\t\x1b[Z\x1b[200~later\x1b[201~");
+    try t.expectEqual(notice, c.notice);
+    try t.expectEqual(App.Config.Action.none, c.key(enter, false));
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, clear);
+    try t.expectEqual(App.Config.Action.none, c.key(enter, false));
+    try t.expect(c.mode == .entry and c.require_secret and c.hidden.line.len == 0);
+    try s.decoder.feed(&s, "fresh");
+    try t.expectEqualStrings("fresh", c.hidden.line.text());
+    try t.expectEqual(App.Config.Action.stage, c.key(enter, false));
+}
+
+test "ordinary overflow latches rejection until Backspace" {
+    try rejectOrdinary(&@as([8194]u8, @splat('x')), "\x7f");
+}
+
+test "ordinary line separators latch rejection until Ctrl+U" {
+    try rejectOrdinary("\u{2028}", "\x15");
+    try rejectOrdinary("\u{2029}", "\x15");
+}
+
+test "ordinary C1 and malformed bytes cannot disappear from hidden input" {
+    for ([_][]const u8{ "\xc2\x81", "\x81", "\xff", "\x1d" }) |bad| try rejectOrdinary(bad, "\x7f");
 }

@@ -164,9 +164,12 @@ pub fn event(s: *App, e: framing.Event) !void {
             s.loan = null;
             Worker.receiveEdit(s);
             s.paste_overlay = if (s.overlay != null) s.opened.load(.monotonic) else null;
-            if (s.overlay) |*o| {
-                if (o.* == .settings) o.settings.config.beginPaste();
-            } else s.editor.startPaste();
+            if (s.paste_overlay == null) s.editor.startPaste();
+        },
+        .invalid_text => {
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            if (s.overlay) |*o| if (o.* == .settings) o.settings.config.rejectHiddenInput();
         },
         .paste_end => {
             if (s.paste_overlay) |opening| {
@@ -174,7 +177,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     try s.view.mutex.lock(s.io);
                     defer s.view.mutex.unlock(s.io);
                     if (s.opened.load(.monotonic) == opening) {
-                        if (s.overlay) |*o| if (o.* == .settings) o.settings.config.rejectHiddenPaste();
+                        if (s.overlay) |*o| if (o.* == .settings) o.settings.config.rejectHiddenInput();
                     }
                 }
             } else try s.editor.endPaste(s.a);

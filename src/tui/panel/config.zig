@@ -154,6 +154,7 @@ pub fn suspendSecrets(c: *Config) void {
         if (e.secret) |secret| secret.wipe();
     };
     if (c.mode == .entry and c.operation == .edit and c.current().entries[c.items.selected].missing()) c.require_secret = true;
+    if (c.rejected()) return;
     if (c.require_secret or c.missing()) {
         c.notice = .reenter;
         if (c.mode == .review) c.mode = .list;
@@ -421,12 +422,12 @@ fn openEntry(c: *Config, add: bool) void {
     if (c.require_secret) c.notice = .reenter;
 }
 
-pub fn beginPaste(c: *Config) void {
-    // Only a new paste may replace a rejected one, never its remaining bytes.
-    if (c.notice == .hidden_limit) c.notice = .reenter;
+fn rejected(c: *const Config) bool {
+    return c.notice == .hidden_limit or c.notice == .bad_paste;
 }
 
-pub fn rejectHiddenPaste(c: *Config) void {
+pub fn rejectHiddenInput(c: *Config) void {
+    if (c.rejected()) return;
     if (c.mode != .entry or c.focus == 0 or c.focus != c.fields() - 1) return;
     c.hidden.wipe();
     c.require_secret = true;
@@ -458,13 +459,22 @@ fn collectionKey(c: *Config, k: v.Key, pasted: bool) Action {
         return .none;
     }
     if (c.busy) return .none;
+    // Ordinary keys may be the tail of a paste without bracket markers.
+    // Neither a new paste nor a focus change can acknowledge the error.
+    if (c.rejected()) {
+        if (!pasted and (k.matchExact(v.Key.backspace, .{}) or k.matchExact('u', .{ .ctrl = true }))) {
+            c.hidden.wipe();
+            c.notice = .none;
+        }
+        return .none;
+    }
     const fields_len = c.fields();
     if (plain and (cp == v.Key.up or cp == v.Key.down)) {
-        if (c.notice != .too_long and c.notice != .hidden_limit) c.focus = if (cp == v.Key.up) c.focus -| 1 else @min(fields_len - 1, c.focus + 1);
+        if (c.notice != .too_long) c.focus = if (cp == v.Key.up) c.focus -| 1 else @min(fields_len - 1, c.focus + 1);
         return .none;
     }
     if (plain and cp == v.Key.enter) {
-        if (c.notice == .too_long or c.notice == .hidden_limit or c.notice == .bad_paste) return .none;
+        if (c.notice == .too_long) return .none;
         if (c.field.len == 0) {
             c.notice = .invalid;
             return .none;
@@ -489,7 +499,7 @@ fn textKey(c: *Config, f: anytype, k: v.Key, pasted: bool, comptime hidden: bool
     const limit: Notice = if (hidden) .hidden_limit else .too_long;
     const cp = k.codepoint;
     if (pasted and cp == v.Key.enter) {
-        c.notice = limit;
+        if (hidden) c.rejectHiddenInput() else c.notice = limit;
         return .none;
     }
     if (!pasted) {
@@ -513,12 +523,15 @@ fn textKey(c: *Config, f: anytype, k: v.Key, pasted: bool, comptime hidden: bool
     }
     var buf: [4]u8 = undefined;
     defer if (hidden) std.crypto.secureZero(u8, &buf);
-    const bytes = Line.keyText(k, &buf) orelse return .none;
-    if (c.notice == limit and (!hidden or pasted)) return .none;
+    const bytes = Line.keyText(k, &buf) orelse {
+        if (hidden and (pasted or cp < 32 or (cp >= 127 and cp <= 159))) c.rejectHiddenInput();
+        return .none;
+    };
+    if (c.notice == limit) return .none;
     if (f.insert(bytes)) {
         c.notice = .none;
     } else {
-        if (hidden) c.rejectHiddenPaste();
+        if (hidden) c.rejectHiddenInput();
         c.notice = limit;
     }
     return .none;

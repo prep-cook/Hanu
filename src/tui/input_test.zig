@@ -35,6 +35,7 @@ const Capture = struct {
             .keyboard => {},
             .paste_start => s.e.startPaste(),
             .paste_end => try s.e.endPaste(s.a),
+            .invalid_text => {},
             .unbound => s.e.interrupt(),
             .cursor_position => |p| s.cursor = .{ p.row, p.col },
         }
