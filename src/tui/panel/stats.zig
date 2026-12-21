@@ -175,7 +175,7 @@ fn notes(l: *Lines, cols: u16, table: Table, unreadable: usize) !void {
     if (unreadable != 0) try l.say(try l.a.print("{d} {s}", .{ unreadable, if (unreadable == 1) table.words.unreadable else table.words.unreadable_many }), .muted);
 }
 
-pub fn lines(u: *const Stats, a: A, cols: u16, words: *const Words) ![]const Line {
+pub fn lines(u: *const Stats, a: A, cols: u16, page: u16, words: *const Words) ![]const Line {
     var l: Lines = .{ .a = a };
     try l.put(words.machine, .muted);
     try l.sep();
@@ -201,7 +201,8 @@ pub fn lines(u: *const Stats, a: A, cols: u16, words: *const Words) ![]const Lin
                 try l.say(words.short_series, .subtle);
             } else {
                 const chart = Chart.init(t, cols);
-                try chart.draw(&l, cols, words);
+                try chart.draw(&l, cols, page, words);
+                try l.blank();
             }
             if (t.models.len == 0) try l.say(words.empty_range, .subtle) else try table.draw(&l, cols, true);
         },
@@ -237,7 +238,7 @@ const Chart = struct {
     const Series = struct {
         name: []const u8,
         total: u64,
-        values: [capacity]u64 = @splat(0),
+        values: [capacity]?u64 = @splat(null),
     };
     series: [3]Series = undefined,
     count: usize = 0,
@@ -268,14 +269,14 @@ const Chart = struct {
             for (day.models) |r| for (chart.series[0..chart.count]) |*s| {
                 if (!mem.eql(u8, s.name, r.model)) continue;
                 s.values[x] = r.totals.tokens();
-                chart.peak = @max(chart.peak, s.values[x]);
+                chart.peak = @max(chart.peak, r.totals.tokens());
                 break;
             };
         }
         return chart;
     }
 
-    fn draw(c: *const Chart, l: *Lines, cols: u16, words: *const Words) !void {
+    fn draw(c: *const Chart, l: *Lines, cols: u16, page: u16, words: *const Words) !void {
         const a = l.a;
         try l.put(words.daily, .subtle);
         for (c.series[0..c.count], 0..) |*s, i| {
@@ -284,32 +285,45 @@ const Chart = struct {
             try l.put(label, tones[i]);
         }
         try l.end();
-        var masks: [height][capacity]u8 = @splat(@splat(0));
-        var colors: [height][capacity]report.Tone = undefined;
+        // Reserve dates, a spacer, the table header and three model rows.
+        const rows = std.math.clamp(page -| (l.list.items.len + 6), 4, height);
+        const bottom = rows - 1;
+        const Cell = struct { glyph: []const u8, tone: report.Tone };
+        var plot: [height][capacity]?Cell = @splat(@splat(null));
         for (c.series[0..c.count], 0..) |*s, i| {
-            for (s.values[0..c.len], 0..) |n, x| {
-                if (n == 0) continue;
-                const steps = height * 4 - 1;
-                const y: usize = @intCast(steps - (@as(u128, n) * steps + c.peak / 2) / c.peak);
-                // Merge subrows; the higher-ranked model owns the cell color.
-                if (masks[y / 4][x] == 0) colors[y / 4][x] = tones[i];
-                masks[y / 4][x] |= kit.glyph.dots[y % 4];
+            var previous: ?usize = null;
+            for (s.values[0..c.len], 0..) |value, x| {
+                const n = value orelse {
+                    previous = null;
+                    continue;
+                };
+                const y = bottom - scale(n, bottom, @max(1, c.peak));
+                const from = previous orelse y;
+                previous = y;
+                // A step turns twice in the new day's column. The first
+                // series to reach a cell owns both its shape and color.
+                for (@min(from, y)..@max(from, y) + 1) |row| {
+                    if (plot[row][x] != null) continue;
+                    plot[row][x] = .{ .glyph = stroke(from, y, row), .tone = tones[i] };
+                }
             }
         }
-        for (0..height) |y| {
-            if (y == 0 or y == height - 1 or (y == 4 and c.peak > 1)) {
-                const label = try axisLabel(a, if (y == 0) c.peak else if (y == 4) c.peak / 2 else 0);
+        var last: ?u64 = null;
+        for (0..rows) |y| {
+            const tick = scale(c.peak, bottom - y, bottom);
+            if (y == bottom or (tick != 0 and tick != last)) {
+                const label = try axisLabel(a, tick);
                 try l.at(@intCast(5 - label.len), label, .muted, null);
+                last = tick;
             }
-            try l.at(5, kit.glyph.gutter, .border, null);
-            for (masks[y][0..c.len], 0..) |mask, x| {
-                if (mask != 0) try l.at(@intCast(x + 6), kit.glyph.braille(mask), colors[y][x], null);
+            try l.at(5, if (y == 0 or y == bottom) kit.glyph.axis else kit.glyph.tick, .border, null);
+            for (plot[y][0..c.len], 0..) |cell, x| {
+                if (cell) |point| {
+                    try l.at(@intCast(x + 6), point.glyph, point.tone, null);
+                } else if (y == bottom) try l.put(kit.glyph.rule, .border);
             }
             try l.end();
         }
-        try l.at(5, kit.glyph.origin, .border, null);
-        for (0..c.len) |_| try l.put(kit.glyph.rule, .border);
-        try l.end();
         const start = try date(a, c.first);
         const end = try date(a, c.first + c.len - 1);
         try l.at(6, start[start.len - 5 ..], .muted, null);
@@ -318,14 +332,28 @@ const Chart = struct {
     }
 };
 
+fn stroke(from: usize, to: usize, row: usize) []const u8 {
+    if (from == to) return kit.glyph.rule;
+    if (row == from) return if (to < from) kit.glyph.rise_start else kit.glyph.fall_start;
+    if (row == to) return if (to < from) kit.glyph.rise_end else kit.glyph.fall_end;
+    return kit.glyph.gutter;
+}
+
+fn scale(n: u64, multiplier: u64, divisor: u64) u64 {
+    return @intCast((@as(u128, n) * multiplier + divisor / 2) / divisor);
+}
+
 fn axisLabel(a: A, n: u64) ![]const u8 {
     if (n < 1000) return a.print("{d}", .{n});
-    for ([_]u64{ 1_000_000_000, 1_000_000, 1000 }, "BMk") |unit, suffix| {
-        if (n < unit) continue;
-        const whole = n / unit;
-        if (whole > 9999) return "999B+";
-        if (whole >= 100) return a.print("{d}{c}", .{ whole, suffix });
-        return a.print("{d}.{d}{c}", .{ whole, (n % unit) / (unit / 10), suffix });
+    var unit: u64 = 1000;
+    for ("kMBTPE") |suffix| {
+        const rounded = scale(n, 1, unit);
+        if (rounded < 100) {
+            const tenths = scale(n, 10, unit);
+            return a.print("{d}.{d}{c}", .{ tenths / 10, tenths % 10, suffix });
+        }
+        if (rounded < 1000) return a.print("{d}{c}", .{ rounded, suffix });
+        unit *= 1000;
     }
     unreachable;
 }
@@ -385,7 +413,7 @@ fn writeReport(u: *const Stats, a: A, out: *Writer, st: *const rt.stats.Snapshot
                 for (chart.series[0..chart.count], 0..) |*s, i| names[i] = try modelName(a, s.name, words);
                 for (0..chart.len) |x| {
                     const day = try date(a, chart.first + @as(i64, @intCast(x)));
-                    for (chart.series[0..chart.count], 0..) |*s, i| try out.print("{s}\t{s}\t{d}\n", .{ day, names[i], s.values[x] });
+                    for (chart.series[0..chart.count], 0..) |*s, i| try out.print("{s}\t{s}\t{d}\n", .{ day, names[i], s.values[x] orelse 0 });
                 }
             } else try out.print("{s}\n", .{words.short_series});
             try out.print("\n{s}", .{words.agent_columns[2]});
@@ -404,7 +432,7 @@ fn writeReport(u: *const Stats, a: A, out: *Writer, st: *const rt.stats.Snapshot
 test "Stats axis labels fit five cells even at the counter limit" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
-    for ([_]u64{ 0, 999, 1600, 12345678, 9876543210, std.math.maxInt(u64) }, [_][]const u8{ "0", "999", "1.6k", "12.3M", "9.8B", "999B+" }) |n, label| {
+    for ([_]u64{ 0, 999, 1600, 1999, 999999, 12345678, 9876543210, 10_000_000_000_000, std.math.maxInt(u64) }, [_][]const u8{ "0", "999", "1.6k", "2.0k", "1.0M", "12.3M", "9.9B", "10.0T", "18.4E" }) |n, label| {
         try std.testing.expectEqualStrings(label, try axisLabel(ar.allocator(), n));
     }
     try std.testing.expectEqualStrings("1969-12-31", try date(ar.allocator(), -1));

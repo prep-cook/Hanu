@@ -3663,6 +3663,24 @@ test "/usage Stats counts a fork prefix once and reopens from the private disk c
     var s = testApp(&r);
     defer s.view.deinit();
     defer Worker.stop(&s);
+    // Snapshot.reads is frozen after loading. Observe the underlying reads
+    // too, including synchronous scans that discard their results.
+    const Probe = struct {
+        var bytes = std.atomic.Value(usize).init(0);
+
+        fn read(_: ?*anyopaque, file: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
+            const n = try file.readPositional(t.io, data, offset);
+            _ = bytes.fetchAdd(n, .monotonic);
+            return n;
+        }
+    };
+    var ops = t.io.vtable.*;
+    ops.fileReadPositional = Probe.read;
+    s.io.vtable = &ops;
+    s.view.io.vtable = &ops;
+    s.view.session_dir = r.sessionDir();
+    r.io.vtable = &ops;
+    Probe.bytes.store(0, .monotonic);
     s.cache_dir = cache;
     for ([_]usize{ 2, 0 }) |opens| {
         try s.decoder.feed(&s, "/usage\r\t");
@@ -3676,11 +3694,12 @@ test "/usage Stats counts a fork prefix once and reopens from the private disk c
         try t.expectEqual(opens, st.reads.opens);
         try t.expectEqual(opens == 0, st.reads.bytes == 0);
         try t.expect(s.overlay.?.settings.stats.mode == .overview and s.overlay.?.settings.stats.range == .all);
-        const bytes = st.reads.bytes;
-        try s.decoder.feed(&s, "]r[rr]r");
+        const bytes = Probe.bytes.load(.monotonic);
+        try t.expect(bytes != 0);
+        try s.decoder.feed(&s, "r]r[r]\x13r");
         try t.expect(s.overlay.?.settings.stats.mode == .models and s.overlay.?.settings.stats.range == .week);
         try t.expect(s.overlay.?.settings.stats.state.ready == st);
-        try t.expectEqual(bytes, st.reads.bytes);
+        try t.expectEqual(bytes, Probe.bytes.load(.monotonic));
         try t.expect(s.stats_load.token.load(.acquire) == null);
         try s.decoder.feed(&s, "q");
     }

@@ -991,12 +991,13 @@ test "Stats golden chart spans, margins, overlaps, ranking, exact copy and resiz
             try testing.expect(theme.width(line) <= cols - 2);
         }
         if (span == 0) continue;
-        const top = try rowStarting(a, w, "1.2M│");
+        const top = try rowStarting(a, w, "1.2M┼");
         try testing.expectEqual(span + 8, theme.width(top));
         const dates = try rowStarting(a, w, "09-");
         if (span == 20) try testing.expectEqualStrings("        09-15          10-04", dates);
-        try testing.expect(mem.endsWith(u8, top, "⠉ ⠉"));
-        try testing.expectEqual(8, mem.count(u8, text, "│"));
+        try testing.expect(mem.endsWith(u8, top, "─ ─"));
+        try testing.expectEqual(6, mem.count(u8, text, "┤"));
+        try testing.expectEqual(2, mem.count(u8, text, "┼"));
         ui.pending.clearRetainingCapacity();
         try decoder.feed(&Keys{ .panel = &u, .view = &ui }, "\x13");
         const plain = try copied(a, ui.pending.items);
@@ -1010,7 +1011,7 @@ test "Stats golden chart spans, margins, overlaps, ranking, exact copy and resiz
     try testing.expectEqual(0, u.cursor().top);
     const wide = try testWindow(a, 120, 40);
     try u.render(a, wide, theme.palette(.main), .{});
-    try testing.expectEqualStrings("   1.2M│⠉ ⠉", try rowStarting(a, wide, "1.2M│"));
+    try testing.expectEqualStrings("   1.2M┼─ ─", try rowStarting(a, wide, "1.2M┼"));
     try testing.expectEqualDeep(reads, st.reads);
 }
 
@@ -1052,4 +1053,65 @@ test "Stats Overview writes coverage, copy refusal and sanitized reports" {
     sum.models = &.{.{ .model = big, .totals = .{ .requests = 2 } }};
     _ = try u.keyWithView(&ui, copy_key, false);
     try testing.expectEqual(0, ui.pending.items.len);
+}
+
+test "Stats plots two consecutive UTC days in two adjacent cells at every chart width" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try sessionLog(a, tmp.dir, "p/one", "a", &.{ response(now - ms_per_day, 1999, 0, 0, 2), response(now, 1999, 0, 0, 2) }, "");
+    var u: Settings = .{ .tab = .stats };
+    defer u.deinit();
+    u.stats.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
+    _ = u.key(.{ .codepoint = ']' }, false);
+    for ([_]u16{ 30, 60, 120 }) |cols| {
+        const w = try testWindow(a, cols, 40);
+        try u.render(a, w, theme.palette(.main), .{});
+        try testing.expectEqualStrings("   2.0k┼──", try rowStarting(a, w, "2.0k"));
+        try testing.expectEqualStrings("      0┼──", try rowStarting(a, w, "0┼"));
+    }
+}
+
+test "Stats connects steps, breaks at absent dates, gives crossings to the leading model and fits three rows" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "atlas", "nova-mini", "quartz" }, [_][5]u64{ .{ 0, 70, 70, 20, 70 }, @splat(30), @splat(10) }) |name, values| {
+        var turns: [5]m.EventNode = undefined;
+        for (&turns, values, [_]i64{ 5, 4, 3, 2, 0 }) |*turn, n, ago| turn.* = response(now - ago * ms_per_day, n, 0, 0, 1);
+        try sessionLog(a, tmp.dir, try a.print("p/{s}", .{name}), name, &turns, "");
+    }
+    var u: Settings = .{ .tab = .stats };
+    defer u.deinit();
+    u.stats.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
+    _ = u.key(.{ .codepoint = ']' }, false);
+    const pal = theme.palette(.main);
+    const wide = try testWindow(a, 120, 40);
+    try u.render(a, wide, pal, .{});
+    for ([_][]const u8{
+        "     70┼ ╭─╮ ─",
+        "     60┤ │ │",
+        "     50┤ │ │",
+        "     40┤ │ │",
+        "     30┤─│─│ ─",
+        "     20┤ │ ╰",
+        "     10┤─│── ─",
+        "      0┼─╯────",
+    }, 7..) |expected, y| try testing.expectEqualStrings(expected, try rowText(a, wide, @intCast(y)));
+    try testing.expectEqual(pal.accent, wide.readCell(9, 11).?.style.fg);
+    try testing.expectEqual(pal.warning, wide.readCell(8, 11).?.style.fg);
+    try testing.expectEqual(pal.text, wide.readCell(8, 13).?.style.fg);
+    try testing.expectEqual(pal.accent, wide.readCell(8, 14).?.style.fg);
+    try testing.expectEqual(pal.border, wide.readCell(12, 14).?.style.fg);
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }) |lang| {
+        const small = try testWindow(a, 60, 20);
+        try u.render(a, small, pal, .{ .lang = lang });
+        try testing.expect(has(try rowText(a, small, 13), "09-29"));
+        try testing.expectEqualStrings("", try rowText(a, small, 14));
+        for ([_][]const u8{ "atlas", "nova-mini", "quartz" }, 16..) |name, y| try testing.expect(has(try rowText(a, small, @intCast(y)), name));
+    }
 }

@@ -157,11 +157,11 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
     }
     if (s.tab == .stats) s.stats.width = body.width;
     const page = win.height - top - 1;
-    var lines = try s.layout(a, body.width, input);
+    var lines = try s.layout(a, body.width, page, input);
     var port = TextViewer.viewport(win, page, lines.len, x);
     // Without margins, reserve the last cell for the scrollbar only on overflow.
     if (port.cols() < body.width) {
-        lines = try s.layout(a, port.cols(), input);
+        lines = try s.layout(a, port.cols(), page, input);
         port.total = lines.len;
     }
     const list = s.cursor();
@@ -176,7 +176,7 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
     }
 }
 
-fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, input: Input) ![]const report.Line {
+fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, page: u16, input: Input) ![]const report.Line {
     const words = &i18n.of(input.lang).settings;
     return switch (s.tab) {
         .status => try Status.lines(a, width, input),
@@ -185,6 +185,6 @@ fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, input: Input) ![
             .session => try Usage.sessionLines(a, width, input.meter, input.rows, words),
             .agents => try Usage.agentsLines(a, width, &s.usage, words),
         },
-        .stats => try s.stats.lines(a, width, words),
+        .stats => try s.stats.lines(a, width, page, words),
     };
 }
