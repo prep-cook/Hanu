@@ -5,6 +5,10 @@ const t = std.testing;
 test "allow only borrowing, tag checks, member access and replacement" {
     for ([_][:0]const u8{
         "const o = s.overlay.?;",
+        "const st = s.overlay.?.settings;",
+        "return app.overlay.?.settings.config;",
+        "consume(o.settings.config.hidden);",
+        "if (s.overlay) |*o| consume(o.settings);",
         "const o = app.overlay orelse return;",
         "const copy = state . overlay;",
         "if (s.overlay) |value| consume(value);",
@@ -56,7 +60,15 @@ fn copyOffset(source: [:0]const u8) !?usize {
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) != .field_access) continue;
         const field = tree.nodeData(node).node_and_token[1];
-        if (!std.mem.eql(u8, tree.tokenSlice(field), "overlay")) continue;
+        const name = tree.tokenSlice(field);
+        const base = tree.nodeData(node).node_and_token[0];
+        // Borrowing the union is not enough: the selected payload may
+        // itself contain the secret. Check each link up to Hidden.
+        const parent = if (tree.nodeTag(base) == .field_access) tree.tokenSlice(tree.nodeData(base).node_and_token[1]) else "";
+        const protected = std.mem.eql(u8, name, "overlay") or std.mem.eql(u8, name, "settings") or
+            (std.mem.eql(u8, name, "config") and std.mem.eql(u8, parent, "settings")) or
+            (std.mem.eql(u8, name, "hidden") and std.mem.eql(u8, parent, "config"));
+        if (!protected) continue;
         if (borrowed[i]) continue;
         return tree.tokenStart(field);
     }
@@ -72,7 +84,6 @@ test "all TUI sources borrow the overlay" {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
         const source = try dir.readFileAllocOptions(t.io, entry.path, t.allocator, .unlimited, .of(u8), 0);
         defer t.allocator.free(source);
-        if (std.mem.find(u8, source, "overlay") == null) continue;
         if (try copyOffset(source)) |offset| {
             std.debug.print("src/tui/{s}:{d}: borrow the overlay instead of copying it\n", .{ entry.path, 1 + std.mem.countScalar(u8, source[0..offset], '\n') });
             return error.OverlayCopy;
