@@ -1,5 +1,5 @@
-//! Resolve the launch layers outside the view lock. Only public values enter
-//! the panel arena; the raw files and parsed headers die with the scratch arena.
+//! Resolve the launch layers outside the view lock. Saved secrets stay in
+//! scratch. Draft replacements return only in wipeable, non-display fields.
 const std = @import("std");
 const config = @import("config");
 const tui = @import("tui");
@@ -43,9 +43,9 @@ fn choices(self: *const Adapter, a: A, key: schema.Key) ![]const Text {
     return &.{};
 }
 
-fn scalar(a: A, json: Text) !Text {
-    if (json.len != 0 and json[0] == '"') return std.json.parseFromSliceLeaky(Text, a, json, .{ .allocate = .alloc_always });
-    return a.dupe(u8, json);
+fn scalar(a: A, encoded: Text) !Text {
+    if (encoded.len != 0 and encoded[0] == '"') return std.json.parseFromSliceLeaky(Text, a, encoded, .{ .allocate = .alloc_always });
+    return a.dupe(u8, encoded);
 }
 
 fn version(raw: ?Text) ?[32]u8 {
@@ -54,18 +54,135 @@ fn version(raw: ?Text) ?[32]u8 {
     return hash;
 }
 
+const Value = std.json.Value;
+
+fn json(a: A, text: Text) !Value {
+    return std.json.parseFromSliceLeaky(Value, a, text, .{ .parse_numbers = false });
+}
+
+fn map(root: Value, key: Text) std.json.ObjectMap {
+    const field = root.object.get(key) orelse return .empty;
+    return if (field == .object) field.object else .empty;
+}
+
+/// Project only names, paths and binding names, never saved values or argv.
+fn projectEntries(a: A, tmp: A, r: Panel.Row, root: Value) ![]const Panel.Entry {
+    var entries: std.ArrayList(Panel.Entry) = .empty;
+    if (r.is("skills_dirs")) {
+        const paths = try json(tmp, r.target orelse r.value);
+        for (paths.array.items) |path| try entries.append(a, .{ .name = try a.dupe(u8, path.string) });
+    } else if (r.target) |text| {
+        // Header projection already resolves case variants in file order.
+        if (r.is("extra_headers")) {
+            const headers = try json(tmp, text);
+            for (headers.object.keys()) |key| {
+                const name = try a.dupe(u8, key);
+                try entries.append(a, .{ .name = name, .saved = name });
+            }
+        } else {
+            const servers = map(root, r.key);
+            for (servers.keys(), servers.values()) |key, server| {
+                const name = try a.dupe(u8, key);
+                const env = map(server, "env");
+                var bindings: std.Io.Writer.Allocating = .init(a);
+                for (env.keys(), env.values(), 0..) |target, source, i| {
+                    if (i > 0) try bindings.writer.writeByte(' ');
+                    try bindings.writer.print("{s}={s}", .{ target, source.string });
+                }
+                try entries.append(a, .{ .name = name, .saved = name, .command = try a.dupe(u8, server.object.get("command").?.string), .bindings = bindings.written(), .args = if (server.object.get("args")) |args| args.array.items.len != 0 else false });
+            }
+        }
+    }
+    return entries.items;
+}
+
+fn serverValue(a: A, entry: Panel.Entry, old: ?Value, secret: ?Text) !Value {
+    var server = old orelse Value{ .object = .empty };
+    try server.object.put(a, "transport", .{ .string = "stdio" });
+    try server.object.put(a, "command", .{ .string = entry.command });
+    if (secret) |bytes| {
+        const args = json(a, bytes) catch return error.InvalidArguments;
+        if (args != .array) return error.InvalidArguments;
+        for (args.array.items) |arg| if (arg != .string) return error.InvalidArguments;
+        try server.object.put(a, "args", args);
+    }
+    var env: Value = .{ .object = .empty };
+    var it = std.mem.tokenizeScalar(u8, entry.bindings, ' ');
+    while (it.next()) |pair| {
+        const target, const source = std.mem.cutScalar(u8, pair, '=') orelse return error.InvalidBinding;
+        if (env.object.contains(target)) return error.InvalidBinding;
+        try env.object.put(a, target, .{ .string = source });
+    }
+    if (env.object.count() != 0 or server.object.contains("env")) try server.object.put(a, "env", env);
+    return server;
+}
+
+fn collection(a: A, root: Value, key: Text, entries: []const Panel.Entry, saving: bool) !Text {
+    const kind = (schema.findKey(key) orelse return error.UnknownKey).kind;
+    if (kind == .list) {
+        const paths = try a.alloc(Text, entries.len);
+        for (entries, paths) |e, *path| path.* = e.name;
+        return std.json.Stringify.valueAlloc(a, paths, .{});
+    }
+    const saved = map(root, key);
+    var obj: Value = .{ .object = .empty };
+    for (entries) |e| {
+        if (e.missing() and saving) return error.MissingSecret;
+        const old = if (e.saved) |name| saved.get(name) orelse return error.InvalidConfig else null;
+        const secret: ?Text = if (e.secret) |s| if (s.missing) null else s.bytes else null;
+        const value: Value = switch (kind) {
+            .headers => blk: {
+                const value = secret orelse if (old) |v| v.string else if (e.missing()) "" else return error.MissingSecret;
+                try @import("hanu_provider").transport.validateHeader(.{ .name = e.name, .value = value });
+                if (e.name.len + value.len > 8192) return error.HeaderTooLong;
+                for (obj.object.keys()) |prior| if (std.ascii.eqlIgnoreCase(prior, e.name)) return error.DuplicateEntry;
+                break :blk .{ .string = value };
+            },
+            .servers => try serverValue(a, e, old, secret),
+            else => return error.InvalidConfig,
+        };
+        if (obj.object.contains(e.name)) return error.DuplicateEntry;
+        try obj.object.put(a, e.name, value);
+    }
+    if (kind == .servers) _ = config.mcp.parse(a, obj) catch |err| {
+        // Distinguish invalid bindings without duplicating MCP variable rules.
+        for (obj.object.values()) |*v| _ = v.object.orderedRemove("env");
+        _ = try config.mcp.parse(a, obj);
+        return if (err == error.InvalidConfig) error.InvalidBinding else err;
+    };
+    return std.json.Stringify.valueAlloc(a, obj, .{});
+}
+
 fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     const self: *const Adapter = @ptrCast(@alignCast(ctx));
-    var scratch = std.heap.ArenaAllocator.init(self.gpa);
+    var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&self.gpa));
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const target: config.files.Target = if (req.scope == .user) .user else .project;
     var raw: ?Text = null;
     var options: config.ExplainOptions = .{ .target = target, .flags = self.flags, .target_bytes = &raw };
     var edit: ?config.Edit = null;
+    var changed: [config.keys.len]bool = @splat(false);
     if (req.changes.len != 0) {
         const changes = try tmp.alloc(config.Edit.Change, req.changes.len);
-        for (changes, req.changes) |*dst, change| dst.* = .{ .name = change.key, .text = change.text };
+        var original: ?Value = null;
+        for (changes, req.changes) |*dst, change| {
+            dst.* = .{ .name = change.key, .text = change.text, .preserve_entries = change.entries != null };
+            if (change.entries) |entries| {
+                if (target == .project and (schema.findKey(change.key) orelse return error.UnknownKey).user_only) return error.UserOnlyKey;
+                if (original == null) {
+                    _ = try config.explain(tmp, self.io, self.project, self.env, options);
+                    if (!std.meta.eql(req.version, version(raw))) return error.FileChanged;
+                    original = try json(tmp, raw orelse "{}");
+                }
+                const before = try std.json.Stringify.valueAlloc(tmp, original.?.object.get(change.key), .{});
+                dst.text = try collection(tmp, original.?, change.key, entries, req.action == .save);
+                for (config.keys, 0..) |k, i| if (std.mem.eql(u8, k.name, change.key)) {
+                    changed[i] = !std.mem.eql(u8, before, dst.text.?);
+                    break;
+                };
+            }
+        }
         edit = try config.Edit.prepare(tmp, self.io, self.project, self.env, target, changes);
         // Edit.save also checks under lock. This check extends that protection
         // back to the first displayed snapshot, across staging and review.
@@ -75,11 +192,12 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     const items = try config.explain(tmp, self.io, self.project, self.env, options);
     const saving = req.action == .save;
     if (saving and edit == null) return error.InvalidConfig;
+    const root = try json(tmp, raw orelse "{}");
     const rows = try a.alloc(Panel.Row, items.len);
     var result: Panel.Result = .{ .rows = rows, .version = if (edit != null and !saving) req.version else version(raw) };
     var index: usize = 0;
     for (std.enums.values(Panel.Group)) |section| {
-        for (items, config.keys) |item, key| {
+        for (items, config.keys, 0..) |item, key, key_index| {
             if (group(item.key) != section) continue;
             const row = &rows[index];
             index += 1;
@@ -96,11 +214,22 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                 .collection = key.kind == .list or key.kind == .headers or key.kind == .servers,
                 .env = if (std.mem.eql(u8, item.source, "env")) key.env else null,
             };
+
             if (row.is("tui")) result.display = .{ .requested = @tagName(std.meta.stringToEnum(schema.Display, row.value).?), .source = row.source };
             for (req.changes) |change| {
                 if (!row.is(change.key)) continue;
                 if (row.locked(req.scope)) return error.InvalidConfig;
                 if (!saving) row.original = if (change.original) |s| try a.dupe(u8, s) else null;
+                if (!saving) if (change.entries) |entries| {
+                    const draft = try a.alloc(Panel.Entry, entries.len);
+                    for (entries, draft) |e, *out| out.* = try e.clone(a);
+                    row.entries = draft;
+                    row.changed = changed[key_index];
+                    for (draft) |e| if (e.missing()) {
+                        row.changed = true;
+                        break;
+                    };
+                };
                 if (!saving and !row.pending()) continue;
                 if (row.is("language")) result.language = std.meta.stringToEnum(schema.Language, row.value).?;
                 if (row.is("theme")) {
@@ -110,6 +239,7 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                     result.palette = try tui.theme.load(tmp, self.io, self.config_dir, row.value);
                 }
             }
+            if (row.collection and row.entries.len == 0) row.entries = try projectEntries(a, tmp, row.*, root);
         }
     }
     if (saving) {
@@ -274,4 +404,86 @@ test "directory sync failure after replace accepts the saved file without offeri
     try t.expectEqual(0, panel.count());
     try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 's', .mods = .{ .ctrl = true } }, false));
     try t.expectEqual(Panel.Notice.empty, panel.notice);
+}
+
+test "each key in both scopes; staged collections preserve order, spelling and untouched bytes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    const keep =
+        \\"keep" : {"transport":"stdio", "command":"/offline","args":["\u0041"]}
+    ;
+    const header =
+        \\"X-Keep" : "a\u0031"
+    ;
+    const original = "{\"extra_headers\":{" ++ header ++ ",\"Demo\":\"old\"},\"mcp_servers\":{" ++ keep ++ "},\"skills_dirs\":[\"z\",\"\\u0061\"]}";
+    const path = ".config/hanu/config.json";
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = original });
+    for (std.enums.values(Panel.Scope)) |scope| {
+        const result = try apply(&adapter, a, .{ .scope = scope });
+        for (config.keys) |k| {
+            for (result.rows) |r| {
+                if (!r.is(k.name)) continue;
+                const locked = (scope == .project and k.user_only) or r.is("base_url") or std.mem.endsWith(u8, k.name, "api_key_env");
+                try t.expectEqual(locked, r.locked(scope));
+                if (r.is("skills_dirs")) try t.expectEqualStrings(if (scope == .user) "z" else "b", r.entries[0].name);
+                if (r.is("extra_headers") and scope == .user) try t.expect(r.entries[0].secret == null);
+                break;
+            } else return error.MissingRow;
+        }
+        const skills: Panel.Change = .{ .key = "skills_dirs", .entries = &.{ .{ .name = "b" }, .{ .name = "a" }, .{ .name = "z" } } };
+        var secret: Panel.Secret = .{ .bytes = try a.dupe(u8, "updated") };
+        const changes = [_]Panel.Change{ skills, .{ .key = "extra_headers", .entries = &.{ .{ .name = "X-Keep", .saved = "X-Keep" }, .{ .name = "dEmO", .saved = "Demo", .secret = &secret } } }, .{ .key = "mcp_servers", .entries = &.{ .{ .name = "keep", .saved = "keep", .command = "/offline", .args = true }, .{ .name = "new", .command = "/new", .bindings = "TEST=MCP_TEST" } } } };
+        if (scope == .project) for (changes[1..]) |change| {
+            try t.expectError(error.UserOnlyKey, apply(&adapter, a, .{ .scope = scope, .action = .save, .changes = &.{change} }));
+        };
+        var req: Panel.Request = .{ .scope = scope, .version = result.version, .action = .stage, .changes = if (scope == .project) changes[0..1] else &changes };
+        const staged = try apply(&adapter, a, req);
+        if (scope == .user) try t.expectEqualStrings(original, try tmp.dir.readFileAlloc(t.io, path, a, .unlimited));
+        const draft: Panel = .{ .rows = staged.rows, .scope = scope, .version = staged.version };
+        try t.expectEqual(req.changes.len, draft.count());
+        req = try draft.request(a, .save);
+        const saved = try apply(&adapter, a, req);
+        for (saved.rows) |r| {
+            try t.expect(!r.pending());
+            if (r.is("skills_dirs")) try t.expectEqualStrings("[\"b\",\"a\",\"z\"]", r.target.?);
+            if (r.is("extra_headers") and scope == .user) try t.expect(r.entries[1].secret == null);
+        }
+        const bytes = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
+        for ([_]Text{ header, keep, "\\u0061", "updated", "dEmO" }) |part| try t.expect(std.mem.find(u8, bytes, part) != null);
+        try t.expect(std.mem.find(u8, bytes, "Demo") == null);
+    }
+}
+
+test "offline header and binding errors reject stages without writing" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    for ([_]Text{ "HOME=MCP_HOME", "LD_PRELOAD=MCP_LIB", "X=OTHER", "X=MCP_", "X=MCP_A X=MCP_B" }) |bad| {
+        try t.expectError(error.InvalidBinding, apply(&adapter, a, .{ .action = .stage, .changes = &.{.{ .key = "mcp_servers", .entries = &.{.{ .name = "test", .command = "/offline", .bindings = bad }} }} }));
+    }
+    var bytes: [8192]u8 = @splat('v');
+    var secret: Panel.Secret = .{ .bytes = bytes[0..1] };
+    for ([_]Text{ "hOsT", "Authorization", "X-API-Key", "anthropic-version", "Sec-WebSocket-test" }) |reserved| {
+        try t.expectError(error.ReservedHeader, apply(&adapter, a, .{ .action = .stage, .changes = &.{.{ .key = "extra_headers", .entries = &.{.{ .name = reserved, .secret = &secret }} }} }));
+    }
+    const req: Panel.Request = .{ .action = .stage, .changes = &.{.{ .key = "extra_headers", .entries = &.{.{ .name = "XX", .secret = &secret }} }} };
+    secret.bytes = bytes[0..8190];
+    _ = try apply(&adapter, a, req);
+    secret.bytes = bytes[0..8191];
+    try t.expectError(error.HeaderTooLong, apply(&adapter, a, req));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, ".config/hanu/config.json", .{}));
 }

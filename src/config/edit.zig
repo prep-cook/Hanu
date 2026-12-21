@@ -18,6 +18,7 @@ pub fn Edit(comptime config: type) type {
             name: []const u8,
             /// Null removes this field from the target, restoring inheritance.
             text: ?[]const u8,
+            preserve_entries: bool = false,
         };
 
         target: Target,
@@ -76,7 +77,16 @@ pub fn Edit(comptime config: type) type {
                     try fields.put(arena, name, try parseValue(arena, k, text));
                 } else _ = fields.orderedRemove(name);
             }
-            const bytes = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
+            var bytes: []const u8 = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
+            if (old) |original_bytes| for (changes) |change| {
+                if (!change.preserve_entries) continue;
+                var members: Members = .{};
+                try members.scan(arena, original_bytes, null);
+                var out: Io.Writer.Allocating = .init(arena);
+                try members.scan(arena, bytes, &out.writer);
+                bytes = out.written();
+                break;
+            };
             if (bytes.len >= max_file) return error.InvalidConfig;
             var s: schema.Settings = .{};
             var layer: schema.Layer = .{};
@@ -137,3 +147,50 @@ fn parseValue(a: Allocator, k: schema.Key, text: []const u8) !std.json.Value {
         },
     };
 }
+
+// Match whole members by decoded key and value. Copy from the original only
+// after a match, including escapes, internal spacing and optional MCP fields.
+const Members = struct {
+    const Text = []const u8;
+    const Copies = struct { spans: std.ArrayList(Text) = .empty, used: usize = 0 };
+    index: std.StringHashMapUnmanaged(Copies) = .empty,
+
+    fn scan(m: *Members, a: Allocator, bytes: Text, out: ?*Io.Writer) !void {
+        var s = std.json.Scanner.initCompleteInput(a, bytes);
+        defer s.deinit();
+        const options: std.json.ParseOptions = .{ .allocate = .alloc_if_needed, .max_value_len = bytes.len, .parse_numbers = false };
+        _ = try s.next(); // Both inputs are parsed root objects.
+        var copied: usize = 0;
+        while (try s.peekNextTokenType() != .object_end) {
+            const key = try std.json.innerParse(Text, a, &s, options);
+            const token = try s.peekNextTokenType();
+            const list = mem.eql(u8, key, "skills_dirs") and token == .array_begin;
+            if (!list and !(token == .object_begin and (mem.eql(u8, key, "extra_headers") or mem.eql(u8, key, "mcp_servers")))) {
+                try s.skipValue();
+                continue;
+            }
+            _ = try s.next();
+            const end: std.json.TokenType = if (list) .array_end else .object_end;
+            while (try s.peekNextTokenType() != end) {
+                const start = s.cursor;
+                const name = if (list) "" else try std.json.innerParse(Text, a, &s, options);
+                const value = try std.json.innerParse(std.json.Value, a, &s, options);
+                const id = try std.json.Stringify.valueAlloc(a, .{ key, name, value }, .{});
+                if (out) |writer| {
+                    const matches = m.index.getPtr(id) orelse continue;
+                    if (matches.used == matches.spans.items.len) continue;
+                    try writer.writeAll(bytes[copied..start]);
+                    try writer.writeAll(matches.spans.items[matches.used]);
+                    matches.used += 1;
+                    copied = s.cursor;
+                } else {
+                    const slot = try m.index.getOrPut(a, id);
+                    if (!slot.found_existing) slot.value_ptr.* = .{};
+                    try slot.value_ptr.spans.append(a, bytes[start..s.cursor]);
+                }
+            }
+            _ = try s.next();
+        }
+        if (out) |writer| try writer.writeAll(bytes[copied..]);
+    }
+};

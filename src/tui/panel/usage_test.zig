@@ -1225,3 +1225,30 @@ test "Models copy includes a lone active day and refuses oversized daily rows wi
     try testing.expectEqual(7, mem.count(u8, plain, "\tatlas\t"));
     try testing.expect(has(plain, "2024-10-03\tatlas\t9\n2024-10-04\tatlas\t0"));
 }
+
+test "masked collection rows survive narrow and short resizes without painting secrets" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    defer panel.deinit();
+    panel.config.rows = &.{.{ .key = "mcp_servers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "demo", .command = "/很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑很長的路徑", .bindings = "KEY=MCP_KEY", .args = true }} }};
+    _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+    _ = panel.key(.{ .codepoint = 'e' }, false);
+    for (0..3) |_| _ = panel.key(.{ .codepoint = v.Key.down }, false);
+    _ = panel.key(.{ .codepoint = '[', .text = "[\"secret\"]" }, true);
+    for ([_]u16{ 120, 60, 1, 19, 95, 96, 60, 120 }) |cols| {
+        for ([_]u16{ 1, 3, 7, 9, 20 }) |height| {
+            const win = try testWindow(a, cols, height);
+            try panel.render(a, win, theme.palette(.main), .{ .lang = .@"zh-CN" });
+            var masked = false;
+            for (0..height) |y| {
+                const line = try rowText(a, win, @intCast(y));
+                try testing.expect(!has(line, "secret"));
+                if (has(line, "*****")) masked = true;
+                if (cols >= 60) try testing.expect(theme.width(line) <= cols - 2);
+            }
+            if (cols >= 60 and height == 20) try testing.expect(masked);
+        }
+    }
+}

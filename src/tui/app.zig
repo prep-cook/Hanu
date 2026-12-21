@@ -192,7 +192,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var move: ?rt.MoveToken = null;
             var picked: ?Sessions.Action = null;
             var config_request: ?Config.Request = null;
-            var kept = std.heap.ArenaAllocator.init(s.a);
+            var kept = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
                 try s.view.mutex.lock(s.io);
@@ -409,6 +409,7 @@ fn pump(s: *App, ready: term.Ready) !bool {
         s.quitting = true;
         return false;
     }
+    defer std.crypto.secureZero(u8, buf[0..got]);
     try s.decoder.feed(s, buf[0..got]);
     s.esc_at = Io.Clock.awake.now(s.io).toMilliseconds() + @as(i64, if (s.decoder.len == 1 and s.decoder.buf[0] == 27) 25 else 500);
     return true;

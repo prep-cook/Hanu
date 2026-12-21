@@ -4200,3 +4200,31 @@ test "Config suspends previews on tab switch and discards without touching live 
     try t.expectEqual(m.Language.en, s.view.lang);
     try t.expectEqualStrings("main", s.view.ui.active.name.text());
 }
+
+test "hidden header typing stays out of composer, undo, history, clipboard and viewers" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    const Fixture = struct {
+        fn apply(_: *const anyopaque, _: A, _: App.Config.Request) !App.Config.Result {
+            return .{ .version = null, .rows = &.{.{ .key = "extra_headers", .collection = true, .value = "{}", .source = "default" }} };
+        }
+    };
+    s.config = .{ .ctx = &s, .apply = Fixture.apply };
+    try s.decoder.feed(&s, "/config\r\raX-Test\x1b[Bfixture-header-Y6r3K\x0f\x10\x12\x14");
+    const c = &s.overlay.?.settings.config;
+    try t.expectEqualStrings("fixture-header-Y6r3K", c.hidden.line.text());
+    try t.expect(std.mem.find(u8, &s.decoder.buf, "fixture-header-Y6r3K") == null);
+    try s.decoder.feed(&s, "\x07");
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, "aX-Test\x1b[B\x1b[200~fixture-header-Y6r3K\x1b[201~\t");
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, "\x1b[Z\x03");
+    try t.expect(s.overlay == null);
+    try t.expectEqualStrings("", s.editor.bytes.items);
+    try t.expectEqual(0, s.editor.history.items.len);
+    try t.expectEqual(0, s.editor.undo.items.len);
+    try t.expectEqual(0, s.editor.kills.items.len);
+    try t.expectEqual(0, s.editor.pastes.items.len);
+}

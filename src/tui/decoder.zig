@@ -267,6 +267,10 @@ pub const Decoder = struct {
     }
 
     pub fn feed(s: *Decoder, h: anytype, bytes: []const u8) !void {
+        // A single read may contain an entire hidden field. Keep only the
+        // incomplete escape or UTF-8 sequence needed for the next read.
+        defer std.crypto.secureZero(u8, s.buf[s.len..]);
+        errdefer s.len = 0;
         const holding = holds(h);
         var rest = bytes;
         while (rest.len != 0) {
@@ -296,6 +300,7 @@ pub const Decoder = struct {
     }
 
     pub fn expire(s: *Decoder, h: anytype) !void {
+        defer std.crypto.secureZero(u8, &s.buf);
         s.discard_mouse = false;
         if (!s.pasting and s.len == 1 and s.buf[0] == 27) try s.key(h, .{ .codepoint = v.Key.escape });
         s.len = 0;

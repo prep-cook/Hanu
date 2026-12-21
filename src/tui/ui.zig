@@ -406,6 +406,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "panel/text_viewer.zig", @embedFile("panel/text_viewer.zig") },
         .{ "panel/config_view.zig", @embedFile("panel/config_view.zig") },
         .{ "panel/config.zig", @embedFile("panel/config.zig") },
+        .{ "panel/hidden.zig", @embedFile("panel/hidden.zig") },
         .{ "panel/report.zig", @embedFile("panel/report.zig") },
         .{ "panel/settings.zig", @embedFile("panel/settings.zig") },
         .{ "panel/stats.zig", @embedFile("panel/stats.zig") },

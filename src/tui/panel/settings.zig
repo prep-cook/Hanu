@@ -46,6 +46,7 @@ pub fn cursor(s: *Settings) *ListCursor {
 }
 
 fn switchTab(s: *Settings, back: bool) Action {
+    if (s.tab == .config) s.config.suspendSecrets();
     const count = std.enums.values(Tab).len;
     const step: usize = if (back) count - 1 else 1;
     s.tab = @fromBackingInt(@intCast((@backingInt(s.tab) + step) % count));

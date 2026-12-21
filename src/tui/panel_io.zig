@@ -79,7 +79,7 @@ pub fn PanelIO(comptime App: type) type {
         pub fn configAction(s: *App, opening: u64, req: Config.Request) void {
             const service = s.config orelse return;
             if (!settingsOpen(s, opening)) return;
-            var ar = std.heap.ArenaAllocator.init(s.a);
+            var ar = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             var taken = false;
             defer if (!taken) ar.deinit();
             const preview = req.action == .preview;
@@ -90,6 +90,12 @@ pub fn PanelIO(comptime App: type) type {
             const c = &s.overlay.?.settings.config;
             const data = result catch |err| {
                 c.notice = switch (err) {
+                    error.ReservedHeader => .reserved,
+                    error.HeaderTooLong => .header_limit,
+                    error.InvalidBinding => .bad_binding,
+                    error.InvalidArguments => .bad_args,
+                    error.MissingSecret => .reenter,
+                    error.DuplicateEntry => .duplicate,
                     error.FileChanged => .stale,
                     error.InvalidTheme => .bad_theme,
                     error.AccessDenied, error.PermissionDenied, error.UnsafeFile, error.UnsafeDirectory, error.MissingConfigHome => .failed,

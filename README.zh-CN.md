@@ -26,6 +26,8 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 在对话中，`/status` 显示当前会话和密钥来源。`/config` 显示各项配置的生效值和来源。按 `[` 或 `]` 选择用户或项目配置，按 `Enter` 编辑。按 `Ctrl+S` 确认更改，再按 `Enter` 保存。`/usage` 显示本次会话的用量。在用量页按 `Tab` 查看本机统计。按 `[` 或 `]` 切换概览和模型视图，按 `r` 更改统计范围，按 `Esc` 关闭面板。
 
+用户和项目配置都可编辑 `skills_dirs`。要编辑 `extra_headers` 和 `mcp_servers`，请选择用户配置。在[条目列表](docs/zh/design/5.2-tui.md#editing-settings)中按 `a` 添加、`e` 编辑、`d` 删除，按 `Ctrl+G` 返回主列表。Hanu 在屏幕上隐藏请求头的值和 MCP 参数，但会将它们以明文写入 `config.json`。
+
 ```sh
 hanu                                    # 以默认 agent 角色启动 TUI，也可传一个首题参数
 hanu advisor                            # 以 Advisor 角色启动 TUI（读取 ~/.config/hanu/advisor.md，仅 Responses 支持后台任务）

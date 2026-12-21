@@ -38,10 +38,14 @@ fn message(c: *const Config, a: A, w: *const Words) !Text {
     }
     if (c.rows.len == 0) return w.read_failed;
     const row = c.current();
+    if (c.mode == .review) for (c.rows) |pending| {
+        if (pending.pending() and pending.collection and !pending.is("skills_dirs")) return w.plaintext;
+    };
     if (row.env) |name| return a.print("{s} {s}", .{ w.env, name });
     if (row.user_only and c.scope == .project) return w.user_only;
     if (row.locked(c.scope)) return w.read_only;
     if (row.is("tui")) return w.fallback;
+    if (c.mode != .list and row.collection and !row.is("skills_dirs")) return w.plaintext;
     return "";
 }
 
@@ -54,6 +58,8 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     const keys: []const Text = if (c.rows.len == 0 or c.busy) &.{words.settings.switch_tab} else switch (c.mode) {
         .list => if (c.current().locked(c.scope)) &.{ w.check, words.settings.switch_tab } else &.{ w.edit, w.reset, w.check, words.settings.switch_tab },
         .form => &.{ w.stage, w.back, if (c.current().choices.len == 0) w.move else if (c.current().boolean()) w.toggle else w.cycle },
+        .collection => if (c.current().is("skills_dirs")) &.{ w.add, w.modify, w.remove, w.reorder, w.back } else &.{ w.add, w.modify, w.remove, w.back },
+        .entry => &.{ w.stage, w.back, w.navigate, w.move },
         .review => &.{ w.save, w.back },
     };
     var n = keys.len;
@@ -74,13 +80,14 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     }
     const hint = switch (c.mode) {
         .list => if (c.count() == 0) w.switch_scope else "",
-        .form => words.settings.switch_tab,
+        .form, .entry => words.settings.switch_tab,
+        .collection => w.back,
         .review => w.review,
     };
     _ = kit.flushRight(pal, body, 2, hint, .{ .fg = pal.subtle }, end +| 2);
     if (bottom <= list_top + 1) return;
     const room = bottom - list_top - 1;
-    const detail_height = if (split) room else @min(room, @as(u16, if (c.mode == .form or c.mode == .review) 8 else 6));
+    const detail_height = if (split) room else @min(room, @as(u16, if (c.mode == .entry) 10 else if (c.mode == .form or c.mode == .review or c.mode == .collection) 8 else 6));
     const list_height = if (split) room + @as(u16, @intFromBool(!wide_note)) else room -| (detail_height + 1);
     if (list_height > 0) {
         const list = win.child(.{ .width = if (split) list_width + 2 * x else win.width });
@@ -154,6 +161,7 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
     const end = pal.write(win, top, 0, row.key, .{ .fg = pal.accent, .bold = true });
     _ = kit.flushRight(pal, win, top, timing, .{ .fg = pal.subtle }, end +| 1);
     if (height < 2) return;
+    if (c.mode == .collection or c.mode == .entry) return collection(c, a, win, top + 1, height - 1, pal, w);
     const limit = top + height;
     var y = top + 1;
     const control = c.mode == .form;
@@ -195,5 +203,63 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
             .@"zh-CN" => "简体中文",
         } else item;
         _ = pal.write(win, line, 0, label, .{ .fg = if (active) pal.focus else pal.text, .bg = bg, .bold = active });
+    }
+}
+
+fn collection(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Palette, w: *const Words) !void {
+    const row = c.current();
+    if (c.mode == .entry) {
+        const labels: []const Text = switch (c.fields()) {
+            1 => &.{w.path},
+            2 => &.{ w.name, w.header_value },
+            else => &.{ w.name, w.command, w.bindings, w.args },
+        };
+        const slots = @max(1, height / 2);
+        const first = c.focus + 1 -| slots;
+        var y = top;
+        for (labels[first..], first..) |label, i| {
+            const active = i == c.focus;
+            const hidden = i > 0 and i == labels.len - 1;
+            if (height >= 2) {
+                const end = pal.write(win, y, 0, label, .{ .fg = if (active) pal.accent else pal.subtle });
+                if (hidden and c.operation == .edit and !c.require_secret) _ = kit.flushRight(pal, win, y, w.keep, .{ .fg = pal.subtle }, end +| 1);
+                y += 1;
+            }
+            const bg = if (active) pal.composer_bg else v.Color.default;
+            if (active) pal.bar(win, y, bg);
+            if (hidden) {
+                const mask = try c.hidden.mask(a, win.width);
+                _ = pal.write(win, y, 0, mask.text, .{ .fg = pal.text, .bg = bg });
+                if (active) win.showCursor(mask.caret, y);
+            } else {
+                const line = switch (i) {
+                    0 => &c.field,
+                    1 => &c.command,
+                    else => &c.bindings,
+                };
+                const text = if (active) line.visible(win.width) else line.text();
+                _ = pal.write(win, y, 0, text, .{ .fg = pal.text, .bg = bg });
+                if (active) win.showCursor(theme.width(text[0 .. line.cursor - (line.len - text.len)]), y);
+            }
+            y += 1;
+            if (y + 1 >= top + height) break;
+        }
+        return;
+    }
+    if (row.entries.len == 0) {
+        _ = pal.write(win, top, 0, w.no_entries, .{ .fg = pal.subtle });
+        return;
+    }
+    c.items.list.page = height;
+    c.items.sync(row.entries.len);
+    for (row.entries, 0..) |entry, i| {
+        const y = c.items.list.at(i, top) orelse continue;
+        const active = i == c.items.selected;
+        const bg = if (active) pal.selection_bg else v.Color.default;
+        if (active) pal.bar(win, y, bg);
+        const prefix = if (entry.missing()) "! " else "";
+        const name = try Doc.single(a, entry.name);
+        const text = if (row.is("skills_dirs")) try a.print("{d}. {s}", .{ i + 1, name }) else if (row.is("extra_headers")) try a.print("{s}{s}: *****", .{ prefix, name }) else try a.print("{s}{s}  stdio  {s}  {s}", .{ prefix, name, if (entry.args or entry.secret != null) "*****" else "", entry.bindings });
+        _ = pal.write(win, y, 0, try kit.cut(a, text, win.width), .{ .fg = if (entry.missing()) pal.warning else pal.text, .bg = bg, .bold = active });
     }
 }

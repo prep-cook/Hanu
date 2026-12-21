@@ -11,6 +11,41 @@ const A = std.mem.Allocator;
 const Text = []const u8;
 const Config = @This();
 
+pub const Hidden = @import("hidden.zig");
+
+pub const Secret = struct {
+    bytes: []u8,
+    missing: bool = false,
+
+    fn wipe(secret: *Secret) void {
+        std.crypto.secureZero(u8, secret.bytes);
+        secret.missing = true;
+    }
+};
+
+/// Saved secrets stay in the file. Only replacements travel with a draft.
+pub const Entry = struct {
+    name: Text,
+    saved: ?Text = null,
+    command: Text = "",
+    bindings: Text = "",
+    args: bool = false,
+    secret: ?*Secret = null,
+
+    pub fn clone(e: Entry, a: A) !Entry {
+        var out: Entry = .{ .name = try a.dupe(u8, e.name), .saved = try copy(a, e.saved), .command = try a.dupe(u8, e.command), .bindings = try a.dupe(u8, e.bindings), .args = e.args };
+        if (e.secret) |secret| {
+            out.secret = try a.create(Secret);
+            out.secret.?.* = .{ .bytes = try a.dupe(u8, secret.bytes), .missing = secret.missing };
+        }
+        return out;
+    }
+
+    pub fn missing(e: Entry) bool {
+        return if (e.secret) |secret| secret.missing else false;
+    }
+};
+
 pub const Scope = enum { user, project };
 pub const Group = enum { connection, model, retry, tools, appearance };
 pub const Action = enum { none, load, scope, stage, reset, preview, save };
@@ -25,6 +60,9 @@ pub const Row = struct {
     choices: []const Text = &.{},
     user_only: bool = false,
     collection: bool = false,
+    entries: []const Entry = &.{},
+    // A value-only change is invisible in the masked before/after summaries.
+    changed: bool = false,
     env: ?Text = null,
 
     pub fn is(r: Row, name: Text) bool {
@@ -43,17 +81,17 @@ pub const Row = struct {
     }
 
     pub fn pending(r: Row) bool {
-        return (r.target == null) != (r.original == null) or
+        return r.changed or (r.target == null) != (r.original == null) or
             !std.mem.eql(u8, r.target orelse "", r.original orelse "");
     }
 
     pub fn locked(r: Row, scope: Scope) bool {
-        return (r.user_only and scope == .project) or r.env != null or r.collection or
+        return (r.user_only and scope == .project) or r.env != null or
             r.is("base_url") or r.is("api_key_env") or r.is("worker_api_key_env") or r.is("aa_api_key_env");
     }
 };
 
-pub const Change = struct { key: Text, text: ?Text, original: ?Text };
+pub const Change = struct { key: Text, text: ?Text = null, original: ?Text = null, entries: ?[]const Entry = null };
 pub const Request = struct {
     action: Action = .load,
     scope: Scope = .user,
@@ -74,8 +112,8 @@ pub const Service = struct {
     apply: *const fn (*const anyopaque, A, Request) anyerror!Result,
 };
 
-pub const Mode = enum { list, form, review };
-pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme };
+pub const Mode = enum { list, form, review, collection, entry };
+pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, duplicate };
 arena: ?std.heap.ArenaAllocator = null,
 rows: []const Row = &.{},
 version: ?[32]u8 = null,
@@ -88,11 +126,39 @@ list: ListCursor = .{},
 review: Picker = .{},
 choice: Picker = .{},
 field: Line = .{},
+items: Picker = .{},
+operation: enum { add, edit, remove, earlier, later } = .add,
+focus: usize = 0,
+command: Line = .{},
+bindings: Line = .{},
+hidden: Hidden = .{},
+require_secret: bool = false,
 staged_palette: ?theme.Active = null,
 staged_language: ?i18n.Language = null,
 form_palette: ?theme.Active = null,
 
+pub fn suspendSecrets(c: *Config) void {
+    if (c.hidden.line.len != 0) c.require_secret = true;
+    c.hidden.wipe();
+    for (c.rows) |row| for (row.entries) |e| {
+        if (e.secret) |secret| secret.wipe();
+    };
+    if (c.mode == .entry and c.operation == .edit and c.current().entries[c.items.selected].missing()) c.require_secret = true;
+    if (c.require_secret or c.missing()) {
+        c.notice = .reenter;
+        if (c.mode == .review) c.mode = .list;
+    }
+}
+
+fn missing(c: *const Config) bool {
+    for (c.rows) |row| for (row.entries) |e| {
+        if (e.missing()) return true;
+    };
+    return false;
+}
+
 pub fn deinit(c: *Config) void {
+    c.suspendSecrets();
     if (c.arena) |*ar| ar.deinit();
 }
 
@@ -139,6 +205,10 @@ pub fn request(c: *const Config, a: A, action: Action) !Request {
     for (c.rows, 0..) |r, i| {
         const editing = i == c.selected and action != .save;
         if (!editing and !r.pending()) continue;
+        if (r.collection and !(editing and action == .reset) and (editing or r.target != null)) {
+            try changes.append(a, .{ .key = try a.dupe(u8, r.key), .original = try copy(a, r.original), .entries = try c.entries(a, r, editing) });
+            continue;
+        }
         const text = if (!editing) r.target else if (action == .reset) null else c.input();
         try changes.append(a, .{ .key = try a.dupe(u8, r.key), .text = try copy(a, text), .original = try copy(a, r.original) });
     }
@@ -146,12 +216,24 @@ pub fn request(c: *const Config, a: A, action: Action) !Request {
 }
 
 pub fn accept(c: *Config, arena: std.heap.ArenaAllocator, req: Request, result: Result) void {
+    const collection = req.action == .stage and (c.mode == .entry or c.mode == .collection);
     c.deinit();
+    c.require_secret = false;
     c.arena = arena;
     c.rows = result.rows;
     c.version = result.version;
     c.scope = req.scope;
-    c.mode = .list;
+    c.mode = if (collection) .collection else .list;
+    if (collection) {
+        const n = c.current().entries.len;
+        c.items.selected = @min(n -| 1, switch (c.operation) {
+            .add => n -| 1,
+            .earlier => c.items.selected -| 1,
+            .later => c.items.selected + 1,
+            else => c.items.selected,
+        });
+        c.items.list.reveal = true;
+    }
     c.list.reveal = true;
     c.notice = if (result.dir_sync_failed) .saved_unsynced else if (req.action == .save) .saved else .none;
     c.form_palette = null;
@@ -175,12 +257,15 @@ pub fn scroll(c: *Config, by: i64) void {
     switch (c.mode) {
         .list => c.list.scroll(by),
         .review => c.review.list.scroll(by),
+        .collection, .entry => c.items.list.scroll(by),
         .form => if (!c.busy) c.choice.list.scroll(by),
     }
 }
 
 fn back(c: *Config) Action {
-    c.mode = .list;
+    c.hidden.wipe();
+    c.require_secret = false;
+    c.mode = if (c.mode == .entry) .collection else .list;
     c.notice = .none;
     c.form_palette = null;
     return .none;
@@ -191,6 +276,7 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
     const cp = k.codepoint;
     const plain = k.matchExact(cp, .{});
     if (!pasted and k.matchExact('g', .{ .ctrl = true })) return c.back();
+    if (c.mode == .collection or c.mode == .entry) return c.collectionKey(k, pasted);
     if (c.mode == .form) {
         if (c.busy) return .none;
         const r = c.current();
@@ -202,7 +288,7 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
                 c.choice.selected == r.initialChoice();
             return if (unchanged) c.back() else .stage;
         }
-        if (r.choices.len == 0) return c.textKey(k, pasted);
+        if (r.choices.len == 0) return c.textKey(&c.field, k, pasted, false);
         if (pasted or !plain) return .none;
         const n = r.choices.len;
         if (cp == '[' or cp == ']' or (cp == ' ' and r.boolean())) {
@@ -222,7 +308,9 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
     }
     if (k.matchExact('s', .{ .ctrl = true })) {
         if (c.busy) return .none;
-        if (c.count() == 0) {
+        if (c.missing()) {
+            c.notice = .reenter;
+        } else if (c.count() == 0) {
             c.notice = .empty;
         } else {
             c.notice = .none;
@@ -247,6 +335,11 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
             const r = c.current();
             if (c.busy or r.locked(c.scope)) return .none;
             if (cp == 'r') return if (r.target != null) .reset else .none;
+            if (r.collection) {
+                c.items = .{};
+                c.mode = .collection;
+                return .none;
+            }
             c.choice = .{ .selected = r.initialChoice() };
             if (r.choices.len == 0) {
                 const value = r.target orelse r.value;
@@ -264,11 +357,117 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
     return .none;
 }
 
-fn textKey(c: *Config, k: v.Key, pasted: bool) Action {
-    const f = &c.field;
+fn entries(c: *const Config, a: A, r: Row, editing: bool) ![]const Entry {
+    const adding = editing and c.operation == .add;
+    const removing = editing and c.operation == .remove;
+    const out = try a.alloc(Entry, r.entries.len + @as(usize, @intFromBool(adding)) - @as(usize, @intFromBool(removing)));
+    const i = c.items.selected;
+    var n: usize = 0;
+    for (r.entries, 0..) |e, j| {
+        if (removing and j == i) continue;
+        if (!editing or c.operation != .edit or j != i) out[n] = try e.clone(a);
+        n += 1;
+    }
+    if (!editing) return out;
+    switch (c.operation) {
+        .remove => {},
+        .earlier => std.mem.swap(Entry, &out[i], &out[i - 1]),
+        .later => std.mem.swap(Entry, &out[i], &out[i + 1]),
+        .add, .edit => {
+            var e: Entry = if (adding) .{ .name = "" } else r.entries[i];
+            e.name = c.field.text();
+            e.command = c.command.text();
+            e.bindings = c.bindings.text();
+            const slot = &out[if (adding) n else i];
+            if (c.hidden.line.len != 0) e.secret = null;
+            slot.* = try e.clone(a);
+            if (c.hidden.line.len != 0) {
+                slot.secret = try a.create(Secret);
+                slot.secret.?.* = .{ .bytes = try a.dupe(u8, c.hidden.line.text()) };
+            }
+        },
+    }
+    return out;
+}
+
+pub fn fields(c: *const Config) usize {
+    return if (c.current().is("skills_dirs")) 1 else if (c.current().is("extra_headers")) 2 else 4;
+}
+
+fn openEntry(c: *Config, add: bool) void {
+    const e: Entry = if (add) .{ .name = "" } else c.current().entries[c.items.selected];
+    c.operation = if (add) .add else .edit;
+    c.focus = 0;
+    c.require_secret = e.missing();
+    c.hidden.wipe();
+    for ([_]*Line{ &c.field, &c.command, &c.bindings }, [_]Text{ e.name, e.command, e.bindings }) |line, text| {
+        line.* = .{};
+        if (text.len != 0 and !line.insert(text)) {
+            c.notice = .too_long;
+            return;
+        }
+    }
+    c.mode = .entry;
+    if (c.require_secret) c.notice = .reenter;
+}
+
+fn collectionKey(c: *Config, k: v.Key, pasted: bool) Action {
+    const cp = k.codepoint;
+    const plain = !pasted and k.matchExact(cp, .{});
+    const r = c.current();
+    const n = r.entries.len;
+    if (c.mode == .collection) {
+        if (!plain) return .none;
+        c.notice = .none;
+        if (flat(&c.items, n, cp) or c.busy) return .none;
+        if (cp == 'a') c.openEntry(true) else if (n != 0) switch (cp) {
+            'e', v.Key.enter => c.openEntry(false),
+            'd' => {
+                c.operation = .remove;
+                return .stage;
+            },
+            '[', ']' => {
+                if (!r.is("skills_dirs") or (if (cp == '[') c.items.selected == 0 else c.items.selected + 1 >= n)) return .none;
+                c.operation = if (cp == '[') .earlier else .later;
+                return .stage;
+            },
+            else => {},
+        };
+        return .none;
+    }
+    if (c.busy) return .none;
+    const fields_len = c.fields();
+    if (plain and (cp == v.Key.up or cp == v.Key.down)) {
+        if (c.notice != .too_long and c.notice != .hidden_limit) c.focus = if (cp == v.Key.up) c.focus -| 1 else @min(fields_len - 1, c.focus + 1);
+        return .none;
+    }
+    if (plain and cp == v.Key.enter) {
+        if (c.notice == .too_long or c.notice == .hidden_limit) return .none;
+        if (c.field.len == 0) {
+            c.notice = .invalid;
+            return .none;
+        }
+        if (c.hidden.line.len == 0 and (c.require_secret or (fields_len == 2 and c.operation == .add))) {
+            c.notice = .reenter;
+            c.focus = fields_len - 1;
+            return .none;
+        }
+        if (c.operation == .edit) {
+            const e = r.entries[c.items.selected];
+            if (c.hidden.line.len == 0 and std.mem.eql(u8, e.name, c.field.text()) and std.mem.eql(u8, e.command, c.command.text()) and std.mem.eql(u8, e.bindings, c.bindings.text())) return c.back();
+        }
+        return .stage;
+    }
+    if (c.focus == 0) return c.textKey(&c.field, k, pasted, false);
+    if (c.focus == fields_len - 1) return c.textKey(&c.hidden.line, k, pasted, true);
+    return c.textKey(if (c.focus == 1) &c.command else &c.bindings, k, pasted, false);
+}
+
+fn textKey(c: *Config, f: anytype, k: v.Key, pasted: bool, comptime hidden: bool) Action {
+    const limit: Notice = if (hidden) .hidden_limit else .too_long;
     const cp = k.codepoint;
     if (pasted and cp == v.Key.enter) {
-        c.notice = .too_long;
+        c.notice = limit;
         return .none;
     }
     if (!pasted) {
@@ -283,6 +482,7 @@ fn textKey(c: *Config, k: v.Key, pasted: bool) Action {
             },
             v.Key.backspace, v.Key.delete => {
                 f.remove(cp == v.Key.backspace);
+                if (hidden) std.crypto.secureZero(u8, f.buf[f.len..]);
                 c.notice = .none;
                 return .none;
             },
@@ -290,8 +490,9 @@ fn textKey(c: *Config, k: v.Key, pasted: bool) Action {
         } else if (!k.matchExact(cp, .{ .shift = true })) return .none;
     }
     var buf: [4]u8 = undefined;
+    defer if (hidden) std.crypto.secureZero(u8, &buf);
     const bytes = Line.keyText(k, &buf) orelse return .none;
-    if (c.notice != .too_long) c.notice = if (f.insert(bytes)) .none else .too_long;
+    if (c.notice != limit) c.notice = if (f.insert(bytes)) .none else limit;
     return .none;
 }
 
@@ -366,4 +567,22 @@ test "unchanged forms keep inherited values out of the draft and preserve staged
     try t.expectEqual(1, req.changes.len);
     try t.expectEqualStrings("store", req.changes[0].key);
     try t.expectEqual(null, req.changes[0].text);
+}
+
+test "hidden input and staged bytes are wiped on tab switch, save, replacement and teardown" {
+    const t = std.testing;
+    for (0..4) |i| {
+        var bytes = "fake-secret".*;
+        var secret: Secret = .{ .bytes = &bytes };
+        var c: Config = .{ .rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "X", .secret = &secret }} }} };
+        try t.expect(c.hidden.line.insert(&bytes));
+        switch (i) {
+            0 => c.suspendSecrets(),
+            1, 2 => c.accept(.init(t.allocator), .{ .action = if (i == 1) .save else .stage }, .{ .rows = &.{}, .version = null }),
+            else => c.deinit(),
+        }
+        try t.expect(std.mem.allEqual(u8, &bytes, 0));
+        try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+        if (i != 3) c.deinit();
+    }
 }
