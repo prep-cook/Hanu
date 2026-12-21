@@ -925,6 +925,28 @@ fn copied(a: A, osc: []const u8) ![]const u8 {
 
 const copy_key: v.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
 
+test "settings overlay dispatches Ctrl+S to the selected Stats report but ignores paste" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: @import("../view.zig") = .{ .a = a, .io = testing.io, .host = "host", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    var overlay: @import("overlays.zig").Overlay = .{ .settings = .{} };
+    defer overlay.deinit(a);
+    _ = try statsWindow(a, 60, &overlay.settings);
+
+    _ = try overlay.key(&ui, copy_key, true);
+    try testing.expectEqual(0, ui.pending.items.len);
+    _ = try overlay.key(&ui, copy_key, false);
+    try testing.expect(mem.startsWith(u8, try copied(a, ui.pending.items), "Overview · this machine · all time\n"));
+
+    ui.pending.clearRetainingCapacity();
+    _ = try overlay.key(&ui, .{ .codepoint = ']' }, false);
+    _ = try overlay.key(&ui, .{ .codepoint = 'r' }, false);
+    _ = try overlay.key(&ui, copy_key, false);
+    try testing.expect(mem.startsWith(u8, try copied(a, ui.pending.items), "Models · this machine · 7d\n"));
+}
+
 test "Stats golden chart spans, margins, overlaps, ranking, exact copy and resize use one snapshot" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

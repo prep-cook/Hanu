@@ -132,7 +132,7 @@ pub const Overlay = union(enum) {
         switch (o.*) {
             .transcript => return viewerKey(ui, k, pasted),
             .progress => return progressKey(&o.progress, ui, k, pasted),
-            .settings => |*u| return switch (u.key(k, pasted)) {
+            .settings => |*u| return switch (try u.keyWithView(ui, k, pasted)) {
                 .none => .none,
                 .close => .close,
                 .agents => .agents,
