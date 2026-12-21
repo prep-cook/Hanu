@@ -16,7 +16,8 @@ def main():
             if q=='BASE':out=[tool('persist','cd state && export KEPT=baseline TERM=dumb DISPLAY=:99 SSH_AUTH_SOCK=/tmp/agent.sock')]
             elif q=='ALT':out=[answer('alternate answer')]
             elif q=='CHECK':out=[tool('verify',verify)]
-            elif state[0]=='bash':out=[tool('unjoined',f'echo "$$" > {active}; sleep 40')]
+            # DESIGN §6: live rollback retires the call ID for the entire session.
+            elif state[0]=='bash':out=[tool(f'unjoined-{i}',f'echo "$$" > {active}; sleep 40')]
             elif state[0]=='stream':
                 def stream():
                     yield {'type':'response.output_text.delta','delta':'partial'};pending.set();release.wait(8);yield complete('discarded',answer('late answer'))
@@ -55,6 +56,9 @@ def main():
                     lab.record({'work':work,'control':cmd,'statuses':statuses,'exit':rc})
                     assert any('working' in s for s in statuses) and statuses[-1]=={'idle':{}},(work,cmd,statuses)
                     m,ctx,h=lab.snapshot(sd,work+'-'+cmd.split()[0][1:]);assert m['status']=='idle' and m['intents']==[] and not any(n['kind'].get('user_message',{}).get('text')=='ACTIVE' for n in h);assert m['head']==('root' if cmd.startswith(('/branch','/clear')) else meta1['head']);assert not ctx if m['head']=='root' else ctx==ctx1
+                    if work=='bash':
+                        started, = [e['tool_started'] for e in seen if 'tool_started' in e]
+                        assert started in m['retired_call_ids'], m
                     if work=='retry':assert lab.gets==before
                     print(work,cmd,'->',m['branch'],m['head'],f'{elapsed:.3f}s',flush=True)
                 finally:

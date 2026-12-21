@@ -355,6 +355,7 @@ def check_hierarchy():
         elif n == 62:
             cmd = 'cat src/archive62.zig\n# raw multiline command, not the preview'
         elif n in (64, 70):
+            target = f'p{n}'  # Keep the call number visible in the clipped hint.
             (project / target).write_text(f'omitted\n2\n3\n4\n5\nLIVE-{n}\n')
             cmd = f'cat {target}; touch reached{n}; '
             if n == 64:
@@ -487,6 +488,10 @@ def check_hierarchy():
         began = time.monotonic()
         at = t.submit(prompt, 'working')
         t.until(at, [b'LIVE-64'], 5)
+        # DESIGN §5.2: the hint stays above its call for at least 700 ms.
+        # Wait for it to reach #64, not an earlier call above the failure.
+        latest = '  ⎿  $ ' + prefix + 'cat p64'
+        settle(lambda: any(row.startswith(latest) for row in t.screen.lines()))
         raw, live = inline()
         elapsed = time.monotonic()-began
         print(f'live after {elapsed:.3f}s\n'+'\n'.join(live), flush=True)
@@ -500,7 +505,7 @@ def check_hierarchy():
         assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed'], live
         assert sum(bool(re.fullmatch(r'  ⎿  \$ g\(\)\{ git .* · exit 1', row)) for row in live) == 1, live
         hint = live[c-7]
-        assert re.fullmatch(r'  ⎿  \$ g\(\)\{ git .*', hint) and ' · ' not in hint, live
+        assert hint.startswith(latest) and ' · ' not in hint, live
         colors = re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', raw[:raw.rindex(hint.removeprefix('  ⎿  '))])
         assert colors[-1] == '97;114;132', ('the hint is not muted', colors[-1])
         assert live[c-4].strip() == 'LIVE-64' and not live[c-3] and not any(x in row for row in live for x in ('│ ▾', '┃', '^O', '^P', '╭─ Bash', '● idle'))
@@ -610,12 +615,13 @@ def check_hierarchy():
         try:
             t.until(at, [b'LIVE-QUEUE'], 5)
             settle(lambda: '  +98 queued' in t.screen.lines())  # a cell diff may reuse the digits
+            settle(lambda: any(row.startswith('  ⎿  $ echo LIVE-QUEUE') for row in t.screen.lines()))
             _, queue = inline()
             print('102 real ready notices:\n'+'\n'.join(queue),flush=True)
             assert queue.count('● Running 2 shell commands… · 1 failed') == 1 and not any(row.startswith('● Bash(') for row in queue), queue
             assert '  ⎿  $ pwd · no exit code' in queue
             running = queue.index('     LIVE-QUEUE')
-            assert queue[running-1].startswith('  ⎿  $ '), queue  # the hint
+            assert queue[running-1].startswith('  ⎿  $ echo LIVE-QUEUE'), queue
             assert [row for row in queue if row.startswith('○ Bash(')] == ['○ Bash(true queue-0)', '○ Bash(true queue-1)']
             assert '  +98 queued' in queue
             send(b'/theme sky\r')

@@ -151,6 +151,12 @@ def interactive(lab, waiting, release):
     print('PTY: known capacity, clean compression, gold alert, stale → fresh, 32 columns, rewind and restore')
 
 
+def check_restored_budget(restored, response):
+    # DESIGN §5.3: only completed responses name the requested and served models.
+    assert 'requested_model' not in restored and 'model' not in restored, restored
+    assert response == {**restored, 'requested_model': 'fixture', 'model': None}, (restored, response)
+
+
 def headless(lab):
     with Terminal('unknown-initial') as t:
         footer = frame(t)[2]
@@ -188,7 +194,8 @@ def headless(lab):
     meta, size = ledger(lab, sd, 'json')
     assert fresh['file']['bytes'] == size and fresh['file']['users'] == 2 and fresh['lineage_users'] == 3
     restored = lab.cli(*args, '--json-events')[0]['start']
-    assert restored['meter'] == meta['usage'] and restored['budget'] == fresh
+    assert restored['meter'] == meta['usage']
+    check_restored_budget(restored['budget'], fresh)
     assert [v['summary'] for v in restored['restored_edits']] == summaries
     with Terminal('unknown', args) as t:
         raw, text, footer = frame(t)
@@ -216,7 +223,9 @@ def headless(lab):
     assert 'last_in=150200/? last_cached=75100 last_out=11400' in fresh and 'total_in=420000 cached=210000 (50%) total_out=18400' in fresh
     ledger(lab, locate(args[1]), 'plain')
     restored = plain(lab, *args)
-    assert fresh in restored and '[restored #' in restored and '[warning]' in restored and 'session.jsonl' in restored
+    budget, = [line for line in restored.splitlines() if line.startswith('[budget]')]
+    assert fresh == budget + ' · requested=fixture served=?', (budget, fresh)
+    assert '[restored #' in restored and '[warning]' in restored and 'session.jsonl' in restored
     plain(lab, *args, '-p', '/clear')
     cleared = lab.cli(*args, '--json-events')[0]['start']
     assert not cleared['restored_edits'] and cleared['budget']['last_in'] is None
@@ -351,7 +360,7 @@ def full_suite():
             assert ' last_cached=0* ' in receipt['output']
             # Inspect the very same tool turn, never the subsequent answer.
             restored = lab.cli(*args, '-p', f"/rewind {tools[i]['id']}", '--json-events')
-            assert event(restored[1:], 'budget') == budgets[i]
+            check_restored_budget(event(restored[1:], 'budget'), budgets[i])
             assert 'last_cached=0*' in plain(lab, *args)
             with Terminal('zero-' + name, args) as t:
                 footer = frame(t)[2]
