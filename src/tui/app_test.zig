@@ -296,14 +296,17 @@ test "Home and PgUp with an empty draft open the viewer; with a draft Home and E
     defer s.view.deinit();
     defer s.editor.deinit(s.a);
     defer s.closeOverlay();
+    s.region.rows = 8;
+    s.region.cols = 24;
+    _ = try s.view.block(.user, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\na\nb\nc\nd\ne\nf", false);
     try s.decoder.feed(&s, "\x01\x1b[F\x1b[6~");
     try t.expect(s.overlay == null);
     try s.decoder.feed(&s, "\x1b[H");
-    try t.expect(s.overlay.? == .transcript and s.view.ui.viewer_from == .home);
+    try t.expect(s.overlay.? == .transcript and s.view.ui.transcript.selection.port.top == 0);
     try s.decoder.feed(&s, "q");
     try t.expect(s.overlay == null);
     try s.decoder.feed(&s, "\x1b[5~");
-    try t.expect(s.overlay.? == .transcript and s.view.ui.viewer_from == .page_up);
+    try t.expect(s.overlay.? == .transcript and s.view.ui.transcript.selection.port.top == 7);
     s.closeOverlay();
     try s.editor.set(s.a, "one\n界abc\nthree");
     s.editor.cursor = "one\n界".len;
@@ -440,6 +443,13 @@ test "Ctrl+P in the Ctrl+O viewer opens the logs on the last call it shows" {
     try s.decoder.feed(&s, "\x10");
     try t.expect(s.overlay.? == .logs);
     try t.expectEqual(1, s.overlay.?.logs.picker.selected);
+    // Home and Logs arrive in the same read on a short screen.
+    s.region.rows = 4;
+    s.region.cols = 24;
+    try s.decoder.feed(&s, "q\x0f\x1b[H\x10");
+    try t.expectEqual(0, s.overlay.?.logs.picker.selected);
+    try s.view.syncUi();
+    try t.expect(s.view.ui.transcript.anchor == null);
 }
 
 test "smart Ctrl+P, /logs and /pager open the selected archive or inline output without editing" {
@@ -526,7 +536,7 @@ test "smart Ctrl+P, /logs and /pager open the selected archive or inline output 
     try t.expect(s.overlay.? == .logs);
     try s.decoder.feed(&s, "\rq");
     try t.expect(s.overlay == null and s.editor.bytes.items.len == 0);
-    history.home(&s.view);
+    s.view.ui.chat.home();
     try s.decoder.feed(&s, "\x10");
     try t.expectEqual(0, s.overlay.?.logs.picker.selected);
     try s.decoder.feed(&s, "q/pager\r");
@@ -1130,7 +1140,7 @@ test "ordered starts repair missing or out-of-order ready calls, anchors and ope
         for (previews) |i| try Worker.observe(&s, .{ .tool_call = calls[i] });
         if (case < 2) {
             try s.decoder.feed(&s, "/logs\r\x1b[H");
-            s.view.ui.anchor = .{ .serial = s.view.callAt(0).serial, .block = 0, .on_command = true, .byte = null };
+            s.view.ui.chat.anchor = .{ .serial = s.view.callAt(0).serial, .block = 0, .on_command = true, .byte = null };
         }
         for (calls, 0..) |call, i| {
             if (case != 3) {
@@ -1151,8 +1161,8 @@ test "ordered starts repair missing or out-of-order ready calls, anchors and ope
         if (case < 2) {
             try t.expectEqual(1, s.overlay.?.logs.picker.selected);
             try s.view.syncUi();
-            try t.expectEqual(1, s.view.ui.anchor.?.block);
-            s.view.end();
+            try t.expectEqual(1, s.view.ui.chat.anchor.?.block);
+            s.view.ui.chat.end();
         } else try s.decoder.feed(&s, "\x10");
         try s.decoder.feed(&s, "cy");
         try t.expect(s.overlay.? == .command);
@@ -3321,7 +3331,7 @@ test "/resume: the preview names an image without reading it" {
     const screen = try ar.allocator().create(v.Screen);
     screen.* = try v.Screen.init(ar.allocator(), .{ .rows = 12, .cols = 60, .x_pixel = 0, .y_pixel = 0 });
     const win: v.Window = .{ .screen = screen, .width = 60, .height = 12, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
-    try history.previewInto(tv, ar.allocator(), win);
+    try history.previewInto(tv, &tv.ui.transcript, ar.allocator(), win);
     var shown: std.ArrayList(u8) = .empty;
     for (screen.buf) |cell| try shown.appendSlice(ar.allocator(), cell.char.grapheme);
     try t.expect(std.mem.find(u8, shown.items, "shot") != null);
@@ -3350,11 +3360,11 @@ test "/resume: a taller preview never leaves the scroll anchor past the new bott
         screen.* = try v.Screen.init(a, .{ .rows = rows, .cols = 40, .x_pixel = 0, .y_pixel = 0 });
         w.* = .{ .screen = screen, .width = 40, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
     }
-    try history.previewInto(tv, a, screens[0]);
-    history.scroll(tv, -3);
-    try history.previewInto(tv, a, screens[0]);
+    try history.previewInto(tv, &tv.ui.transcript, a, screens[0]);
+    history.scroll(tv, &tv.ui.transcript, -3);
+    try history.previewInto(tv, &tv.ui.transcript, a, screens[0]);
     const tall = screens[1];
-    try history.previewInto(tv, a, tall);
+    try history.previewInto(tv, &tv.ui.transcript, a, tall);
     // The last line sits at the bottom, not above a run of blank rows.
     var last: ?usize = null;
     for (0..tall.height) |y| {
@@ -3384,7 +3394,7 @@ test "/resume: a transcript that fits the full width gets no scrollbar gutter" {
     const screen = try a.create(v.Screen);
     screen.* = try v.Screen.init(a, .{ .rows = 3, .cols = 20, .x_pixel = 0, .y_pixel = 0 });
     const win: v.Window = .{ .screen = screen, .width = 20, .height = 3, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
-    try history.previewInto(tv, a, win);
+    try history.previewInto(tv, &tv.ui.transcript, a, win);
     var row: std.ArrayList(u8) = .empty;
     for (0..win.width) |x| try row.appendSlice(a, win.readCell(@intCast(x), 0).?.char.grapheme);
     try t.expect(std.mem.find(u8, row.items, word) != null);
@@ -4020,7 +4030,10 @@ test "/resume preview, choose and rename reject a symlinked project directory un
 
 test "Observer messages leave View.ui untouched until the TTY consumes invalidations" {
     const t = std.testing;
-    inline for (.{ "anchor", "selection", "shift", "fold", "thinking", "commit", "live_top", "popup_rows", "laid_blocks", "viewer_from", "slash", "tails", "followed", "active", "link_pool", "borrowed_links" }) |field| {
+    inline for (.{ "anchor", "selection", "fold", "thinking", "laid_blocks" }) |field| {
+        try t.expect(!@hasField(View, field) and !@hasField(@FieldType(View, "ui"), field) and @hasField(@import("viewport.zig"), field));
+    }
+    inline for (.{ "chat", "transcript", "progress", "layout", "commit", "live_top", "popup_rows", "slash", "tails", "followed", "active", "link_pool", "borrowed_links" }) |field| {
         try t.expect(!@hasField(View, field) and @hasField(@FieldType(View, "ui"), field));
     }
     var s = testApp(undefined);
@@ -4032,10 +4045,9 @@ test "Observer messages leave View.ui untouched until the TTY consumes invalidat
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
-    try history.viewer(&s.view, a, try Frame.sheet(a, 30, 10));
-    s.view.ui.selection.press = .{ .row = 0, .col = 2 };
-    s.view.ui.shift = 7;
-    s.view.ui.thinking = false;
+    try history.viewer(&s.view, &s.view.ui.transcript, a, try Frame.sheet(a, 30, 10));
+    s.view.ui.transcript.selection.press = .{ .row = 0, .col = 2 };
+    s.view.ui.transcript.thinking = false;
     const before = s.view.ui;
     try observer.receive.?(ptr, .{ .text = " change" });
     observer.files.?(ptr, .{});
@@ -4047,7 +4059,7 @@ test "Observer messages leave View.ui untouched until the TTY consumes invalidat
     try t.expect(s.view.queued == 1 and s.view.task_version == 2 and s.turn_ended.load(.acquire));
     try t.expectEqual(0, s.view.changes.first);
     try s.view.syncUi();
-    try t.expect(s.view.ui.selection.press == null and s.view.ui.laid_blocks == 0);
+    try t.expect(s.view.ui.transcript.selection.press == null and s.view.ui.transcript.laid_blocks == 0);
     try t.expectEqualStrings("Selection cancelled: output changed", s.view.feedback.items);
     s.overlay = .transcript;
     s.view.ui.commit.block = 1;
@@ -4056,8 +4068,8 @@ test "Observer messages leave View.ui untouched until the TTY consumes invalidat
     s.view.clearHistory();
     try t.expectEqualDeep(open, s.view.ui);
     try s.view.syncUi();
-    try t.expect(s.view.ui.fold == .committed and s.view.ui.commit.block == 0 and s.view.ui.shift == 0);
-    try t.expect(!s.view.ui.thinking);
+    try t.expect(s.view.ui.transcript.fold == .committed and s.view.ui.commit.block == 0);
+    try t.expect(!s.view.ui.transcript.thinking);
 }
 
 test "backtab outside settings preserves feedback but breaks a yank chain" {

@@ -322,7 +322,7 @@ pub fn PanelIO(comptime App: type) type {
                 else => {},
             };
             try projection.replay(tv, nodes.items);
-            try history.prepare(tv, width);
+            try history.prepare(tv, &tv.ui.transcript, width);
             try showPreview(s, p, tv, width, nodes.items, null);
         }
 

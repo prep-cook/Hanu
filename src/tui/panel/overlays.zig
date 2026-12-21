@@ -95,7 +95,7 @@ pub const Overlay = union(enum) {
 
     pub fn scroll(o: *Overlay, ui: *View, by: i64) !void {
         switch (o.*) {
-            .transcript => history.scroll(ui, by),
+            .transcript => history.scroll(ui, &ui.ui.transcript, by),
             .progress => |*p| p.list.scroll(by),
             .sessions => |*p| p.scroll(by),
             .settings => |*p| if (p.tab == .config) p.config.scroll(by) else p.cursor().scroll(by),
@@ -112,7 +112,7 @@ pub const Overlay = union(enum) {
 
     pub fn mouse(o: *Overlay, ui: *View, event: Mouse) !bool {
         return switch (o.*) {
-            .transcript => history.mouse(ui, event),
+            .transcript => history.mouse(ui, &ui.ui.transcript, event),
             .progress, .sessions, .settings => false,
             .tree => |*p| p.picker.mouse(ui, event),
             .logs => |*p| blk: {
@@ -190,7 +190,7 @@ pub const Overlay = union(enum) {
 
     pub fn render(o: *Overlay, ui: *View, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         switch (o.*) {
-            .transcript => try history.viewer(ui, frame, win),
+            .transcript => try history.viewer(ui, &ui.ui.transcript, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
             .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items),
             .settings => |*p| try p.render(frame, win, pal, .{
@@ -325,14 +325,13 @@ pub fn contextView(a: A, bytes: []const u8, facts: Ledger.Facts) !Overlay {
 
 /// Ctrl+O borrows the transcript and opens at its end.
 pub fn transcript(view: *View) Overlay {
-    view.ui.selection = .{};
-    view.end();
+    view.ui.transcript.reset();
     return .transcript;
 }
 
 /// Ctrl+T Progress: the lines of work, read live from the view.
 pub fn progressView(view: *View) Overlay {
-    view.ui.selection = .{};
+    view.ui.progress.reset();
     return .{ .progress = .{} };
 }
 
@@ -353,15 +352,15 @@ fn progressKey(p: *Progress, view: *View, k: v.Key, pasted: bool) !Action {
 fn viewerKey(view: *View, k: v.Key, pasted: bool) !Action {
     if (pasted) return .none;
     if (k.matches('y', .{})) {
-        try view.copySelection(view, &view.ui.selection);
+        try history.copy(view, &view.ui.transcript);
         return .none;
     }
-    view.ui.selection.clear();
+    view.ui.transcript.selection.clear();
     if (k.matches('q', .{}) or k.codepoint == v.Key.escape or k.matches('o', .{ .ctrl = true })) return .close;
     // Archived output: /logs on the last call shown, Enter opens its log.
     if (k.matches('p', .{ .ctrl = true })) return .logs;
-    if (k.matches('t', .{ .ctrl = true })) view.ui.thinking = !view.ui.thinking;
-    history.navigate(view, k.codepoint);
+    if (k.matches('t', .{ .ctrl = true })) view.ui.transcript.thinking = !view.ui.transcript.thinking;
+    history.navigate(view, &view.ui.transcript, k.codepoint);
     return .none;
 }
 

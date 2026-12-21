@@ -391,7 +391,7 @@ fn renderFollow(a: A, win: v.Window, ui: *View, line: Line, now: i64) !void {
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(2, footer);
     const body = kit.panel(win).child(.{ .y_off = top, .height = footer - top });
-    if (line.task) |id| try taskTail(pal, a, body, ui, line, id, now) else try history.followTail(ui, a, body);
+    if (line.task) |id| try taskTail(pal, a, body, ui, line, id, now) else try history.followTail(ui, &ui.ui.progress, a, body);
     if (footer == win.height) return;
     // The state, then the keys like the list's footer.
     const room = kit.panel(win);

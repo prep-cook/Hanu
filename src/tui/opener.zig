@@ -117,6 +117,7 @@ pub fn Opener(comptime App: type) type {
                     s.opening += 1;
                 },
                 .wheel_up, .wheel_down => {
+                    try Frame.ensureTranscript(s);
                     const by: i64 = if (mouse.kind == .wheel_up) -3 else 3;
                     o.scroll(&s.view, by) catch |err| {
                         s.closeOverlay();

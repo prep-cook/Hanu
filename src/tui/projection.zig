@@ -43,7 +43,6 @@ fn newCard(s: *View, id: []const u8) !*Block {
     s.blocks.items[i].id = owned;
     s.calls.appendAssumeCapacity(i);
     s.blocks.items[i].ordinal = s.calls.items.len;
-    s.invalidate(i);
     return &s.blocks.items[i];
 }
 
@@ -504,6 +503,7 @@ fn showFiles(s: *View, head: m.NodeId, files: cells.Files) !void {
     while (it.next()) |index| {
         const b = &s.blocks.items[index];
         if (b.dropped or !b.finished()) continue;
+        s.invalidate(index);
         b.edited = files.list.items.len;
         break;
     }
@@ -553,8 +553,12 @@ fn syncState(s: *View, r: *rt) !void {
 
 pub fn dropUnpublished(s: *View) void {
     rollback(s);
-    for (s.blocks.items[@min(s.published_upto, s.blocks.items.len)..]) |*b| switch (b.kind) {
-        .user, .assistant, .thought, .bash => b.dropped = true,
+    const start = @min(s.published_upto, s.blocks.items.len);
+    for (s.blocks.items[start..], start..) |*b, i| switch (b.kind) {
+        .user, .assistant, .thought, .bash => {
+            s.invalidate(i);
+            b.dropped = true;
+        },
         else => {},
     };
 }
@@ -636,6 +640,7 @@ fn sealLast(s: *View) void {
     while (it.next()) |i| {
         const b = &s.blocks.items[i];
         if (b.state == .queued) continue;
+        if (!b.sealed) s.invalidate(i);
         b.sealed = true;
         return;
     }

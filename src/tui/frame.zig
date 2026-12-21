@@ -82,6 +82,29 @@ pub fn Frame(comptime App: type) type {
             return if (rows >= keep + Sessions.full_rows) keep else 0;
         }
 
+        /// Called under view.mutex, like paint. Scrolling changes the anchor,
+        /// not the measured rows, so successive steps share a frame.
+        pub fn ensureTranscript(s: *App) !void {
+            const o = &s.overlay.?;
+            const view = switch (o.*) {
+                .transcript => &s.view,
+                .sessions => |*list| list.shown orelse return,
+                else => return,
+            };
+            const size = if (s.held) try @import("term.zig").size(s.tty) else winsize(s.region.rows, s.region.cols);
+            if (size.cols == 0 or size.rows == 0) return;
+            const vp = &view.ui.transcript;
+            const port = vp.selection.port;
+            const height = history.bodyHeight(size.rows);
+            if (height == 0 and !view.current(vp)) return;
+            if (history.ready(view, vp) and port.width == size.cols and port.height == height) return;
+            var frame = std.heap.ArenaAllocator.init(s.a);
+            defer frame.deinit();
+            const a = frame.allocator();
+            // Only the frame after the movement reaches the terminal.
+            try o.render(&s.view, a, try sheet(a, size.cols, size.rows), s.view.palette());
+        }
+
         /// Under view.mutex. Only full-window overlays leave the primary screen.
         pub fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !void {
             try s.view.syncUi();

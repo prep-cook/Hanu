@@ -24,7 +24,7 @@ const task_view = @import("tasks_view.zig");
 const chrome = @import("chrome.zig");
 
 fn visibleBlock(s: *View, k: Kind) ?*Block {
-    var i = transcript.visibleEnd(s);
+    var i = transcript.visibleEnd(s, &s.ui.chat);
     while (i != 0) {
         i -= 1;
         if (s.blocks.items[i].kind == k) {
@@ -54,18 +54,18 @@ test "each Bash call is its own cell: five lines and a fold row when done, a thr
     try projection.update(&view, .{ .tool_preview = .{ .id = "k", .text = lines.items, .total = lines.items.len } });
     const w = try testWindow(a, 60, 24);
     // The committed painter; the live area shows the same cells bottom-anchored.
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     const running = [_][]const u8{ "● Bash(test)", "     row-28", "     row-29", "     row-30", "", "○ Bash(true)" };
     for (running, 0..) |want, y| try t.expectEqualStrings(want, try rowText(a, w, @intCast(y)));
     try projection.update(&view, .{ .tool_summary = .{ .id = "k", .output = lines.items, .code = 0, .failed = false, .bytes = lines.items.len, .ms = 180 } });
     view.palette().canvas(w);
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     const done = [_][]const u8{ "● Bash(test)", "  ⎿  row-1", "     row-2", "     row-3", "     row-4", "     row-5", "     … +25 lines (ctrl+o to expand)", "", "○ Bash(true)" };
     for (done, 0..) |want, y| try t.expectEqualStrings(want, try rowText(a, w, @intCast(y)));
     // An expanded call shows all of its lines.
-    view.ui.fold = .expanded;
-    try transcript.paint(&view, a, w, 0);
-    try t.expectEqual(32, transcript.cellRows(&view, view.calls.items[0]));
+    view.ui.chat.fold = .expanded;
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
+    try t.expectEqual(32, view.callAt(0).published.height);
 }
 
 test "queued calls show the next two and fold the rest into one row" {
@@ -117,7 +117,8 @@ fn checkViewerAnchor(kind: Kind) !void {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .ui = .{ .viewer_from = .home } };
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    view.ui.transcript.home();
     defer view.deinit();
     const wrap = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
     _ = try view.block(.user, wrap, false);
@@ -136,54 +137,58 @@ fn checkViewerAnchor(kind: Kind) !void {
     }
     _ = try view.block(.effects, "tail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\n", false);
     const b = &view.blocks.items[1];
-    try transcript.viewer(&view, a, try testWindow(a, 96, 8));
+    try transcript.viewer(&view, &view.ui.transcript, a, try testWindow(a, 96, 8));
     const marker = kind == .assistant;
     const offset = b.first_row + b.published.height - 2 - @as(usize, @intFromBool(marker));
-    transcript.scroll(&view, @intCast(offset));
-    try t.expectEqual(1, view.ui.anchor.?.block);
+    transcript.scroll(&view, &view.ui.transcript, @intCast(offset));
+    try t.expectEqual(1, view.ui.transcript.anchor.?.block);
     if (kind == .stop) {
-        try t.expect(view.ui.anchor.?.byte == null);
+        try t.expect(view.ui.transcript.anchor.?.byte == null);
     } else {
         const prefix = if (kind == .summary) "@@\n+" ++ wrap ++ "\n" else wrap ++ "\n";
-        try t.expectEqual(prefix.len, view.ui.anchor.?.byte);
-        if (kind == .summary) try t.expectEqual(1, view.ui.anchor.?.file);
+        try t.expectEqual(prefix.len, view.ui.transcript.anchor.?.byte);
+        if (kind == .summary) try t.expectEqual(1, view.ui.transcript.anchor.?.file);
     }
     for ([_]u16{ 24, 96, 30, 96 }) |cols| {
         const w = try testWindow(a, cols, 8);
-        try transcript.viewer(&view, a, w);
-        const c = view.cellCtx(a, 0);
+        // Progress overwrites file hunk and thought wraps, not the viewer anchor.
+        const saved = view.ui.transcript.anchor;
+        try transcript.followTail(&view, &view.ui.progress, a, try testWindow(a, 25, 6));
+        try t.expectEqualDeep(saved, view.ui.transcript.anchor);
+        try transcript.viewer(&view, &view.ui.transcript, a, w);
+        const c = view.cellCtx(&view.ui.transcript, a, 0);
         const first = try cells.rows(&view.blocks.items[0], c);
         const height = try cells.rows(b, c);
         try t.expectEqual(first, b.first_row);
         try t.expectEqual(height, b.published.height);
-        try t.expectEqual(first + height - 2 - @as(usize, @intFromBool(marker)), view.ui.selection.port.top);
+        try t.expectEqual(first + height - 2 - @as(usize, @intFromBool(marker)), view.ui.transcript.selection.port.top);
         try t.expect(mem.find(u8, try rowText(a, w, 2), if (kind == .stop) "stopped" else "TARGET") != null);
-        for (0..height) |j| try t.expectEqual(j, transcript.atOffset(&view, b, transcript.rowAnchor(&view, b, 1, j)));
+        for (0..height) |j| try t.expectEqual(j, transcript.atOffset(&view, &view.ui.transcript, b, transcript.rowAnchor(&view, &view.ui.transcript, b, 1, j)));
         if (kind == .stop) {
             try t.expectEqual(3, height);
-            try t.expect(view.selectionRow(first + 1) == null);
+            try t.expect(view.rows(&view.ui.transcript).selectionRow(first + 1) == null);
         }
     }
     if (kind == .thought) {
-        try t.expect(view.ui.fold == .expanded and view.ui.thinking);
-        view.ui.thinking = false;
+        try t.expect(view.ui.transcript.fold == .expanded and view.ui.transcript.thinking);
+        view.ui.transcript.thinking = false;
         const w = try testWindow(a, 24, 8);
-        try transcript.viewer(&view, a, w);
+        try transcript.viewer(&view, &view.ui.transcript, a, w);
         try t.expectEqual(2, b.published.height);
-        try t.expectEqual(b.first_row, view.ui.selection.port.top);
-        try t.expect(view.selectionRow(b.first_row + 1) == null);
+        try t.expectEqual(b.first_row, view.ui.transcript.selection.port.top);
+        try t.expect(view.rows(&view.ui.transcript).selectionRow(b.first_row + 1) == null);
         try t.expect(mem.find(u8, try rowText(a, w, 2), "Thought") != null);
-        view.ui.thinking = true;
-        try transcript.viewer(&view, a, w);
+        view.ui.transcript.thinking = true;
+        try transcript.viewer(&view, &view.ui.transcript, a, w);
         try t.expect(mem.find(u8, try rowText(a, w, 2), "TARGET") != null);
     } else if (marker) {
-        transcript.scroll(&view, 1);
-        try t.expect(view.ui.anchor.?.byte == null);
+        transcript.scroll(&view, &view.ui.transcript, 1);
+        try t.expect(view.ui.transcript.anchor.?.byte == null);
         for ([_]u16{ 24, 96 }) |cols| {
             const w = try testWindow(a, cols, 8);
-            try transcript.viewer(&view, a, w);
-            try t.expectEqual(b.first_row + b.lines(), view.ui.selection.port.top);
-            try t.expect(view.selectionRow(view.ui.selection.port.top) == null);
+            try transcript.viewer(&view, &view.ui.transcript, a, w);
+            try t.expectEqual(b.first_row + b.lines(), view.ui.transcript.selection.port.top);
+            try t.expect(view.rows(&view.ui.transcript).selectionRow(view.ui.transcript.selection.port.top) == null);
             try t.expect(mem.find(u8, try rowText(a, w, 2), "incomplete") != null);
         }
     }
@@ -245,7 +250,7 @@ test "user and Bash have independent rails, text and fills; composer can opt int
     }) |pal| {
         view.ui.active.colors = pal;
         view.palette().canvas(w);
-        try transcript.paint(&view, a, w, 0);
+        try transcript.paint(&view, &view.ui.chat, a, w, 0);
         try t.expectEqualStrings("❯ request", try rowText(a, w, 0));
         try t.expectEqual(pal.user_border, w.readCell(0, 0).?.style.fg);
         try t.expectEqual(pal.user_fg, w.readCell(2, 0).?.style.fg);
@@ -521,7 +526,7 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
         const name, const fg = case;
         s.ui.active = try theme.load(a, t.io, null, @tagName(name));
         s.palette().canvas(win);
-        try transcript.paint(&s, a, win, 0);
+        try transcript.paint(&s, &s.ui.chat, a, win, 0);
         const pal = s.palette();
         try t.expectEqualStrings("T", win.readCell(2, 0).?.char.grapheme);
         for ([_]u16{ 2, 4, 63 }) |x| {
@@ -546,7 +551,7 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
     s.ui.active.colors = try theme.parseJson(a,
         \\{"base":"mist","colors":{"code":"#112233","overlay_bg":"","error":"#654321"}}
     );
-    try transcript.paint(&s, a, win, 0);
+    try transcript.paint(&s, &s.ui.chat, a, win, 0);
     try t.expectEqual(RGB{ 0x11, 0x22, 0x33 }, win.readCell(7, 0).?.style.fg.rgb);
     try t.expectEqual(v.Color.default, win.readCell(7, 0).?.style.bg);
     try t.expectEqual(RGB{ 0x65, 0x43, 0x21 }, win.readCell(4, 3).?.style.fg.rgb);
@@ -592,15 +597,15 @@ test "sealed cards and both partial captions survive live rollback and replay" {
         for (calls, 0..) |call, i| {
             const b = view.callAt(i);
             try t.expectEqualStrings(call.call_id, b.id);
-            try t.expect(b.state == .not_started and !b.staged and view.ui.fold == .committed);
+            try t.expect(b.state == .not_started and !b.staged and view.ui.chat.fold == .committed);
         }
         const w = try testWindow(a, 80, 12);
-        try transcript.paint(&view, a, w, 0);
+        try transcript.paint(&view, &view.ui.chat, a, w, 0);
         for ([_]u16{ 0, 3 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), m.feedback.incomplete(.@"error")) != null);
         try t.expectEqualStrings("○ Bash(never)", try rowText(a, w, 5));
         try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 6));
         try t.expectEqualStrings("○ Bash(also never)", try rowText(a, w, 8));
-        try t.expectEqual(10, view.ui.selection.port.total);
+        try t.expectEqual(10, view.ui.chat.selection.port.total);
         try t.expectEqual(view.palette().muted, w.readCell(0, 5).?.style.fg);
         try @import("panel/picker.zig").logRow(&view, a, w, 10, 0, .{}, .{});
         const row = try rowText(a, w, 10);
@@ -628,7 +633,7 @@ test "incomplete output stays visible on the command and in logs" {
     } });
     for ([_]u16{ 80, 36 }) |width| {
         const w = try testWindow(a, width, 6);
-        try transcript.paint(&view, a, w, 0);
+        try transcript.paint(&view, &view.ui.chat, a, w, 0);
         try @import("panel/picker.zig").logRow(&view, a, w, 5, 0, .{}, .{});
         for ([_]u16{ 1, 5 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), "incomplete") != null);
     }
@@ -652,7 +657,7 @@ test "warning rails wrap the entire narrow body and idle preserves the interrupt
             .{ "⎿", 2, 5, pal.muted };
         for ([_]u16{ 7, 11, 20 }) |width| {
             const w = try testWindow(a, width, 40);
-            try transcript.paint(&view, a, w, 0);
+            try transcript.paint(&view, &view.ui.chat, a, w, 0);
             try t.expectEqual(.prose, view.blocks.items[0].doc.mode);
             var visible: Bytes = .empty;
             for (0..view.blocks.items[0].lines()) |i| {
@@ -830,7 +835,7 @@ test "header cell: the chick and three lines, one line when narrow" {
     _ = try view.block(.header, "", false);
     const pal = view.palette();
     const w = try testWindow(a, 108, 8);
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     for ([_][]const u8{ "Hanu 1d1fc56", "fixture · high effort", "/repo (topic)" }, 0..) |want, y| {
         try t.expectEqualStrings(want, try rowText(a, theme.strip(w, 13, 95), @intCast(y)));
     }
@@ -854,11 +859,11 @@ test "header cell: the chick and three lines, one line when narrow" {
     try t.expect(painted >= 16);
     try t.expectEqualStrings("", try rowText(a, w, 3));
     const narrow = try testWindow(a, 39, 4);
-    try transcript.paint(&view, a, narrow, 0);
+    try transcript.paint(&view, &view.ui.chat, a, narrow, 0);
     try t.expectEqualStrings("◆ Hanu  fixture · high · /repo (topic)", try rowText(a, narrow, 0));
     try t.expectEqualStrings("", try rowText(a, narrow, 1));
     view.role = .advisor;
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     try t.expect(mem.startsWith(u8, try rowText(a, theme.strip(w, 13, 95), 0), "Hanu Advisor 1d1fc56"));
 }
 
@@ -876,7 +881,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and 
     try projection.update(&view, .{ .budget = .{ .last_in = 1800, .last_out = 126, .usage = .{ .output = 126, .turn = 1 } } });
     try projection.update(&view, .{ .status = .{ .done = .{} } });
     const w = try testWindow(a, 60, 12);
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     try t.expectEqualStrings("❯ list the files", try rowText(a, w, 0));
     try t.expectEqual(pal.user_bg, w.readCell(59, 0).?.style.bg);
     try t.expectEqualStrings("◇ Thought · 3 B (ctrl+o)", try rowText(a, w, 2));
@@ -886,9 +891,9 @@ test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and 
     const summary = try rowText(a, w, 6);
     try t.expect(mem.startsWith(u8, summary, "◆ ") and mem.endsWith(u8, summary, " · 126 tokens"));
     try t.expectEqual(pal.muted, w.readCell(2, 6).?.style.fg);
-    view.ui.fold = .expanded;
+    view.ui.chat.fold = .expanded;
     pal.canvas(w);
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
 
     try t.expectEqualStrings("◇ Thought", try rowText(a, w, 2));
     try t.expectEqualStrings("  │ why", try rowText(a, w, 3));
@@ -987,7 +992,7 @@ test "edit divider wraps facts and uses the warning color for each kind of chang
         for ([_]u16{ 120, 31 }) |width| {
             const w = theme.strip(screen, 0, width);
             view.palette().canvas(w);
-            try transcript.paint(&view, a, w, 0);
+            try transcript.paint(&view, &view.ui.chat, a, w, 0);
             var text: Bytes = .empty;
             for (0..view.blocks.items[0].lines()) |y| {
                 const line = try rowText(a, w, @intCast(y));
@@ -1171,9 +1176,9 @@ test "selection restores soft wraps and hard breaks, never rails, Markdown marku
     try projection.update(&view, .{ .answer = "## A heading\nalpha   **change** and [label](./foo) beta\n```zig\n  abcdefghijklmnopqrstuvwxyz\n```" });
     for ([_]u16{ 16, 20, 28, 45 }) |width| {
         const win = try testWindow(a, width, 80);
-        try transcript.viewer(&view, a, win);
-        const span: Selection.Range = .{ .focus = .{ .row = 0, .col = 0 }, .anchor = .{ .row = view.ui.selection.port.total - 1, .col = width - 1 } };
-        const result = try span.extract(a, &view);
+        try transcript.viewer(&view, &view.ui.transcript, a, win);
+        const span: Selection.Range = .{ .focus = .{ .row = 0, .col = 0 }, .anchor = .{ .row = view.ui.transcript.selection.port.total - 1, .col = width - 1 } };
+        const result = try span.extract(a, view.rows(&view.ui.transcript));
         try t.expectEqualStrings("Start\n" ++ prompt ++ "\nthinking\necho hi\n" ++ body ++ "\nA heading\nalpha   change and label beta\n  abcdefghijklmnopqrstuvwxyz", result.items);
     }
 }
@@ -1187,7 +1192,7 @@ test "invalid links keep heading and quote colors; explicit Chinese punctuation 
     const w = try testWindow(a, 70, 10);
     const url = "https://example.test/docs";
     try projection.update(&view, .{ .answer = "# [x](unsupported:x)\n> [y](unsupported:y)\n[z](" ++ url ++ "。) " ++ url ++ "。，；：！？）】》」" });
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     const h = w.readCell(2, 0).?;
     const q = w.readCell(4, 1).?;
     try t.expect(h.style.bold and q.style.italic and h.style.ul_style == .off and q.style.ul_style == .off);
@@ -1214,13 +1219,13 @@ test "only intact hc envelopes get a label; projected paths and full URL stay al
     try projection.update(&view, .{ .user = request ++ " trailing" });
     try projection.update(&view, .{ .user = "<hc from=\"a\">x</hc><hc from=\"b\">y</hc>" });
     const win = try testWindow(a, 108, 23);
-    try transcript.paint(&view, a, win, 0);
+    try transcript.paint(&view, &view.ui.chat, a, win, 0);
     try t.expectEqualStrings(request, view.blocks.items[0].original_user.?);
     for (view.blocks.items[1..]) |b| try t.expect(b.original_user == null);
     try t.expectEqualStrings("❯ hc:t86  See …/a1/brief.md", try rowText(a, win, 0));
     try t.expectEqualStrings(url, win.readCell(2, 1).?.link.uri);
     const span: Selection.Range = .{ .anchor = .{ .row = 0, .col = 14 }, .focus = .{ .row = 0, .col = 26 } };
-    try t.expectEqualStrings("…/a1/brief.md", (try span.extract(a, &view)).items);
+    try t.expectEqualStrings("…/a1/brief.md", (try span.extract(a, view.rows(&view.ui.chat))).items);
 }
 
 test "tail edge drag copies identical cells across intermediate frames, hard and running" {
@@ -1247,11 +1252,11 @@ test "tail edge drag copies identical cells across intermediate frames, hard and
             .text = text,
             .total = text.len,
         } });
-        try transcript.paint(&view, a, win, 0);
-        _ = try transcript.mouse(&view, .{ .row = 1, .col = 5, .kind = .press, .button = .left });
-        _ = try transcript.mouse(&view, .{ .row = 0, .col = 5, .kind = .drag, .button = .left });
-        if (paint) try transcript.paint(&view, a, win, 1000);
-        _ = try transcript.mouse(&view, .{ .row = 0, .col = 5, .kind = .release, .button = .left });
+        try transcript.paint(&view, &view.ui.chat, a, win, 0);
+        _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = 1, .col = 5, .kind = .press, .button = .left });
+        _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = 0, .col = 5, .kind = .drag, .button = .left });
+        if (paint) try transcript.paint(&view, &view.ui.chat, a, win, 1000);
+        _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = 0, .col = 5, .kind = .release, .button = .left });
         // The drag at the top edge scrolls back one row first.
         try t.expectEqualStrings(try proto.clipboard(a, if (hard) "5\n6\n7" else "cmd\n6\n7"), view.pending.items);
     };
@@ -1322,7 +1327,7 @@ test "sparse live starts and sealed replay agree on command, alert ordinal and l
     const w = try testWindow(a, 80, 9);
     for ([_][]const usize{ &.{1}, &.{ 1, 0 }, &.{}, &.{} }, 0..) |ready, case| {
         // Each call its own cell, as the Ctrl+O view shows them.
-        var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .ui = .{ .fold = .expanded } };
+        var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .ui = .{ .chat = .{ .surface = .chat, .fold = .expanded } } };
         if (case == 3) try projection.restoreNode(&view, a, .{ .model_turn = .{ .tool_calls = &calls } });
         for (ready) |i| try projection.update(&view, .{ .tool_call = calls[i] });
         for (calls, 0..) |call, i| {
@@ -1336,7 +1341,7 @@ test "sparse live starts and sealed replay agree on command, alert ordinal and l
                 .head_tail_output = if (i == 0) "A" else "B",
             } });
         }
-        try transcript.paint(&view, a, w, 0);
+        try transcript.paint(&view, &view.ui.chat, a, w, 0);
         try t.expectEqualStrings("● Bash(first)", try rowText(a, w, 0));
         try t.expectEqualStrings("● Bash(second)", try rowText(a, w, 3));
         try t.expectEqualStrings("  ⎿  exit 7", try rowText(a, w, 4));
@@ -1356,16 +1361,16 @@ test "one visible row excludes a call below it and narrow labels keep their fact
     try projection.update(&view, .{ .tool_call = .{ .call_id = "a", .args = .{ .command = "first" } } });
     try projection.update(&view, .{ .user = "next" });
     const w = try testWindow(a, 16, 6);
-    transcript.home(&view);
-    transcript.scroll(&view, 1);
-    try transcript.paint(&view, a, w.child(.{ .height = 1 }), 0);
-    try t.expect(transcript.visibleCall(&view) == null);
-    view.end();
-    try transcript.paint(&view, a, w, 0);
+    view.ui.chat.home();
+    try transcript.paint(&view, &view.ui.chat, a, w.child(.{ .height = 1 }), 0);
+    transcript.scroll(&view, &view.ui.chat, 1);
+    try t.expect(transcript.visibleCall(&view, &view.ui.chat) == null);
+    view.ui.chat.end();
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     try t.expectEqualStrings("○ Bash(first)", try rowText(a, w, 2));
     view.blocks.items[1].state = .not_started;
     view.palette().canvas(w);
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 3));
     view.blocks.items[1].state = .ok;
     view.blocks.items[1].log_incomplete = true;
@@ -1389,7 +1394,7 @@ test "a log line is painted by its level: warning, error, or muted" {
         view.clearHistory();
         try view.logLine(.{ .level = case.level, .text = case.text });
         const w = try testWindow(a, 80, 4);
-        try transcript.paint(&view, a, w, 0);
+        try transcript.paint(&view, &view.ui.chat, a, w, 0);
         try t.expectEqualStrings("▲", w.readCell(0, 0).?.char.grapheme);
         try t.expectEqual(case.fg, w.readCell(0, 0).?.style.fg);
         try t.expectEqual(case.fg, w.readCell(2, 0).?.style.fg);
@@ -1444,7 +1449,7 @@ test "startup notices sit under the header, indented like other cells, once" {
     try t.expectEqual(.effects, view.blocks.items[1].kind);
     try t.expectEqualStrings(warning, view.blocks.items[1].doc.text.items);
     const w = try testWindow(a, 120, 20);
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     // The header and its gap, then the notice: the warning glyph, text at column 2.
     const y = cells.headerRows(120) + 1;
     try t.expectEqualStrings("▲", w.readCell(0, y).?.char.grapheme);
@@ -1765,9 +1770,9 @@ test "joint dock shows the editable tail only once and folds its two sections in
     try t.expectEqualStrings("", try rowText(a, w, 14)); // idle, all in view: no status row
     for (19..22) |y| {
         for (0..108) |x| try t.expect(w.readCell(@intCast(x), @intCast(y)).?.link.uri.len == 0);
-        _ = try transcript.mouse(&view, .{ .row = @intCast(y), .col = 24, .kind = .press, .button = .left });
-        _ = try transcript.mouse(&view, .{ .row = @intCast(y), .col = 30, .kind = .release, .button = .left });
-        try t.expect(view.ui.selection.press == null and view.ui.selection.range == null);
+        _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = @intCast(y), .col = 24, .kind = .press, .button = .left });
+        _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = @intCast(y), .col = 30, .kind = .release, .button = .left });
+        try t.expect(view.ui.chat.selection.press == null and view.ui.chat.selection.range == null);
     }
     view.steering.held = true;
     try chrome.render(&view, a, w.child(.{ .height = 7 }), &.{});
@@ -1988,8 +1993,8 @@ test "turn files follow the summary once: five files of five rows, then Ctrl+O s
 
     // Ctrl+O expands every retained file and hunk.
     const expanded = try testWindow(a, 80, 140);
-    view.ui.viewer_from = .home;
-    try transcript.viewer(&view, a, expanded);
+    view.ui.transcript.home();
+    try transcript.viewer(&view, &view.ui.transcript, a, expanded);
     var all: Bytes = .empty;
     for (0..140) |row| try all.print(a, "{s}\n", .{try rowText(a, expanded, @intCast(row))});
     try t.expect(mem.find(u8, all.items, "  src/f.zig  +8 −1") != null);
@@ -2419,9 +2424,9 @@ test "calls with no text between them fold into one line; thinking stays inside,
     const later = try committedRows(a, &view, 60);
     try t.expect(rowOf(later, "● Bash(make)") != null and rowOf(later, "● Bash(ls)") != null and rowOf(later, "Ran") == null);
     // The Ctrl+O view shows every call and both thoughts.
-    view.ui.fold = .expanded;
+    view.ui.chat.fold = .expanded;
     const w = try testWindow(a, 60, 60);
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     var calls: usize = 0;
     var thoughts: usize = 0;
     for (0..60) |y| {
@@ -2673,9 +2678,9 @@ test "the Ctrl+O view shows every queued call" {
     try projection.update(&view, .{ .tool_call = .{ .call_id = "r", .args = .{ .command = "sleep 9" } } });
     try projection.update(&view, .{ .tool_started = "r" });
     for ([_][]const u8{ "q0", "q1", "q2", "q3" }) |id| try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = try a.print("true {s}", .{id}) } } });
-    view.ui.fold = .expanded;
+    view.ui.chat.fold = .expanded;
     const w = try testWindow(a, 60, 30);
-    try transcript.paint(&view, a, w, 0);
+    try transcript.paint(&view, &view.ui.chat, a, w, 0);
     var queued: usize = 0;
     for (0..30) |y| {
         const text = try rowText(a, w, @intCast(y));
@@ -3086,8 +3091,8 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     // The Ctrl+O viewer: the same header as the picker, its position hint flush right.
     for (0..12) |_| try projection.update(&ui, .{ .user = "line" });
     const viewer = try testWindow(a, cols, 12);
-    transcript.home(&ui);
-    try transcript.viewer(&ui, a, viewer);
+    ui.ui.transcript.home();
+    try transcript.viewer(&ui, &ui.ui.transcript, a, viewer);
     try t.expect(std.mem.endsWith(u8, try rowText(a, viewer, 11), "End ↓"));
     try t.expectEqual(popup_hint.fg, viewer.readCell(cols - 1, 11).?.style.fg);
     try t.expect(!std.mem.eql(u8, " ", viewer.readCell(cols - 1, 11).?.char.grapheme));

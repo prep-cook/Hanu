@@ -179,7 +179,11 @@ pub fn busy(s: *const App) bool {
 pub fn closeOverlay(s: *App) void {
     _ = s.opened.fetchAdd(1, .monotonic);
     if (s.overlay) |*o| {
-        if (o.* == .transcript or o.* == .progress) s.view.changes.close = true;
+        switch (o.*) {
+            .transcript => s.view.changes.close = .transcript,
+            .progress => s.view.changes.close = .progress,
+            else => {},
+        }
         o.deinit(s.a);
     }
     s.overlay = null;
@@ -254,8 +258,6 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
                 s.loan = null; // claim won, or this key revokes it before touching the editor
                 s.view.clearFeedback();
-                // The viewer's selection lives in the view and `y` copies it.
-                if (s.overlay == null or s.overlay.? != .transcript) s.view.ui.selection.clear();
                 // Dismiss transient hints with the next input, without an idle timer.
                 s.view.hint.clearRetainingCapacity();
                 opening = s.opened.load(.monotonic);
@@ -277,6 +279,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                     break :blk null;
                 };
                 if (o.* == .settings) o.settings.config.busy = s.busy();
+                if (!k.pasted) switch (k.k.codepoint) {
+                    v.Key.up, v.Key.down, v.Key.page_up, v.Key.page_down, v.Key.home, v.Key.end => try Frame.ensureTranscript(s),
+                    else => {},
+                };
                 const act: overlays.Action = o.key(&s.view, k.k, k.pasted) catch |err| close: {
                     try s.view.note(@errorName(err));
                     break :close .close;
@@ -287,7 +293,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                     .config => |action| config_request = try o.settings.config.request(kept.allocator(), action),
                     .session => |asked| picked = try asked.copy(kept.allocator()),
                     .close, .rewind => s.closeOverlay(),
-                    .logs => _ = try Commands.openLog(s, .logs),
+                    .logs => {
+                        if (o.* == .transcript and s.view.ui.transcript.anchor != null) try Frame.ensureTranscript(s);
+                        _ = try Commands.openLog(s, .logs);
+                    },
                     .pager => _ = try Commands.openLog(s, .pager),
                 }
                 break :blk act;
@@ -334,7 +343,8 @@ pub fn event(s: *App, e: framing.Event) !void {
                         // Scrollback is the terminal's. PgUp and Home open the viewer.
                         .page_up, .home => {
                             s.overlay = overlays.transcript(&s.view);
-                            s.view.ui.viewer_from = if (action == .home) .home else .page_up;
+                            try Frame.ensureTranscript(s);
+                            _ = try s.overlay.?.key(&s.view, k.k, false);
                         },
                         .page_down, .end => {},
                         .thinking => s.overlay = overlays.progressView(&s.view),
