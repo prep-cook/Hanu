@@ -2530,6 +2530,18 @@ test "an open group says Running, shows the latest command for at least 700 ms a
     try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", moved[1]);
     try t.expectEqualStrings("  ⎿  $ git status", moved[2]);
     try t.expectEqual(4, moved.len);
+
+    // Only the hint deadline invalidates fullscreen rows on a quiet tick.
+    view.ui.hint_call = .{ .serial = view.callAt(1).serial, .at = 1000 };
+    view.palette().canvas(w);
+    try transcript.chat(&view, a, w, 1500);
+    try t.expectEqualStrings(held[1], try rowText(a, w, 1));
+    var fail = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try transcript.prepareChat(&view, fail.allocator(), w.width, w.height, 1699);
+    try t.expect(!fail.has_induced_failure);
+    view.palette().canvas(w);
+    try transcript.chat(&view, a, w, 1700);
+    try t.expectEqualStrings(moved[2], try rowText(a, w, 2));
 }
 
 test "stop-task cells: a staged task revoked, one already finished or not found, a refused cancel, and staged tasks an interruption discards" {

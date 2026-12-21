@@ -8,7 +8,7 @@
 | L2 `engine` | Mailbox / steering | `256` events / `16` messages | Drop previews to reserve space for control and worker-exit events. Reject steering with a notice when full. |
 | Worker ledger | Reports per parent scan / file size | `256` / `4 KiB` | Read regular files without following symlinks. Invalid, oversized or unreadable reports make the sum unknown. On scan overflow, warn and set `ledger_truncated:true` in limit events and handoffs. Use the subtotal for soft limits. Treat it as unknown for hard limits. |
 | L3 headless JSON | Stdin lines / pending FIFO | `256 KiB` per line, `64 KiB` decoded user text / `16` lines plus one lookahead | Reject oversized input with a diagnostic. When full, hold the next non-cancel line without dropping it. |
-| L3 TUI | Transcript layout | 3 viewports and 1 shared layout per `View` | Keep one copy of each document. Remeasure rows after another surface overwrites them. |
+| L3 TUI | Transcript layout | 3 viewports and 1 shared layout per `View` | Keep one copy of each document. Remeasure rows after another surface overwrites them. Fullscreen uses the existing chat viewport. |
 | L3 TUI | Config text field | One line, `4096 B` public or `8192 B` masked | Reject multiline or oversized input before staging. Wipe masked buffers on discard, replacement, tab switch, save and terminal handback, including suspension and shutdown. Reject pasted controls and malformed UTF-8 rather than normalizing them. |
 | L3 TUI | Model picker | Up to 6 visible models and 1 effort line | Scroll by model. Clip text at grapheme boundaries. Refuse confirmation when the selection, rates or action keys cannot fit. |
 | L3 config | Local model choices | `1,024` IDs per catalog plus launch and live IDs. At most `2,050` rows, `256 B` per ID | Merge exact IDs, sort by bytes and copy public rows. The runtime reserves one ID buffer before any save. |
@@ -74,4 +74,4 @@ Check external processes and the workspace before `/ack-effects`. Acknowledgment
 
 | # | Failure | Rule |
 |---|---|---|
-| 12 | Terminal left in raw mode or on the alternate screen | Use one [teardown](5.2-tui.md#terminal-lifecycle) on exit, SIGTERM, SIGHUP, `Ctrl+Z` and before a `/resume` relaunch. Run it before shutdown joins, ignore write errors and never restore the line discipline twice. On panic, vaxis resets the basic modes best effort. SIGKILL and a terminal already gone are not covered. |
+| 12 | Terminal left in raw mode or on the alternate screen | Use one [teardown](5.2-tui.md#terminal-lifecycle) on exit, SIGTERM, SIGHUP, `Ctrl+Z` and before a `/resume` relaunch. Run it before shutdown joins, ignore write errors and never restore the line discipline twice. Erase only the active alternate grid on fullscreen exit. On panic, try to restore the primary screen, visible cursor and line discipline. SIGKILL and a terminal already gone are not covered. |

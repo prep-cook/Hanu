@@ -92,10 +92,9 @@ pub fn Opener(comptime App: type) type {
         }
 
         pub fn mouseEvent(s: *App, mouse: framing.Mouse) !void {
-            // Mouse reporting is on only while an overlay holds the alternate screen.
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
-            const o = if (s.overlay) |*o| o else return;
+            if (s.overlay == null and !s.view.ui.fullscreen) return;
             try s.view.syncUi();
             s.pointer = mouse;
             switch (mouse.kind) {
@@ -105,7 +104,9 @@ pub fn Opener(comptime App: type) type {
                         s.view.clearFeedback();
                         s.repaint = true;
                     }
-                    if (try o.mouse(&s.view, mouse)) s.repaint = true;
+                    if (s.overlay) |*o| if (try o.mouse(&s.view, mouse)) {
+                        s.repaint = true;
+                    };
                     if (!mouse.ctrl or mouse.kind != .press) return;
                     const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else return;
                     if (!proto.isUrl(uri)) return;
@@ -119,10 +120,12 @@ pub fn Opener(comptime App: type) type {
                 .wheel_up, .wheel_down => {
                     try Frame.ensureTranscript(s);
                     const by: i64 = if (mouse.kind == .wheel_up) -3 else 3;
-                    o.scroll(&s.view, by) catch |err| {
-                        s.closeOverlay();
-                        try s.view.note(@errorName(err));
-                    };
+                    if (s.overlay) |*o| {
+                        o.scroll(&s.view, by) catch |err| {
+                            s.closeOverlay();
+                            try s.view.note(@errorName(err));
+                        };
+                    } else @import("transcript.zig").scroll(&s.view, &s.view.ui.chat, by);
                 },
                 .move => if (!Frame.syncPointer(s)) return,
             }

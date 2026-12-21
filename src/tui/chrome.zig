@@ -91,20 +91,29 @@ fn draftText(pal: *const theme.Palette, a: A, ed: *Doc, editor: *const Editor, t
     }
 }
 
-pub fn composer(s: *View, a: A, w: v.Window, editor: *const Editor) !u16 {
+fn draftLayout(s: *View, a: A, ed: *Doc, width: u16, editor: *const Editor) !usize {
+    const pal = s.palette();
+    try draftText(pal, a, ed, editor, editor.bytes.items[0..editor.cursor]);
+    const display_cursor = ed.text.items.len;
+    try draftText(pal, a, ed, editor, editor.bytes.items[editor.cursor..]);
+    try ed.finish(a);
+    try ed.layout(a, width);
+    return display_cursor;
+}
+
+fn composer(s: *View, a: A, cols: u16, height: u16, editor: *const Editor, paint: ?v.Window) !u16 {
     const pal = s.palette();
     var ed: Doc = .{};
-    try draftText(pal, a, &ed, editor, editor.bytes.items[0..editor.cursor]);
-    const display_cursor = ed.text.items.len;
-    try draftText(pal, a, &ed, editor, editor.bytes.items[editor.cursor..]);
-    try ed.finish(a);
-    const prompt: u16 = if (w.width > 2) 2 else 0;
-    const ew = w.width - prompt;
-    try ed.layout(a, ew);
-    const rows: u16 = if (editor.search != null) 1 else @intCast(@min(ed.rows.items.len, 4, @max(1, w.height / 3)));
+    const prompt: u16 = if (cols > 2) 2 else 0;
+    const ew = cols - prompt;
+    // An empty draft takes one row. Don't allocate for each wheel step.
+    const empty = paint == null and editor.bytes.items.len == 0;
+    const display_cursor = if (empty) 0 else try draftLayout(s, a, &ed, ew, editor);
+    const rows: u16 = if (empty or editor.search != null) 1 else @intCast(@min(ed.rows.items.len, 4, @max(1, height / 3)));
     // At 1..4 rows, keep the caret first, then status, identity and rules.
-    const bottom = if (w.height >= 4) w.height - 2 else @min(2, w.height);
+    const bottom = if (height >= 4) height - 2 else @min(2, height);
     const y = bottom - rows;
+    const w = paint orelse return y -| 2;
     const busy = s.status == .working;
     const accent = if (busy) pal.warning else pal.focus;
     if (y >= 2) kit.rule(pal, w, y - 1, if (busy) pal.warning else pal.border, &.{});
@@ -342,6 +351,44 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !v
     }
 }
 
+const Layout = struct {
+    popup: u16,
+    dock: Dock,
+    status_y: ?u16,
+    squeezed: ?u16,
+    search: Search,
+    limit: u16,
+};
+
+fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
+    // The popup sits on the composer's top rule, capped at rows - 6.
+    const draft = editor.bytes.items;
+    const popup: u16 = if (s.ui.slash.active(draft, editor.search != null)) @min(Popup.rows(draft), height -| 6, rule -| 1) else 0;
+    const edge = rule - popup;
+    const bare = Dock.layout(edge, s, s.steering.len, 1);
+    const with_status = Dock.layout(edge, s, s.steering.len, 2);
+    const status = edge >= 2 and (hasStatus(s, bare) or hasStatus(s, with_status));
+    const dock = if (status) with_status else bare;
+    const status_y: ?u16 = if (status) dock.top - 1 else null;
+    // Under six rows the status row outranks the rules, then the footer: it
+    // takes the top rule's row, else the bottom rule's, else the footer's.
+    const squeezed: ?u16 = if (!status and height >= 3 and height <= 5 and hasStatus(s, bare))
+        (if (height == 5) 1 else 2)
+    else
+        null;
+    const above = status_y orelse dock.top;
+    const search = Search.layout(editor, above);
+    const limit = if (search.top != 0) search.top else above;
+    return .{ .popup = popup, .dock = dock, .status_y = status_y, .squeezed = squeezed, .search = search, .limit = if (height == 1) 0 else limit };
+}
+
+/// Refresh chat geometry before scrolling, without painting a second frame.
+pub fn ensureChat(s: *View, a: A, cols: u16, rows: u16, editor: *const Editor) !void {
+    const rule = try composer(s, a, cols, rows, editor, null) + 1;
+    const space = layout(s, editor, rows, rule);
+    try transcript.prepareChat(s, a, cols, space.limit, s.now());
+}
+
 /// Bottom-anchor the live frame; live_top is its first row.
 pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     s.ui.live_top = win.height;
@@ -353,38 +400,34 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const tick = s.now();
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);
-    const rule = try composer(s, a, win, editor) + 1;
-    // The popup sits on the composer's top rule, capped at rows - 6.
+    const rule = try composer(s, a, win.width, win.height, editor, win) + 1;
+    const space = layout(s, editor, win.height, rule);
     const draft = editor.bytes.items;
-    const popup: u16 = if (s.ui.slash.active(draft, editor.search != null)) @min(Popup.rows(draft), win.height -| 6, rule -| 1) else 0;
+    const popup = space.popup;
     const edge = rule - popup;
+    const dock = space.dock;
+    const limit = space.limit;
     s.ui.popup_rows = popup;
-    const bare = Dock.layout(edge, s, s.steering.len, 1);
-    const with_status = Dock.layout(edge, s, s.steering.len, 2);
-    const status = edge >= 2 and (hasStatus(s, bare) or hasStatus(s, with_status));
-    const dock = if (status) with_status else bare;
-    const status_y: ?u16 = if (status) dock.top - 1 else null;
-    // Under six rows the status row outranks the rules, then the footer: it
-    // takes the top rule's row, else the bottom rule's, else the footer's.
-    const squeezed: ?u16 = if (!status and win.height >= 3 and win.height <= 5 and hasStatus(s, bare))
-        (if (win.height == 5) 1 else 2)
-    else
-        null;
-    const above = status_y orelse dock.top;
-    const search = Search.layout(editor, above);
-    const limit = if (search.top != 0) search.top else above;
-    // Leave the first row to the committed transcript.
-    const used = if (limit > 1) try transcript.liveCells(s, a, win.child(.{ .y_off = 1, .height = limit - 1 }), tick) else 0;
+    // Only inline reserves the first row for committed cells.
+    const used = if (s.ui.fullscreen) used: {
+        try transcript.chat(s, a, win.child(.{ .height = limit }), tick);
+        break :used limit;
+    } else if (limit > 1) try transcript.liveCells(s, a, win.child(.{ .y_off = 1, .height = limit - 1 }), tick) else 0;
     s.ui.slash.paint(pal, s.lang, win, edge, popup, draft);
     if (dock.rows != 0) {
         tasks.refreshTails(s, a, tick);
         try tasks.taskRows(s, a, win, dock, tick);
     }
     if (dock.inputs != 0) try inputRows(s, a, win, dock);
-    if (search.top != 0) try searchPanel(s, a, win, editor, search);
-    if (status_y) |y| if (win.height >= 2) try statusLine(s, a, win, y, tick, dock);
-    if (win.height >= 3 and squeezed != win.height - 1) try identity(s, a, win, cwd, model);
-    if (squeezed) |y| {
+    if (space.search.top != 0) try searchPanel(s, a, win, editor, space.search);
+    if (space.status_y) |y| if (win.height >= 2) try statusLine(s, a, win, y, tick, dock);
+    if (win.height >= 3 and space.squeezed != win.height - 1) {
+        const p = s.ui.chat.selection.port;
+        const unseen = p.total -| p.top -| p.height;
+        const right = if (s.ui.fullscreen and p.height != 0 and unseen != 0) kit.hintsRight(pal, win, win.height - 1, &.{ try a.print("↑ {d}L", .{unseen}), "End ↓" }, 2, .default) else null;
+        try identity(s, a, if (right) |x| theme.strip(win, 0, x - 2) else win, cwd, model);
+    }
+    if (space.squeezed) |y| {
         pal.canvas(win.child(.{ .y_off = y, .height = 1 }));
         try statusLine(s, a, win, y, tick, dock);
     }

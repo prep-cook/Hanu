@@ -1,4 +1,4 @@
-//! Commit published cells once; measure, anchor and select the expanded transcript.
+//! Commit inline cells once; measure, anchor and paint transcript viewports.
 
 const std = @import("std");
 const v = @import("vaxis");
@@ -70,7 +70,7 @@ fn regroup(s: *View, fold: cells.Fold) void {
 }
 
 /// Pin the hint above the named call for at least hint_ms, then show the latest.
-fn holdHint(s: *View, tick: i64) void {
+fn holdHint(s: *View, tick: i64) ?i64 {
     for (s.blocks.items, 0..) |*head, i| {
         if (head.group.role != .head or !head.group.open) continue;
         var latest: ?*Block = null;
@@ -82,31 +82,25 @@ fn holdHint(s: *View, tick: i64) void {
             }
             if (b.group.last) break;
         }
-        const newest = latest orelse return;
+        const newest = latest orelse return null;
         if (held == null or (held != newest and tick - s.ui.hint_call.at >= hint_ms)) {
             s.ui.hint_call = .{ .serial = newest.serial, .at = tick };
             held = newest;
         }
         newest.group.hint = false;
         held.?.group.hint = held.?.cmd.len != 0;
-        return;
+        return if (held == newest) null else s.ui.hint_call.at + hint_ms;
     }
+    return null;
 }
 
 /// Bottom-anchor uncommitted cells; reserve one column like the committed painter.
 pub fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     if (win.height == 0 or win.width == 0) return 0;
-    var c = s.cellCtx(&s.ui.chat, a, tick);
+    var c = context(s, &s.ui.chat, a, tick);
     c.fold = .live;
-    // The working frame ticks on the awake clock even for a silent command.
-    if (s.movable) |info| {
-        if (tick - info.start_ms > 2000) {
-            const text = i18n.of(s.lang).activity;
-            c.move_hint = if (s.tmux) text.move_hint_tmux else text.move_hint;
-        }
-    }
     regroup(s, .live);
-    holdHint(s, tick);
+    _ = holdHint(s, tick);
     const w = theme.strip(win, 0, win.width -| 1);
     const blocks = s.blocks.items[@min(s.ui.commit.block, s.blocks.items.len)..];
     cells.Bash.foldQueued(blocks, .live);
@@ -164,6 +158,7 @@ pub fn scroll(s: *View, vp: *Viewport, step: i64) void {
 }
 
 pub fn navigate(s: *View, vp: *Viewport, cp: u21) void {
+    if (vp.surface == .chat and cp == v.Key.end) return vp.end();
     if (!ready(s, vp)) return;
     const page = @max(vp.selection.port.height -| 1, 1);
     if (@import("list_cursor.zig").delta(cp, page)) |by| scroll(s, vp, by);
@@ -256,11 +251,23 @@ pub fn mouse(s: *View, vp: *Viewport, m_event: @import("decoder.zig").Mouse) !bo
     return true;
 }
 
+fn moveHint(s: *const View, vp: *const Viewport, tick: i64) ?[]const u8 {
+    if (vp.surface != .chat) return null;
+    const info = s.movable orelse return null;
+    if (tick - info.start_ms <= 2000) return null;
+    const text = i18n.of(s.lang).activity;
+    return if (s.tmux) text.move_hint_tmux else text.move_hint;
+}
+
+fn context(s: *const View, vp: *const Viewport, a: A, tick: i64) cells.Ctx {
+    var c = s.cellCtx(vp, a, tick);
+    c.move_hint = moveHint(s, vp, tick);
+    return c;
+}
+
 fn measure(s: *View, vp: *Viewport, a: A, width: u16, tick: i64) !usize {
     var total: usize = 0;
-    const c = s.cellCtx(vp, a, tick);
-    regroup(s, vp.fold);
-    cells.Bash.foldQueued(s.blocks.items, vp.fold);
+    const c = context(s, vp, a, tick);
     for (s.blocks.items) |*b| {
         // A /resume preview laid out off the TTY thread stops here when replaced.
         try s.io.checkCancel();
@@ -285,6 +292,9 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
     // Never expose a partial measurement on cancellation or allocation failure.
     s.ui.layout = null;
     var p: Selection.Viewport = .{ .width = width, .y = y, .height = height };
+    regroup(s, vp.fold);
+    cells.Bash.foldQueued(s.blocks.items, vp.fold);
+    const until = if (vp.surface == .chat) holdHint(s, tick) else null;
     // Measure at the width an overflowing transcript is painted at, so a long
     // one is laid out once. One within two screens is measured at the full
     // width too, which decides whether it fits; one column less at most
@@ -294,7 +304,7 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
     p.reserved = p.overflow(); // freeze the decision across table fallback
 
     const blocks = s.blocks.items;
-    const c = s.cellCtx(vp, a, tick);
+    const c = context(s, vp, a, tick);
     var total: usize = 0;
     for (blocks) |*b| {
         const command = same and b.kind == .bash and vp.selection.touches(total, total + 1);
@@ -316,7 +326,7 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
     p.top = top(s, vp, total, height);
     if ((vp.selection.port.cols() != p.cols() or vp.selection.port.y != p.y or vp.selection.port.height != p.height) and (vp.selection.range != null or vp.selection.press != null)) try cancelLayout(s, vp);
     vp.selection.place(p);
-    s.ui.layout = .{ .key = vp.key(p.cols()), .count = blocks.len };
+    s.ui.layout = .{ .key = vp.key(p.cols()), .count = blocks.len, .move_hint = c.move_hint != null, .hint_until = until };
 }
 
 pub fn ready(s: *const View, vp: *const Viewport) bool {
@@ -331,11 +341,41 @@ pub fn copy(s: *View, vp: *Viewport) !void {
 pub fn paint(s: *View, vp: *Viewport, a: A, win: v.Window, tick: i64) !void {
     try s.syncUi();
     try layout(s, vp, a, win.width, win.height, @intCast(win.y_off), tick);
+    try visible(s, vp, a, win, tick);
+}
+
+/// Called before a scroll step and again on paint. Only two timed Bash
+/// hints can change the row count without a report or a geometry change.
+pub fn prepareChat(s: *View, a: A, width: u16, height: u16, tick: i64) !void {
+    try s.syncUi();
+    const vp = &s.ui.chat;
+    const p = &vp.selection.port;
+    if (height == 0) {
+        p.height = 0;
+        return;
+    }
+    if (ready(s, vp) and p.width == width and p.height == height) {
+        const last = s.ui.layout.?;
+        if (last.move_hint == (moveHint(s, vp, tick) != null) and (last.hint_until == null or tick < last.hint_until.?)) return;
+    }
+    try layout(s, vp, a, width, height, 0, tick);
+}
+
+pub fn chat(s: *View, a: A, win: v.Window, tick: i64) !void {
+    const vp = &s.ui.chat;
+    try prepareChat(s, a, win.width, win.height, tick);
+    if (win.height == 0) return;
+    try visible(s, vp, a, win, tick);
+    vp.selection.paint(s.palette(), win, s.rows(vp));
+}
+
+fn visible(s: *View, vp: *Viewport, a: A, win: v.Window, tick: i64) !void {
     const first = vp.selection.port.top;
     const w = theme.strip(win, 0, vp.selection.port.cols());
     const blocks = s.blocks.items;
-    const c = s.cellCtx(vp, a, tick);
-    for (blocks) |*b| {
+    const c = context(s, vp, a, tick);
+    const start_block = s.blockAt(vp, first) orelse return;
+    for (blocks[start_block..]) |*b| {
         const index = b.first_row;
         const count = b.published.height;
         if (index + count <= first) continue;
@@ -393,6 +433,8 @@ pub fn prepare(s: *View, vp: *Viewport, width: u16) !void {
     defer ar.deinit();
     s.forgetLayout();
     vp.fold = .expanded;
+    regroup(s, vp.fold);
+    cells.Bash.foldQueued(s.blocks.items, vp.fold);
     _ = try measure(s, vp, ar.allocator(), width - @intFromBool(width >= 4), s.now());
 }
 

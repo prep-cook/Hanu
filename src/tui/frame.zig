@@ -64,15 +64,15 @@ pub fn Frame(comptime App: type) type {
             return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
         }
 
-        /// The model picker and /resume list, drawn as a bottom panel on the primary
-        /// screen; the /resume preview takes the alternate screen like the other overlays.
+        /// The model picker and the /resume list cover the bottom of chat. The /resume
+        /// preview fills the window like the other overlays.
         pub fn panel(s: *App) ?*overlays.Overlay {
             if (s.overlay != null and s.overlay.? == .model) return &s.overlay.?;
             const list = PanelIO.sessionList(s) orelse return null;
             return if (list.mode == .preview) null else &s.overlay.?;
         }
 
-        /// An overlay that holds the alternate screen.
+        /// A panel that replaces chat rather than covering its bottom rows.
         pub fn fullWindow(s: *App) bool {
             return s.overlay != null and panel(s) == null;
         }
@@ -86,49 +86,66 @@ pub fn Frame(comptime App: type) type {
         /// Called under view.mutex, like paint. Scrolling changes the anchor,
         /// not the measured rows, so successive steps share a frame.
         pub fn ensureTranscript(s: *App) !void {
-            const o = &s.overlay.?;
-            const view = switch (o.*) {
+            const view = if (s.overlay) |*o| switch (o.*) {
                 .transcript => &s.view,
                 .sessions => |*list| list.shown orelse return,
                 else => return,
-            };
-            const size = if (s.held) try @import("term.zig").size(s.tty) else winsize(s.region.rows, s.region.cols);
+            } else &s.view;
+            const size = if (s.held)
+                try @import("term.zig").size(s.tty)
+            else if (s.view.ui.fullscreen)
+                winsize(s.terminal.screen.height, s.terminal.screen.width)
+            else
+                winsize(s.region.rows, s.region.cols);
             if (size.cols == 0 or size.rows == 0) return;
+            var frame = std.heap.ArenaAllocator.init(s.a);
+            defer frame.deinit();
+            const a = frame.allocator();
+            const o = if (s.overlay) |*overlay| overlay else return chrome.ensureChat(view, a, size.cols, size.rows, &s.editor);
             const vp = &view.ui.transcript;
             const port = vp.selection.port;
             const height = history.bodyHeight(size.rows);
             if (height == 0 and !view.current(vp)) return;
             if (history.ready(view, vp) and port.width == size.cols and port.height == height) return;
-            var frame = std.heap.ArenaAllocator.init(s.a);
-            defer frame.deinit();
-            const a = frame.allocator();
             // Only the frame after the movement reaches the terminal.
             try o.render(&s.view, a, try sheet(a, size.cols, size.rows), s.view.palette());
         }
 
-        /// Under view.mutex. Only full-window overlays leave the primary screen.
+        pub fn enter(s: *App, w: *Io.Writer, size: v.Winsize) !void {
+            const vx = s.terminal;
+            s.saved = vx.state.cursor;
+            try vx.enterAltScreen(w);
+            try vx.setMouseMode(w, true);
+            try vx.resize(s.a, w, size);
+        }
+
+        /// Under view.mutex. Fullscreen and its panels share one grid.
         pub fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !void {
             try s.view.syncUi();
             const vx = s.terminal;
-            if (fullWindow(s) and !vx.state.alt_screen) {
-                s.saved = vx.state.cursor;
-                try vx.enterAltScreen(w);
-                try vx.setMouseMode(w, true);
-                try vx.resize(s.a, w, winsize(rows, cols));
-            } else if (!fullWindow(s) and vx.state.alt_screen) try leaveOverlay(s, w, rows, cols);
-            if (fullWindow(s)) {
-                const o = &s.overlay.?;
+            const modal = fullWindow(s);
+            if (s.view.ui.fullscreen or modal) {
+                if (!vx.state.alt_screen) try enter(s, w, winsize(rows, cols));
                 if (vx.screen.width != cols or vx.screen.height != rows) {
                     // Resize replaces both screens, not the terminal's actual OSC 22 shape.
                     const sent = vx.screen_last.mouse_shape;
                     try vx.resize(s.a, w, winsize(rows, cols));
                     vx.screen_last.mouse_shape = sent;
                 }
-                if (o.* == .settings) o.settings.config.busy = s.busy();
-                try o.render(&s.view, a, vx.window(), s.view.palette());
+                // In fullscreen restore already put the divider in the transcript.
+                if (s.view.ui.fullscreen) s.page_break = false;
+                if (modal) {
+                    const o = &s.overlay.?;
+                    if (o.* == .settings) o.settings.config.busy = s.busy();
+                    try o.render(&s.view, a, vx.window(), s.view.palette());
+                } else {
+                    try chrome.render(&s.view, a, vx.window(), &s.editor);
+                    if (panel(s)) |o| try o.render(&s.view, a, vx.window().child(.{ .y_off = panelKeep(rows, cols) }), s.view.palette());
+                }
                 _ = syncPointer(s);
                 return vx.render(w);
             }
+            if (vx.state.alt_screen) try leaveOverlay(s, w, rows, cols);
             const r = &s.region;
             const reprint = switch (r.change(rows, cols)) {
                 .none => false,

@@ -3,7 +3,7 @@ const std = @import("std");
 
 /// Before the TUI starts, a log line would land above its header, and while
 /// it runs one would paint over it, so an interactive run holds them: the TUI
-/// shows the ones logged until its first frame, the rest reach stderr at exit.
+/// shows the ones logged until its first frame. Only inline flushes the rest at exit.
 pub var held: Held = .{};
 
 pub fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
@@ -24,6 +24,15 @@ pub fn takeLog(a: std.mem.Allocator) error{OutOfMemory}![]const @import("tui").N
     return held.take(@import("tui").Notice, a);
 }
 
+/// After fullscreen handback neither a relaunch nor main's defer may append
+/// held notices to the summary. Keep holding until the usual flush.
+pub fn discardLog() void {
+    var none: [0]u8 = .{};
+    _ = std.debug.lockStderr(&none);
+    defer std.debug.unlockStderr();
+    held.discard = true;
+}
+
 /// Write the held lines to stderr and stop holding: anything logged after
 /// this, such as the error `main` returns, goes straight to stderr.
 pub fn flushLog() void {
@@ -37,6 +46,7 @@ pub fn flushLog() void {
 /// without colour, and a count of the rest.
 pub const Held = struct {
     on: bool = false,
+    discard: bool = false,
     lines: [16]Line = undefined,
     len: usize = 0,
     dropped: usize = 0,
@@ -75,6 +85,7 @@ pub const Held = struct {
     /// Write the kept lines in order and stop holding.
     pub fn flush(h: *Held, w: *std.Io.Writer) void {
         h.on = false;
+        if (h.discard) return;
         for (h.lines[0..h.len]) |*line| w.print("{s}\n", .{line.text[0..line.len]}) catch {};
         var buf: [64]u8 = undefined;
         if (h.dropped != 0) w.print("{s}\n", .{h.droppedLine(&buf)}) catch {};
