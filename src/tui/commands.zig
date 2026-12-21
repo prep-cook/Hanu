@@ -150,6 +150,13 @@ pub fn Commands(comptime App: type) type {
         pub fn submit(s: *App, raw: []const u8) !void {
             if (m.isBlank(raw)) return;
             const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
+            for ([_][]const u8{ "/model", "/effort" }) |verb| {
+                if (localArg(line, verb)) |arg| {
+                    defer s.editor.clear(s.a);
+                    if (arg.len != 0) return s.note(@import("i18n.zig").of(s.view.lang).picker.args);
+                    return PanelIO.openModel(s, if (std.mem.eql(u8, verb, "/model")) .model else .effort);
+                }
+            }
             const tab: ?Settings.Tab = if (std.mem.eql(u8, line, "/status"))
                 .status
             else if (std.mem.eql(u8, line, "/config"))

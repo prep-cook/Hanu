@@ -26,7 +26,7 @@ const Mouse = @import("../decoder.zig").Mouse;
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
 /// `agents` and `stats` request a reader after the view lock is released.
-pub const Action = union(enum) { none, close, logs, pager, agents, stats, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action };
+pub const Action = union(enum) { none, close, logs, pager, agents, stats, model: bool, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action };
 
 /// App lends the view under its mutex. Keep ordinals, never pointers into
 /// the growing transcript or copies of unselected logs.
@@ -41,11 +41,12 @@ pub const Overlay = union(enum) {
     progress: Progress,
     sessions: Sessions,
     settings: Settings,
+    model: @import("model.zig"),
 
     pub fn deinit(o: *Overlay, a: A) void {
         switch (o.*) {
             inline .tree, .logs => |*p| p.deinit(a),
-            inline .sessions, .settings => |*p| p.deinit(),
+            inline .sessions, .settings, .model => |*p| p.deinit(),
             .transcript, .progress => {},
             inline .context, .pager, .help, .command => |*p, tag| {
                 if (tag == .context) p.ledger.deinit();
@@ -61,7 +62,7 @@ pub const Overlay = union(enum) {
             .logs => |*p| p.call(ui),
             .pager => |*p| if (p.source == .call) p.source.call else null,
             .command => |*p| p.call,
-            .context, .tree, .help, .transcript, .progress, .sessions, .settings => null,
+            .context, .tree, .help, .transcript, .progress, .sessions, .settings, .model => null,
         };
     }
 
@@ -98,6 +99,10 @@ pub const Overlay = union(enum) {
             .transcript => history.scroll(ui, &ui.ui.transcript, by),
             .progress => |*p| p.list.scroll(by),
             .sessions => |*p| p.scroll(by),
+            .model => |*p| {
+                p.notice = "";
+                p.form.move(by);
+            },
             .settings => |*p| if (p.tab == .config) p.config.scroll(by) else p.cursor().scroll(by),
             .context => |*p| if (p.ledger.open == .list) p.ledger.list.scroll(by) else try p.text.scroll(ui.a, null, by),
             .pager => |*p| try p.text.scroll(ui.a, if (p.archive) |*arc| arc else null, by),
@@ -113,7 +118,7 @@ pub const Overlay = union(enum) {
     pub fn mouse(o: *Overlay, ui: *View, event: Mouse) !bool {
         return switch (o.*) {
             .transcript => history.mouse(ui, &ui.ui.transcript, event),
-            .progress, .sessions, .settings => false,
+            .progress, .sessions, .settings, .model => false,
             .tree => |*p| p.picker.mouse(ui, event),
             .logs => |*p| blk: {
                 if (p.remap != null) {
@@ -132,6 +137,19 @@ pub const Overlay = union(enum) {
         switch (o.*) {
             .transcript => return viewerKey(ui, k, pasted),
             .progress => return progressKey(&o.progress, ui, k, pasted),
+            .model => |*p| {
+                const before = p.form.picker.selected;
+                const effort = p.form.effort;
+                const action = p.form.key(k, pasted);
+                if (before != p.form.picker.selected or effort != p.form.effort) p.notice = "";
+                return switch (action) {
+                    .none => .none,
+                    .cancel => .close,
+                    .accept => .{ .model = true },
+                    .session => .{ .model = false },
+                    .outer, .review => unreachable,
+                };
+            },
             .settings => |*u| return switch (try u.keyWithView(ui, k, pasted)) {
                 .none => .none,
                 .close => .close,
@@ -193,6 +211,7 @@ pub const Overlay = union(enum) {
             .transcript => try history.viewer(ui, &ui.ui.transcript, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
             .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items),
+            .model => |*p| try p.render(frame, win, pal, &i18n.of(ui.lang).picker),
             .settings => |*p| try p.render(frame, win, pal, .{
                 .lang = ui.lang,
                 .status = ui.selection_info,

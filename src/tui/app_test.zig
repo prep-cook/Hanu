@@ -4453,7 +4453,9 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     const Callback = struct {
         fn load(_: *const anyopaque, a: A, live: rt.Selection) !Choice.Catalog {
             try t.expectEqualStrings("m", live.model);
-            return .{ .rows = try a.alloc(Choice.Row, 0), .versions = @splat(null) };
+            const rows = try a.alloc(Choice.Row, 2);
+            for (rows, [_][]const u8{ "B", "m" }) |*row, id| row.* = .{ .model = try a.dupe(u8, id), .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
+            return .{ .rows = rows, .versions = @splat(null) };
         }
         fn confirm(ctx: *const anyopaque, a: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
             const count: *usize = @ptrCast(@alignCast(@constCast(ctx)));
@@ -4470,6 +4472,23 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     defer s.view.deinit();
     var count: usize = 0;
     s.selection = .{ .ctx = &count, .load = Callback.load, .confirm = Callback.confirm };
+    defer s.editor.deinit(s.a);
+    defer s.closeOverlay();
+    try s.decoder.feed(&s, "/model arg\r/effort arg\r");
+    try t.expect(s.overlay == null and s.editor.history.items.len == 0 and s.editor.bytes.items.len == 0);
+    try t.expectEqualStrings(i18n.of(.en).picker.args, s.view.hint.items);
+    try s.decoder.feed(&s, "/m\t");
+    try t.expectEqualStrings("/model", s.editor.bytes.items);
+    try s.decoder.feed(&s, "\r\x1b[200~s\r");
+    try t.expect(s.overlay.? == .model);
+    s.closeOverlay();
+    try PanelIO.openModel(&s, .effort);
+    try s.decoder.feed(&s, "s\rq\x1b[201~");
+    try t.expect(s.overlay.?.model.form.mode == .effort);
+    try s.decoder.feed(&s, "\x03/m\r");
+    const opening = s.opened.load(.monotonic);
+    try t.expect(s.overlay.?.model.form.mode == .model);
+    try t.expect(s.editor.history.items.len == 0 and s.editor.bytes.items.len == 0);
     s.worker = .{ .any_future = null, .result = {} };
     s.turn_ended.store(true, .release);
     try t.expect(!s.busy());
@@ -4477,15 +4496,23 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
         var draft = std.heap.ArenaAllocator.init(t.allocator);
         defer draft.deinit();
         const a = draft.allocator();
-        const req: Choice.Choice = .{ .versions = (try s.modelCatalog(a)).versions, .model = "B", .effort = .high, .save = true };
-        try t.expectError(error.Busy, s.confirmModel(a, 0, req));
+        const win = try Frame.sheet(a, 60, 12);
+        try s.overlay.?.render(&s.view, a, win, s.view.palette());
+        try s.decoder.feed(&s, "\x1b[A]\x02\x10\x0f\x14\x12\t\x13");
+        const req = try s.overlay.?.model.request(a, true);
+        try t.expectEqualStrings("B", req.model.?);
+        try t.expectEqual(m.Effort.high, req.effort);
+        try t.expectError(error.Busy, s.confirmModel(a, opening, req));
         s.finished.store(true, .release);
-        try t.expectError(error.StaleOpening, s.confirmModel(a, 1, req));
+        try t.expectError(error.StaleOpening, s.confirmModel(a, opening - 1, req));
         s.quitting = true;
-        try t.expectError(error.Busy, s.confirmModel(a, 0, req));
+        try t.expectError(error.Busy, s.confirmModel(a, opening, req));
         s.quitting = false;
         try t.expectEqual(0, count);
-        try t.expect((try s.confirmModel(a, 0, req)).dir_sync_failed);
+        PanelIO.modelAction(&s, a, opening, req);
+        try t.expect(s.overlay == null);
+        try t.expectEqualStrings(i18n.of(.en).picker.sync, s.view.hint.items);
+        PanelIO.modelAction(&s, a, opening, req);
     }
     try t.expectEqual(1, count);
     try t.expectEqualStrings("B", s.view.model);
@@ -4493,6 +4520,14 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     try t.expectEqual(400, s.view.budget.capacity);
     try t.expectEqual(111, s.view.budget.soft_budget);
     try t.expectEqualDeep(s.view.budget, r.budget);
+    var frame = std.heap.ArenaAllocator.init(s.a);
+    defer frame.deinit();
+    const a = frame.allocator();
+    const w = try Frame.sheet(a, 120, 2);
+    try projection.update(&s.view, .{ .status = .{ .working = .{} } });
+    try projection.update(&s.view, .{ .reasoning = "thinking" });
+    try chrome.statusLine(&s.view, a, w, 0, s.view.began + 3000, .{});
+    try t.expect(std.mem.find(u8, try screenRow(a, w, 0), "thinking with high effort") != null);
 }
 
 // Capture every writer byte, including OSC, synchronization, and mode changes.

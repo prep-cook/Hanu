@@ -25,7 +25,7 @@ pub fn Controls(comptime Runtime: type) type {
             const verb = words.next() orelse return null;
             const eql = std.mem.eql;
             // App consumes these locally. Never promote a UI command to headless steering.
-            for ([_][]const u8{ "/theme", "/context", "/copy", "/pager", "/logs", "/help", "/image" }) |local|
+            for ([_][]const u8{ "/model", "/effort", "/theme", "/context", "/copy", "/pager", "/logs", "/help", "/image" }) |local|
                 if (eql(u8, verb, local)) return error.TuiOnly;
             const cmd: Command = if (eql(u8, verb, "/bg")) blk: {
                 const arg = words.next() orelse "ls";

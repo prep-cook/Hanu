@@ -11,6 +11,7 @@ const Palette = theme.Palette;
 
 pub const glyph = struct {
     pub const prompt = "❯";
+    pub const effort = "◐";
     pub const assistant = "◆";
     pub const call = "●";
     pub const queued = "○";
@@ -378,6 +379,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         glyph.newest, glyph.more,       glyph.rule,     glyph.scrollbar,  glyph.select,
         glyph.bar,    glyph.edge,       glyph.minus,    glyph.still,      glyph.axis,
         glyph.tick,   glyph.rise_start, glyph.rise_end, glyph.fall_start, glyph.fall_end,
+        glyph.effort,
     } ++ glyph.spinner[1..].*;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
@@ -397,6 +399,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "panel/context.zig", @embedFile("panel/context.zig") },
         .{ "panel/find.zig", @embedFile("panel/find.zig") },
         .{ "panel/help.zig", @embedFile("panel/help.zig") },
+        .{ "panel/model.zig", @embedFile("panel/model.zig") },
         .{ "panel/overlays.zig", @embedFile("panel/overlays.zig") },
         .{ "panel/pager.zig", @embedFile("panel/pager.zig") },
         .{ "panel/picker.zig", @embedFile("panel/picker.zig") },
@@ -425,7 +428,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "view.zig", @embedFile("view.zig") },
         .{ "worker.zig", @embedFile("worker.zig") },
     };
-    inline for (.{ @embedFile("i18n/en.zig"), @embedFile("i18n/zh_TW.zig"), @embedFile("i18n/zh_CN.zig"), @embedFile("panel/usage_test.zig") }) |source| {
+    inline for (.{ @embedFile("i18n/en.zig"), @embedFile("i18n/zh_TW.zig"), @embedFile("i18n/zh_CN.zig"), @embedFile("panel/usage_test.zig"), @embedFile("panel/overlays_test.zig"), @embedFile("app_test.zig") }) |source| {
         try std.testing.expect(std.mem.find(u8, source, "\u{273b}") == null);
     }
     // Unavoidable exceptions, by file and line content: none.

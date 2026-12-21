@@ -131,7 +131,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 只有 Responses 使用 `previous_response_id`、WS 分段时钟，以及作为 `prompt_cache_key` 的会话 ID。`segment.zig` 的 `Link.roll` 和 `Budget.failed` 只根据输入作出判断，不产生副作用。SSE 总是发送完整历史。分段上限不能保证套接字存活。
 
-确认选择时不改动连接。发送下一次请求前，`Session.budget` 比较本次与上次请求的模型 ID。ID 不同时重置连接，完整重放历史。仅调整推理强度，或从 A 切到 B 再切回 A 且期间没有发送请求，都能保留正常且未过期的 WS 前缀。
+在 `/model` 或 `/effort` 中确认选择时，连接不变。发送下一次请求前，`Session.budget` 比较本次与上次请求的模型 ID。ID 不同时重置连接，完整重放历史。仅调整推理强度，或从 A 切到 B 再切回 A 且期间没有发送请求，都能保留正常且未过期的 WS 前缀。
 
 转入后台即完成本次工具调用。按顺序执行已获准的其余调用，在下一次允许的 Responses 请求中依次发送结果，无需等待任务退出。不要重复发送启动通知或工具输出。同一条持久化的结算记录可以多次重放。
 

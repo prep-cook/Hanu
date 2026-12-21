@@ -24,7 +24,9 @@ By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v
 
 Run `hanu status` to check the [key source](docs/en/guide/configuration.md) without sending a request. A nonempty environment key takes precedence over a matching saved key. Hanu warns before sending a key over non-loopback HTTP; use HTTPS for remote gateways.
 
-In chat, `/status` shows the running session and key source. `/config` shows effective values and their sources. Press `[` or `]` to choose User or Project, `Enter` to edit, then `Ctrl+S` to review and `Enter` to save. `/usage` opens the session meter. Press `Tab` there for machine-wide Stats. Use `[` or `]` to switch between Overview and Models, `r` to change the range and `Esc` to close.
+In chat, use `/model` to choose a local catalog entry or `/effort` to adjust reasoning effort without switching models. Press `Enter` to save your default or `s` to apply the choice only to this session. A [project override](docs/en/design/5.1-config.md#model-choices) can leave the running session unchanged after a save.
+
+`/status` shows the running session and key source. `/config` shows effective values and their sources. Press `[` or `]` to choose User or Project, `Enter` to edit, then `Ctrl+S` to review and `Enter` to save. `/usage` opens the session meter. Press `Tab` there for machine-wide Stats. Use `[` or `]` to switch between Overview and Models, `r` to change the range and `Esc` to close.
 
 Edit `skills_dirs` in either scope. For `extra_headers` and `mcp_servers`, choose User. In [each list](docs/en/design/5.2-tui.md#editing-settings), use `a` to add, `e` to edit and `d` to remove. Press `Ctrl+G` to return to the main list. Hanu masks header values and MCP arguments on screen but saves them as plaintext in `config.json`.
 

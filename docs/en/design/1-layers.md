@@ -52,7 +52,7 @@ graph TB
 | L2 | One bounded mailbox (`Mail`), epoch fencing, inline `reconcileTo()`, steering and background tasks | The runtime alone derives `ProgramStatus` and notifies observers synchronously. |
 | L3 | Configuration, catalog and Skills lookup, wiring, terminal protocol and both frontends | Never send network requests, launch tools or mutate `EventTree` directly. Only `tui` imports `libvaxis`. |
 
-L3 resolves and saves model choices. The TUI passes public values to the runtime owner. It never imports `config` or receives raw settings, headers or credentials from the selection callback.
+L3 resolves and saves choices for `/model` and `/effort`. Both commands stay in the TUI. The TUI passes public values to the runtime owner. It never imports `config` or receives raw settings, headers or credentials from the selection callback.
 
 `zig build test-dag` compiles `src/exec/deny_*.zig` with the `hanu_exec` import table. It checks that the compiler rejects `hanu_store`, `config` and relative imports outside the module. The `roundtrip_test` integration test imports both `hanu_exec` and `hanu_store` under its own root.
 
