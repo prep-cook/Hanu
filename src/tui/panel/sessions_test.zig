@@ -376,6 +376,10 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     try s.showTranscript("", "named567", tv, 80, try previewFacts(a, s.index.chosen().?, &refs));
     const w = try testWindow(a, 80, 20);
     try s.render(a, w, pal, "");
+    try testing.expect(tv.current(&tv.ui.transcript));
+    try testing.expect(tv.ui.transcript.fold == .expanded and tv.ui.chat.laid_blocks == 0);
+    _ = try press(&s, v.Key.home);
+    try testing.expect(tv.ui.transcript.anchor != null and tv.ui.chat.anchor == null);
     const text = try screenText(a, w);
     try testing.expect(mem.find(u8, text, "split the billing module") != null);
     try testing.expect(mem.find(u8, text, "All 48 tests pass.") != null);

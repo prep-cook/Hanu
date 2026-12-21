@@ -265,7 +265,7 @@ test "a group counts failed calls: a non-zero exit, no exit code, a timeout and 
     try t.expectEqual(7, blocks[0].group.calls);
     try t.expectEqual(4, blocks[0].group.failed);
     try t.expect(!blocks[0].group.open and blocks[6].group.last and blocks[6].sealed);
-    const c: Ctx = .{ .gpa = a, .a = a, .pal = theme.palette(.main) };
+    var c: Ctx = .{ .blocks = blocks, .gpa = a, .a = a, .pal = theme.palette(.main) };
     try t.expectEqualStrings("● Ran 7 shell commands · 4 failed (ctrl+o to expand)", (try render(a, &blocks[0], c, 60))[0]);
     // Each failure, and the cancel, keeps its tail under a label naming the call.
     const labels = [_]?[]const u8{ null, "$ step 2 · exit 1", "$ step 3 · no exit code", "$ step 4 · timed out after 30s", "$ step 5 · outcome unknown", "$ step 6 · cancelled after 1.2s · partial output", null };
@@ -277,6 +277,7 @@ test "a group counts failed calls: a non-zero exit, no exit code, a timeout and 
     // A clean group is green with no count.
     const clean = try testRun(a, &.{ .{ .ok, 0 }, .{ .ok, 0 } });
     foldGroups(clean, false, .committed);
+    c.blocks = clean;
     const lines = try render(a, &clean[0], c, 60);
     try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", lines[0]);
     try t.expectEqual(1, lines.len);
@@ -337,7 +338,7 @@ test "the group line fits 60 and 120 columns in every language" {
         const text = i18n.of(lang).activity;
         const blocks = try testRun(a, &.{ .{ .ok, 0 }, .{ .failed, 2 }, .{ if (open) .running else .ok, 0 } });
         foldGroups(blocks, open, .live);
-        const c: Ctx = .{ .gpa = a, .a = a, .pal = theme.palette(.main), .lang = lang, .fold = .live };
+        const c: Ctx = .{ .blocks = blocks, .gpa = a, .a = a, .pal = theme.palette(.main), .lang = lang, .fold = .live };
         const line = (try render(a, &blocks[0], c, cols))[0];
         const words = try counted(a, if (open) text.running_many else text.ran_many, 3);
         try t.expect(mem.startsWith(u8, line, "● "));
@@ -363,7 +364,7 @@ test "localized activity keeps the failure count ahead of the expansion hint on 
         .{ .@"zh-TW", "● 建立了 PR #60，讀取了 1 個檔案，執行了測試 · 1 個失敗" },
         .{ .@"zh-CN", "● 创建了 PR #60，读取了 1 个文件，执行了测试 · 1 条失败" },
     }) |case| {
-        const c: Ctx = .{ .gpa = a, .a = a, .pal = theme.palette(.main), .lang = case[0] };
+        const c: Ctx = .{ .blocks = blocks, .gpa = a, .a = a, .pal = theme.palette(.main), .lang = case[0] };
         const text = i18n.of(c.lang).activity;
         const wide = (try render(a, &blocks[0], c, 120))[0];
         try t.expectEqualStrings(try a.print("{s} ({s})", .{ case[1], text.expand }), wide);

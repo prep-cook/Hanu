@@ -65,6 +65,19 @@ pub fn Bash(comptime C: type) type {
             };
         }
 
+        /// A sibling edit can change a group summary or a queued count.
+        pub fn dirtyStart(blocks: []const Block, index: usize) usize {
+            var i = index;
+            var first = index;
+            while (i != 0) {
+                i -= 1;
+                const b = &blocks[i];
+                if (b.sealed or joins(b) == .stop) break;
+                if (b.kind == .bash) first = i;
+            }
+            return first;
+        }
+
         /// Fold adjacent calls across thoughts and whitespace. Hold even a
         /// single trailing call open while working; seal completed runs so
         /// later turns cannot join them. Expanded heads never collapse.
@@ -85,21 +98,21 @@ pub fn Bash(comptime C: type) type {
                         calls += 1;
                         last = i;
                         if (blocks[i].sealed) {
-                            collapse(blocks[head.?..][0 .. last - head.? + 1], calls, false, fold);
+                            collapse(head.?, blocks[head.?..][0 .. last - head.? + 1], calls, false, fold);
                             head = null;
                         }
                     },
                     .stop => if (head) |h| {
                         const open = i == blocks.len and working;
                         if (i == blocks.len and !working) blocks[last].sealed = true;
-                        collapse(blocks[h..][0 .. last - h + 1], calls, open, fold);
+                        collapse(h, blocks[h..][0 .. last - h + 1], calls, open, fold);
                         head = null;
                     },
                 }
             }
         }
 
-        fn collapse(run: []Block, calls: usize, open: bool, fold: Fold) void {
+        fn collapse(start: usize, run: []Block, calls: usize, open: bool, fold: Fold) void {
             if (fold == .expanded) return;
             if (calls < 2) {
                 // A later call can still join it and put a group line on top: hold it.
@@ -108,7 +121,7 @@ pub fn Bash(comptime C: type) type {
             }
             var failed: usize = 0;
             var running = false;
-            var latest: []const u8 = "";
+
             for (run) |*b| {
                 if (b.dropped) continue;
                 switch (b.kind) {
@@ -116,18 +129,17 @@ pub fn Bash(comptime C: type) type {
                         b.group.role = .member;
                         failed += @intFromBool(b.failure());
                         running = running or b.state == .running;
-                        latest = b.cmd;
                     },
                     // Inside a run, text is blank.
                     .thought, .assistant => b.group.role = .hidden,
                     else => {},
                 }
             }
-            run[0].group = .{ .role = .head, .run = run, .calls = calls, .failed = failed, .open = open or running };
+            run[0].group = .{ .role = .head, .start = start, .len = run.len, .calls = calls, .failed = failed, .open = open or running };
             // The hint sits on the last call, right above the running call's lines.
             run[run.len - 1].group.last = true;
             run[run.len - 1].group.open = open or running;
-            if (open or running) run[run.len - 1].group.hint = latest;
+            if (open or running) run[run.len - 1].group.hint = run[run.len - 1].cmd.len != 0;
         }
 
         fn bashBody(b: *const Block, c: Ctx) !C.Body {
@@ -280,7 +292,7 @@ pub fn Bash(comptime C: type) type {
 
         /// Rows before a grouped call's body: the head's line, then the hint.
         fn groupTop(b: *const Block) usize {
-            return @as(usize, @intFromBool(b.group.role == .head)) + @intFromBool(b.group.hint.len != 0);
+            return @as(usize, @intFromBool(b.group.role == .head)) + @intFromBool(b.group.hint);
         }
 
         pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
@@ -337,10 +349,10 @@ pub fn Bash(comptime C: type) type {
                 if (k == 0) return groupLine(b, c, w, y);
                 k -= 1;
             }
-            if (b.group.hint.len != 0) {
+            if (b.group.hint) {
                 if (k == 0) {
                     _ = kit.dim(pal, w, y, C.elbow_x, kit.glyph.elbow);
-                    const cmd = try command.preview(c.a, b.group.hint, "", c.home, w.width -| C.body_x -| 2);
+                    const cmd = try command.preview(c.a, b.cmd, "", c.home, w.width -| C.body_x -| 2);
                     _ = kit.dim(pal, w, y, C.body_x, try c.a.print("$ {s}", .{cmd}));
                     return;
                 }
@@ -359,7 +371,7 @@ pub fn Bash(comptime C: type) type {
             const words = if (g.open)
                 try c.a.print("{s}" ++ kit.glyph.ellipsis, .{try activity.counted(c.a, if (g.calls == 1) text.running_one else text.running_many, g.calls)})
             else
-                try activity.summary(c.a, g.run, text);
+                try activity.summary(c.a, c.blocks[g.start..][0..g.len], text);
             const failure = if (g.failed == 0) "" else try activity.counted(c.a, text.failed, g.failed);
             const reserve = if (g.failed == 0) 0 else theme.width(kit.glyph.sep) + theme.width(failure);
             const label = try kit.cut(c.a, words, w.width -| 2 -| reserve);

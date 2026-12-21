@@ -192,6 +192,12 @@ if [[ $profile == nightly ]]; then
         m3 "$tui" w3_recovery.py
         m3 "$tui" w4_budget.py
         m3 "$tui" pty_overlay.py
+        # Panic after rendering the first alternate frame, only in this disposable build.
+        mkdir "$work/panic"
+        cp -R "$PWD/src" "$PWD/build.zig" "$PWD/build.zig.zon" "$work/panic/"
+        sed -i '/try Frame.paint(s, frame.allocator(), w,/a\    if (s.terminal.state.alt_screen) @panic("test panel panic");' "$work/panic/src/tui/app.zig"
+        (cd "$work/panic" && tbuild -p "$work/panic-out")
+        m3 "$work/panic-out/bin/hanu" pty_overlay.py panic
         if [[ ${HANU_RUN_HARD:-0} == 1 ]]; then m3 "$headless" matrix.py hard; fi
         echo '== bounded fuzz =='
         hbuild fuzz-lineage -Doptimize=ReleaseFast --fuzz=1000

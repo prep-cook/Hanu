@@ -29,15 +29,7 @@ pub fn put(a: A, b: *Bytes, s: []const u8) !void {
     try b.appendSlice(a, s);
 }
 
-pub const Anchor = struct {
-    serial: usize = 0,
-    block: usize,
-    file: ?usize = null,
-    byte: ?usize = null,
-    subrow: usize = 0,
-    on_command: bool = false,
-    after_text: bool = false,
-};
+const Viewport = @import("viewport.zig");
 
 /// A background task's command, kept after its slot settles.
 const Title = struct { id: m.task.Id, command: [160]u8 };
@@ -141,29 +133,23 @@ stopping: std.AutoHashMapUnmanaged(m.task.Id, void) = .empty,
 
 // The owner publishes invalidations under mutex. Only the TTY consumes them;
 // an unpublished /resume preview has its own private View until handoff.
-changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close: bool = false } = .{},
+changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close: ?Viewport.Surface = null } = .{},
 ui: struct {
     active: theme.Active = .{},
     link_pool: Doc.LinkPool = .{},
     /// Another view's pool to intern links in, one that outlives this view's
     /// painted cells: the /resume preview's links stay readable after it closes.
     borrowed_links: ?*Doc.LinkPool = null,
-    anchor: ?Anchor = null,
-    hidden_rows: usize = 0,
-    shift: i64 = 0,
-    page_size: usize = 1,
-    selection: Selection = .{},
-    // The Ctrl+O viewer paints the same cells expanded, with thinking unless Ctrl+T hides it.
-    fold: cells.Fold = .committed,
-    thinking: bool = true,
-    viewer_from: enum { end, page_up, home } = .end,
+    chat: Viewport = .{ .surface = .chat },
+    transcript: Viewport = .{ .surface = .transcript },
+    progress: Viewport = .{ .surface = .progress },
+    layout: ?struct { key: Viewport.Layout, count: usize, wraps_valid: bool = true } = null,
     // The primary screen owns rows before commit. Lineage requires publication.
     commit: struct { block: usize = 0, row: usize = 0 } = .{},
     live_top: u16 = 0, // first row of the last live frame
     /// The `/` popup above the composer.
     slash: Popup = .{},
     popup_rows: u16 = 0, // rows of the popup in the last live frame
-    laid_blocks: usize = 0, // immutable prefix of the published layout
     /// Archive tails for the dock and the Progress follow view.
     tails: [4]struct { id: ?m.task.Id = null, line: [160]u8 = @splat(0), at: i64 = 0 } = @splat(.{}),
     followed: struct { id: ?m.task.Id = null, raw: std.ArrayList(u8) = .empty, at: i64 = 0 } = .{},
@@ -247,12 +233,13 @@ pub fn block(s: *View, k: cells.Kind, text: []const u8, staged: bool) !usize {
     } else try b.doc.append(s.a, text);
     const i = s.blocks.items.len;
     try s.blocks.append(s.a, b);
+    s.invalidate(i);
     return i;
 }
 
 pub fn previewImage(s: *View, path: []const u8) !void {
     _ = try s.block(.image, path, false);
-    s.end();
+    s.ui.chat.end();
 }
 
 pub fn callAt(s: *const View, ordinal: usize) *const Block {
@@ -369,9 +356,9 @@ pub fn dropHeld(s: *View) void {
     s.held = null;
 }
 
-pub fn cellCtx(s: *const View, a: A, tick: i64) cells.Ctx {
+pub fn cellCtx(s: *const View, vp: *const Viewport, a: A, tick: i64) cells.Ctx {
     const cwd = s.shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .fold = s.ui.fold, .thinking = s.ui.thinking, .lang = s.lang, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .thinking = vp.thinking, .lang = s.lang, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",
@@ -379,13 +366,6 @@ pub fn cellCtx(s: *const View, a: A, tick: i64) cells.Ctx {
         .cwd = cwd,
         .branch = Doc.single(a, s.branch.items) catch "",
     } };
-}
-
-pub fn end(s: *View) void {
-    s.ui.selection.port.top = s.ui.selection.port.total -| s.ui.selection.port.height;
-    s.ui.anchor = null;
-    s.ui.hidden_rows = 0;
-    s.ui.shift = 0;
 }
 
 pub fn shortCwd(s: *const View, a: A) ![]const u8 {
@@ -400,63 +380,102 @@ pub fn invalidate(s: *View, index: usize) void {
     s.changes.first = @min(s.changes.first, index);
 }
 
-/// Under mutex before input or paint. Follow moved cells by identity, not address.
+fn surface(s: *View, which: Viewport.Surface) *Viewport {
+    return switch (which) {
+        .chat => &s.ui.chat,
+        .transcript => &s.ui.transcript,
+        .progress => &s.ui.progress,
+    };
+}
+
+pub fn matchesLayout(s: *const View, vp: *const Viewport) bool {
+    const layout = s.ui.layout orelse return false;
+    return std.meta.eql(layout.key, vp.key(vp.selection.port.cols()));
+}
+
+pub fn current(s: *const View, vp: *const Viewport) bool {
+    return s.matchesLayout(vp) and s.ui.layout.?.wraps_valid;
+}
+
+/// A surface switch ends the old selection. Inline commits only invalidate wraps.
+pub fn forgetLayout(s: *View) void {
+    const layout = s.ui.layout orelse return;
+    s.surface(layout.key.surface).selection.clear();
+    s.ui.layout = null;
+}
+
+/// Under mutex before input or paint. Consume each notification for all surfaces.
 pub fn syncUi(s: *View) !void {
     const changes = s.changes;
     s.changes = .{};
-    if (changes.close or changes.reset) {
-        s.ui.selection = .{};
-        s.ui.fold = .committed;
-        s.end();
-    }
     if (changes.reset) {
+        s.ui.layout = null;
         s.ui.commit = .{};
-        s.ui.laid_blocks = 0;
+        s.ui.chat.reset();
+        s.ui.transcript.reset();
+        s.ui.progress.reset();
+        return;
+    }
+    if (changes.close) |which| {
+        if (s.ui.layout) |l| if (l.key.surface == which) {
+            s.ui.layout = null;
+        };
+        s.surface(which).reset();
     }
     if (changes.first == std.math.maxInt(usize)) return;
-    s.ui.laid_blocks = @min(s.ui.laid_blocks, changes.first);
-    if (s.ui.anchor) |*p| {
-        const blocks = s.blocks.items;
-        if (p.serial != 0 and p.block >= changes.first and (p.block >= blocks.len or blocks[p.block].serial != p.serial)) {
-            for (blocks, 0..) |*b, i| if (b.serial == p.serial) {
-                p.block = i;
-                break;
-            };
-        }
+    const blocks = s.blocks.items;
+    const first = @min(changes.first, blocks.len);
+    const folded = cells.Bash.dirtyStart(blocks, first);
+    for ([_]*Viewport{ &s.ui.chat, &s.ui.transcript, &s.ui.progress }) |vp| {
+        vp.invalidate(blocks, if (vp.fold == .expanded) first else folded);
     }
-    _ = try s.checkSelection();
+    const layout = s.ui.layout orelse return;
+    const owner = s.surface(layout.key.surface);
+    if (s.selectionChanged(owner)) {
+        owner.selection.clear();
+        try s.showFeedback("Selection cancelled: output changed");
+    }
 }
 
-pub fn checkSelection(s: *View) !bool {
-    const sel = &s.ui.selection;
+/// Reports and mouse events can both move a selection into the dirty suffix.
+pub fn selectionChanged(s: *const View, vp: *const Viewport) bool {
+    const sel = &vp.selection;
     const last = if (sel.range) |span| span.ordered().focus else sel.press orelse return false;
-    if (s.ui.laid_blocks != 0) {
-        const b = &s.blocks.items[s.ui.laid_blocks - 1];
-        if (last.row < b.first_row + b.published.height) return false;
-    }
-    sel.clear();
-    try s.showFeedback("Selection cancelled: output changed");
-    return true;
+    if (vp.laid_blocks == 0) return true;
+    const b = &s.blocks.items[vp.laid_blocks - 1];
+    return last.row >= b.first_row + b.published.height;
 }
 
-/// Locate an already measured row, without scanning the transcript for every
-/// line of a large selection. Gaps, captions and Bash frames have no content.
-fn blockAt(s: *const View, index: usize) ?*const Block {
+/// Locate a measured row without scanning history for every line of a copy.
+pub fn blockAt(s: *const View, vp: *const Viewport, index: usize) ?usize {
     var lo: usize = 0;
-    var hi = @min(s.blocks.items.len, s.ui.laid_blocks);
+    var hi = @min(s.blocks.items.len, vp.laid_blocks);
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (s.blocks.items[mid].first_row <= index) lo = mid + 1 else hi = mid;
     }
-    return if (lo == 0) null else &s.blocks.items[lo - 1];
+    if (lo == 0) return null;
+    const b = &s.blocks.items[lo - 1];
+    return if (index - b.first_row < b.published.height) lo - 1 else null;
 }
 
-pub fn selectionRow(s: *const View, index: usize) ?Selection.Row {
-    if (index >= s.ui.selection.port.total) return null;
-    const b = s.blockAt(index) orelse return null;
-    var buf: [1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    return cells.selectable(b, s.cellCtx(fba.allocator(), 0), s.ui.selection.port.cols(), index - b.first_row) catch null;
+pub const Rows = struct {
+    view: *const View,
+    vp: *const Viewport,
+
+    pub fn selectionRow(src: Rows, index: usize) ?Selection.Row {
+        const s = src.view;
+        const vp = src.vp;
+        if (!s.current(vp) or index >= vp.selection.port.total) return null;
+        const b = &s.blocks.items[s.blockAt(vp, index) orelse return null];
+        var buf: [1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        return cells.selectable(b, s.cellCtx(vp, fba.allocator(), 0), vp.selection.port.cols(), index - b.first_row) catch null;
+    }
+};
+
+pub fn rows(s: *const View, vp: *const Viewport) Rows {
+    return .{ .view = s, .vp = vp };
 }
 
 test {

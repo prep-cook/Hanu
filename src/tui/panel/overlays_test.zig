@@ -125,7 +125,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
                 switch (panel.*) {
                     .progress => |*p| try t.expect(p.list.top <= (try Progress.lines(a, &ui, ui.now())).list.len),
                     .sessions => |*p| try t.expect(p.index.chosen() == null and p.list.top == 0),
-                    .transcript => try t.expect(ui.ui.selection.port.top <= ui.ui.selection.port.total),
+                    .transcript => try t.expect(ui.ui.transcript.selection.port.top <= ui.ui.transcript.selection.port.total),
                     .settings => |*p| {
                         const top = p.cursor().top;
                         _ = try panel.key(&ui, .{ .codepoint = v.Key.end }, false);

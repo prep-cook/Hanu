@@ -24,7 +24,8 @@ pub fn Commands(comptime App: type) type {
             const count = s.view.calls.items.len;
             const call = if (s.overlay) |*o| o.call(&s.view) else null;
             const origin = if (call) |c| c.back else null;
-            const selected = if (call) |c| (if (c.raw < count or s.overlay.? == .logs) c.raw else 0) else history.visibleCall(&s.view) orelse count -| 1;
+            const vp = if (s.overlay != null and s.overlay.? == .transcript) &s.view.ui.transcript else &s.view.ui.chat;
+            const selected = if (call) |c| (if (c.raw < count or s.overlay.? == .logs) c.raw else 0) else history.visibleCall(&s.view, vp) orelse count -| 1;
             if (count == 0 and origin == null) {
                 s.closeOverlay();
                 try s.view.note("No Bash card in this history");

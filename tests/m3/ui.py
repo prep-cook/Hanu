@@ -52,6 +52,8 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert P('/tmp/run/herdr-core/default.sock').is_socket() and not hc('ls','--all')['terminals'];print('exclusive disposable hc',start,flush=True)
             launch();sd=locate();meta=lambda:json.loads((sd/'meta.json').read_text())
             assert '◆ Hanu' in find('Message Hanu…');check_idle()
+            keys('ctrl+o');find('Transcript');keys('ctrl+o')
+            assert 'Transcript' not in find('Message Hanu…');status('idle')
             journal=sd/'session.jsonl';before=journal.read_bytes()
             send('/image absent.png');find('absent.png (unavailable)')
             send('/image https://invalid.test/a');find('https://invalid.test/a (unavailable)')

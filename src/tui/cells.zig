@@ -30,8 +30,9 @@ pub const Group = struct {
     role: enum { none, head, member, hidden } = .none,
     /// The group's last block: its rows end with the gap.
     last: bool = false,
-    /// Borrowed from foldGroups until paint, never across view updates.
-    run: []const Block = &.{},
+    /// Indices into the current paint context, never a slice into a growable array.
+    start: usize = 0,
+    len: usize = 0,
     calls: usize = 0,
     failed: usize = 0,
     /// Until text or the turn's end flushes it; an open group never commits.
@@ -39,7 +40,7 @@ pub const Group = struct {
     open: bool = false,
     /// The command the open group's hint row shows, on the call it names:
     /// the last block until the view holds an earlier one.
-    hint: []const u8 = "",
+    hint: bool = false,
 };
 
 pub const Issue = enum {
@@ -206,6 +207,7 @@ pub fn docLines(d: *const Doc) usize {
 pub const Fold = enum { committed, live, expanded };
 
 pub const Ctx = struct {
+    blocks: []const Block = &.{},
     gpa: A, // owns documents and command previews
     a: A, // frame allocator; labels live until the frame is rendered
     pal: *const theme.Palette,

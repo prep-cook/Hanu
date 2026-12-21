@@ -138,7 +138,8 @@ pub fn Worker(comptime App: type) type {
                     .inspect => unreachable,
                     .reconciled, .effects_resolved => {
                         s.closeOverlay();
-                        // The same head keeps the committed rows; another head starts a page.
+                        // closeOverlay queues only the departing surface. A replacement
+                        // also queues a history reset; the TTY consumes both under this lock.
                         if (projection.sameLineage(&s.view, s.engine)) try projection.restoreState(&s.view, s.engine) else {
                             try projection.restore(&s.view, s.engine);
                             s.page_break = true;

@@ -187,7 +187,7 @@ fn step(s: *Sessions, by: i64) void {
 /// Move the list, or the preview, by one entry or line per wheel step.
 pub fn scroll(s: *Sessions, by: i64) void {
     switch (s.mode) {
-        .preview => if (s.shown) |tv| history.scroll(tv, by),
+        .preview => if (s.shown) |tv| history.scroll(tv, &tv.ui.transcript, by),
         // The draft belongs to the row being renamed: it stays put.
         .rename => {},
         .list => s.list.scroll(if (by < 0) -1 else 1),
@@ -346,7 +346,7 @@ fn previewKey(s: *Sessions, k: v.Key, pasted: bool) Action {
             s.hide();
         },
         v.Key.enter => return s.open(),
-        else => if (s.shown) |tv| history.navigate(tv, k.codepoint),
+        else => if (s.shown) |tv| history.navigate(tv, &tv.ui.transcript, k.codepoint),
     }
     return .none;
 }
@@ -576,14 +576,17 @@ fn tail(a: A, text: []const u8, cols: u16) ![]const u8 {
 fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e: *const Index.Entry) !void {
     const room = kit.bottomPanel(win);
     const rows = win.height;
-    if (rows < 4) return;
+    if (rows < 4) {
+        if (s.shown) |tv| tv.forgetLayout();
+        return;
+    }
     kit.rule(pal, win, rows - 3, pal.border, &.{});
     _ = kit.dim(pal, room, rows - 2, kit.item_x, if (s.shown_facts.len != 0) s.shown_facts else e.when);
     var buf: [7][]const u8 = undefined;
     _ = kit.hints(pal, room, rows - 1, kit.item_x, s.hintItems(&buf), .default);
-    const body = win.child(.{ .height = rows - 3 });
+    const body = win.child(.{ .height = history.bodyHeight(rows) });
     if (s.shown) |tv| {
-        if (body.width == s.shown_width) return history.previewInto(tv, a, body);
+        if (body.width == s.shown_width) return history.previewInto(tv, &tv.ui.transcript, a, body);
         // Laid out for another width: read again off the TTY thread.
         s.hide();
         s.stale = true;

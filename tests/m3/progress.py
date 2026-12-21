@@ -1,5 +1,5 @@
 """The model's plan: todo.md through Bash, the status-row todo and Ctrl+T Progress."""
-import os, pathlib, re, sys, time
+import os, pathlib, re, sys, threading, time
 from contextlib import ExitStack
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, locate, project, setup, tool, wait
@@ -21,7 +21,14 @@ def main():
         tool('four', f'while [[ ! -e {gate}-3 ]]; do sleep .05; done'),
     ]
 
+    release = threading.Event()
     def reply(body, i, conn):
+        if i == 6:
+            def stream():
+                yield {'type': 'response.output_text.delta', 'delta': 'working behind progress'}
+                release.wait(20)
+                yield complete('6', answer('PROGRESS-COMMIT'))
+            return stream(), False
         if i <= len(calls):
             return [complete(str(i), calls[i - 1])], False
         return [complete(str(i), answer('PLAN DONE'))], False
@@ -79,6 +86,18 @@ def main():
         os.write(term.fd, b'\x1b')
         term.until(at, [b'Message Hanu'])
         assert len(lab.wires) == 5
+        at = term.submit('more work', 'working')
+        term.until(at, [b'working behind progress'])
+        try:
+            key(b'draft\x14o', 'read-only · live')
+            term.panel_sizes('working behind progress')
+        finally:
+            release.set()
+        term.until(at, [term.osc('done')])
+        status(term, 'PROGRESS-COMMIT')
+        os.write(term.fd, b'q')
+        term.chat_return('PROGRESS-COMMIT', 'draft')
+        os.write(term.fd, b'\x15')
     print('PASS todo through Bash: status row 1/3 then 2/3; Ctrl+T Progress expands with times and follows', flush=True)
 
 
