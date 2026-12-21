@@ -157,16 +157,6 @@ fn collection(a: A, root: Value, key: Text, entries: []const Panel.Entry, saving
     return std.json.Stringify.valueAlloc(a, obj, .{});
 }
 
-/// A failed directory sync after replacement is a warning, not a retry.
-fn save(self: *const Adapter, tmp: A, edit: config.Edit) !bool {
-    var completed: config.files.Completed = undefined;
-    edit.save(tmp, self.io, self.project, self.env, self.flags, .initFill(null), &completed) catch |err| {
-        if (err == error.DirectorySyncFailed and completed.contains(.@"config.json")) return true;
-        return err;
-    };
-    return false;
-}
-
 fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     const self: *const Adapter = @ptrCast(@alignCast(ctx));
     var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&self.gpa));
@@ -273,7 +263,13 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
             if (row.collection and row.entries.len == 0) row.entries = try projectEntries(a, tmp, row.*, root);
         }
     }
-    if (saving) result.dir_sync_failed = try self.save(tmp, edit.?);
+    if (saving) {
+        var completed: config.files.Completed = undefined;
+        edit.?.save(tmp, self.io, self.project, self.env, self.flags, .initFill(null), &completed) catch |err| {
+            if (err != error.DirectorySyncFailed or !completed.contains(.@"config.json")) return err;
+            result.dir_sync_failed = true;
+        };
+    }
     return result;
 }
 
@@ -419,7 +415,7 @@ pub const Selection = struct {
             .budget => error.InvalidConfig,
         };
         if (!candidate.levels.contains(choice.effort)) return error.UnsupportedEffort;
-        var result: Model.Result = .{ .install = .{
+        const selected: rt.Selection = .{
             .model = try a.dupe(u8, id),
             .effort = choice.effort,
             .levels = candidate.levels,
@@ -427,60 +423,23 @@ pub const Selection = struct {
             .context_window = candidate.context_window,
             .context_budget = candidate.context_budget,
             .max_tokens = candidate.max_tokens,
-        } };
-        if (!choice.save) return result;
+        };
+        if (!choice.save) return .{ .install = selected };
 
-        const model_key = comptime schema.keyIndex("model");
-        const effort_key = comptime schema.keyIndex("reasoning_effort");
-        if (choice.model != null and snap.inputs.settings.sources[model_key] == .env) return error.ModelLocked;
-        const effort = @tagName(choice.effort);
         const changes = [_]config.Edit.Change{
-            .{ .name = "model", .text = id },
-            .{ .name = "reasoning_effort", .text = effort },
+            .{ .name = "model", .text = choice.model },
+            .{ .name = "reasoning_effort", .text = @tagName(choice.effort) },
         };
-        var edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes);
-        if (!std.meta.eql(choice.versions[0], version(edit.write.original))) return error.FileChanged;
-
-        // Project and flags can hide an invalid User default. Check that layer
-        // with its own model and catalog before resolving the next launch.
-        var user: schema.Settings = .{};
-        var layers = config.Layers.initFill(.{});
-        try user.apply(tmp, edit.write.bytes, layers.getPtr(.user), true, .run);
-        const entry = snap.inputs.trusted.user.?.get(user.model) orelse Entry{};
-        _ = try entry.selectEffort(effort, false);
-        if (choice.model != null) _ = try config.bind(&user, layers, entry, false);
-
-        var staged = choice.versions;
-        staged[0] = version(edit.write.bytes);
-        edit.selection_versions = staged;
-        var resolved: ?schema.Settings = undefined;
-        _ = try config.explain(tmp, adapter.io, adapter.project, adapter.env, .{
-            .flags = adapter.flags,
-            .config_json = edit.write.bytes,
-            .selection_versions = staged,
-            .resolved = &resolved,
-        });
-        const next = resolved orelse return .{
-            .project = true,
-            .install = null,
-            .dir_sync_failed = try adapter.save(tmp, edit),
+        const edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes);
+        const saved = try edit.saveSelection(tmp, adapter.io, adapter.project, adapter.env, adapter.flags, choice.versions);
+        return .{
+            .install = if (saved.project) null else selected,
+            .project = saved.project,
+            .env = saved.env,
+            .flag = saved.flag,
+            .launch_error = saved.launch_error,
+            .dir_sync_failed = saved.dir_sync_failed,
         };
-        const model_source = next.sources[model_key];
-        const effort_source = next.sources[effort_key];
-        if (effort_source == .env) return error.EffortLocked;
-        result.project = model_source == .project or effort_source == .project;
-        result.flag = model_source == .flag or effort_source == .flag;
-        result.next = .{ .model = try a.dupe(u8, next.model), .effort = std.meta.stringToEnum(Effort, next.reasoning_effort).? };
-        if (choice.model != null and !eql(u8, id, live.model)) {
-            if (model_source != .user) {
-                result.install = null;
-            } else {
-                // The staged window and budget are for the next launch only.
-                result.install.?.effort = result.next.?.effort;
-            }
-        } else if (effort_source != .user) result.install = null;
-        result.dir_sync_failed = try adapter.save(tmp, edit);
-        return result;
     }
 };
 

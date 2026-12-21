@@ -31,8 +31,8 @@ pub const Choice = struct {
 
 pub const Result = struct {
     install: ?rt.Selection,
-    /// Null with project=true means the model rejects the Project effort.
-    next: ?struct { model: Text, effort: m.Effort } = null,
+    launch_error: ?anyerror = null,
+    env: bool = false,
     project: bool = false,
     flag: bool = false,
     dir_sync_failed: bool = false,

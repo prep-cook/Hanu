@@ -450,6 +450,16 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
         };
         if (trusted) |selection| selection.catalogs.set(source, raw);
     }
+    try validateDirectory(dir, &d);
+    return dir;
+}
+
+pub fn validateUser(a: A, dir: Directory) !void {
+    var d: Diagnostic = .{ .a = a, .home = "", .user = null, .out = null };
+    try validateDirectory(dir, &d);
+}
+
+fn validateDirectory(dir: Directory, d: *Diagnostic) !void {
     var it = dir.iterator();
     while (it.next()) |pair| {
         d.model = pair.key_ptr.*;
@@ -472,5 +482,4 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
                 return d.conflict(src.default_effort.?, src.efforts, "default_effort \"{t}\" is not in its efforts", .{level});
         }
     }
-    return dir;
 }

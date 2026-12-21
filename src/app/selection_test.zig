@@ -149,7 +149,7 @@ test "selection session: read-only User, no writes, current effort keeps live te
     defer file.close(t.io);
     try file.setPermissions(t.io, .fromMode(0o400));
     const result = try f.choose(null, .high, false);
-    try t.expect(result.next == null and result.install.?.effort == .high);
+    try t.expect(result.install.?.effort == .high);
     try t.expectEqual(100, result.install.?.context_window);
     try t.expectEqual(20, result.install.?.context_budget);
     try t.expect(result.install.?.price == null);
@@ -194,7 +194,8 @@ test "selection masks: User pair survives Project model, Project effort and flag
     try f.start();
     const saved = try f.choose("B", .high, true);
     try t.expect(saved.project and !saved.flag and saved.install == null);
-    try t.expectEqualStrings("A", saved.next.?.model);
+    try f.start();
+    try t.expectEqualStrings("A", f.launch.settings.model);
     try t.expectEqualStrings(local, try f.bytes(project));
     const data = (try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object;
     try t.expectEqual(3, data.count());
@@ -207,18 +208,20 @@ test "selection masks: User pair survives Project model, Project effort and flag
     const override = "{\"reasoning_effort\":\"low\"}";
     try f.write(project, override);
     const masked = try f.choose(null, .high, true);
-    try t.expect(masked.project and masked.install == null and masked.next.?.effort == .low);
+    try t.expect(masked.project and masked.install == null);
     const partial = try f.choose("B", .high, true);
-    try t.expectEqualStrings("B", partial.install.?.model);
-    try t.expect(partial.project and partial.install.?.effort == .low);
+    try t.expect(partial.project and partial.install == null);
     try t.expectEqualStrings(override, try f.bytes(project));
     try f.tmp.dir.deleteFile(t.io, project);
     try f.start();
     try t.expectEqualStrings("high", f.launch.settings.reasoning_effort);
     f.adapter.flags = &.{ "--model", "A", "--effort", "low" };
     const flag = try f.choose("B", .high, true);
-    try t.expect(flag.flag and !flag.project and flag.install == null);
-    try t.expectEqualStrings("A", flag.next.?.model);
+    try t.expect(flag.flag and !flag.project);
+    try t.expectEqualStrings("B", flag.install.?.model);
+    try t.expectEqual(.high, flag.install.?.effort);
+    try f.start();
+    try t.expectEqualStrings("A", f.launch.settings.model);
     try t.expectEqualStrings(models, try f.bytes(catalog));
 }
 
@@ -234,7 +237,8 @@ test "selection binding: effort saves only User effort, never a temporary ID" {
     try t.expectEqualStrings(original, try f.bytes(user));
     _ = try f.choose(null, .high, false);
     const no_op = try f.choose(null, .low, true);
-    try t.expectEqualStrings("B", no_op.next.?.model);
+    try f.start();
+    try t.expectEqualStrings("B", f.launch.settings.model);
     try t.expectEqualStrings("A", no_op.install.?.model);
     const obj = (try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object;
     try t.expectEqualStrings("B", obj.get("model").?.string);
@@ -266,19 +270,6 @@ test "selection rebound: validate masked User budget without rebinding live capa
     try t.expectEqualStrings("B", f.launch.settings.model);
     try t.expectEqual(500, f.launch.settings.context_window);
     try t.expectEqual(250, f.launch.settings.context_budget);
-}
-
-test "selection locks: environment blocks saves but not session changes" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    try f.env.put("HANU_MODEL", "A");
-    try f.start();
-    try t.expectError(error.ModelLocked, f.choose("A", .high, true));
-    try f.env.put("HANU_REASONING_EFFORT", "low");
-    try t.expectError(error.EffortLocked, f.choose(null, .high, true));
-    _ = try f.choose(null, .high, false);
-    try t.expectError(error.FileNotFound, f.bytes(user));
 }
 
 test "selection publication: locked target fails before rename, failed sync accepts once" {
@@ -326,43 +317,16 @@ test "selection connection: no rebinding of key, headers, store or transport" {
     }
 }
 
-test "selection stale: Edit.save rechecks other inputs after staging" {
+test "selection stale: recheck other inputs after staging" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     try f.start();
-    var edit = try config.Edit.prepare(f.a(), t.io, f.tmp.dir, &f.env, .user, &.{.{ .name = "reasoning_effort", .text = "high" }});
-    edit.selection_versions = .{ config.version(edit.write.bytes), null, null, null };
+    const versions = (try f.load()).versions;
+    const edit = try config.Edit.prepare(f.a(), t.io, f.tmp.dir, &f.env, .user, &.{.{ .name = "reasoning_effort", .text = "high" }});
     try f.write(overlay, "{\"version\":1,\"models\":{}}");
-    var done: config.files.Completed = undefined;
-    try t.expectError(error.FileChanged, edit.save(f.a(), t.io, f.tmp.dir, &f.env, &.{}, .initFill(null), &done));
+    try t.expectError(error.FileChanged, edit.saveSelection(f.a(), t.io, f.tmp.dir, &f.env, &.{}, versions));
     try t.expectError(error.FileNotFound, f.bytes(user));
-}
-
-test "selection capacity: flags stay bound to A" {
-    try checkCapacity(false);
-}
-
-test "selection capacity: environment stays bound to A" {
-    try checkCapacity(true);
-}
-
-fn checkCapacity(environment: bool) !void {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    try f.write(user, "{\"model\":\"A\"}");
-    try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{\"context_window\":200000}}}");
-    if (environment) {
-        try f.env.put("HANU_CONTEXT_WINDOW", "1000000");
-        try f.env.put("HANU_CONTEXT_BUDGET", "900000");
-    } else f.adapter.flags = &.{ "--context-window", "1000000", "--context-budget", "900000" };
-    try f.start();
-    try t.expectEqual(900000, f.launch.settings.context_budget);
-    const session = (try f.choose("B", .low, false)).install.?;
-    try t.expectEqual(200000, session.context_window);
-    try t.expectEqual(0, session.context_budget);
-    try t.expectEqualDeep(session, (try f.choose("B", .low, true)).install.?);
 }
 
 test "selection live trust: Project Messages uses the launch binding only for A" {
@@ -395,17 +359,16 @@ test "selection unsupported override: save valid User pair without installing" {
     try f.write(project, local);
     try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{\"efforts\":[\"low\"]}}}");
     try f.start();
-    // Only Project precedence qualifies. A flag or an ordinary Config
-    // preview must still report an invalid next launch.
-    f.adapter.flags = &.{ "--effort", "xhigh" };
-    try t.expectError(error.UnsupportedEffort, f.choose("B", .low, true));
-    f.adapter.flags = &.{};
     try t.expectError(error.UnsupportedEffort, config.explain(f.a(), t.io, f.tmp.dir, &f.env, .{ .config_json = "{\"model\":\"B\"}" }));
     const saved = try f.choose("B", .low, true);
-    try t.expect(saved.project and saved.next == null and saved.install == null);
+    try t.expect(saved.project and saved.launch_error.? == error.UnsupportedEffort and saved.install == null);
     try t.expectEqualStrings(local, try f.bytes(project));
     try t.expectError(error.UnsupportedEffort, f.start());
     try f.tmp.dir.deleteFile(t.io, project);
+    f.adapter.flags = &.{ "--effort", "xhigh" };
+    const flag = try f.choose("B", .low, true);
+    try t.expect(flag.flag and flag.launch_error.? == error.UnsupportedEffort and flag.install.?.effort == .low);
+    f.adapter.flags = &.{};
     try f.start();
     try t.expectEqualStrings("B", f.launch.settings.model);
     try t.expectEqualStrings("low", f.launch.settings.reasoning_effort);
@@ -430,6 +393,61 @@ test "selection unlisted launch: restore A after saving B" {
     try t.expectEqualDeep(live, back.install.?);
     try f.tmp.dir.deleteFile(t.io, catalog);
     try t.expectEqual(2, (try svc.load(svc.ctx, f.a(), b)).rows.len);
+}
+
+const Override = enum { flag, environment, project, none };
+const Setting = struct { key: Text, flag: Text, env: Text, value: Text, json: Text };
+
+test "selection matrix: saving never substitutes next-launch values" {
+    const settings = [_]Setting{
+        .{ .key = "reasoning_effort", .flag = "--effort", .env = "HANU_REASONING_EFFORT", .value = "high", .json = "{\"reasoning_effort\":\"high\"}" },
+        .{ .key = "context_window", .flag = "--context-window", .env = "HANU_CONTEXT_WINDOW", .value = "1000000", .json = "{\"context_window\":1000000}" },
+        .{ .key = "context_budget", .flag = "--context-budget", .env = "HANU_CONTEXT_BUDGET", .value = "500000", .json = "{\"context_budget\":500000}" },
+    };
+    var failed = false;
+    for (std.enums.values(Override)) |source| {
+        for (settings) |field| checkChoice(source, field) catch |err| {
+            std.debug.print("{t}/{s}: {t}\n", .{ source, field.key, err });
+            failed = true;
+        };
+    }
+    try t.expect(!failed);
+}
+
+fn checkChoice(source: Override, field: Setting) !void {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write(user, "{\"model\":\"A\"}");
+    try f.write(catalog,
+        \\{"version":1,"models":{"A":{"context_window":1000000},"B":{"context_window":200000,"price":{"input":2,"output":8}}}}
+    );
+    const flags = [_]Text{ field.flag, field.value };
+    switch (source) {
+        .flag => f.adapter.flags = &flags,
+        .environment => try f.env.put(field.env, field.value),
+        .project => try f.write(project, field.json),
+        .none => {},
+    }
+    try f.start();
+    const session = (try f.choose("B", .low, false)).install.?;
+    try t.expectEqual(.low, session.effort);
+    try t.expectEqual(200000, session.context_window);
+    try t.expectEqual(0, session.context_budget);
+    const saved = try f.choose("B", .low, true);
+    const data = (try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object;
+    try t.expectEqualStrings("B", data.get("model").?.string);
+    try t.expectEqualStrings("low", data.get("reasoning_effort").?.string);
+    const effort = std.mem.eql(u8, field.key, "reasoning_effort");
+    try t.expectEqual(source == .flag and effort, saved.flag);
+    try t.expectEqual(source == .environment and effort, saved.env);
+    if (source != .none and std.mem.eql(u8, field.key, "context_budget")) {
+        try t.expect(saved.launch_error.? == error.InvalidConfig);
+        try t.expectError(error.InvalidConfig, f.start());
+    } else try t.expect(saved.launch_error == null);
+    if (source == .project and effort) {
+        try t.expect(saved.project and saved.install == null);
+    } else try t.expectEqualDeep(session, saved.install.?);
 }
 
 test "selection launch trust: return to Project-only Messages over the original connection" {
@@ -459,4 +477,38 @@ test "selection launch trust: return to Project-only Messages over the original 
     try f.write(user, "{\"model\":\"B\",\"base_url\":\"https://other.invalid\"}");
     req.versions = (try svc.load(svc.ctx, f.a(), b)).versions;
     try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
+}
+
+test "selection does not loosen ordinary Config save for invalid merged budgets" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const original = "{\"model\":\"A\"}";
+    try f.write(user, original);
+    try f.write(project, "{\"context_budget\":500000}");
+    try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{\"context_window\":200000}}}");
+    const panel = f.adapter.service();
+    try t.expectError(error.InvalidConfig, panel.apply(panel.ctx, f.a(), .{
+        .action = .save,
+        .version = config.version(original),
+        .changes = &.{.{ .key = "model", .text = "B" }},
+    }));
+    try t.expectEqualStrings(original, try f.bytes(user));
+}
+
+test "selection validates User alone even when the merged launch works" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const original = "{\"model\":\"A\",\"context_window\":100,\"context_budget\":200}";
+    try f.write(user, original);
+    try f.env.put("HANU_CONTEXT_WINDOW", "500");
+    try f.start();
+    try t.expectError(error.InvalidConfig, f.choose(null, .low, true));
+    try t.expectEqualStrings(original, try f.bytes(user));
+    try f.write(user, "{\"model\":\"A\"}");
+    try f.write(catalog, "{\"version\":1,\"models\":{\"A\":{\"api\":\"chat_completions\"}}}");
+    try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"profile\":\"glm\"}}}");
+    try f.start();
+    try t.expectError(error.InvalidModelsCatalog, f.choose(null, .high, true));
 }

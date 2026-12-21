@@ -329,7 +329,7 @@ pub fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
     return if (Io.Dir.path.isAbsolute(v)) v else null;
 }
 
-const Purpose = enum { run, probe, skills, models, mcp };
+pub const Purpose = enum { run, probe, skills, models, mcp };
 
 pub const Preview = struct {
     options: ExplainOptions,
@@ -424,9 +424,6 @@ pub fn findKey(name: []const u8) ?Key {
 }
 
 pub const ExplainOptions = struct {
-    /// A valid User choice with an unsupported Project effort has no next launch.
-    resolved: ?*?Settings = null,
-    selection_versions: ?[4]?[32]u8 = null,
     /// The exact layer read by explain, for stale edit detection before prepare.
     target_bytes: ?*?[]const u8 = null,
     target: Target = .user,
