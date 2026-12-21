@@ -27,13 +27,22 @@ pub const Secret = struct {
 pub const Entry = struct {
     name: Text,
     saved: ?Text = null,
+    // Equal paths can have different JSON spellings in the launch file.
+    saved_index: ?usize = null,
     command: Text = "",
     bindings: Text = "",
     args: bool = false,
     secret: ?*Secret = null,
 
     pub fn clone(e: Entry, a: A) !Entry {
-        var out: Entry = .{ .name = try a.dupe(u8, e.name), .saved = try copy(a, e.saved), .command = try a.dupe(u8, e.command), .bindings = try a.dupe(u8, e.bindings), .args = e.args };
+        var out: Entry = .{
+            .name = try a.dupe(u8, e.name),
+            .saved = try copy(a, e.saved),
+            .saved_index = e.saved_index,
+            .command = try a.dupe(u8, e.command),
+            .bindings = try a.dupe(u8, e.bindings),
+            .args = e.args,
+        };
         if (e.secret) |secret| {
             out.secret = try a.create(Secret);
             out.secret.?.* = .{ .bytes = try a.dupe(u8, secret.bytes), .missing = secret.missing };

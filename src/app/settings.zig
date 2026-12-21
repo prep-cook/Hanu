@@ -70,12 +70,15 @@ fn projectEntries(a: A, tmp: A, r: Panel.Row, root: Value) ![]const Panel.Entry 
     var entries: std.ArrayList(Panel.Entry) = .empty;
     if (r.is("skills_dirs")) {
         const paths = try json(tmp, r.target orelse r.value);
-        for (paths.array.items) |path| try entries.append(a, .{ .name = try a.dupe(u8, path.string) });
-    } else if (r.target) |text| {
-        // Header projection already resolves case variants in file order.
+        for (paths.array.items, 0..) |path, i| try entries.append(a, .{
+            .name = try a.dupe(u8, path.string),
+            .saved_index = if (r.target != null) i else null,
+        });
+    } else if (r.target != null) {
         if (r.is("extra_headers")) {
-            const headers = try json(tmp, text);
-            for (headers.object.keys()) |key| {
+            // The effective projection folds case variants. Edit the actual
+            // layer so a different entry's edit never drops a shadowed header.
+            for (map(root, r.key).keys()) |key| {
                 const name = try a.dupe(u8, key);
                 try entries.append(a, .{ .name = name, .saved = name });
             }
@@ -126,7 +129,7 @@ fn collection(a: A, root: Value, key: Text, entries: []const Panel.Entry, saving
     }
     const saved = map(root, key);
     var obj: Value = .{ .object = .empty };
-    for (entries) |e| {
+    for (entries, 0..) |e, i| {
         if (e.missing() and saving) return error.MissingSecret;
         const old = if (e.saved) |name| saved.get(name) orelse return error.InvalidConfig else null;
         const secret: ?Text = if (e.secret) |s| if (s.missing) null else s.bytes else null;
@@ -135,7 +138,12 @@ fn collection(a: A, root: Value, key: Text, entries: []const Panel.Entry, saving
                 const value = secret orelse if (old) |v| v.string else if (e.missing()) "" else return error.MissingSecret;
                 try @import("hanu_provider").transport.validateHeader(.{ .name = e.name, .value = value });
                 if (e.name.len + value.len > 8192) return error.HeaderTooLong;
-                for (obj.object.keys()) |prior| if (std.ascii.eqlIgnoreCase(prior, e.name)) return error.DuplicateEntry;
+                for (entries[0..i]) |prior| {
+                    if (!std.ascii.eqlIgnoreCase(prior.name, e.name)) continue;
+                    // Retain existing variants, but never introduce a collision.
+                    if (!std.mem.eql(u8, prior.saved orelse "", prior.name) or
+                        !std.mem.eql(u8, e.saved orelse "", e.name)) return error.DuplicateEntry;
+                }
                 break :blk .{ .string = value };
             },
             .servers => try serverValue(a, e, old, secret),
@@ -167,9 +175,19 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
         const changes = try tmp.alloc(config.Edit.Change, req.changes.len);
         var original: ?Value = null;
         for (changes, req.changes) |*dst, change| {
-            dst.* = .{ .name = change.key, .text = change.text, .preserve_entries = change.entries != null };
+            const key = schema.findKey(change.key) orelse return error.UnknownKey;
+            if (target == .project and key.user_only) return error.UserOnlyKey;
+            dst.* = .{
+                .name = change.key,
+                .text = change.text,
+                .preserve_entries = key.kind == .list or key.kind == .headers or key.kind == .servers,
+            };
             if (change.entries) |entries| {
-                if (target == .project and (schema.findKey(change.key) orelse return error.UnknownKey).user_only) return error.UserOnlyKey;
+                if (key.kind == .list) {
+                    const indices = try tmp.alloc(?usize, entries.len);
+                    for (entries, indices) |e, *index| index.* = e.saved_index;
+                    dst.path_indices = indices;
+                }
                 if (original == null) {
                     _ = try config.explain(tmp, self.io, self.project, self.env, options);
                     if (!std.meta.eql(req.version, version(raw))) return error.FileChanged;
@@ -438,7 +456,7 @@ test "each key in both scopes; staged collections preserve order, spelling and u
                 break;
             } else return error.MissingRow;
         }
-        const skills: Panel.Change = .{ .key = "skills_dirs", .entries = &.{ .{ .name = "b" }, .{ .name = "a" }, .{ .name = "z" } } };
+        const skills: Panel.Change = .{ .key = "skills_dirs", .entries = &.{ .{ .name = "b" }, .{ .name = "a", .saved_index = 1 }, .{ .name = "z", .saved_index = 0 } } };
         var secret: Panel.Secret = .{ .bytes = try a.dupe(u8, "updated") };
         const changes = [_]Panel.Change{ skills, .{ .key = "extra_headers", .entries = &.{ .{ .name = "X-Keep", .saved = "X-Keep" }, .{ .name = "dEmO", .saved = "Demo", .secret = &secret } } }, .{ .key = "mcp_servers", .entries = &.{ .{ .name = "keep", .saved = "keep", .command = "/offline", .args = true }, .{ .name = "new", .command = "/new", .bindings = "TEST=MCP_TEST" } } } };
         if (scope == .project) for (changes[1..]) |change| {
@@ -486,4 +504,54 @@ test "offline header and binding errors reject stages without writing" {
     secret.bytes = bytes[0..8191];
     try t.expectError(error.HeaderTooLong, apply(&adapter, a, req));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, ".config/hanu/config.json", .{}));
+}
+
+fn checkSurvivor(key: Text, reset: bool, survivor: Text) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    const path = ".config/hanu/config.json";
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
+        \\{"skills_dirs":["abc","\u0061bc"],"extra_headers":{"Remove":"v","Foo" : "\u0041","foo" : "B"},"mcp_servers":{}}
+    });
+    const loaded = try apply(&adapter, a, .{});
+    var c: Panel = .{ .rows = loaded.rows, .version = loaded.version };
+    for (c.rows, 0..) |row, i| if (row.is(key)) {
+        c.selected = i;
+        break;
+    };
+    try t.expect(c.current().is(key));
+    const action = if (reset) c.key(.{ .codepoint = 'r' }, false) else blk: {
+        _ = c.key(.{ .codepoint = '\r' }, false);
+        break :blk c.key(.{ .codepoint = 'd' }, false);
+    };
+    const staged = try apply(&adapter, a, try c.request(a, action));
+    c.rows = staged.rows;
+    _ = try apply(&adapter, a, try c.request(a, .save));
+    const bytes = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
+    try t.expect(std.mem.find(u8, bytes, survivor) != null);
+    if (reset) try t.expect(std.mem.find(u8, bytes, key) == null);
+    if (std.mem.eql(u8, key, "extra_headers")) {
+        try t.expect(std.mem.find(u8, bytes, "\"foo\" : \"B\"") != null);
+        try t.expect(std.mem.find(u8, bytes, "Remove") == null);
+    }
+}
+
+test "deleting another header preserves shadowed case variants" {
+    try checkSurvivor("extra_headers", false, "\"Foo\" : \"\\u0041\"");
+}
+
+test "deleting the first of two equal paths retains the second spelling" {
+    try checkSurvivor("skills_dirs", false, "\"\\u0061bc\"");
+}
+
+test "collection reset preserves members of the other collections" {
+    try checkSurvivor("mcp_servers", true, "\"Foo\" : \"\\u0041\"");
 }
