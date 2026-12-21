@@ -142,7 +142,10 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
         else => &.{ words.switch_tab, words.scroll },
     };
     var n = keys.len;
-    while (n > 0 and kit.hintWidth(keys[0..n]) + 2 + theme.width(words.close) > body.width) n -= 1;
+    // The footer drops its right-hand hint if a copy notice needs the space.
+    if (s.tab != .stats or s.stats.notice == null) {
+        while (n > 0 and kit.hintWidth(keys[0..n]) + 2 + theme.width(words.close) > body.width) n -= 1;
+    }
     kit.footer(pal, win, win.height - 1, keys[0..n], &.{words.close});
     if (win.height == 2) return;
     // Keep at least one scrollable row, even on very short screens.
@@ -155,7 +158,6 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
             tabs(pal, body, modes_y, &words.modes, @backingInt(s.usage.mode), .default);
         top = @min(4, win.height - 2);
     }
-    if (s.tab == .stats) s.stats.width = body.width;
     const page = win.height - top - 1;
     var lines = try s.layout(a, body.width, page, input);
     var port = TextViewer.viewport(win, page, lines.len, x);

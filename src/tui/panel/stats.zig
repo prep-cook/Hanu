@@ -20,7 +20,6 @@ const Writer = std.Io.Writer;
 state: union(enum) { idle, loading, ready: *rt.stats.Snapshot, failed } = .idle,
 range: Range = .all,
 mode: enum { overview, models } = .overview,
-width: u16 = 58,
 notice: ?[]const u8 = null,
 
 pub fn deinit(u: *Stats) void {
@@ -111,14 +110,14 @@ fn rangeName(u: *const Stats, words: *const Words) []const u8 {
 const Format = enum { screen, copy };
 
 fn tokenCount(a: A, n: u64, format: Format) ![]const u8 {
-    if (format == .screen) {
-        for ([_]u64{ 1_000_000_000, 1_000_000, 1000 }, "GMk") |unit, suffix| {
-            if (n < unit) continue;
-            const value = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(unit));
-            return a.print("{d:.1}{c}", .{ value, suffix });
-        }
+    if (format == .copy or n < 1000) return a.print("{d}", .{n});
+    var unit: u64 = 1000;
+    for ("kMGTPE") |suffix| {
+        const tenths = scale(n, 10, unit);
+        if (tenths < 10_000) return a.print("{d}.{d}{c}", .{ tenths / 10, tenths % 10, suffix });
+        unit *= 1000;
     }
-    return a.print("{d}", .{n});
+    unreachable;
 }
 
 fn duration(a: A, ms: u64, words: *const Words, format: Format) ![]const u8 {
@@ -259,6 +258,11 @@ fn date(a: A, day: i64) ![]const u8 {
     return a.print("{s}{d:0>4}-{d:0>2}-{d:0>2}", .{ if (year < 0) "-" else "", @abs(year), md.month.numeric(), @as(u8, md.day_index) + 1 });
 }
 
+fn dailyTokens(day: rt.stats.Day, name: []const u8) ?u64 {
+    for (day.models) |r| if (mem.eql(u8, r.model, name)) return r.totals.tokens();
+    return null;
+}
+
 /// Rank the full selection, not just the dates that fit. Resizing trims
 /// the oldest columns without changing either the legend or the table.
 const Chart = struct {
@@ -272,14 +276,12 @@ const Chart = struct {
     };
     series: [3]Series = undefined,
     count: usize = 0,
-    first: i64,
-    len: u16,
+    first: i64 = 0,
+    len: u16 = 0,
     peak: u64 = 0,
 
-    fn init(t: *const Summary, cols: u16) Chart {
-        const last = t.days[t.days.len - 1].day;
-        const first = @max(t.days[0].day, last + 1 - @as(i64, @min(cols - 6, capacity)));
-        var chart: Chart = .{ .first = first, .len = @intCast(last + 1 - first) };
+    fn ranked(t: *const Summary) Chart {
+        var chart: Chart = .{};
         for (t.models) |r| {
             const total = r.totals.tokens();
             var at: usize = 0;
@@ -292,16 +294,23 @@ const Chart = struct {
             mem.copyBackwards(Series, chart.series[at + 1 .. chart.count], chart.series[at .. chart.count - 1]);
             chart.series[at] = .{ .name = r.model, .total = total };
         }
+        return chart;
+    }
+
+    fn init(t: *const Summary, cols: u16) Chart {
+        var chart = ranked(t);
+        const last = t.days[t.days.len - 1].day;
+        chart.first = @max(t.days[0].day, last + 1 - @as(i64, @min(cols - 6, capacity)));
+        chart.len = @intCast(last + 1 - chart.first);
         var days = mem.reverseIterator(t.days);
         while (days.next()) |day| {
-            if (day.day < first) break;
-            const x: usize = @intCast(day.day - first);
-            for (day.models) |r| for (chart.series[0..chart.count]) |*s| {
-                if (!mem.eql(u8, s.name, r.model)) continue;
-                s.values[x] = r.totals.tokens();
-                chart.peak = @max(chart.peak, r.totals.tokens());
-                break;
-            };
+            if (day.day < chart.first) break;
+            const x: usize = @intCast(day.day - chart.first);
+            for (chart.series[0..chart.count]) |*s| {
+                const n = dailyTokens(day, s.name) orelse continue;
+                s.values[x] = n;
+                chart.peak = @max(chart.peak, n);
+            }
         }
         return chart;
     }
@@ -411,6 +420,32 @@ pub fn copy(u: *const Stats, ui: *@import("../view.zig")) ![]const u8 {
     return words.copy_sent;
 }
 
+/// Stream the whole UTC interval into the bounded writer. Only the ranking
+/// is shared with the chart, not its visible date window.
+fn writeDaily(u: *const Stats, a: A, out: *Writer, today: i64, t: *const Summary, words: *const Words) !void {
+    const top = Chart.ranked(t);
+    var names: [3][]const u8 = undefined;
+    for (top.series[0..top.count], 0..) |*s, i| names[i] = try modelName(a, s.name, words);
+    const last = if (u.range == .all) t.days[t.days.len - 1].day else today;
+    var day = switch (u.range) {
+        .all => t.days[0].day,
+        .week => today - 6,
+        .month => today - 29,
+    };
+    try out.print("{s}\n", .{words.daily});
+    var remaining = t.days;
+    while (day <= last) : (day += 1) {
+        const active = remaining.len != 0 and remaining[0].day == day;
+        const label = try date(a, day);
+        defer a.free(label);
+        for (top.series[0..top.count], 0..) |*s, i| {
+            const n = if (active) dailyTokens(remaining[0], s.name) orelse 0 else 0;
+            try out.print("{s}\t{s}\t{d}\n", .{ label, names[i], n });
+        }
+        if (active) remaining = remaining[1..];
+    }
+}
+
 fn writeReport(u: *const Stats, a: A, out: *Writer, st: *const rt.stats.Snapshot, t: *const Summary, words: *const Words) !void {
     try out.print("{s} · {s} · {s}\n", .{ words.stats_modes[@backingInt(u.mode)], words.machine, u.rangeName(words) });
     const table = try u.tableFor(a, t, words);
@@ -436,16 +471,7 @@ fn writeReport(u: *const Stats, a: A, out: *Writer, st: *const rt.stats.Snapshot
             }
         },
         .models => {
-            if (t.days.len >= 2) {
-                const chart = Chart.init(t, @max(26, u.width));
-                try out.print("{s}\n", .{words.daily});
-                var names: [3][]const u8 = undefined;
-                for (chart.series[0..chart.count], 0..) |*s, i| names[i] = try modelName(a, s.name, words);
-                for (0..chart.len) |x| {
-                    const day = try date(a, chart.first + @as(i64, @intCast(x)));
-                    for (chart.series[0..chart.count], 0..) |*s, i| try out.print("{s}\t{s}\t{d}\n", .{ day, names[i], s.values[x] orelse 0 });
-                }
-            } else try out.print("{s}\n", .{words.short_series});
+            if (t.days.len != 0) try u.writeDaily(a, out, st.today, t, words);
             try out.print("\n{s}", .{words.agent_columns[2]});
             for (words.columns) |label| try out.print("\t{s}", .{label});
             try out.writeByte('\n');
@@ -466,4 +492,17 @@ test "Stats axis labels fit five cells even at the counter limit" {
         try std.testing.expectEqualStrings(label, try axisLabel(ar.allocator(), n));
     }
     try std.testing.expectEqualStrings("1969-12-31", try date(ar.allocator(), -1));
+}
+
+test "Stats token counts carry rounded tenths without changing exact copies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u64{ 999_949, 999_950, 999_960, 999_960_000, 999_960_000_000, std.math.maxInt(u64) }, [_][]const u8{ "999.9k", "1.0M", "1.0M", "1.0G", "1.0T", "18.4E" }) |n, expected| {
+        try std.testing.expectEqualStrings(expected, try tokenCount(a, n, .screen));
+        try std.testing.expectEqualStrings(try a.print("{d}", .{n}), try tokenCount(a, n, .copy));
+    }
+    for ([_]u64{ 999_960, 999_960_000, 999_960_000_000 }, [_][]const u8{ "1.0M", "1.0B", "1.0T" }) |n, expected| {
+        try std.testing.expectEqualStrings(expected, try axisLabel(a, n));
+    }
 }

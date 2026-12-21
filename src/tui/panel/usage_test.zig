@@ -302,7 +302,7 @@ test "Stats says loading… until the worker delivers, and when the sessions can
     try testing.expect(has(try screenText(a, w), "loading…"));
     u.stats.loaded(null);
     try u.render(a, w, theme.palette(.main), .{ .meter = .{}, .rows = &.{} });
-    try testing.expect(has(try screenText(a, w), "Cannot read the sessions"));
+    try testing.expect(has(try screenText(a, w), "Cannot read sessions"));
 }
 
 /// Counts the bytes live at once through it.
@@ -979,6 +979,7 @@ test "Stats golden chart spans, margins, overlaps, ranking, exact copy and resiz
     u.cursor().top = 30;
     _ = u.key(.{ .codepoint = ']' }, false);
     try testing.expectEqual(0, u.cursor().top);
+    var first_report: ?[]const u8 = null;
     for ([_]u16{ 26, 27, 29, 30, 40, 60, 120, 60, 30 }, [_]u16{ 0, 0, 0, 20, 30, 50, 52, 50, 20 }) |cols, span| {
         const w = try testWindow(a, cols, 70);
         try u.render(a, w, theme.palette(.main), .{});
@@ -990,6 +991,15 @@ test "Stats golden chart spans, margins, overlaps, ranking, exact copy and resiz
             try testing.expect(line.len == 0 or mem.startsWith(u8, line, "  "));
             try testing.expect(theme.width(line) <= cols - 2);
         }
+        ui.pending.clearRetainingCapacity();
+        try decoder.feed(&Keys{ .panel = &u, .view = &ui }, "\x13");
+        const plain = try copied(a, ui.pending.items);
+        try testing.expect(has(plain, "2024-10-02\ta\t1234569\n2024-10-02\tb\t1234569\n2024-10-02\tc\t1234569"));
+        try testing.expect(has(plain, "2024-10-03\ta\t0") and has(plain, "2024-10-04\tc\t1234569"));
+        try testing.expectEqual(71, mem.count(u8, plain, "\ta\t"));
+        try testing.expect(has(plain, "2024-07-26\ta\t10") and has(plain, "2024-07-27\tc\t0"));
+        if (first_report) |first| try testing.expectEqualStrings(first, plain) else first_report = plain;
+        try testing.expect(has(plain, "模型模型模型模型模型模型模型\t2469141\t10\t7"));
         if (span == 0) continue;
         const top = try rowStarting(a, w, "1.2M┼");
         try testing.expectEqual(span + 8, theme.width(top));
@@ -998,13 +1008,6 @@ test "Stats golden chart spans, margins, overlaps, ranking, exact copy and resiz
         try testing.expect(mem.endsWith(u8, top, "─ ─"));
         try testing.expectEqual(6, mem.count(u8, text, "┤"));
         try testing.expectEqual(2, mem.count(u8, text, "┼"));
-        ui.pending.clearRetainingCapacity();
-        try decoder.feed(&Keys{ .panel = &u, .view = &ui }, "\x13");
-        const plain = try copied(a, ui.pending.items);
-        try testing.expect(has(plain, "2024-10-02\ta\t1234569\n2024-10-02\tb\t1234569\n2024-10-02\tc\t1234569"));
-        try testing.expect(has(plain, "2024-10-03\ta\t0") and has(plain, "2024-10-04\tc\t1234569"));
-        try testing.expectEqual(span, mem.count(u8, plain, "\ta\t"));
-        try testing.expect(has(plain, "模型模型模型模型模型模型模型\t2469141\t10\t7"));
     }
     u.cursor().top = 25;
     _ = u.key(.{ .codepoint = 'r' }, false);
@@ -1012,6 +1015,14 @@ test "Stats golden chart spans, margins, overlaps, ranking, exact copy and resiz
     const wide = try testWindow(a, 120, 40);
     try u.render(a, wide, theme.palette(.main), .{});
     try testing.expectEqualStrings("   1.2M┼─ ─", try rowStarting(a, wide, "1.2M┼"));
+    for ([_]usize{ 7, 30 }, [_][]const u8{ "2024-09-28", "2024-09-05" }) |days, start| {
+        ui.pending.clearRetainingCapacity();
+        try decoder.feed(&Keys{ .panel = &u, .view = &ui }, "\x13");
+        const plain = try copied(a, ui.pending.items);
+        try testing.expectEqual(days, mem.count(u8, plain, "\ta\t"));
+        try testing.expect(has(plain, start) and !has(plain, "2024-07-26"));
+        _ = u.key(.{ .codepoint = 'r' }, false);
+    }
     try testing.expectEqualDeep(reads, st.reads);
 }
 
@@ -1056,7 +1067,7 @@ test "Stats Overview writes coverage, copy refusal and sanitized reports" {
     try testing.expectEqualStrings(@import("../i18n.zig").of(.en).settings.copy_large, u.stats.notice.?);
 }
 
-test "Stats copy notices and close hint fit together at 26 through 30 columns" {
+test "Stats copy notices take priority over the close hint from 26 columns" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1065,13 +1076,15 @@ test "Stats copy notices and close hint fit together at 26 through 30 columns" {
     _ = try statsWindow(a, 60, &u);
     for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }) |lang| {
         const words = @import("../i18n.zig").of(lang).settings;
-        for (26..31) |cols| {
+        for (26..45) |cols| {
             const small = try testWindow(a, @intCast(cols), 20);
-            for ([_][]const u8{ words.copy_sent, words.copy_large }) |notice| {
+            for ([_][]const u8{ words.copy_sent, words.copy_large, words.loading, words.empty_range, words.stats_failed }) |notice| {
                 u.stats.notice = notice;
                 try u.render(a, small, theme.palette(.main), .{ .lang = lang });
                 const footer = try rowText(a, small, 19);
-                try testing.expect(has(footer, notice) and mem.endsWith(u8, footer, words.close));
+                try testing.expect(has(footer, notice));
+                const fits = theme.width(notice) + 2 + theme.width(words.close) <= cols - 4;
+                try testing.expectEqual(fits, mem.endsWith(u8, footer, words.close));
             }
         }
     }
@@ -1188,4 +1201,27 @@ test "Stats heatmap fits November between wide month labels in both Chinese loca
             _ = u.key(.{ .codepoint = '[' }, false);
         }
     }
+}
+
+test "Models copy includes a lone active day and refuses oversized daily rows without sending a prefix" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try sessionLog(a, tmp.dir, "p/one", "atlas", &.{ response(now - 100_000 * ms_per_day, 1, 0, 0, 1), response(now - ms_per_day, 4, 0, 5, 1) }, "");
+    var panel: Settings = .{ .tab = .stats };
+    defer panel.deinit();
+    panel.stats.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
+    var ui: @import("../view.zig") = .{ .a = a, .io = testing.io, .host = "host", .model = "m", .effort = "low" };
+    defer ui.deinit();
+    _ = panel.key(.{ .codepoint = ']' }, false);
+    _ = try panel.keyWithView(&ui, copy_key, false);
+    try testing.expectEqual(0, ui.pending.items.len);
+    try testing.expectEqualStrings(@import("../i18n.zig").of(.en).settings.copy_large, panel.stats.notice.?);
+    _ = panel.key(.{ .codepoint = 'r' }, false);
+    _ = try panel.keyWithView(&ui, copy_key, false);
+    const plain = try copied(a, ui.pending.items);
+    try testing.expectEqual(7, mem.count(u8, plain, "\tatlas\t"));
+    try testing.expect(has(plain, "2024-10-03\tatlas\t9\n2024-10-04\tatlas\t0"));
 }
