@@ -251,7 +251,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
 
 pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions) !Config {
     const loaded = try inputs(arena, io, project, env, flags, options, false);
-    if (options.preview) |p| if (p.options.expected) |expected| {
+    if (options.preview) |p| if (p.options.selection_versions) |expected| {
         if (!std.meta.eql(expected, loaded.versions())) return error.FileChanged;
     };
     var s = loaded.settings;
@@ -276,6 +276,15 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     if (purpose == .run or purpose == .probe) {
         const effort = try bind(&s, loaded.layers, entry, purpose == .probe);
         s.reasoning_effort = entry.selectEffort(effort, purpose == .probe) catch |err| {
+            // Only a User model choice can survive an unsupported Project
+            // override. Keep launch and ordinary Config edits strict.
+            if (err == error.UnsupportedEffort and s.sources[comptime keyIndex("reasoning_effort")] == .project and
+                options.preview != null and options.preview.?.options.target == .user and options.preview.?.options.selection_versions != null)
+            {
+                _ = try api.mode(s.transport, s.store);
+                _ = try schema.validate(arena, s, purpose, api);
+                return error.UnsupportedProjectEffort;
+            }
             if (err == error.EffortRequired) std.log.warn("EffortRequired: choose --effort from {f}", .{std.json.fmt(entry.efforts.?, .{})});
             return err;
         };
@@ -316,7 +325,11 @@ pub const Item = struct {
 /// Read target and effective values from one resolution, including staged files.
 pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, options: ExplainOptions) ![]const Item {
     var preview: schema.Preview = .{ .options = options };
-    const cfg = try resolve(arena, io, project, env, options.flags, .{ .purpose = .run, .diagnostic = options.diagnostic, .preview = &preview });
+    const cfg = resolve(arena, io, project, env, options.flags, .{ .purpose = .run, .diagnostic = options.diagnostic, .preview = &preview }) catch |err| {
+        if (err != error.UnsupportedProjectEffort) return err;
+        if (options.resolved) |out| out.* = null;
+        return &.{};
+    };
     if (options.target_bytes) |out| out.* = preview.raw;
     if (options.resolved) |out| out.* = cfg.settings;
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, preview.raw orelse "{}", .{ .parse_numbers = false });

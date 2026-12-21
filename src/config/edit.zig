@@ -25,7 +25,7 @@ pub fn Edit(comptime config: type) type {
 
         target: Target,
         write: files.Write,
-        expected: ?[4]?[32]u8 = null,
+        selection_versions: ?[4]?[32]u8 = null,
 
         /// Interactive Save checks the complete next launch. CLI set validates only its own layer.
         pub fn save(edit: Self, a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, additional: files.Writes, completed: *files.Completed) !void {
@@ -40,7 +40,7 @@ pub fn Edit(comptime config: type) type {
             }
             _ = try config.explain(a, io, project, env, .{
                 .target = edit.target,
-                .expected = edit.expected,
+                .selection_versions = edit.selection_versions,
                 .flags = flags,
                 .config_json = edit.write.bytes,
                 .models_json = if (catalog) |c| c.bytes else null,

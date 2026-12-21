@@ -310,7 +310,10 @@ pub const Selection = struct {
         const disk = inputs.settings;
         const fixed = self.launch.settings;
         const api = self.launch.api;
-        const urls = try transport.endpoints(a, disk.base_url, api);
+        const urls = transport.endpoints(a, disk.base_url, api) catch |err| switch (err) {
+            error.InvalidBaseUrl => return .{ .inputs = inputs, .compatible = false },
+            else => return err,
+        };
         const compatible = eql(u8, urls.base, self.launch.urls.base) and eql(u8, disk.api_key_env, fixed.api_key_env) and
             disk.store == fixed.store and (api.mode(disk.transport, disk.store) catch null) == fixed.transport and
             sameHeaders(disk.extra_headers, fixed.extra_headers);
@@ -320,24 +323,42 @@ pub const Selection = struct {
     fn row(self: *const Selection, snap: *const Snapshot, live: rt.Selection, id: Text) Model.Row {
         const current = eql(u8, id, live.model);
         const found = snap.inputs.directory.get(id);
-        const entry = found orelse self.launch.directory.get(id) orelse Entry{};
-        const removed = current and found == null;
-        const api = if (removed) self.launch.api else entry.transportApi();
-        // A disappeared live entry keeps its already-authorized connection.
-        // A switch always checks the candidate before Project overlays.
-        const trusted = if (removed) self.launch.api else (snap.inputs.trusted.user.?.get(id) orelse Entry{}).trustedApi();
+        var entry = found orelse self.launch.directory.get(id) orelse Entry{};
+        // Effort changes keep the live API and its already-authorized key.
+        if (current) entry.api = switch (self.launch.api) {
+            .messages => .messages,
+            .chat_completions => .chat_completions,
+            .responses => .responses,
+        };
         var levels: std.EnumSet(Effort) = .empty;
         for (std.enums.values(Effort)) |level| {
             if (entry.supports(level) orelse true) levels.insert(level);
         }
-        if (removed) levels = levels.intersectWith(live.levels);
+        if (current) return .{
+            .model = id,
+            .notes = entry.notes,
+            .levels = if (found == null) levels.intersectWith(live.levels) else levels,
+            .effort = live.effort,
+            .price = live.price,
+            .context_window = live.context_window,
+            .context_budget = live.context_budget,
+            .max_tokens = live.max_tokens,
+        };
+
+        const api = entry.transportApi();
+        const trusted = (snap.inputs.trusted.user.?.get(id) orelse Entry{}).trustedApi();
         var s: schema.Settings = .{ .model = id };
         var invalid = false;
-        const level = config.bind(&s, snap.inputs.layers, entry, false) catch blk: {
+        // The only other unlisted ID is the launch model. Saving a new
+        // default may already have rebound its original settings on disk.
+        const level = if (found == null) launch: {
+            s = self.launch.settings;
+            break :launch s.reasoning_effort;
+        } else config.bind(&s, snap.inputs.layers, entry, false) catch blk: {
             invalid = true;
             break :blk null;
         };
-        const effort = if (current) live.effort else if (entry.selectEffort(level, false)) |name|
+        const effort = if (entry.selectEffort(level, false)) |name|
             std.meta.stringToEnum(Effort, name)
         else |_|
             null;
@@ -348,11 +369,11 @@ pub const Selection = struct {
             .notes = entry.notes,
             .levels = levels,
             .effort = effort,
-            .price = if (current) live.price else @import("launch.zig").startupPrice(api, entry.price, .{}) catch unreachable,
-            .context_window = if (current) live.context_window else s.context_window,
-            .context_budget = if (current) live.context_budget else s.context_budget,
-            .max_tokens = if (current) live.max_tokens else entry.max_tokens,
-            .disabled = if (!compatible) .restart else if (invalid and !current) .budget else null,
+            .price = @import("launch.zig").startupPrice(api, entry.price, .{}) catch unreachable,
+            .context_window = s.context_window,
+            .context_budget = s.context_budget,
+            .max_tokens = entry.max_tokens,
+            .disabled = if (!compatible) .restart else if (invalid) .budget else null,
         };
     }
 
@@ -366,10 +387,15 @@ pub const Selection = struct {
         defer scratch.deinit();
         const snap = try self.read(scratch.allocator());
         const dir = snap.inputs.directory;
-        const rows = try a.alloc(Model.Row, dir.count() + @as(usize, @intFromBool(!dir.contains(live.model))));
+        const initial = self.launch.settings.model;
+        var extra: [2]Text = undefined;
+        var missing = std.ArrayList(Text).initBuffer(&extra);
+        if (!dir.contains(live.model)) missing.appendAssumeCapacity(live.model);
+        if (!eql(u8, initial, live.model) and !dir.contains(initial)) missing.appendAssumeCapacity(initial);
+        const rows = try a.alloc(Model.Row, dir.count() + missing.items.len);
         var ids = dir.keyIterator();
         for (rows) |*r| {
-            const id = if (ids.next()) |key| key.* else live.model;
+            const id = if (ids.next()) |key| key.* else missing.pop().?;
             r.* = self.row(&snap, live, try a.dupe(u8, id));
             if (r.notes) |notes| r.notes = try a.dupe(u8, notes);
         }
@@ -386,7 +412,7 @@ pub const Selection = struct {
         const snap = try self.read(tmp);
         if (!std.meta.eql(choice.versions, snap.inputs.versions())) return error.FileChanged;
         const id = choice.model orelse live.model;
-        if (!eql(u8, id, live.model) and !snap.inputs.directory.contains(id)) return error.UnknownModel;
+        if (!eql(u8, id, live.model) and !eql(u8, id, self.launch.settings.model) and !snap.inputs.directory.contains(id)) return error.UnknownModel;
         const candidate = self.row(&snap, live, id);
         if (candidate.disabled) |reason| return switch (reason) {
             .restart => error.RestartRequired,
@@ -426,14 +452,19 @@ pub const Selection = struct {
 
         var staged = choice.versions;
         staged[0] = version(edit.write.bytes);
-        edit.expected = staged;
-        var next: schema.Settings = undefined;
+        edit.selection_versions = staged;
+        var resolved: ?schema.Settings = undefined;
         _ = try config.explain(tmp, adapter.io, adapter.project, adapter.env, .{
             .flags = adapter.flags,
             .config_json = edit.write.bytes,
-            .expected = staged,
-            .resolved = &next,
+            .selection_versions = staged,
+            .resolved = &resolved,
         });
+        const next = resolved orelse return .{
+            .project = true,
+            .install = null,
+            .dir_sync_failed = try adapter.save(tmp, edit),
+        };
         const model_source = next.sources[model_key];
         const effort_source = next.sources[effort_key];
         if (effort_source == .env) return error.EffortLocked;
@@ -444,10 +475,8 @@ pub const Selection = struct {
             if (model_source != .user) {
                 result.install = null;
             } else {
-                // A model change can rebind Project effort, window or budget.
+                // The staged window and budget are for the next launch only.
                 result.install.?.effort = result.next.?.effort;
-                result.install.?.context_window = next.context_window;
-                result.install.?.context_budget = next.context_budget;
             }
         } else if (effort_source != .user) result.install = null;
         result.dir_sync_failed = try adapter.save(tmp, edit);

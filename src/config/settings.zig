@@ -424,8 +424,9 @@ pub fn findKey(name: []const u8) ?Key {
 }
 
 pub const ExplainOptions = struct {
-    resolved: ?*Settings = null,
-    expected: ?[4]?[32]u8 = null,
+    /// A valid User choice with an unsupported Project effort has no next launch.
+    resolved: ?*?Settings = null,
+    selection_versions: ?[4]?[32]u8 = null,
     /// The exact layer read by explain, for stale edit detection before prepare.
     target_bytes: ?*?[]const u8 = null,
     target: Target = .user,
