@@ -32,7 +32,8 @@ pub const Choice = struct {
 pub const Result = struct {
     install: ?rt.Selection,
     launch_error: ?anyerror = null,
-    env: bool = false,
+    /// Name of the environment variable that prevented a save.
+    env: ?Text = null,
     project: bool = false,
     flag: bool = false,
     dir_sync_failed: bool = false,

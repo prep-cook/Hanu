@@ -426,16 +426,22 @@ pub const Selection = struct {
         };
         if (!choice.save) return .{ .install = selected };
 
+        // Match Config's locks on the effective settings before staging.
+        var disk = snap.inputs.settings;
+        _ = config.bind(&disk, snap.inputs.layers, snap.inputs.directory.get(disk.model) orelse .{}, false) catch null;
+        const model_key = comptime schema.keyIndex("model");
+        const effort_key = comptime schema.keyIndex("reasoning_effort");
+        if (choice.model != null and disk.sources[model_key] == .env) return .{ .install = null, .env = schema.keys[model_key].env };
+        if (disk.sources[effort_key] == .env) return .{ .install = null, .env = schema.keys[effort_key].env };
         const changes = [_]config.Edit.Change{
             .{ .name = "model", .text = choice.model },
             .{ .name = "reasoning_effort", .text = @tagName(choice.effort) },
         };
         const edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes);
-        const saved = try edit.saveSelection(tmp, adapter.io, adapter.project, adapter.env, adapter.flags, choice.versions);
+        const saved = try edit.saveSelection(tmp, adapter.io, adapter.project, adapter.env, adapter.flags, choice.versions, choice.model != null);
         return .{
             .install = if (saved.project) null else selected,
             .project = saved.project,
-            .env = saved.env,
             .flag = saved.flag,
             .launch_error = saved.launch_error,
             .dir_sync_failed = saved.dir_sync_failed,

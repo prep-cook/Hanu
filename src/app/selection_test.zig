@@ -325,7 +325,7 @@ test "selection stale: recheck other inputs after staging" {
     const versions = (try f.load()).versions;
     const edit = try config.Edit.prepare(f.a(), t.io, f.tmp.dir, &f.env, .user, &.{.{ .name = "reasoning_effort", .text = "high" }});
     try f.write(overlay, "{\"version\":1,\"models\":{}}");
-    try t.expectError(error.FileChanged, edit.saveSelection(f.a(), t.io, f.tmp.dir, &f.env, &.{}, versions));
+    try t.expectError(error.FileChanged, edit.saveSelection(f.a(), t.io, f.tmp.dir, &f.env, &.{}, versions, false));
     try t.expectError(error.FileNotFound, f.bytes(user));
 }
 
@@ -345,7 +345,8 @@ test "selection live trust: Project Messages uses the launch binding only for A"
     try t.expectError(error.RestartRequired, f.choose("B", .high, false));
     try t.expectEqual(.high, (try f.choose(null, .high, false)).install.?.effort);
     const saved = try f.choose(null, .high, true);
-    try t.expect(saved.project and saved.install == null);
+    try t.expect(!saved.project and saved.install != null);
+    try t.expectEqual(.high, saved.install.?.effort);
     try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"api\":\"responses\"}}}");
     try t.expectError(error.UnsupportedEffort, f.choose(null, .minimal, false));
 }
@@ -435,12 +436,17 @@ fn checkChoice(source: Override, field: Setting) !void {
     try t.expectEqual(200000, session.context_window);
     try t.expectEqual(0, session.context_budget);
     const saved = try f.choose("B", .low, true);
+    const effort = std.mem.eql(u8, field.key, "reasoning_effort");
+    if (source == .environment and effort) {
+        try t.expect(saved.install == null);
+        try t.expectEqualStrings(field.env, saved.env.?);
+        try t.expectEqualStrings("{\"model\":\"A\"}", try f.bytes(user));
+        return;
+    }
     const data = (try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object;
     try t.expectEqualStrings("B", data.get("model").?.string);
     try t.expectEqualStrings("low", data.get("reasoning_effort").?.string);
-    const effort = std.mem.eql(u8, field.key, "reasoning_effort");
     try t.expectEqual(source == .flag and effort, saved.flag);
-    try t.expectEqual(source == .environment and effort, saved.env);
     if (source != .none and std.mem.eql(u8, field.key, "context_budget")) {
         try t.expect(saved.launch_error.? == error.InvalidConfig);
         try t.expectError(error.InvalidConfig, f.start());
@@ -511,4 +517,53 @@ test "selection validates User alone even when the merged launch works" {
     try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"profile\":\"glm\"}}}");
     try f.start();
     try t.expectError(error.InvalidModelsCatalog, f.choose(null, .high, true));
+}
+
+test "selection masks only the keys the choice changes" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{}}}");
+    try f.write(project, "{\"model\":\"A\"}");
+    try f.start();
+    const effort = try f.choose(null, .high, true);
+    try t.expect(!effort.project and effort.install != null);
+    try t.expectEqual(.high, effort.install.?.effort);
+    const data = (try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object;
+    try t.expect(!data.contains("model"));
+    try t.expectEqualStrings("high", data.get("reasoning_effort").?.string);
+
+    try f.write(project, "{\"reasoning_effort\":\"low\"}");
+    const model = try f.choose("B", .low, true);
+    try t.expect(!model.project and model.install != null);
+    try t.expectEqualStrings("B", model.install.?.model);
+    try t.expectEqual(.low, model.install.?.effort);
+    try f.start();
+    try t.expectEqualStrings("B", f.launch.settings.model);
+}
+
+test "selection environment locks only the affected keys" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{}}}");
+    try f.env.put("HANU_MODEL", "A");
+    try f.start();
+    const locked = try f.choose("B", .low, true);
+    try t.expect(locked.install == null);
+    try t.expectEqualStrings("HANU_MODEL", locked.env.?);
+    try t.expectError(error.FileNotFound, f.bytes(user));
+    try t.expectEqualStrings("B", (try f.choose("B", .low, false)).install.?.model);
+    const effort = try f.choose(null, .high, true);
+    try t.expectEqual(.high, effort.install.?.effort);
+    const original = try f.bytes(user);
+    try f.env.put("HANU_REASONING_EFFORT", "high");
+    const blocked = try f.choose(null, .low, true);
+    try t.expect(blocked.install == null);
+    try t.expectEqualStrings("HANU_REASONING_EFFORT", blocked.env.?);
+    try t.expectEqualStrings(original, try f.bytes(user));
+    try t.expectEqual(.low, (try f.choose(null, .low, false)).install.?.effort);
+    f.adapter.flags = &.{ "--effort", "high" };
+    const flag = try f.choose(null, .low, true);
+    try t.expect(flag.env == null and flag.flag and flag.install.?.effort == .low);
 }

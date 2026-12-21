@@ -48,7 +48,6 @@ pub fn Edit(comptime config: type) type {
 
         pub const Saved = struct {
             project: bool,
-            env: bool,
             flag: bool,
             launch_error: ?anyerror,
             dir_sync_failed: bool = false,
@@ -56,7 +55,7 @@ pub fn Edit(comptime config: type) type {
 
         /// Only the User layer decides whether a model default is valid.
         /// The merged launch reports overrides and failures, never run values.
-        pub fn saveSelection(edit: Self, a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, versions: [4]?[32]u8) !Saved {
+        pub fn saveSelection(edit: Self, a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, versions: [4]?[32]u8, writes_model: bool) !Saved {
             if (edit.target != .user) return error.UserOnlyKey;
             if (!std.meta.eql(versions[0], config.version(edit.write.original))) return error.FileChanged;
             var preview: schema.Preview = .{ .options = .{ .config_json = edit.write.bytes } };
@@ -80,10 +79,12 @@ pub fn Edit(comptime config: type) type {
             };
             const model = next.sources[comptime schema.keyIndex("model")];
             const effort = next.sources[comptime schema.keyIndex("reasoning_effort")];
+            const changes_model = writes_model and !mem.eql(u8, user.model, next.model);
+            // Read the winning layer even if the merged budget or effort was invalid.
+            const changes_effort = if (staged.layers.get(effort).effort) |value| !mem.eql(u8, user.reasoning_effort, value) else false;
             var saved: Saved = .{
-                .project = model == .project or effort == .project,
-                .env = model == .env or effort == .env,
-                .flag = model == .flag or effort == .flag,
+                .project = (changes_model and model == .project) or (changes_effort and effort == .project),
+                .flag = (changes_model and model == .flag) or (changes_effort and effort == .flag),
                 .launch_error = launch_error,
             };
             edit.publish(a, io, project) catch |err| {
