@@ -4,6 +4,12 @@ Workers post events to `Mail` (`runtime/queue.zig`). Only the runtime owner disp
 
 Frontends use `Runtime` queries instead of reading the session or mailbox. `mail()` takes the mailbox lock; `position()`, `replay()` and `effects()` are owner views whose borrowed data expires on publication. `committed()` projects the selected head, never the Bash draft. `BgAnswer.kind` distinguishes listings, cancellation outcomes and discarded reservations independently of display text.
 
+## Idle model selection
+
+Only the owner can install a choice. Refuse shutdown, an unusable or unsettled session, unknown effects, pending navigation, controls, steering or an eligible auto-wake. Never queue the choice. The owner admits no turn between validation, save and installation.
+
+On an ID change, `install` copies the ID and replaces effort, price, window, soft budget and output limit together. `Budget.configured` retains measured counts. For the same ID, only effort changes. Confirmation sends no request and adds no journal record. It leaves the session ID, head, tasks, retry policy and past charges intact. Navigation retains the choice but still resets the link.
+
 ## Headless turns
 
 Create `HeadlessHost` before `Runtime.init` and retain it through `deinit`. The observer and options are fixed at initialization. The owner calls `charged` with each billable attempt’s usage and either a `ServedModel` for a completed response (name optional) or `null` for a failed attempt. Only completed attempts count as turns; no extra JSON event is emitted.

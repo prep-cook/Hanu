@@ -48,11 +48,7 @@ fn scalar(a: A, encoded: Text) !Text {
     return a.dupe(u8, encoded);
 }
 
-fn version(raw: ?Text) ?[32]u8 {
-    var hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(raw orelse return null, &hash, .{});
-    return hash;
-}
+const version = config.version;
 
 const Value = std.json.Value;
 
@@ -161,6 +157,16 @@ fn collection(a: A, root: Value, key: Text, entries: []const Panel.Entry, saving
     return std.json.Stringify.valueAlloc(a, obj, .{});
 }
 
+/// A failed directory sync after replacement is a warning, not a retry.
+fn save(self: *const Adapter, tmp: A, edit: config.Edit) !bool {
+    var completed: config.files.Completed = undefined;
+    edit.save(tmp, self.io, self.project, self.env, self.flags, .initFill(null), &completed) catch |err| {
+        if (err == error.DirectorySyncFailed and completed.contains(.@"config.json")) return true;
+        return err;
+    };
+    return false;
+}
+
 fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     const self: *const Adapter = @ptrCast(@alignCast(ctx));
     var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&self.gpa));
@@ -267,15 +273,187 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
             if (row.collection and row.entries.len == 0) row.entries = try projectEntries(a, tmp, row.*, root);
         }
     }
-    if (saving) {
-        var completed: config.files.Completed = undefined;
-        edit.?.save(tmp, self.io, self.project, self.env, self.flags, .initFill(null), &completed) catch |err| {
-            if (err != error.DirectorySyncFailed or !completed.contains(.@"config.json")) return err;
-            result.dir_sync_failed = true;
-        };
-    }
+    if (saving) result.dir_sync_failed = try self.save(tmp, edit.?);
     return result;
 }
+
+const rt = @import("hanu_runtime");
+const transport = @import("hanu_provider").transport;
+const Effort = config.models.Effort;
+const Entry = config.models.Entry;
+const Model = tui.ModelChoice;
+const eql = std.mem.eql;
+
+pub const Selection = struct {
+    settings: *const Adapter,
+    launch: *const config.Config,
+    saved_key: bool,
+
+    pub fn service(self: *const Selection) Model.Service {
+        return .{ .ctx = self, .load = load, .confirm = confirm };
+    }
+
+    const Snapshot = struct {
+        inputs: config.Inputs,
+        compatible: bool,
+    };
+
+    fn sameHeaders(lhs: []const std.http.Header, rhs: []const std.http.Header) bool {
+        if (lhs.len != rhs.len) return false;
+        for (lhs, rhs) |l, r| if (!std.ascii.eqlIgnoreCase(l.name, r.name) or !eql(u8, l.value, r.value)) return false;
+        return true;
+    }
+
+    fn read(self: *const Selection, a: A) !Snapshot {
+        const ctx = self.settings;
+        const inputs = try config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .run, true);
+        const disk = inputs.settings;
+        const fixed = self.launch.settings;
+        const api = self.launch.api;
+        const urls = try transport.endpoints(a, disk.base_url, api);
+        const compatible = eql(u8, urls.base, self.launch.urls.base) and eql(u8, disk.api_key_env, fixed.api_key_env) and
+            disk.store == fixed.store and (api.mode(disk.transport, disk.store) catch null) == fixed.transport and
+            sameHeaders(disk.extra_headers, fixed.extra_headers);
+        return .{ .inputs = inputs, .compatible = compatible };
+    }
+
+    fn row(self: *const Selection, snap: *const Snapshot, live: rt.Selection, id: Text) Model.Row {
+        const current = eql(u8, id, live.model);
+        const found = snap.inputs.directory.get(id);
+        const entry = found orelse self.launch.directory.get(id) orelse Entry{};
+        const removed = current and found == null;
+        const api = if (removed) self.launch.api else entry.transportApi();
+        // A disappeared live entry keeps its already-authorized connection.
+        // A switch always checks the candidate before Project overlays.
+        const trusted = if (removed) self.launch.api else (snap.inputs.trusted.user.?.get(id) orelse Entry{}).trustedApi();
+        var levels: std.EnumSet(Effort) = .empty;
+        for (std.enums.values(Effort)) |level| {
+            if (entry.supports(level) orelse true) levels.insert(level);
+        }
+        if (removed) levels = levels.intersectWith(live.levels);
+        var s: schema.Settings = .{ .model = id };
+        var invalid = false;
+        const level = config.bind(&s, snap.inputs.layers, entry, false) catch blk: {
+            invalid = true;
+            break :blk null;
+        };
+        const effort = if (current) live.effort else if (entry.selectEffort(level, false)) |name|
+            std.meta.stringToEnum(Effort, name)
+        else |_|
+            null;
+        const compatible = snap.compatible and std.meta.eql(api, self.launch.api) and
+            (!self.saved_key or (trusted != null and std.meta.eql(trusted.?, api)));
+        return .{
+            .model = id,
+            .notes = entry.notes,
+            .levels = levels,
+            .effort = effort,
+            .price = if (current) live.price else @import("launch.zig").startupPrice(api, entry.price, .{}) catch unreachable,
+            .context_window = if (current) live.context_window else s.context_window,
+            .context_budget = if (current) live.context_budget else s.context_budget,
+            .max_tokens = if (current) live.max_tokens else entry.max_tokens,
+            .disabled = if (!compatible) .restart else if (invalid and !current) .budget else null,
+        };
+    }
+
+    fn less(_: void, l: Model.Row, r: Model.Row) bool {
+        return std.mem.lessThan(u8, l.model, r.model);
+    }
+
+    fn load(ctx: *const anyopaque, a: A, live: rt.Selection) !Model.Catalog {
+        const self: *const Selection = @ptrCast(@alignCast(ctx));
+        var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&self.settings.gpa));
+        defer scratch.deinit();
+        const snap = try self.read(scratch.allocator());
+        const dir = snap.inputs.directory;
+        const rows = try a.alloc(Model.Row, dir.count() + @as(usize, @intFromBool(!dir.contains(live.model))));
+        var ids = dir.keyIterator();
+        for (rows) |*r| {
+            const id = if (ids.next()) |key| key.* else live.model;
+            r.* = self.row(&snap, live, try a.dupe(u8, id));
+            if (r.notes) |notes| r.notes = try a.dupe(u8, notes);
+        }
+        std.mem.sort(Model.Row, rows, {}, less);
+        return .{ .rows = rows, .versions = snap.inputs.versions() };
+    }
+
+    fn confirm(ctx: *const anyopaque, a: A, live: rt.Selection, choice: Model.Choice) !Model.Result {
+        const self: *const Selection = @ptrCast(@alignCast(ctx));
+        const adapter = self.settings;
+        var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&adapter.gpa));
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        const snap = try self.read(tmp);
+        if (!std.meta.eql(choice.versions, snap.inputs.versions())) return error.FileChanged;
+        const id = choice.model orelse live.model;
+        if (!eql(u8, id, live.model) and !snap.inputs.directory.contains(id)) return error.UnknownModel;
+        const candidate = self.row(&snap, live, id);
+        if (candidate.disabled) |reason| return switch (reason) {
+            .restart => error.RestartRequired,
+            .budget => error.InvalidConfig,
+        };
+        if (!candidate.levels.contains(choice.effort)) return error.UnsupportedEffort;
+        var result: Model.Result = .{ .install = .{
+            .model = try a.dupe(u8, id),
+            .effort = choice.effort,
+            .levels = candidate.levels,
+            .price = candidate.price,
+            .context_window = candidate.context_window,
+            .context_budget = candidate.context_budget,
+            .max_tokens = candidate.max_tokens,
+        } };
+        if (!choice.save) return result;
+
+        const model_key = comptime schema.keyIndex("model");
+        const effort_key = comptime schema.keyIndex("reasoning_effort");
+        if (choice.model != null and snap.inputs.settings.sources[model_key] == .env) return error.ModelLocked;
+        const effort = @tagName(choice.effort);
+        const changes = [_]config.Edit.Change{
+            .{ .name = "model", .text = id },
+            .{ .name = "reasoning_effort", .text = effort },
+        };
+        var edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes);
+        if (!std.meta.eql(choice.versions[0], version(edit.write.original))) return error.FileChanged;
+
+        // Project and flags can hide an invalid User default. Check that layer
+        // with its own model and catalog before resolving the next launch.
+        var user: schema.Settings = .{};
+        var layers = config.Layers.initFill(.{});
+        try user.apply(tmp, edit.write.bytes, layers.getPtr(.user), true, .run);
+        const entry = snap.inputs.trusted.user.?.get(user.model) orelse Entry{};
+        _ = try entry.selectEffort(effort, false);
+        if (choice.model != null) _ = try config.bind(&user, layers, entry, false);
+
+        var staged = choice.versions;
+        staged[0] = version(edit.write.bytes);
+        edit.expected = staged;
+        var next: schema.Settings = undefined;
+        _ = try config.explain(tmp, adapter.io, adapter.project, adapter.env, .{
+            .flags = adapter.flags,
+            .config_json = edit.write.bytes,
+            .expected = staged,
+            .resolved = &next,
+        });
+        const model_source = next.sources[model_key];
+        const effort_source = next.sources[effort_key];
+        if (effort_source == .env) return error.EffortLocked;
+        result.project = model_source == .project or effort_source == .project;
+        result.flag = model_source == .flag or effort_source == .flag;
+        result.next = .{ .model = try a.dupe(u8, next.model), .effort = std.meta.stringToEnum(Effort, next.reasoning_effort).? };
+        if (choice.model != null and !eql(u8, id, live.model)) {
+            if (model_source != .user) {
+                result.install = null;
+            } else {
+                // A model change can rebind Project effort, window or budget.
+                result.install.?.effort = result.next.?.effort;
+                result.install.?.context_window = next.context_window;
+                result.install.?.context_budget = next.context_budget;
+            }
+        } else if (effort_source != .user) result.install = null;
+        result.dir_sync_failed = try adapter.save(tmp, edit);
+        return result;
+    }
+};
 
 test "project locks follow the schema, including collections; environment locks both scopes" {
     const t = std.testing;
@@ -590,4 +768,8 @@ test "adapter wipes the raw config and all parsed secret copies in scratch" {
         }
     } else return error.MissingRow;
     try t.expect(std.mem.find(u8, storage, token) == null);
+}
+
+test {
+    _ = @import("selection_test.zig");
 }

@@ -10,7 +10,7 @@ Inside `src/provider`:
 
 Inside `src/app/`:
 
-- `settings.zig` adapts Config requests to the launch directory, environment and flags. It keeps saved secrets out of the TUI, validates collection edits offline and uses the same writer as the CLI.
+- `settings.zig` adapts Config and model selection requests to the launch directory, environment and flags. It keeps saved secrets out of the TUI, validates collection edits offline and uses the same writer as the CLI.
 - `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`.
 - `main.zig` dispatches commands. `launch.zig` checks the launch directory, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
 
@@ -47,7 +47,7 @@ Inside `src/headless/`:
 
 Inside `src/tui/`:
 
-- `app.zig` wires the TTY loop to the runtime. `worker.zig` coordinates turns, controls and observer callbacks. It copies the Bash move token and spawn time under the view lock. `term.zig` owns signals and terminal modes. `frame.zig` paints the primary region (`region.zig`) and alternate screen. `opener.zig` handles overlay mouse input and link opening.
+- `app.zig` wires the TTY loop to the runtime. `model_choice.zig` defines the public rows and selection callbacks. `worker.zig` coordinates turns, controls and observer callbacks. It copies the Bash move token and spawn time under the view lock. `term.zig` owns signals and terminal modes. `frame.zig` paints the primary region (`region.zig`) and alternate screen. `opener.zig` handles overlay mouse input and link opening.
 - `decoder.zig` frames input. `editor.zig` owns the draft, history, undo, kill ring and paste tokens. `slash.zig` defines the popup and registry; `commands.zig` handles completion and submission.
 - `view.zig` separates shared state from TTY-only `View.ui`. `projection.zig` builds cells from reports and journal replay. `transcript.zig` handles commits, layout, selection and scrolling. `chrome.zig` paints the composer and status lines. `turn_status.zig` tracks streamed output and thinking time and formats turn clocks. `tasks_view.zig` manages the task window, dock and archive tails.
 - `cells.zig` measures blocks and scroll anchors. `bash_cell.zig` groups calls, `bash_activity.zig` classifies them for the summary and `turn_files.zig` maps changed files to rows. Only painting interns links. `text_units.zig` defines text boundaries for raw and Markdown layout. `media.zig` caches local raster previews.

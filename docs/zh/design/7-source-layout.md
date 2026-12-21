@@ -11,7 +11,7 @@
 
 `src/app/` 内部按职责拆分：
 
-- `settings.zig` 用启动目录、环境变量和命令行参数处理配置页请求。它不向 TUI 传递已保存的敏感值，离线校验列表和映射的修改，与 CLI 共用配置写入逻辑。
+- `settings.zig` 用启动目录、环境变量和命令行参数处理配置页和模型选择请求。它不向 TUI 传递已保存的敏感值，离线校验列表和映射的修改，与 CLI 共用配置写入逻辑。
 - `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。
 - `main.zig` 分派命令。`launch.zig` 检查启动目录、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
 
@@ -48,7 +48,7 @@
 
 `src/tui/` 内的职责：
 
-- `app.zig` 把 TTY 主循环接入运行时。`worker.zig` 协调轮次、控制命令和观察者回调，在视图锁内复制可转到后台的 Bash 调用令牌和启动时间。`term.zig` 管理信号与终端模式。`frame.zig` 绘制主屏区域（`region.zig`）和备用屏幕。`opener.zig` 处理浮层鼠标输入与链接打开。
+- `app.zig` 把 TTY 主循环接入运行时。`model_choice.zig` 定义公开的模型行数据和选择回调。`worker.zig` 协调轮次、控制命令和观察者回调，在视图锁内复制可转到后台的 Bash 调用令牌和启动时间。`term.zig` 管理信号与终端模式。`frame.zig` 绘制主屏区域（`region.zig`）和备用屏幕。`opener.zig` 处理浮层鼠标输入与链接打开。
 - `decoder.zig` 解析输入帧。`editor.zig` 管理草稿、历史、撤销、剪切环与粘贴令牌。`slash.zig` 定义弹窗与命令表，`commands.zig` 负责补全和提交。
 - `view.zig` 分离共享状态与 TTY 独占的 `View.ui`。`projection.zig` 根据报告和日志回放构建单元。`transcript.zig` 负责提交、布局、选区与滚动。`chrome.zig` 绘制输入框和状态栏。`turn_status.zig` 统计流式输出和思考耗时，设置轮次的时间格式。`tasks_view.zig` 管理任务窗口、停靠栏与归档尾读。
 - `cells.zig` 测量块与滚动锚点。`bash_cell.zig` 对调用分组，`bash_activity.zig` 按类别汇总调用，`turn_files.zig` 将变更文件映射到行。只有绘制阶段写入链接池。`text_units.zig` 为原文和 Markdown 布局定义文本边界。`media.zig` 缓存本地图片的光栅预览。

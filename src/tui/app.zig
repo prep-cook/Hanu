@@ -8,6 +8,7 @@ const v = @import("vaxis");
 const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
 pub const theme = @import("theme.zig");
+pub const ModelChoice = @import("model_choice.zig");
 pub const Config = @import("panel/config.zig");
 const View = @import("view.zig");
 const overlays = @import("panel/overlays.zig");
@@ -40,6 +41,7 @@ engine: *rt,
 view: View,
 config_dir: ?[]const u8 = null,
 config: ?Config.Service = null,
+selection: ?ModelChoice.Service = null,
 display: Config.Display = .{},
 cache_dir: ?Io.Dir = null,
 skills: []const []const u8,
@@ -134,6 +136,40 @@ pub fn note(s: *App, msg: []const u8) !void {
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     try s.view.note(msg);
+}
+
+/// Take a copy while the TTY owns the view. A worker never changes selection.
+pub fn modelCatalog(s: *App, a: A) !ModelChoice.Catalog {
+    const service = s.selection.?;
+    const live = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        var copy = s.engine.selection();
+        copy.model = try a.dupe(u8, copy.model);
+        break :blk copy;
+    };
+    return service.load(service.ctx, a, live);
+}
+
+/// Synchronous on the TTY. Do not run endTurn (which can start another
+/// worker) between checking the opening, saving and publishing the new view.
+pub fn confirmModel(s: *App, a: A, opening: u64, choice: ModelChoice.Choice) !ModelChoice.Result {
+    if (s.quitting or !try Worker.joinFinished(s) or s.worker != null) return error.Busy;
+    const mail = s.engine.mail();
+    if (mail.work and !mail.commands) try s.engine.drainCommands();
+    if (s.opened.load(.monotonic) != opening) return error.StaleOpening;
+    try s.engine.checkSelection();
+    const service = s.selection.?;
+    const result = try service.confirm(service.ctx, a, s.engine.selection(), choice);
+    if (result.install) |selected| {
+        s.view.mutex.lockUncancelable(s.io);
+        defer s.view.mutex.unlock(s.io);
+        s.engine.install(selected);
+        s.view.model = s.engine.opts.model;
+        s.view.effort = s.engine.opts.reasoning_effort;
+        s.view.budget = s.engine.budget;
+    }
+    return result;
 }
 
 pub fn busy(s: *const App) bool {
@@ -480,6 +516,7 @@ pub const Status = @import("panel/status.zig");
 
 pub const Preferences = struct {
     config: ?Config.Service = null,
+    selection: ?ModelChoice.Service = null,
     display: Config.Display = .{},
     status: Status.Data = .{},
     started: ?*bool = null,
@@ -600,6 +637,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         },
         .config_dir = prefs.config_dir,
         .config = prefs.config,
+        .selection = prefs.selection,
         .display = prefs.display,
         .cache_dir = prefs.cache_dir,
         .skills = opts.skills,

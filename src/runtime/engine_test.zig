@@ -1829,6 +1829,7 @@ test "wake hint rejects forged and off-lineage IDs but survives cancellation-onl
     r.slots.get(0).?.awaitWorker();
     try t.expect(try r.drainBackground());
     try t.expect(r.canAutoWake());
+    try t.expectError(error.Busy, r.checkSelection());
     const hint = r.pending_wake.?;
     r.pending_wake.?.last_id = m.BlobHash.of("forged");
     try t.expect(!r.canAutoWake());
@@ -2047,6 +2048,12 @@ test "task projection follows equal-count replacement, revocation and discarded 
     // A long-running cancellation target; assertions use owner boundaries, not delays.
     try testWatches(&r, &.{"exec sleep 60"});
     const running = trace.rows[0].?;
+    try r.checkSelection();
+    const slot = r.slots.get(0).?;
+    const prompt = try a.dupe(u8, r.prompt);
+    r.install(.{ .model = "B", .effort = .high });
+    try t.expectEqualStrings(prompt, r.prompt);
+    try t.expect(r.opts.canTask() and r.slots.get(0).? == slot and !slot.stop.load(.acquire));
     try t.expect(running.state == .running and running.start_ms == r.slots.get(0).?.start_ms);
     const g = try r.session.begin(a, .human);
     defer r.session.releaseGuard(g);
@@ -3311,4 +3318,219 @@ test "handover: Responses continues with ordered outputs before exit, then repla
     try t.expectEqual(1, snap.background.len);
     try t.expectEqual(1, std.mem.count(u8, snap.bytes, receipt));
     try t.expectEqualStrings("run\n", try tmp.dir.readFileAlloc(t.io, "count", a, .unlimited));
+}
+
+fn frozenRequest(a: A, r: *Runtime, budget: provider.segment.Budget, snap: m.context.WorkingSnapshot) ![]const u8 {
+    var attempt = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer attempt.deinit();
+    const sample: ?m.task.Facts = if (r.link.opts.api == .responses) .{ .running = 1, .memory = .{} } else null;
+    const req = try Turn.prepare(r, attempt.allocator(), budget, snap, if (r.link.prefix(budget) == null) null else 1, &.{"same low message"}, sample, &.{}, &.{});
+    return a.dupe(u8, req.body);
+}
+
+test "effort byte oracle: only the quoted field changes on all four wires" {
+    const t = std.testing;
+    for ([_]tr.Api{ .responses, .responses, .{ .chat_completions = .glm }, .messages }, [_]provider.segment.Mode{ .ws, .sse, .sse, .sse }) |api, mode| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const base = std.process.Environ.Map.init(a);
+        var opts = ledgerOpts;
+        opts.link.api = api;
+        opts.link.mode = mode;
+        opts.reasoning_effort = "low";
+        var r = try init(t.allocator, t.io, tmp.dir, &base, "/", opts, false, .{});
+        defer r.deinit();
+        const budget = try r.link.budget(true, opts.model);
+        if (mode == .ws) r.link.previous = try t.allocator.dupe(u8, "old");
+        var snap = try r.committed(a);
+        // A foreign replay blob authorizes the public tool call on Messages too.
+        const blob = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .producer = &m.BlobHash.of("other").hex(), .item = .{} }, .{});
+        const ref = (try r.session.putBlob(blob)).hex();
+        snap.bytes = try std.mem.replaceOwned(u8, a,
+            \\{"kind":"user","text":"history"}
+            \\{"kind":"assistant","opaque_ref":"REF","tool_calls":[{"call_id":"c","name":"bash","args":{"command":"echo low"}}]}
+            \\{"kind":"tool_output","call_id":"c","output":"frozen output"}
+            \\
+        , "REF", &ref);
+        const before = try frozenRequest(a, &r, budget, snap);
+        try r.checkSelection();
+        r.install(.{ .model = opts.model, .effort = .high });
+        const after = try frozenRequest(a, &r, budget, snap);
+        const field: []const u8 = switch (api) {
+            .responses => "\"reasoning\":{\"effort\":",
+            .chat_completions => "\"reasoning_effort\":",
+            .messages => "\"output_config\":{\"effort\":",
+        };
+        for ([_][]const u8{ before, after }, [_][]const u8{ "\"low\"", "\"high\"" }) |body, value| {
+            try t.expectEqual(1, std.mem.count(u8, body, field));
+            try t.expect(std.mem.startsWith(u8, body[std.mem.find(u8, body, field).? + field.len ..], value));
+            try t.expect(std.mem.find(u8, body, "frozen output") != null);
+            try t.expect(std.mem.find(u8, body, "same low message") != null);
+            try t.expectEqual(api == .responses, std.mem.find(u8, body, "[background] running: 1") != null);
+            try t.expectEqual(mode != .ws, std.mem.find(u8, body, "echo low") != null);
+            if (api == .responses) try t.expect(std.mem.find(u8, body, "\"prompt_cache_key\":\"sid\"") != null);
+            if (mode == .ws) try t.expect(std.mem.find(u8, body, "\"previous_response_id\":\"old\"") != null);
+        }
+        const start = std.mem.find(u8, before, field).? + field.len;
+        try t.expectEqualStrings(try std.mem.concat(a, u8, &.{ before[0..start], "\"high\"", before[start + "\"low\"".len ..] }), after);
+    }
+}
+
+test "idle install keeps Agent prompt, charges and healthy WS prefix through A B A" {
+    const t = std.testing;
+    const Peer = struct {
+        fn serve(listener: *Io.net.Server, a: A) ![2][]const u8 {
+            const stream = try listener.accept(t.io);
+            defer stream.close(t.io);
+            var in: [32768]u8 = undefined;
+            var out: [1024]u8 = undefined;
+            var reader = stream.reader(t.io, &in);
+            var writer = stream.writer(t.io, &out);
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            var req = try server.receiveHead();
+            var socket = try req.respondWebSocket(.{ .key = req.upgradeRequested().websocket.? });
+            try writer.interface.flush();
+            var bodies: [2][]const u8 = undefined;
+            for (&bodies) |*body| {
+                body.* = try a.dupe(u8, (try socket.readSmallMessage()).data);
+                try socket.writeMessage(
+                    \\{"type":"response.completed","response":{"id":"old","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2}}}
+                , .text);
+            }
+            return bodies;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const base = std.process.Environ.Map.init(a);
+    const marker = "AGENT-SELECTION-92";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "AGENTS.md", .data = marker });
+    var opts = ledgerOpts;
+    opts.link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .ws, .idle_timeout_ms = 3000, .policy = .{ .max_attempts = 1 } };
+    opts.reasoning_effort = "low";
+    opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
+    opts.context_window = 1000;
+    opts.context_budget = 300;
+    var r = try init(t.allocator, t.io, tmp.dir, &base, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{});
+    defer r.deinit();
+    const prompt = try a.dupe(u8, r.prompt);
+    try t.expect(std.mem.find(u8, prompt, marker) != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "AGENTS.md", .data = "changed" });
+    var peer = try t.io.concurrent(Peer.serve, .{ &listener, a });
+    defer _ = peer.cancel(t.io) catch {};
+    try r.run(.human, "first");
+    const head = r.position().head;
+    const projection = (try r.committed(a)).bytes;
+    const bytes = try r.session.journal.length(t.io);
+    const spend = r.spend;
+    try t.expectEqual(12, r.position().usage.cost_microusd.?);
+    const budget = r.budget;
+    const seq = r.link.segment_seq;
+    try t.expectEqualStrings("old", r.link.previous.?);
+    try r.checkSelection();
+    r.install(.{ .model = opts.model, .effort = .high });
+    try t.expectEqualDeep(budget, r.budget);
+    try t.expectEqualDeep(opts.price, r.opts.price);
+    try t.expectEqualStrings("old", r.link.previous.?);
+    for (0..3) |_| {
+        var id = "other".*;
+        r.install(.{ .model = &id, .effort = .low, .context_window = 800, .context_budget = 200, .max_tokens = 73 });
+        @memset(&id, '!');
+        try t.expectEqualStrings("other", r.opts.model);
+        try t.expectEqualDeep(budget.configured(800, 200), r.budget);
+        try t.expect(r.opts.price == null and r.opts.max_tokens == 73);
+        r.install(.{ .model = opts.model, .effort = .high, .price = opts.price, .context_window = 1000, .context_budget = 300 });
+    }
+    try t.expectEqualStrings(prompt, r.prompt);
+    try t.expectEqualStrings(projection, (try r.committed(a)).bytes);
+    try t.expectEqualStrings("sid", r.opts.session_id);
+    try t.expectEqual(head, r.position().head);
+    try t.expectEqualDeep(spend, r.spend);
+    try t.expectEqual(12, r.position().usage.cost_microusd.?);
+    try t.expectEqualDeep(opts.link.policy, r.link.opts.policy);
+    try t.expectEqualDeep(opts.price, r.opts.price);
+    try t.expectEqualDeep(budget, r.budget);
+    try t.expectEqual(bytes, try r.session.journal.length(t.io));
+    try t.expectEqual(seq, r.link.segment_seq);
+    try t.expectEqualStrings("old", r.link.previous.?);
+    try r.run(.human, "second");
+    for (try peer.await(t.io), [_][]const u8{ "low", "high" }, 0..) |body, effort, i| {
+        const wire = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+        try t.expectEqualStrings(prompt, wire.get("instructions").?.string);
+        try t.expectEqualStrings("sid", wire.get("prompt_cache_key").?.string);
+        try t.expectEqualStrings(effort, wire.get("reasoning").?.object.get("effort").?.string);
+        if (i == 1) try t.expectEqualStrings("old", wire.get("previous_response_id").?.string);
+    }
+}
+
+test "idle install rejects active work, steering, controls and shutdown" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = std.process.Environ.Map.init(t.allocator);
+    var r = try init(t.allocator, t.io, tmp.dir, &base, "/", ledgerOpts, false, .{});
+    defer r.deinit();
+    r.session.active = true;
+    try t.expectError(error.Busy, r.checkSelection());
+    r.session.active = false;
+    try r.post(.{ .steer = "wait" });
+    try t.expectError(error.Busy, r.checkSelection());
+    try r.drainCommands();
+    try t.expectError(error.Busy, r.checkSelection());
+    Controls.dropSteering(&r);
+    try r.post(.segment);
+    try t.expectError(error.Busy, r.checkSelection());
+    try r.drainCommands();
+    try r.checkSelection();
+    r.exiting.store(true, .release);
+    try t.expectError(error.Busy, r.checkSelection());
+}
+
+test "idle install prices only future turns, survives navigation but not resume" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const base = std.process.Environ.Map.init(a);
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    var opts = ledgerOpts;
+    opts.link.mode = .sse;
+    opts.link.url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    {
+        var r = try init(t.allocator, t.io, tmp.dir, &base, "/", opts, false, .{});
+        defer r.deinit();
+        for ([_][]const u8{ "B", "C" }, 1..) |id, n| {
+            try r.checkSelection();
+            r.install(.{ .model = id, .effort = .low, .context_window = 100, .context_budget = 33, .price = .{ .input = n * m.Price.scale, .output = 0 } });
+            var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
+            defer _ = peer.cancel(t.io) catch {};
+            try r.run(.human, "go");
+            const body = (try std.json.parseFromSliceLeaky(std.json.Value, a, try peer.await(t.io), .{})).object;
+            try t.expectEqualStrings(id, body.get("model").?.string);
+        }
+        try t.expectEqual(3, r.position().usage.cost_microusd.?);
+        for ([_]Command{ .{ .branch = .{ .name = "another" } }, .{ .rewind = .root }, .clear }) |cmd| {
+            try r.post(cmd);
+            try r.drainCommands();
+            try t.expectEqualStrings("C", r.opts.model);
+            try t.expectEqual(33, r.budget.soft_budget);
+        }
+    }
+    var reopened = try init(t.allocator, t.io, tmp.dir, &base, "/", opts, true, .{});
+    defer reopened.deinit();
+    try t.expectEqualStrings(opts.model, reopened.opts.model);
+    try t.expectEqualStrings(opts.reasoning_effort, reopened.opts.reasoning_effort);
 }

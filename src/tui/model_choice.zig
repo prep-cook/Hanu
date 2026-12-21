@@ -1,0 +1,44 @@
+//! Only public, caller-owned model data crosses the settings callback.
+const std = @import("std");
+const m = @import("hanu_model");
+const rt = @import("hanu_runtime");
+const Text = []const u8;
+const A = std.mem.Allocator;
+
+pub const Row = struct {
+    model: Text,
+    notes: ?Text,
+    levels: std.EnumSet(m.Effort),
+    effort: ?m.Effort,
+    price: ?m.Price,
+    context_window: u64,
+    context_budget: u64,
+    max_tokens: ?u32,
+    disabled: ?enum { restart, budget } = null,
+};
+
+pub const Catalog = struct {
+    rows: []const Row,
+    versions: [4]?[32]u8,
+};
+
+pub const Choice = struct {
+    versions: [4]?[32]u8,
+    model: ?Text = null, // null pins the running model and edits only effort
+    effort: m.Effort,
+    save: bool,
+};
+
+pub const Result = struct {
+    install: ?rt.Selection,
+    next: ?struct { model: Text, effort: m.Effort } = null,
+    project: bool = false,
+    flag: bool = false,
+    dir_sync_failed: bool = false,
+};
+
+pub const Service = struct {
+    ctx: *const anyopaque,
+    load: *const fn (*const anyopaque, A, rt.Selection) anyerror!Catalog,
+    confirm: *const fn (*const anyopaque, A, rt.Selection, Choice) anyerror!Result,
+};

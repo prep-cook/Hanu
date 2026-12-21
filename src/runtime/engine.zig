@@ -36,6 +36,16 @@ pub const fingerprint = exec.snapshot.fingerprint;
 pub const gitLaunch = exec.gitLaunch;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
+pub const Selection = struct {
+    model: []const u8,
+    effort: m.Effort,
+    levels: std.EnumSet(m.Effort) = .full,
+    price: ?m.Price = null,
+    context_window: u64 = 0,
+    context_budget: u64 = 0,
+    max_tokens: ?u32 = null,
+};
+
 pub const Options = struct {
     background: m.task.Policy = .{},
     record_files: bool = false,
@@ -236,6 +246,8 @@ io: Io,
 gpa: A,
 base: *const std.process.Environ.Map,
 opts: Options,
+selected_id: [m.model_id_limit]u8 = undefined,
+levels: std.EnumSet(m.Effort) = .full,
 prompt: []const u8,
 session: Store,
 link: tr.Session,
@@ -434,6 +446,41 @@ pub fn readiness(r: *const Runtime) struct { usable: bool, settled: bool, unknow
         .pending = meta.pending_bg.len,
         .unpublished = meta.unpublished.len != 0,
     };
+}
+
+/// The owner must retain control through validation, any save, and install.
+pub fn checkSelection(r: *Runtime) !void {
+    const ready = r.readiness();
+    if (!ready.usable or !ready.settled or ready.unknown or r.exiting.load(.acquire) or
+        r.target != null or r.steered != 0 or r.mail().commands or r.canAutoWake()) return error.Busy;
+}
+
+/// The returned ID borrows runtime storage until the next install.
+pub fn selection(r: *const Runtime) Selection {
+    return .{
+        .model = r.opts.model,
+        .effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?,
+        .levels = r.levels,
+        .price = r.opts.price,
+        .context_window = r.opts.context_window,
+        .context_budget = r.opts.context_budget,
+        .max_tokens = r.opts.max_tokens,
+    };
+}
+
+/// Owner only, after checkSelection. The next request decides whether to replay.
+pub fn install(r: *Runtime, choice: Selection) void {
+    r.opts.reasoning_effort = @tagName(choice.effort);
+    if (std.mem.eql(u8, r.opts.model, choice.model)) return;
+    const id = r.selected_id[0..choice.model.len];
+    @memcpy(id, choice.model);
+    r.opts.model = id;
+    r.levels = choice.levels;
+    r.opts.price = choice.price;
+    r.opts.context_window = choice.context_window;
+    r.opts.context_budget = choice.context_budget;
+    r.opts.max_tokens = choice.max_tokens;
+    r.budget = r.budget.configured(choice.context_window, choice.context_budget);
 }
 
 /// The directory handle, unlike the journal view, is stable for the run.

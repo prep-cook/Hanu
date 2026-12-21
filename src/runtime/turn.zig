@@ -283,6 +283,36 @@ pub fn Turn(comptime Runtime: type) type {
             try r.pollControls();
         }
 
+        pub fn prepare(
+            r: *Runtime,
+            tmp: A,
+            budget: provider.segment.Budget,
+            snap: m.context.WorkingSnapshot,
+            tail: ?usize,
+            msgs: []const []const u8,
+            sample: ?m.task.Facts,
+            starts: []const m.task.Start,
+            live: []const m.task.LiveNotice,
+        ) !tr.Session.Request {
+            const full = tail == null;
+            const rows = try provider.codec.rows(tmp, snap.bytes, tail);
+            return r.link.prepare(tmp, budget, .{
+                .instructions = r.prompt,
+                .history = rows,
+                .background = if (full) snap.background else &.{},
+                .running = if (sample) |v| v.running else null,
+                .memory = if (sample) |v| v.memory else .{},
+                .starts = starts,
+                .live = live,
+                .blobs = if (full) try loadBlobs(r, tmp, rows) else &.{},
+                .messages = msgs,
+                .model = r.opts.model,
+                .effort = r.opts.reasoning_effort,
+                .max_tokens = r.opts.max_tokens,
+                .store = r.opts.store,
+            });
+        }
+
         pub fn loadBlobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
             var out: std.ArrayList(m.context.ResolvedBlob) = .empty;
             var seen = std.AutoHashMap([32]u8, void).init(a);
@@ -436,22 +466,7 @@ pub fn Turn(comptime Runtime: type) type {
                     const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
                     const tmp = attempt_ar.allocator();
                     const full = r.link.prefix(budget) == null;
-                    const rows = try provider.codec.rows(tmp, snap.bytes, if (full) null else new_outputs);
-                    const request = try r.link.prepare(tmp, budget, .{
-                        .instructions = r.prompt,
-                        .history = rows,
-                        .background = if (full) snap.background else &.{},
-                        .running = if (sample) |v| v.running else null,
-                        .memory = if (sample) |v| v.memory else .{},
-                        .starts = starts,
-                        .live = live,
-                        .blobs = if (full) try loadBlobs(r, tmp, rows) else &.{},
-                        .messages = msgs.items,
-                        .model = r.opts.model,
-                        .effort = r.opts.reasoning_effort,
-                        .max_tokens = r.opts.max_tokens,
-                        .store = r.opts.store,
-                    });
+                    const request = try prepare(r, tmp, budget, snap, if (full) null else new_outputs, msgs.items, sample, starts, live);
                     try budget.issue(r.link.opts.policy);
                     try r.report(.{ .connecting = @tagName(budget.wire) });
                     if (budget.used > 1) try r.set(.{ .working = .{} });

@@ -83,6 +83,7 @@ const SoftBudget = local.SoftBudget;
 
 // Each assignment belongs to the effective model of its own layer, not an argv position.
 pub const Layer = struct {
+    raw: ?[]const u8 = null,
     id: []const u8 = "",
     window: ?u64 = null,
     budget: ?SoftBudget = null,
@@ -250,6 +251,7 @@ pub const Settings = struct {
         if (patch.mcp_servers) |v| s.assign("mcp_servers", source, try mcp.parse(arena, v));
         if (patch.theme.value) |name| s.assign("theme", source, name);
         layer.* = .{
+            .raw = bytes,
             .id = patch.model orelse s.model,
             .budget = patch.context_budget.value,
             .window = patch.context_window,
@@ -422,6 +424,8 @@ pub fn findKey(name: []const u8) ?Key {
 }
 
 pub const ExplainOptions = struct {
+    resolved: ?*Settings = null,
+    expected: ?[4]?[32]u8 = null,
     /// The exact layer read by explain, for stale edit detection before prepare.
     target_bytes: ?*?[]const u8 = null,
     target: Target = .user,
