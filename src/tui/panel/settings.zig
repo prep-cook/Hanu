@@ -57,7 +57,17 @@ fn switchTab(s: *Settings, back: bool) Action {
     return if (s.tab == .usage and s.usage.mode == .agents) .agents else .none;
 }
 
+/// The overlay lends the locked view only for dispatch, never across frames.
+pub fn keyWithView(s: *Settings, ui: *@import("../view.zig"), k: v.Key, pasted: bool) !Action {
+    if (s.tab == .stats and !pasted and k.matchExact('s', .{ .ctrl = true })) {
+        s.stats.notice = try s.stats.copy(ui);
+        return .none;
+    }
+    return s.key(k, pasted);
+}
+
 pub fn key(s: *Settings, k: v.Key, pasted: bool) Action {
+    if (s.tab == .stats) s.stats.notice = null;
     if (!pasted) {
         if (k.matchExact(v.Key.escape, .{})) return .close;
         if (k.matchExact(v.Key.tab, .{ .shift = true }) or k.matchExact(v.Key.left, .{})) return s.switchTab(true);
@@ -80,6 +90,9 @@ pub fn key(s: *Settings, k: v.Key, pasted: bool) Action {
             list.top = 0;
             s.usage.mode = if (s.usage.mode == .session) .agents else .session;
             if (s.usage.mode == .agents) return .agents;
+        } else if (s.tab == .stats) {
+            list.top = 0;
+            s.stats.mode = if (s.stats.mode == .overview) .models else .overview;
         },
         'r' => switch (s.tab) {
             .usage => if (s.usage.mode == .agents) return .agents,
@@ -122,26 +135,35 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
             &.{ words.switch_tab, words.switch_view, words.refresh, words.scroll }
         else
             &.{ words.switch_tab, words.switch_view, words.scroll },
-        .stats => &.{ words.switch_tab, words.range, words.scroll },
+        .stats => if (s.stats.notice) |text| &.{text} else if (body.width < 80)
+            &.{ words.switch_view, words.range, words.stats_copy }
+        else
+            &.{ words.switch_tab, words.switch_view, words.range, words.stats_copy, words.scroll },
         else => &.{ words.switch_tab, words.scroll },
     };
     var n = keys.len;
-    while (n > 0 and kit.hintWidth(keys[0..n]) + 2 + theme.width(words.close) > body.width) n -= 1;
+    // The footer drops its right-hand hint if a copy notice needs the space.
+    if (s.tab != .stats or s.stats.notice == null) {
+        while (n > 0 and kit.hintWidth(keys[0..n]) + 2 + theme.width(words.close) > body.width) n -= 1;
+    }
     kit.footer(pal, win, win.height - 1, keys[0..n], &.{words.close});
     if (win.height == 2) return;
     // Keep at least one scrollable row, even on very short screens.
     var top: u16 = if (win.height >= 4) 2 else 1;
-    if (s.tab == .usage and win.height >= 4) {
+    if ((s.tab == .usage or s.tab == .stats) and win.height >= 4) {
         const modes_y: u16 = if (win.height >= 5) 2 else 1;
-        tabs(pal, body, modes_y, &words.modes, @backingInt(s.usage.mode), .default);
+        if (s.tab == .stats)
+            tabs(pal, body, modes_y, &words.stats_modes, @backingInt(s.stats.mode), .default)
+        else
+            tabs(pal, body, modes_y, &words.modes, @backingInt(s.usage.mode), .default);
         top = @min(4, win.height - 2);
     }
     const page = win.height - top - 1;
-    var lines = try s.layout(a, body.width, input);
+    var lines = try s.layout(a, body.width, page, input);
     var port = TextViewer.viewport(win, page, lines.len, x);
     // Without margins, reserve the last cell for the scrollbar only on overflow.
     if (port.cols() < body.width) {
-        lines = try s.layout(a, port.cols(), input);
+        lines = try s.layout(a, port.cols(), page, input);
         port.total = lines.len;
     }
     const list = s.cursor();
@@ -156,7 +178,7 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
     }
 }
 
-fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, input: Input) ![]const report.Line {
+fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, page: u16, input: Input) ![]const report.Line {
     const words = &i18n.of(input.lang).settings;
     return switch (s.tab) {
         .status => try Status.lines(a, width, input),
@@ -165,6 +187,6 @@ fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, input: Input) ![
             .session => try Usage.sessionLines(a, width, input.meter, input.rows, words),
             .agents => try Usage.agentsLines(a, width, &s.usage, words),
         },
-        .stats => try s.stats.lines(a, width, words),
+        .stats => try s.stats.lines(a, width, page, words),
     };
 }

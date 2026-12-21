@@ -22,6 +22,12 @@ pub const glyph = struct {
     pub const ok = "✓";
     /// A pending todo item.
     pub const pending = "·";
+    pub const axis = "┼";
+    pub const tick = "┤";
+    pub const rise_start = "╯";
+    pub const rise_end = "╭";
+    pub const fall_start = "╮";
+    pub const fall_end = "╰";
     pub const heat = [_][]const u8{ pending, "░", "▒", "▓", "█" };
     /// One cell of a progress bar.
     pub const bar = "━";
@@ -367,10 +373,11 @@ fn spelled(line: []const u8, needle: []const u8) bool {
 // alone, a piece being drawn, is flagged.
 test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
     const marks = [_][]const u8{
-        glyph.prompt, glyph.assistant, glyph.call,    glyph.queued,    glyph.elbow,
-        glyph.task,   glyph.warn,      glyph.thought, glyph.ok,        glyph.gutter,
-        glyph.newest, glyph.more,      glyph.rule,    glyph.scrollbar, glyph.select,
-        glyph.bar,    glyph.edge,      glyph.minus,   glyph.still,
+        glyph.prompt, glyph.assistant,  glyph.call,     glyph.queued,     glyph.elbow,
+        glyph.task,   glyph.warn,       glyph.thought,  glyph.ok,         glyph.gutter,
+        glyph.newest, glyph.more,       glyph.rule,     glyph.scrollbar,  glyph.select,
+        glyph.bar,    glyph.edge,       glyph.minus,    glyph.still,      glyph.axis,
+        glyph.tick,   glyph.rise_start, glyph.rise_end, glyph.fall_start, glyph.fall_end,
     } ++ glyph.spinner[1..].*;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
@@ -417,6 +424,9 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "view.zig", @embedFile("view.zig") },
         .{ "worker.zig", @embedFile("worker.zig") },
     };
+    inline for (.{ @embedFile("i18n/en.zig"), @embedFile("i18n/zh_TW.zig"), @embedFile("i18n/zh_CN.zig"), @embedFile("panel/usage_test.zig") }) |source| {
+        try std.testing.expect(std.mem.find(u8, source, "\u{273b}") == null);
+    }
     // Unavoidable exceptions, by file and line content: none.
     const allowed = [_]struct { []const u8, []const u8 }{};
     var bad: usize = 0;

@@ -377,7 +377,11 @@ def resumed_costs():
             t.submit('/usage', None)
             _, session = t.repaint(40, 112, lambda lines: any('2 requests' in line for line in lines))
             os.write(t.fd, b'\t')  # Usage to Stats
-            _, stats = t.repaint(40, 114, lambda lines: any('active days' in line for line in lines))
+            _, overview = t.repaint(40, 114, lambda lines: any('active days' in line for line in lines))
+            assert any('sessions 1 ' in line for line in overview), overview
+            os.write(t.fd, b']')
+            _, stats = t.repaint(40, 112, lambda lines: any('first-model' in line for line in lines))
+            assert any('<2 days' in line for line in stats), stats
             os.write(t.fd, b'q')
         turns = [n['kind']['model_turn'] for n in lab.cli('session', 'log', sid) if 'model_turn' in n['kind']]
         recorded = [(turn.get('model'), turn['usage']['cost_microusd']) for turn in turns]
@@ -390,7 +394,6 @@ def resumed_costs():
         print('recorded:', recorded, 'export:', exported, 'Session, Stats:', panels, flush=True)
         assert [body['model'] for _, body in lab.wires] == list(models)
         assert recorded == expected and exported == dict(expected)
-        assert any('sessions 1 ' in line for line in stats), stats
         for rows in panels:
             assert sorted(row[:5] for row in rows) == [[name, '10', '4', '3', f'${cost / 1e6:.6f}']
                                                        for name, cost in expected], rows
