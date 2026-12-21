@@ -566,3 +566,28 @@ test "deleting the first of two equal paths retains the second spelling" {
 test "collection reset preserves members of the other collections" {
     try checkSurvivor("mcp_servers", true, "\"Foo\" : \"\\u0041\"");
 }
+
+test "adapter wipes the raw config and all parsed secret copies in scratch" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const token = "m5TqvPD7rZ";
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "extra_headers", .text = "{\"X-Test\":\"" ++ token ++ "\"}" }});
+    const storage = try a.alloc(u8, 1024 * 1024);
+    @memset(storage, 0);
+    var backing = std.heap.FixedBufferAllocator.init(storage);
+    const adapter: Adapter = .{ .gpa = backing.allocator(), .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    const result = try apply(&adapter, a, .{});
+    for (result.rows) |row| {
+        if (row.is("extra_headers")) {
+            try t.expectEqualStrings("X-Test", row.entries[0].name);
+            break;
+        }
+    } else return error.MissingRow;
+    try t.expect(std.mem.find(u8, storage, token) == null);
+}

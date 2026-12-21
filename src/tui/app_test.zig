@@ -4309,3 +4309,82 @@ test "pump wipes the terminal read as soon as the decoder accepts it" {
     try t.expectEqualStrings("Kz9Qw7Bn2Lc5Vg6D", c.hidden.line.text());
     try t.expect(std.mem.allEqual(u8, s.read_buf[0..bytes.len], 0));
 }
+
+fn failedHiddenInsert(bad: []const u8, erase: bool) !void {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+    try s.decoder.feed(&s, "\raX-Test\x1b[B\x1b[200~prefix");
+    try s.decoder.feed(&s, bad);
+    try s.decoder.feed(&s, "suffix\x1b[201~");
+    try t.expectEqual(App.Config.Notice.hidden_limit, c.notice);
+    if (erase) try s.decoder.feed(&s, "\x7f");
+    // Backspace must not turn a failed paste into a valid, truncated change.
+    try t.expectEqual(App.Config.Action.none, c.key(.{ .codepoint = v.Key.enter }, false));
+    try t.expect(c.require_secret and c.hidden.line.len == 0);
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, "\x1b[200~replacement\x1b[201~");
+    try t.expectEqualStrings("replacement", c.hidden.line.text());
+    try t.expectEqual(App.Config.Action.stage, c.key(.{ .codepoint = v.Key.enter }, false));
+}
+
+test "oversize hidden paste cannot be shortened into a valid value" {
+    try failedHiddenInsert(&@as([8193]u8, @splat('v')), true);
+}
+
+test "Unicode line separators invalidate the whole hidden paste" {
+    try failedHiddenInsert("\u{2028}", true);
+    try failedHiddenInsert("\u{2029}", false);
+}
+
+test "hidden Backspace and Delete wipe the vacated bytes immediately" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+    try s.decoder.feed(&s, "\raX-Test\x1b[Babc漢\x7f");
+    try t.expectEqualStrings("abc", c.hidden.line.text());
+    try t.expect(std.mem.allEqual(u8, c.hidden.line.buf[3..6], 0));
+    try s.decoder.feed(&s, "\x02\x1b[3~");
+    try t.expectEqualStrings("ab", c.hidden.line.text());
+    try t.expectEqual(0, c.hidden.line.buf[2]);
+}
+
+test "failed stage releases both the request and the rejected result without secret bytes" {
+    const t = std.testing;
+    const Fixture = struct {
+        const token = "Qx4fLa0HjUm6";
+        const rejected = "MvX0eZp2FgbQ";
+        fn apply(ctx: *const anyopaque, a: A, req: App.Config.Request) !App.Config.Result {
+            const storage: *const [32768]u8 = @ptrCast(ctx);
+            const value = req.changes[0].entries.?[0].secret.?.bytes;
+            try t.expectEqualStrings(token, value);
+            _ = try a.dupe(u8, rejected);
+            try t.expect(std.mem.find(u8, storage, token) != null);
+            try t.expect(std.mem.find(u8, storage, rejected) != null);
+            return error.InvalidBinding;
+        }
+    };
+    // This allocator returns arena pages without poisoning their bytes.
+    var storage: [32768]u8 = @splat(0);
+    var backing = std.heap.FixedBufferAllocator.init(&storage);
+    var s = testApp(undefined);
+    s.a = backing.allocator();
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.config = .{ .ctx = &storage, .apply = Fixture.apply };
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true }};
+    try s.decoder.feed(&s, "\raX-Test\x1b[B" ++ Fixture.token ++ "\r");
+    try t.expectEqual(App.Config.Notice.bad_binding, c.notice);
+    try t.expect(std.mem.find(u8, &storage, Fixture.token) == null);
+    try t.expect(std.mem.find(u8, &storage, Fixture.rejected) == null);
+}

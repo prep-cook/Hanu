@@ -164,7 +164,9 @@ pub fn event(s: *App, e: framing.Event) !void {
             s.loan = null;
             Worker.receiveEdit(s);
             s.paste_overlay = if (s.overlay != null) s.opened.load(.monotonic) else null;
-            if (s.paste_overlay == null) s.editor.startPaste();
+            if (s.overlay) |*o| {
+                if (o.* == .settings) o.settings.config.beginPaste();
+            } else s.editor.startPaste();
         },
         .paste_end => {
             if (s.paste_overlay) |opening| {

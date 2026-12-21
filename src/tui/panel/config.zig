@@ -421,6 +421,11 @@ fn openEntry(c: *Config, add: bool) void {
     if (c.require_secret) c.notice = .reenter;
 }
 
+pub fn beginPaste(c: *Config) void {
+    // Only a new paste may replace a rejected one, never its remaining bytes.
+    if (c.notice == .hidden_limit) c.notice = .reenter;
+}
+
 pub fn rejectHiddenPaste(c: *Config) void {
     if (c.mode != .entry or c.focus == 0 or c.focus != c.fields() - 1) return;
     c.hidden.wipe();
@@ -509,7 +514,13 @@ fn textKey(c: *Config, f: anytype, k: v.Key, pasted: bool, comptime hidden: bool
     var buf: [4]u8 = undefined;
     defer if (hidden) std.crypto.secureZero(u8, &buf);
     const bytes = Line.keyText(k, &buf) orelse return .none;
-    if (c.notice != limit) c.notice = if (f.insert(bytes)) .none else limit;
+    if (c.notice == limit and (!hidden or pasted)) return .none;
+    if (f.insert(bytes)) {
+        c.notice = .none;
+    } else {
+        if (hidden) c.rejectHiddenPaste();
+        c.notice = limit;
+    }
     return .none;
 }
 
