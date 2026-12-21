@@ -431,3 +431,32 @@ test "selection unlisted launch: restore A after saving B" {
     try f.tmp.dir.deleteFile(t.io, catalog);
     try t.expectEqual(2, (try svc.load(svc.ctx, f.a(), b)).rows.len);
 }
+
+test "selection launch trust: return to Project-only Messages over the original connection" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write(user, "{\"model\":\"B\"}");
+    try f.write(project, "{\"model\":\"A\"}");
+    try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{\"api\":\"messages\"}}}");
+    try f.write(overlay,
+        \\{"version":1,"models":{"A":{"api":"messages"},"C":{"api":"messages"}}}
+    );
+    try f.start();
+    f.selection.saved_key = true;
+    const b = (try f.choose("B", .high, false)).install.?;
+    const svc = f.selection.service();
+    var req: Model.Choice = .{ .versions = (try svc.load(svc.ctx, f.a(), b)).versions, .model = "C", .effort = .low, .save = false };
+    try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
+    req.model = "A";
+    const back = try svc.confirm(svc.ctx, f.a(), b, req);
+    try t.expectEqualStrings("A", back.install.?.model);
+    const messages = try f.bytes(overlay);
+    try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"api\":\"responses\"}}}");
+    req.versions = (try svc.load(svc.ctx, f.a(), b)).versions;
+    try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
+    try f.write(overlay, messages);
+    try f.write(user, "{\"model\":\"B\",\"base_url\":\"https://other.invalid\"}");
+    req.versions = (try svc.load(svc.ctx, f.a(), b)).versions;
+    try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
+}

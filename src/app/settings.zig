@@ -363,7 +363,7 @@ pub const Selection = struct {
         else |_|
             null;
         const compatible = snap.compatible and std.meta.eql(api, self.launch.api) and
-            (!self.saved_key or (trusted != null and std.meta.eql(trusted.?, api)));
+            (!self.saved_key or eql(u8, id, self.launch.settings.model) or (trusted != null and std.meta.eql(trusted.?, api)));
         return .{
             .model = id,
             .notes = entry.notes,
