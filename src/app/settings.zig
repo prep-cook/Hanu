@@ -233,6 +233,13 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                 .env = if (std.mem.eql(u8, item.source, "env")) key.env else null,
             };
 
+            // Count the effective layer, not the editable target. Overrides and
+            // case folding can make the two collections different sizes.
+            if (row.collection) row.effective_count = switch (try json(tmp, item.value)) {
+                .array => |list| list.items.len,
+                .object => |obj| obj.count(),
+                else => return error.InvalidConfig,
+            };
             if (row.is("tui")) result.display = .{ .requested = @tagName(std.meta.stringToEnum(schema.Display, row.value).?), .source = row.source };
             for (req.changes) |change| {
                 if (!row.is(change.key)) continue;
@@ -295,7 +302,11 @@ test "project locks follow the schema, including collections; environment locks 
             if (key.user_only) locks += 1;
             break;
         } else return error.UnknownKey;
-        if (r.is("extra_headers")) try t.expect(std.mem.find(u8, r.value, "not-for-the-panel") == null);
+        if (r.is("extra_headers")) {
+            try t.expect(std.mem.find(u8, r.value, "not-for-the-panel") == null);
+            try t.expectEqual(0, r.entries.len);
+            try t.expectEqual(1, r.effective_count);
+        }
         if (!r.user_only and !r.is("store")) continue;
         var panel: Panel = .{ .scope = .project, .rows = data.rows, .selected = i };
         try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = '\r' }, false));

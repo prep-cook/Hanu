@@ -1252,3 +1252,34 @@ test "masked collection rows survive narrow and short resizes without painting s
         }
     }
 }
+
+test "MCP hints show binding separation and literal arguments in every locale" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    defer panel.deinit();
+    panel.config.rows = &.{.{ .key = "mcp_servers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "demo", .command = "/opt/demo", .args = true }} }};
+    _ = panel.key(.{ .codepoint = v.Key.enter }, false);
+    _ = panel.key(.{ .codepoint = 'e' }, false);
+    for (std.enums.values(m.Language)) |lang| {
+        const win = try testWindow(a, 60, 20);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        try testing.expect(has(try rowText(a, win, 13), "A=MCP_A B=MCP_B"));
+        if (lang == .en) try testing.expect(has(try rowText(a, win, 15), "Blank keeps current value"));
+        try testing.expect(has(try rowText(a, win, 15), "[\"--port\",\"8080\"]"));
+    }
+}
+
+test "collection previews in the split list use effective counts instead of clipped JSON" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    defer panel.deinit();
+    panel.config.rows = &.{.{ .key = "extra_headers", .value = "{\"X-Foo\":\"<hidden>\",\"X-Two\":\"<hidden>\"}", .source = "env", .collection = true, .effective_count = 2 }};
+    const win = try testWindow(a, 120, 40);
+    try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
+    const line = try rowText(a, win, 5);
+    try testing.expect(has(line, "[2]") and !has(line[0..48], "{"));
+}

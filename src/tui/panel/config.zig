@@ -69,6 +69,7 @@ pub const Row = struct {
     choices: []const Text = &.{},
     user_only: bool = false,
     collection: bool = false,
+    effective_count: usize = 0,
     entries: []const Entry = &.{},
     // A value-only change is invisible in the masked before/after summaries.
     changed: bool = false,

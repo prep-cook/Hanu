@@ -141,7 +141,7 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
         const key_width = if (width >= 32) start - x - 1 else width;
         _ = pal.write(win, y, x, try kit.cut(a, label, key_width), .{ .fg = if (r.pending()) pal.warning else if (r.locked(c.scope)) pal.subtle else pal.text, .bold = on, .bg = bg });
         if (width < 32) continue;
-        const value = try display(a, w, r, r.value);
+        const value = if (r.collection) try a.print("[{d}]", .{r.effective_count}) else try display(a, w, r, r.value);
         _ = pal.write(win, y, start, try kit.cut(a, value, stop -| start), .{ .fg = pal.text, .bg = bg });
         _ = kit.flushRight(pal, win, y, r.source, .{ .fg = pal.subtle, .bg = bg }, stop);
     }
