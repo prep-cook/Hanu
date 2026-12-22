@@ -622,3 +622,112 @@ test "Ctrl+F does nothing inline, in a paste or during history search" {
     try c.app.decoder.feed(&c.app, "\x06");
     try t.expect(c.app.overlay == null);
 }
+
+test "a click in the slash popup completes the command and never runs it" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.send("/re");
+    // The first row starts out selected, so a click on it must not act as Enter.
+    try c.click("/rewind");
+    try t.expectEqualStrings("/rewind", c.app.editor.bytes.items);
+    try c.send("\x15/re");
+    try c.click("/resume");
+    try t.expectEqualStrings("/resume", c.app.editor.bytes.items);
+    try c.click("/resume");
+    try t.expectEqualStrings("/resume", c.app.editor.bytes.items);
+    try t.expect(c.app.overlay == null and c.app.next == null and c.app.worker == null);
+}
+
+test "footer hints act as their keys" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.app.editor.remember(t.allocator, "earlier");
+    try fill(&c, 60);
+    try c.click("Ctrl+R history");
+    try t.expect(c.app.editor.search != null);
+    try c.click("Esc cancel");
+    try t.expect(c.app.editor.search == null);
+    try c.send("one");
+    try c.click("Alt+Enter new line");
+    try t.expectEqualStrings("one\n", c.app.editor.bytes.items);
+    try c.send("\x15\x7f\x15\x1b[H");
+    try t.expect(c.app.view.ui.chat.anchor != null);
+    try c.click("End ↓");
+    try t.expect(c.app.view.ui.chat.anchor == null);
+    // The exit reminder names a key that a click must not press.
+    try c.send("\x03");
+    const y = c.find("Ctrl+C again").?.y;
+    for (c.hits.current().entries[0..c.hits.current().len]) |e| try t.expect(e.row != y);
+}
+
+test "command hints run their commands and a task row opens its log" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .link = .{ .url = "http://fixture.invalid", .key = "fixture" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    c.app.engine = &engine;
+    c.app.worker = .{ .any_future = null, .result = {} };
+    defer c.app.worker = null;
+    defer engine.clearInputs();
+    try c.update(.{ .status = .{ .working = .{} } });
+    var task: rt.TaskView = .init("bg-3-1-1", 60);
+    task.state = .running;
+    task.start_ms = c.app.view.now();
+    task.preview("make");
+    c.app.view.tasks[0] = task;
+    c.app.view.steering = .{ .len = 1 };
+    c.app.view.steering.items[0].id = 7;
+    try c.paint();
+
+    try c.click("/bg to manage");
+    const Case = struct { []const u8, std.meta.Tag(rt.Command) };
+    try t.expectEqual(.bg, std.meta.activeTag(engine.queue.popCommandMatching(t.io, .all).?.data.command));
+    for ([_]Case{ .{ "/context", .inspect }, .{ "Esc to interrupt", .cancel } }) |case| {
+        try c.click(case[0]);
+        const got = engine.queue.popCommandMatching(t.io, .all) orelse return error.NotPosted;
+        defer got.release(t.allocator);
+        try t.expectEqual(case[1], std.meta.activeTag(got.data.command));
+    }
+    try c.click("Alt+↑ edit"); // the engine has no such input: the key says so
+    try t.expect(c.find("queue") != null);
+
+    // Only typing the command cancels a task.
+    try c.click("/bg cancel");
+    try t.expect(engine.queue.popCommandMatching(t.io, .all) == null);
+    // Without an archive the row has no log to open.
+    try c.click("make");
+    try t.expect(c.app.overlay == null);
+    c.app.view.tasks[0].?.progress = .{ .observed_bytes = 5, .saved_bytes = 5 };
+    try c.paint();
+    try c.click("make");
+    try t.expect(c.app.overlay != null and c.app.overlay.? == .pager);
+
+    // The hint moves the call it was painted for, never the one after it.
+    c.app.closeOverlay();
+    var call: rt.Movable = .{ .token = .{ .key = .{ .epoch = .initial, .attempt = 1 }, .ordinal = 1 }, .start_ms = c.app.view.now() - 2001 };
+    c.app.view.movable = call;
+    try c.paint();
+    const at = c.find("Ctrl+B").?;
+    Chat.ms += 500;
+    try c.mouse(0, at.x, at.y, false);
+    call.token.ordinal = 2;
+    c.app.view.movable = call;
+    engine.queue.movable = call.token;
+    try c.mouse(0, at.x, at.y, true);
+    try t.expect(engine.queue.popCommandMatching(t.io, .all) == null);
+    try c.click("Ctrl+B");
+    const got = engine.queue.popCommandMatching(t.io, .all) orelse return error.NotPosted;
+    defer got.release(t.allocator);
+    try t.expectEqualDeep(call.token, got.data.command.move_to_background);
+}

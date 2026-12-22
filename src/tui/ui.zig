@@ -269,6 +269,28 @@ pub fn footer(pal: *const Palette, w: v.Window, y: u16, items: []const []const u
 
 const Hit = @import("hit.zig");
 
+/// A key hint and what a click on it runs. Without a key or a target it is only text.
+pub const Hint = struct { text: []const u8, key: v.Key = .{ .codepoint = 0 }, target: Hit.Target = .{} };
+
+pub fn ctrl(cp: u21) v.Key {
+    return .{ .codepoint = cp, .mods = .{ .ctrl = true } };
+}
+
+/// `hintsRight`, recording each hint it paints.
+pub fn keysRight(pal: *const Palette, w: v.Window, y: u16, hits: ?*Hit.Map, items: []const Hint, min_x: u16, bg: v.Color) ?u16 {
+    var storage: [4][]const u8 = undefined;
+    for (items, storage[0..items.len]) |item, *text| text.* = item.text;
+    const left = hintsRight(pal, w, y, storage[0..items.len], min_x, bg) orelse return null;
+    var x = left;
+    for (items) |item| {
+        if (x >= w.width) break;
+        const end = x + theme.width(item.text);
+        if (item.key.codepoint != 0 or item.target.control != .key) if (hits) |map| map.add(w, y, x, end, item.key, item.target);
+        x = end + theme.width(glyph.sep);
+    }
+    return left;
+}
+
 /// Reserve the exit first. Callers add the remaining labels in priority order.
 pub const Footer = struct {
     pal: *const Palette,

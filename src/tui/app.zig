@@ -306,6 +306,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var picked: ?Sessions.Action = null;
             var config_request: ?Config.Request = null;
             var model_request: ?ModelChoice.Choice = null;
+            var command: ?Hit.Target = null;
             var kept = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
@@ -321,6 +322,11 @@ pub fn event(s: *App, e: framing.Event) !void {
                     if (s.overlay) |*o| if (!try o.resolve(&s.view, entry)) return;
                     hits.last = .{ .entry = entry, .cell = e.mouse, .opening = hits.current().opening, .until = s.view.now() + 500 };
                 }
+                if (s.overlay == null) if (click) |entry| switch (entry.target.control) {
+                    .slash => s.view.ui.slash.selected = entry.target.arg,
+                    .command => command = entry.target,
+                    else => {},
+                };
                 Worker.receiveEdit(s);
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
                 s.loan = null; // claim won, or this key revokes it before touching the editor
@@ -331,6 +337,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 opening = s.opened.load(.monotonic);
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
+                    if (command != null) break :blk null;
                     // Not through the editor: a history search keeps its state.
                     if (click != null and click.?.target.control == .group) return toggleGroup(s, click.?.target.id);
                     // Default tmux consumes the first Ctrl+B and forwards the second.
@@ -339,6 +346,8 @@ pub fn event(s: *App, e: framing.Event) !void {
                             const text = i18n.of(s.view.lang).activity;
                             return s.view.note(if (s.engine.opts.canTask()) text.move_unavailable else text.move_unsupported);
                         };
+                        // A click moves the call its hint was painted for, or none.
+                        if (click) |entry| if (!std.meta.eql(entry.target, Hit.Target.scoped(.{}, info.token))) return;
                         move = info.token;
                         break :blk null;
                     }
@@ -415,6 +424,14 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (picked) |act| try PanelIO.sessionAction(s, act);
                 try Worker.askWindow(s, .ask);
                 return; // never forward modal keys (including Esc) to the editor/runtime
+            }
+            if (command) |target| {
+                var buf: [64]u8 = undefined;
+                return Commands.submit(s, switch (@as(Hit.Target.Command, @fromBackingInt(target.arg))) {
+                    .context => "/context",
+                    .bg => "/bg",
+                    .pager => try std.fmt.bufPrint(&buf, "/pager bg-{d}-{d}-{d}", .{ target.id, target.call, target.op }),
+                });
             }
             if (move) |token| {
                 _ = try Worker.ctl(s, .{ .move_to_background = token });
