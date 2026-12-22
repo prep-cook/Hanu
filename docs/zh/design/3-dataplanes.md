@@ -59,7 +59,9 @@
 
 持有日志锁时，比较过滤后的启动环境指纹与 `meta.json` 中的 `launch_hash`。旧会话缺少该字段时，使用 `session_init.base_env_hash`。最新指纹与 Git 字段一同发布。指纹不同时，启动时提示一次，并设置 `environment_notice`，随下一条用户消息告知模型。指纹差异不妨碍恢复会话。分叉与直接来源会话比较，只更新副本。
 
-`session_init.key_names` 最多记录四个初始密钥变量名：父进程、可选的 worker 来源、默认和配置的 AA 变量。恢复会话时，`meta.json` 的 `private_env` 保存已记录和当前使用的密钥变量名。计算指纹和应用 shell 增量时均排除这些变量。不记录密钥值。
+恢复或分叉前，`inspectLaunch` 读取角色和私有变量名，校验通往已发布 head 的谱系。使用该谱系最后一条 `model_turn`，不使用根节点的模型或其他分支上较新的轮次。旧轮次计算校验和时仍省略 `effort` 和 `provider`，恢复时采用启动默认值。使用记录的选择前，在恢复锁内再次核对 head。不一致时返回 `SessionChanged`。
+
+`session_init.key_names` 记录顶层网关、所有命名服务商、worker 和 AA 的密钥变量名，去重后受配置和日志大小限制。恢复会话时，`meta.json` 的 `private_env` 保存已记录和当前使用的密钥变量名。计算指纹和应用 shell 增量时均排除这些变量。不记录密钥值。
 
 两个前端每次启动时都在启动目录探测一次 Git，包括 `-c`、`--resume` 和 `/resume` 重启。`meta.json` 只保留这些最新值。轮次和目录变化从不刷新它们：
 
@@ -72,7 +74,7 @@
 
 将运行中的 Bash 转入后台时，单独写入带校验和的 `bash_handover` 批次。日志同步后，原子替换一次元数据，同时推进 `head`、分支头和 `record_tip`，仅将本次调用的 intent 换成以交接节点为来源的 `pending_bg` 项。Guard 的基准 head 随之推进，epoch、草稿和投影不变。`bg-<epoch>-<ordinal>-17` 必须与交接节点完全匹配。操作 1–16 仍须来自成功登记的 watch。交接期间保留前台和后台两条可能的归档路径。
 
-- `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复和分叉时，下一轮模型由启动配置决定，不取自根节点或上一轮。恢复流程先校验日志和已发布边界，再截断半行，并为所选谱系重建投影和遥测。
+- `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复流程先校验日志和已发布边界，再截断半行，并为所选谱系重建投影和遥测。
 - 提交时检查新的私有 blob，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复时不读取 blob，因此即使 blob 损坏或缺失，也能回退到引用它之前。
 - 修改日志前，按 §6.1 检查编码后的字节数。创建、读写和恢复都采用相同的结构上限。修复日志尾部前，先为 ID、分支祖先、来源批次和已结算结果建立索引，校验角色、epoch、超时、命令哈希、槽号唯一性及对应的祖先节点。保留校验和、`record_tip` 和未发布记录的排除规则。规范编码省略缺失的可选字段，旧记录通过校验即可直接读取。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
 - 只有独占恢复通过校验后才清理孤立归档。先标记所有分支已发布的引用，保留待结算 ID 和未决 intent 可能产生的文件。通过已固定且不跟随符号链接的目录句柄，只删除可识别且无引用的普通文件。无法确定时跳过，执行 `/ack-effects` 后再试。检查或复制会话时不清理原会话。
@@ -180,8 +182,8 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 <a id="shell-transaction"></a>
 ### Shell 事务
 
-1. 从 `base_env` 移除父密钥变量、worker 密钥来源变量、`HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。计算指纹前，同时移除默认和配置的 AA 密钥变量。Bash 从不接收这些变量。
-2. 每次调用合并 `base_env` 与 `snapshot.env_delta`，排除上述名称。只在前台调用中添加宿主上下文、任务、待办和交接说明路径。若已配置，前台和后台调用都获得 `HANU_API_KEY_ENV=HANU_WORKER_KEY`，并在 `HANU_WORKER_KEY` 中提供 worker 密钥。
+1. 从 `base_env` 移除顶层网关和所有命名服务商的密钥变量、worker 密钥来源变量、`HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_EXTRA_HEADERS`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。计算指纹前，同时移除默认和配置的 AA 密钥变量。Bash 从不接收这些变量。
+2. 每次调用合并 `base_env` 与 `snapshot.env_delta`，排除上述名称。只在前台调用中添加宿主上下文、任务、待办和交接说明路径。只有父进程使用顶层网关且已配置 worker 密钥时，前台和后台调用才会获得 `HANU_API_KEY_ENV=HANU_WORKER_KEY`、`HANU_WORKER_KEY` 中的 worker 密钥、`HANU_BASE_URL` 中的实际基础 URL 和 `HANU_MODEL` 中的模型全名。若父进程使用命名服务商且 worker 密钥非空，则只传递 `HANU_AGENT_WORKER_KEY_WITHHELD=1`，以便子进程说明未收到密钥的原因。
 3. `spawn` 使用原生 `chdir` 和 `execve`。它以 `chdir(effective_cwd)`、`setpgid(0, 0)` 和 `stdin = /dev/null` 运行 `bash -c`。使用非登录 shell 可防止 `bash -lc` 覆盖 `.venv` 的 `PATH`。显式 `cwd` 仅作用于一次调用。
 4. 用绝对路径静默探测 `env -0`。若不支持，在执行命令前以 `126` 退出。否则安装 `EXIT` trap，将 `pwd -P` 和 `env -0` 的结果写入私有文件描述符，与命令输出分开。安装此 trap 后，Bash 3.2 可能在变量展开出错并终止时误报成功。在 Bash 4 之前的版本中，若启用了 `errexit` 且 `BASH_COMMAND` 显示的命令不是 `exit`、`\exit`、`builtin exit` 或 `command exit`，包装脚本会将退出码 `0` 改为 `1`。`eval` 返回后，包装脚本自身用 `builtin exit` 退出。
 5. 过滤私有密钥和瞬态变量（`PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）以形成 `env_delta`。局部变量和函数不持久化。只在正常退出时提交有效捕获，即使退出码非零。超时、取消或缺少捕获时保留上一份快照。若命令覆盖 trap 或调用 `exec`，绝不尝试第二次捕获。若命令已执行且 Bash 正常退出，但未能获取有效快照，Hanu 在工具结果中追加一行，说明工作目录和环境变量的更改未保存。

@@ -91,6 +91,8 @@ pub fn Turn(comptime Runtime: type) type {
                     .failed => |*f| &f.partial,
                 };
                 turn.model = r.opts.model;
+                turn.provider = r.opts.provider_name;
+                turn.effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?;
                 if (out.* != .complete) break :blk null;
                 turn.usage = usage.?;
                 break :blk out.complete.served_model;
@@ -307,7 +309,7 @@ pub fn Turn(comptime Runtime: type) type {
                 .live = live,
                 .blobs = if (full) try loadBlobs(r, tmp, rows) else &.{},
                 .messages = msgs,
-                .model = r.opts.model,
+                .model = r.opts.wireModel(),
                 .effort = r.opts.reasoning_effort,
                 .max_tokens = r.opts.max_tokens,
                 .store = r.opts.store,
@@ -371,7 +373,7 @@ pub fn Turn(comptime Runtime: type) type {
             var starts: []const m.task.Start = &.{};
             var finishing = false;
             if (r.opts.link.key.len == 0) {
-                try r.set(.{ .blocked = .{ .kind = .auth, .msg = "provider credential missing" } });
+                try r.set(.{ .blocked = .{ .kind = .auth, .msg = r.opts.missing_credential } });
                 return error.MissingCredential;
             }
             if (r.held and original != null) {
@@ -455,7 +457,7 @@ pub fn Turn(comptime Runtime: type) type {
                 Controls.publishSteering(r, false);
                 try r.report(.{ .steering_count = 0 });
                 for (msgs.items) |msg| try r.report(.{ .user = msg });
-                var budget = try r.link.budget(msgs.items.len != 0, r.opts.model);
+                var budget = try r.link.budget(msgs.items.len != 0, r.opts.wireModel());
                 const live = try Tasks.archiveNotices(r, a);
                 const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else Tasks.backgroundFacts(r);
                 var ticket = r.fence.issue();

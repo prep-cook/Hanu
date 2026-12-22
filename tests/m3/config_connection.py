@@ -203,15 +203,11 @@ def model_edit():
         keys(t, b'aster\r', 'Name already in use')
         close(t)
         keys(t, b'/config\r]' + MODEL + b'\r' + HOME + b'e', 'Edit model')
-        keys(t, DOWN*6 + b'1\r', '$0.123456789/$2.51')
-        keys(t, BACK + REVIEW, 'models.json')
-        keys(t, b'\r', 'Restart now')
+        assert "USD" not in "\n".join(t.screen.lines())
         close(t)
     assert CATALOG.read_bytes() == before
-    overlay = project/'.hanu/models.json'
-    assert json.loads(overlay.read_bytes())['models']['aster'] == {'price':dict(input=0.123456789, output=2.51)}
-    overlay.unlink()
-    print('PASS standalone add/edit, duplicate rejection, cancel and project price only')
+    assert not (project/".hanu/models.json").exists()
+    print("PASS standalone add/edit, duplicate rejection, cancel and user-only prices")
 
 
 def provider_change():

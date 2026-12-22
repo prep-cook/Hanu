@@ -35,7 +35,7 @@ pub const TurnFiles = journal_format.TurnFiles;
 pub const BatchEnd = journal_format.BatchEnd;
 pub const Line = journal_format.Line;
 pub const verify = replay.verify;
-pub const inspectKeyNames = replay.inspectKeyNames;
+pub const inspectLaunch = replay.inspectLaunch;
 pub const writeLog = replay.writeLog;
 pub const boundary = replay.boundary;
 pub const editSummary = replay.editSummary;
@@ -157,7 +157,7 @@ pub fn create(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, init: m.SessionInit, 
     return s;
 }
 
-pub const Launch = struct { git: m.GitLaunch = .{}, private_env: []const []const u8 = &.{} };
+pub const Launch = struct { expected_head: ?m.NodeId = null, git: m.GitLaunch = .{}, private_env: []const []const u8 = &.{} };
 
 pub fn recover(a: A, io: Io, dir: Io.Dir, launch: Launch, base_env_hash: m.BlobHash, expected: Identity) !Session {
     var s = try replay.handles(a, io, dir, .recover);
@@ -167,6 +167,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, launch: Launch, base_env_hash: m.BlobH
     const tmp = ar.allocator();
     const meta = try readMeta(s.meta_mem.allocator(), io, s.dir);
     if (!std.meta.eql(expected, try meta.identity())) return error.RoleMismatch;
+    if (launch.expected_head) |head| if (head != meta.head) return error.SessionChanged;
     // Validate every complete record and the selected reference BEFORE repairing the torn tail.
     const checked = try replay.validate(&s, a, tmp, meta);
     var next = meta;

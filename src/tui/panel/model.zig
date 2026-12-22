@@ -149,6 +149,7 @@ pub const Form = struct {
 
     pub fn warning(f: *const Form, words: *const Words) Text {
         if (f.row().disabled) |reason| return switch (reason) {
+            .provider => words.other_provider,
             .restart => words.restart,
             .budget => words.budget,
         };

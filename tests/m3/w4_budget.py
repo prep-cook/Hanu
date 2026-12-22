@@ -378,7 +378,7 @@ def resumed_costs():
     with Lab('resumed-costs', reply, mode='sse') as lab:
         models = {name: {'price': {'input': rate, 'output': rate}}
                   for name, rate in [('first-model', 1), ('next-model', 2)]}
-        (project / '.hanu/models.json').write_text(json.dumps({'version': 1, 'models': models}))
+        (pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json').write_text(json.dumps({'version': 1, 'models': models}))
         start, *_ = lab.cli('--model', 'first-model', '-p', 'first', '--json-events')
         sid = start['start']['session_id']
         with Terminal('resumed-costs', ['--resume', sid, '--model', 'next-model']) as t:
@@ -409,7 +409,7 @@ def resumed_costs():
 
 
 def costs():
-    catalog = project / '.hanu/models.json'
+    catalog = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json'
     price = {'input': 1.25, 'cached_input': 0.125, 'output': 10}
     cases = (
         ('unknown', None, 10, 3, {'cached_tokens': 4}, None, '?'),
@@ -446,7 +446,7 @@ def costs():
                 assert re.search(r'^price +-$', detail, re.M) and 'price' not in model, (detail, model)
             else:
                 assert re.search(r'^price +' + re.escape(json.dumps(rates, separators=(',', ':'))) + '$', detail, re.M), detail
-                assert model['price'] == rates and model['field_sources']['price'] == 'project', model
+                assert model['price'] == rates and model['field_sources']['price'] == 'user', model
             turns = [r['kind']['model_turn']['usage'] for r in lab.cli('session', 'log', sid) if 'model_turn' in r['kind']]
             assert turns[0]['cost_microusd'] == micro, turns
             assert turns[0]['cost_estimated'] == cost.startswith('~'), turns
@@ -485,7 +485,7 @@ def main():
         return [complete(str(i), tool('measure', 'true') if i % 2 else answer('ok'))], False
 
     with Lab('limited', measure) as lab:
-        (project / '.hanu/models.json').write_text(json.dumps({'version': 1, 'models': {'fixture': {'price': {'input': 1, 'output': 1}}}}))
+        (pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json').write_text(json.dumps({'version': 1, 'models': {'fixture': {'price': {'input': 1, 'output': 1}}}}))
         for flags in ([], ['--max-turns', '10', '--max-cost', '0.50', '--timeout', '30m']):
             lab.cli('-p', 'measure', '--json-events', *flags)
             receipt = outputs(lab.wires[-1][1])[0]['output'].splitlines()[-1]

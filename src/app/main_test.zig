@@ -28,24 +28,26 @@ test "worker key must be present, nonempty and different from the parent" {
     const t = std.testing;
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
-    try t.expectError(error.InvalidConfig, agent.workerKey(&env, "PARENT", "fixture", "SOURCE"));
+    const flat: config.schema.Settings = .{ .api_key_env = "PARENT", .worker_api_key_env = "SOURCE" };
+    try t.expectError(error.InvalidConfig, config.auth.workerKey(&env, &flat, "fixture"));
     try env.put("SOURCE", "");
-    try t.expectError(error.InvalidConfig, agent.workerKey(&env, "PARENT", "fixture", "SOURCE"));
+    try t.expectError(error.InvalidConfig, config.auth.workerKey(&env, &flat, "fixture"));
     try env.put("SOURCE", "fixture");
-    try t.expectError(error.SameWorkerKey, agent.workerKey(&env, "PARENT", "fixture", "SOURCE"));
+    try t.expectError(error.SameWorkerKey, config.auth.workerKey(&env, &flat, "fixture"));
     try env.put("SOURCE", "distinct");
-    try t.expectEqualStrings("distinct", (try agent.workerKey(&env, "PARENT", "fixture", "SOURCE")).?);
+    try t.expectEqualStrings("distinct", (try config.auth.workerKey(&env, &flat, "fixture")).delegated);
 }
 
 test "an inherited worker key never authorizes another generation" {
     const t = std.testing;
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
+    const child: config.schema.Settings = .{ .api_key_env = "HANU_WORKER_KEY", .worker_api_key_env = "SOURCE" };
     try env.put("HANU_WORKER_KEY", "fixture");
-    try t.expect(try agent.workerKey(&env, "PARENT", "fixture", null) == null);
-    try t.expect(try agent.workerKey(&env, "HANU_WORKER_KEY", "fixture", "SOURCE") == null);
+    try t.expect(try config.auth.workerKey(&env, &.{}, "fixture") == .none);
+    try t.expect(try config.auth.workerKey(&env, &child, "fixture") == .none);
     try env.put("SOURCE", "other");
-    try t.expect(try agent.workerKey(&env, "HANU_WORKER_KEY", "fixture", "SOURCE") == null);
+    try t.expect(try config.auth.workerKey(&env, &child, "fixture") == .none);
 }
 
 test "missing credential is one schema-2 start error for prompt and idle JSON" {
@@ -54,7 +56,7 @@ test "missing credential is one schema-2 start error for prompt and idle JSON" {
     defer out.deinit();
     for ([_]?[]const u8{ null, "hi" }) |prompt| {
         out.clearRetainingCapacity();
-        const code = (try agent.checkCredential("", false, true, prompt, null, false, &out.writer)).?;
+        const code = try agent.skipCredential(prompt orelse "idle", true, &out.writer);
         try t.expectEqual(77, code);
         const text = out.written();
         try t.expectEqual(1, std.mem.count(u8, text, "\n"));
@@ -63,6 +65,7 @@ test "missing credential is one schema-2 start error for prompt and idle JSON" {
         const failure = row.value.object.get("start_error").?.object;
         try t.expectEqual(2, failure.get("schema").?.integer);
         try t.expectEqualStrings("MissingCredential", failure.get("code").?.string);
+        try t.expectEqualStrings(prompt orelse "idle", failure.get("message").?.string);
     }
 }
 
@@ -216,7 +219,7 @@ test "status identifies the running provider and key source" {
     });
     const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "m" }, .run);
     var writes = config.files.Writes.initFill(null);
-    writes.set(.credentials, try config.credentials.prepare(a, t.io, cfg.home, cfg.api, cfg.urls.base, "fixture-saved", null));
+    writes.set(.credentials, try config.credentials.prepare(a, t.io, cfg.home, cfg.settings.providerName(), cfg.api, cfg.urls.base, "fixture-saved", null));
     var done: config.files.Completed = .empty;
     try config.files.publish(a, t.io, tmp.dir, writes, &done);
     const saved = try config.auth.load(a, t.io, cfg, &env);

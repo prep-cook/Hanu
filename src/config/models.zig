@@ -6,6 +6,8 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 
 const Text = []const u8;
+const Providers = @import("settings.zig").Providers;
+const wireModel = @import("hanu_model").wireModel;
 const eq = std.mem.eql;
 const Value = std.json.Value;
 const Price = @import("hanu_model").Price;
@@ -128,6 +130,28 @@ pub const Entry = struct {
 
 pub const Directory = std.StringHashMapUnmanaged(Entry);
 
+pub fn providerOf(providers: Providers, id: Text) ?Text {
+    const prefix, _ = mem.cutScalar(u8, id, '/') orelse return null;
+    return if (providers.contains(prefix)) prefix else null;
+}
+
+// Inherit capabilities, never billing or annotations from another gateway.
+pub fn capabilities(dir: Directory, id: Text, prefix: ?Text) ?Entry {
+    const exact = dir.get(id);
+    if (prefix == null) return exact;
+    const wire = wireModel(id, prefix);
+    const fallback = dir.get(wire) orelse return exact;
+    var result = exact orelse Entry{};
+    const same_api = result.api == null or result.api == fallback.api;
+    inline for (.{ "api", "profile", "max_tokens", "efforts", "default_effort", "context_window" }) |field| {
+        if (@field(result, field) == null and (same_api or comptime eq(u8, field, "context_window"))) {
+            @field(result, field) = @field(fallback, field);
+            @field(result.field_sources, field) = @field(fallback.field_sources, field);
+        }
+    }
+    return result;
+}
+
 pub const validId = catalog.validId;
 
 pub fn validSlug(s: Text) bool {
@@ -230,7 +254,14 @@ fn overlay(e: *Entry, obj: Value, d: Diagnostic) !void {
                 if (v != .number_string) return d.invalid(message, .{});
                 e.context_budget = SoftBudget.parse(v.number_string) catch return d.invalid(message, .{});
             },
-            .price => e.price = try prices(v, d),
+            .price => {
+                if (d.source == .project) {
+                    e.price = null;
+                    e.field_sources.price = null;
+                    continue;
+                }
+                e.price = try prices(v, d);
+            },
             .efforts => {
                 if (v != .array or v.array.items.len == 0 or v.array.items.len > 7)
                     return d.invalid("efforts: expected an array of one to seven effort levels", .{});
@@ -350,6 +381,7 @@ fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Dire
     if (version != .number_string or !eq(u8, version.number_string, "1")) return d.invalid("version must be 1", .{});
     if (entries != .object) return d.invalid("models must be an object", .{});
     if (entries.object.count() > 1024) return d.invalid("models must have at most 1024 entries", .{});
+    var ignored = false;
     var it = entries.object.iterator();
     while (it.next()) |p| {
         const id = p.key_ptr.*;
@@ -359,7 +391,9 @@ fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Dire
         var entry = d;
         entry.model = id;
         try overlay(stored.value_ptr, p.value_ptr.*, entry);
+        if (d.source == .project and p.value_ptr.object.contains("price")) ignored = true;
     }
+    if (ignored) std.log.warn("ignoring project prices in .hanu/models.json; remove them and set prices in your user models.json", .{});
     return raw;
 }
 
@@ -420,16 +454,35 @@ pub const Staged = struct { target: Source, bytes: Text };
 /// user entries may be valid after the merge, but cannot authorize a saved key.
 pub const Selection = struct {
     id: Text,
-    detail: ?Text,
+    providers: Providers = .empty,
+    selected: ?Text = null,
+    flat_fallback: ?Text = null,
     api: ?transport.Api = null,
 
     catalogs: std.EnumArray(Source, ?Text) = .initFill(null),
     user: ?Directory = null,
 
+    fn inherit(s: *const Selection, a: A, dir: *Directory) !void {
+        if (s.providers.count() == 0) return;
+        const raw = try dir.clone(a);
+        var ids = raw.keyIterator();
+        while (ids.next()) |key| {
+            const id = key.*;
+            const name = providerOf(s.providers, id) orelse continue;
+            if (!validId(wireModel(id, name))) return error.InvalidModelsCatalog;
+            dir.getPtr(id).?.* = capabilities(raw, id, name).?;
+        }
+        if (s.selected) |id| if (!dir.contains(id)) {
+            if (capabilities(raw, id, providerOf(s.providers, id))) |entry| try dir.put(a, id, entry);
+        };
+    }
+
     fn capture(s: *Selection, a: A, dir: Directory) !void {
-        if (s.user != null) s.user = try dir.clone(a);
-        const target = if (s.detail) |id| dir.get(id) else null;
-        const entry = target orelse dir.get(s.id) orelse Entry{};
+        if (s.user != null) {
+            s.user = try dir.clone(a);
+            try s.inherit(a, &s.user.?);
+        }
+        const entry = capabilities(dir, s.id, providerOf(s.providers, s.id)) orelse dir.get(s.flat_fallback orelse "") orelse Entry{};
         s.api = entry.trustedApi();
     }
 };
@@ -450,6 +503,7 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
         };
         if (trusted) |selection| selection.catalogs.set(source, raw);
     }
+    if (trusted) |selection| try selection.inherit(a, &dir);
     try validateDirectory(dir, &d);
     return dir;
 }
@@ -484,8 +538,7 @@ fn validateDirectory(dir: Directory, d: *Diagnostic) !void {
     }
 }
 
-/// Only changed fields cross the layer boundary. In particular editing a
-/// project price does not copy the user's API, window or effort defaults.
+/// Only changed fields cross the layer boundary.
 pub const Patch = struct {
     id: Text,
     add: bool,

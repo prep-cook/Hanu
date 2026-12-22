@@ -10,7 +10,7 @@
 | §2 | [2-model.md](design/2-model.md) | 事件树、上下文编辑、提示词与计量 |
 | §3 | [3-dataplanes.md](design/3-dataplanes.md) | 存储、提供方、Bash 与 MCP |
 | §4 | [4-runtime.md](design/4-runtime.md) | 轮次所有权、取消、Steering 与限额 |
-| §5.1 | [5.1-config.md](design/5.1-config.md) | 配置、命令与模型目录 |
+| §5.1 | [5.1-config.md](design/5.1-config.md) | 配置、命名服务商、命令与模型目录 |
 | §5.2 | [5.2-tui.md](design/5.2-tui.md) | 终端交互与会话切换 |
 | §5.3 | [5.3-herdr.md](design/5.3-herdr.md) | 终端协议、无界面事件与退出码 |
 | §6 | [6-invariants.md](design/6-invariants.md) | 资源上限、故障与恢复规则 |

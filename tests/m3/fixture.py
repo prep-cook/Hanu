@@ -21,6 +21,7 @@ def setup():
     assert not any(p.is_socket() for p in P('/tmp').rglob('*'))
     assert sorted(os.listdir('/sys/class/net')) == ['lo'], 'expected only loopback'
     assert (int(P('/sys/class/net/lo/flags').read_text(), 16) & 1) == 1, 'loopback down'
+    (P(os.environ['XDG_CONFIG_HOME']) / 'hanu').mkdir(parents=True, exist_ok=True)
     records.mkdir(); (project / '.hanu').mkdir(); os.environ['HANU_API_KEY'] = 'fixture-only'
     print('PID 1; /root masked; /tmp mounted, sockets initially empty; only lo UP', flush=True)
 

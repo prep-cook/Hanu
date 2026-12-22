@@ -3181,3 +3181,27 @@ test "untouched cleanup holds the original journal lock through unlink" {
     try t.expect(Probe.locked);
     _ = try dir.statFile(t.io, "session.jsonl", .{});
 }
+
+test "resume uses the published lineage and rejects a changed head before recovery" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const disk = blk: {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .model = "one/x", .provider = "one", .effort = .low, .assistant_text = "first" } }}, 0);
+        const first = s.meta.head;
+        _ = try s.commit(try s.begin(a, .human), &.{.{ .model_turn = .{ .model = "two/y", .provider = "two", .effort = .high, .assistant_text = "second" } }}, 1);
+        const before = try S.inspectLaunch(t.allocator, a, t.io, tmp.dir, null);
+        try t.expectEqualStrings("two/y", before.last.?.model);
+        _ = try s.selectHead("branch", first, null);
+        break :blk before;
+    };
+    try t.expectError(error.SessionChanged, S.recover(t.allocator, t.io, tmp.dir, .{ .expected_head = disk.head }, init().base_env_hash, disk.identity));
+    const last = (try S.inspectLaunch(t.allocator, a, t.io, tmp.dir, null)).last.?;
+    try t.expectEqualStrings("one/x", last.model);
+    try t.expectEqualStrings("one", last.provider.?);
+    try t.expectEqual(.low, last.effort);
+}

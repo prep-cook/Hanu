@@ -1,6 +1,6 @@
 # 配置
 
-优先级为 **CLI > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。用户可在配置文件所在目录添加模型目录文件 `models.json`。模型 ID 相同时，`.hanu/models.json` 逐字段覆盖用户设置。
+优先级为 **CLI > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。用户可在配置文件所在目录添加模型目录文件 `models.json`。模型 ID 相同时，`.hanu/models.json` 可逐字段覆盖用户设置，但不能设置 `price`。
 
 在项目目录中执行 `hanu config show` 可查看各项配置的生效值和来源。例如，`project` 表示该值来自 `.hanu/config.json`，`env` 表示该值来自环境变量。命令输出会隐藏请求头的值。
 
@@ -10,15 +10,40 @@
 
 如果历史记录超出模型的上下文窗口，用 `/rewind` 回到较早的轮次，或用 `/branch NAME ID` 从该轮创建分支。`/compact` 也需要完整历史。
 
-信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers`、`tui` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
+信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `providers`、`base_url`、`store`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers`、`tui` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。在 Git 工作树内时查找到工作树根目录为止；不在 Git 工作树内时只检查启动目录。符号链接仅在解析后的目标严格位于该根目录内时生效。Advisor 不查找该文件。
 
+## 使用两个网关
+
+在用户 `config.json` 中保留原有网关的顶层配置，在 `providers` 中添加第二个网关：
+
+```json
+{
+  "base_url": "https://gateway.example/v1",
+  "api_key_env": "WORK_KEY",
+  "providers": {
+    "local": {"base_url": "http://127.0.0.1:8317/v1", "api_key_env": "LOCAL_KEY"}
+  },
+  "model": "local/gpt-6.3-astra"
+}
+```
+
+导出 `WORK_KEY` 和 `LOCAL_KEY`。命名服务商的密钥变量不能与顶层网关相同，也不能以 `MCP_` 开头。
+
+只有顶层网关使用 `worker_api_key_env`。使用 `local` 时，前台和后台命令都不会收到 worker 密钥。
+
+运行 `hanu status`，确认输出中有 `Provider: local` 和 `Key: env LOCAL_KEY`。再用 `hanu probe --model local/gpt-6.3-astra` 测试 `local`。要使用第一个网关，运行 `hanu --model gpt-6.3-astra`。只有已配置的名称才算前缀。例如，未配置 `vendor` 时，Hanu 会把完整的 `vendor/x` 发给第一个网关。
+
+项目沿用用户选定的网关（默认模型为 `local/x` 时，`y` 表示 `local/y`），不能指定其他已配置的服务商前缀。
+
+在 `models.json` 中使用相同的名称。`local/gpt-6.3-astra` 可沿用 `gpt-6.3-astra` 的 API、推理强度和上下文窗口，但要设置硬性费用上限，必须为它单独填写 `price`。要切换服务商，请用 `--model` 启动 Hanu，不能直接在 `/model` 中切换。
+
 ## 检查网关密钥
 
-执行 `hanu status` 可查看下次启动时使用的密钥来源，不会连接网关。`Key: env NAME` 表示密钥来自变量 `NAME`。Hanu 按 `--api-key-env`、`HANU_API_KEY_ENV`、用户配置中的 `api_key_env`、默认值 `HANU_API_KEY` 的顺序选定一个变量名。变量值非空但无效时，Hanu 停止启动。
+执行 `hanu status` 可查看下次启动时使用的密钥来源，不会连接网关。`Key: env NAME` 表示密钥来自变量 `NAME`。指定服务商时，Hanu 检查该服务商的 `api_key_env`。否则，Hanu 按 `--api-key-env`、`HANU_API_KEY_ENV`、用户配置中的 `api_key_env`、默认值 `HANU_API_KEY` 的顺序选定一个变量名。变量值非空但无效时，Hanu 停止启动。
 
-如果变量未设置或值为空，Hanu 会检查 `$HOME/.config/hanu/credentials`。设置 `XDG_CONFIG_HOME` 不会改变这个路径。例如，`Key: saved (GLM)` 表示已保存的 GLM 密钥与所选 API、`profile` 和最终生效的基础 URL（含代理路径）匹配。如果看到 `Key: none`，请检查用户模型目录中的模型设置，以及是否有其他设置覆盖了基础 URL。项目不能把已保存的密钥发往其他地址，也不能改用其他服务商的密钥。
+如果变量未设置或值为空，Hanu 会检查 `$HOME/.config/hanu/credentials`。设置 `XDG_CONFIG_HOME` 不会改变这个路径。例如，`Key: saved (GLM)` 表示已保存的 GLM 密钥与所选 API、`profile` 和最终生效的基础 URL（含代理路径）匹配。如果看到 `Key: none`，请检查用户模型目录中的模型设置，以及是否有其他设置覆盖了基础 URL。
 
 Hanu 只解析一次 `$HOME`，因此 `$HOME` 本身或任一上级目录都可以是符号链接。如果 `$HOME` 下的 `.config`、`hanu` 或 `credentials` 是符号链接，Hanu 就拒绝读取或保存密钥。
 
@@ -145,7 +170,7 @@ Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采�
 
 ## 价格和用量
 
-在 `models.json` 的模型条目中添加 `price`。以下单价仅供演示，单位为美元/百万 token，请按实际账单填写。单价须为非负十进制数，不能用科学计数法，小数部分最多九位（不计末尾的零）。项目中的 `price` 会整体覆盖用户为同一模型配置的 `price`。用 `hanu model show ID` 或 `hanu model list -c id -c price` 核对生效的单价。
+在 `models.json` 的模型条目中添加 `price`。以下单价仅供演示，单位为美元/百万 token，请按实际账单填写。单价须为非负十进制数，不能用科学计数法，小数部分最多九位（不计末尾的零）。只能在用户目录中设置 `price`。如果项目条目含有 `price`，Hanu 会警告一次，并将该模型的单价视为未知，即使用户已设置单价。用 `hanu model show ID` 或 `hanu model list -c id -c price` 核对生效的单价。
 
 ```json
 {"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}

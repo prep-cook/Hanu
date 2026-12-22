@@ -209,18 +209,21 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     const items = try config.describe(tmp, batch.cfg.settings, raw);
     const saving = req.action == .save;
     const root = try json(tmp, raw orelse "{}");
-    const rows = try a.alloc(Panel.Row, items.len + 2);
+    // Two connection rows replace the raw providers map.
+    const rows = try a.alloc(Panel.Row, items.len + 1);
     var result: Panel.Result = .{
         .rows = rows,
         .version = if (edit != null and !saving) req.version else version(raw),
         .state = try connection.project(self, tmp, a, req, &batch),
     };
     const local = batch.inputs.directory.get(result.state.model) orelse config.models.Entry{};
-    rows[0] = .{ .key = "provider", .source = if (local.api == null) "default" else "models.json", .value = result.state.provider.label(), .user_only = true };
+    const named = result.state.name.len != 0;
+    const provider_label = if (named) result.state.name else result.state.provider.label();
+    rows[0] = .{ .key = "provider", .source = if (named) "user" else if (local.api == null) "default" else "models.json", .value = provider_label, .user_only = true };
     var index: usize = 1;
     for (std.enums.values(Panel.Group)) |section| {
         for (items, config.keys, 0..) |item, key, key_index| {
-            if (group(item.key) != section) continue;
+            if (key.kind == .providers or group(item.key) != section) continue;
             if (std.mem.eql(u8, item.key, "worker_api_key_env")) {
                 const state = &result.state;
                 const live = state.source_kind == .env;
@@ -228,7 +231,7 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                 rows[index] = .{
                     .key = "api_key",
                     .source = if (live) "env" else if (saved) "saved" else "",
-                    .value = if (live) state.variable else if (saved) state.provider.label() else "none",
+                    .value = if (live) state.variable else if (saved) provider_label else "none",
                     .user_only = true,
                     .changed = state.op().writes(),
                 };
@@ -300,7 +303,6 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
 }
 
 const rt = @import("hanu_runtime");
-const transport = @import("hanu_provider").transport;
 const Effort = config.models.Effort;
 const Entry = config.models.Entry;
 const Model = tui.ModelChoice;
@@ -329,15 +331,17 @@ pub const Selection = struct {
     fn read(self: *const Selection, a: A) !Snapshot {
         const ctx = self.settings;
         const inputs = try config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .run, true);
-        const disk = inputs.settings;
+        var disk = inputs.settings;
         const fixed = self.launch.settings;
-        const api = self.launch.api;
-        const urls = transport.endpoints(a, disk.base_url, api) catch |err| switch (err) {
-            error.InvalidBaseUrl => return .{ .inputs = inputs, .compatible = false },
-            else => return err,
+        // Compare the running destination, not a new default from disk.
+        disk.model = fixed.model;
+        if (!eql(u8, disk.providerName() orelse "", fixed.providerName() orelse "")) return .{ .inputs = inputs, .compatible = false };
+        const urls = disk.connection(a, .run, self.launch.api) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return .{ .inputs = inputs, .compatible = false },
         };
         const compatible = eql(u8, urls.base, self.launch.urls.base) and eql(u8, disk.api_key_env, fixed.api_key_env) and
-            disk.store == fixed.store and (api.mode(disk.transport, disk.store) catch null) == fixed.transport and
+            disk.store == fixed.store and disk.transport == fixed.transport and
             sameHeaders(disk.extra_headers, fixed.extra_headers);
         return .{ .inputs = inputs, .compatible = compatible };
     }
@@ -384,6 +388,7 @@ pub const Selection = struct {
             std.meta.stringToEnum(Effort, name)
         else |_|
             null;
+        const same_provider = eql(u8, snap.inputs.settings.providerOf(id) orelse "", self.launch.settings.providerName() orelse "");
         const compatible = snap.compatible and std.meta.eql(api, self.launch.api) and
             (!self.saved_key or eql(u8, id, self.launch.settings.model) or (trusted != null and std.meta.eql(trusted.?, api)));
         return .{
@@ -395,7 +400,7 @@ pub const Selection = struct {
             .context_window = s.context_window,
             .context_budget = s.context_budget,
             .max_tokens = entry.max_tokens,
-            .disabled = if (!compatible) .restart else if (invalid) .budget else null,
+            .disabled = if (!same_provider) .provider else if (!compatible) .restart else if (invalid) .budget else null,
         };
     }
 
@@ -437,7 +442,7 @@ pub const Selection = struct {
         if (!eql(u8, id, live.model) and !eql(u8, id, self.launch.settings.model) and !snap.inputs.directory.contains(id)) return error.UnknownModel;
         const candidate = self.row(&snap, live, id);
         if (candidate.disabled) |reason| return switch (reason) {
-            .restart => error.RestartRequired,
+            .provider, .restart => error.RestartRequired,
             .budget => error.InvalidConfig,
         };
         if (!candidate.levels.contains(choice.effort)) return error.UnsupportedEffort;
@@ -493,7 +498,7 @@ test "project locks follow the schema, including collections; environment locks 
     try env.put("HANU_EXTRA_HEADERS", "{\"x-token\":\"not-for-the-panel\"}");
     const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
     const data = try apply(&adapter, a, .{ .scope = .project });
-    try t.expectEqual(config.keys.len + 2, data.rows.len);
+    try t.expectEqual(config.keys.len + 1, data.rows.len);
     var locks: usize = 0;
     var seen: [config.keys.len]bool = @splat(false);
     for (data.rows, 0..) |r, i| {
@@ -510,22 +515,21 @@ test "project locks follow the schema, including collections; environment locks 
             try t.expectEqual(0, r.entries.len);
             try t.expectEqual(1, r.effective_count);
         }
-        if (!r.user_only and !r.is("store")) continue;
+        if (!r.user_only) continue;
         var panel: Panel = .{ .scope = .project, .rows = data.rows, .selected = i };
         try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = '\r' }, false));
         try t.expectEqual(Panel.Mode.list, panel.mode);
         try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 'r' }, false));
         if (Panel.Connection.special(r)) continue;
-        if (r.user_only) {
-            try t.expectError(error.UserOnlyKey, config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = r.key, .text = null }}));
-        } else {
+        try t.expectError(error.UserOnlyKey, config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = r.key, .text = null }}));
+        if (r.is("store")) {
             try t.expectEqualStrings("true", r.value);
             try t.expectEqualStrings("HANU_STORE", r.env.?);
             try t.expect(r.locked(.user));
             try t.expectError(error.InvalidConfig, apply(&adapter, a, .{ .action = .save, .changes = &.{.{ .key = "store", .text = "false", .original = null }} }));
         }
     }
-    try t.expectEqual(7, locks);
+    try t.expectEqual(8, locks);
 }
 
 test "interactive validation and save keep project and flag overrides above user previews" {
@@ -605,11 +609,11 @@ test "directory sync failure after replace accepts the saved file without offeri
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
     const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
-    try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "store", .text = "false" }});
-    const data = try apply(&adapter, a, .{ .scope = .project });
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "store", .text = "false" }});
+    const data = try apply(&adapter, a, .{ .scope = .user });
     const req: Panel.Request = .{
         .action = .save,
-        .scope = .project,
+        .scope = .user,
         .version = data.version,
         .changes = &.{.{ .key = "store", .text = "true", .original = "false" }},
     };
@@ -623,7 +627,7 @@ test "directory sync failure after replace accepts the saved file without offeri
         return err;
     };
     panel.accept(saved, req, result);
-    const bytes = try tmp.dir.readFileAlloc(t.io, ".hanu/config.json", a, .unlimited);
+    const bytes = try tmp.dir.readFileAlloc(t.io, ".config/hanu/config.json", a, .unlimited);
     try t.expect(std.meta.eql(version(bytes), panel.version));
     try t.expect(std.mem.find(u8, bytes, "true") != null);
     try t.expectEqual(Panel.Notice.saved_unsynced, panel.notice);
@@ -658,6 +662,7 @@ test "each key in both scopes; staged collections preserve order, spelling and u
     for (std.enums.values(Panel.Scope)) |scope| {
         const result = try apply(&adapter, a, .{ .scope = scope });
         for (config.keys) |k| {
+            if (k.kind == .providers) continue;
             for (result.rows) |r| {
                 if (!r.is(k.name)) continue;
                 const locked = scope == .project and k.user_only;

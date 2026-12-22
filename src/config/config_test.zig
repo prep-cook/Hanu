@@ -240,8 +240,8 @@ test "provider options are layered, extra headers validated, skill paths usable 
     try tmp.dir.createDirPath(t.io, ".hanu/skills/ex");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/skills/ex/SKILL.md", .data = "---\nname: ex\ndescription: example\n---\n" });
     try tmp.dir.createDirPath(t.io, ".config/hanu");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"extra_headers\":{\"X-Test\":\"file\",\"X-Used\":\"y\"}}" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"reasoning_effort\":\"low\",\"store\":true,\"ws_soft_ttl_s\":30,\"ws_idle_ttl_s\":5}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"store\":true,\"extra_headers\":{\"X-Test\":\"file\",\"X-Used\":\"y\"}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"reasoning_effort\":\"low\",\"ws_soft_ttl_s\":30,\"ws_idle_ttl_s\":5}" });
     try env.put("HANU_WS_IDLE_TTL_S", "10");
     try env.put("HANU_EXTRA_HEADERS", "{\"x-test\":\"env\"}");
     const s = (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--no-store", "--reasoning-effort", "high", "--ws-soft-ttl-s", "45" }, .run)).settings;
@@ -466,8 +466,7 @@ test "scoped model settings never borrow another window, budget, or effort" {
     try t.expectEqualStrings("low", b.settings.reasoning_effort);
     try t.expect(b.directory.get("B").?.aa_slug == null);
     const priced = b.directory.get("B").?;
-    try t.expectEqual(.project, priced.field_sources.price.?);
-    try t.expect(priced.price.?.cached_input == null);
+    try t.expect(priced.price == null and priced.field_sources.price == null);
     try t.expectEqual(.user, b.directory.get("C").?.field_sources.price.?);
     try t.expect(b.directory.get("D").?.price == null);
     try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B", "--effort", "max" }, .run));
@@ -544,6 +543,8 @@ test "strict catalog keys, unicode model IDs and diagnostic scopes" {
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.createDirPath(t.io, ".hanu");
     for ([_][]const u8{
         "{\"version\":1,\"version\":1,\"models\":{}}",
@@ -555,14 +556,14 @@ test "strict catalog keys, unicode model IDs and diagnostic scopes" {
         "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":1,\"cache\":0,\"output\":2}}}}",
         "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":0.0000000001,\"output\":2}}}}",
     }) |bad| {
-        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = bad });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data = bad });
         try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .models));
     }
     for ([_][]const u8{ "a\u{a0}b", "a\u{1680}b", "a\u{2007}b", "a\u{202f}b", "a\u{205f}b", "a\u{3000}b" }) |id|
         try t.expect(!config.models.validId(id));
     try t.expect(config.models.validId("vendor/模型"));
     try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe));
-    try tmp.dir.deleteFile(t.io, ".hanu/models.json");
+    try tmp.dir.deleteFile(t.io, ".config/hanu/models.json");
     try env.put("HANU_AA_API_KEY_ENV", "1BAD");
     try env.put("HANU_CONTEXT_BUDGET", "bad");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"context_budget\":\"bad\",\"model\":\"m\",\"skills_dirs\":[\"test\"]}" });
@@ -714,7 +715,7 @@ test "config set writes the user or project file and refuses user-only keys in t
     try config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = "base_url", .text = "https://gw/v1" }});
     try config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = "context_budget", .text = "1000" }});
     try config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = "[\"skills\"]" }});
-    for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "extra_headers" }) |name|
+    for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "extra_headers", "store" }) |name|
         try t.expectError(error.UserOnlyKey, config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = name, .text = "x" }}));
     for ([_][2][]const u8{ .{ "theme", "Bad" }, .{ "retry.max_attempts", "0" }, .{ "store", "maybe" }, .{ "context_budget", "1.5" }, .{ "reasoning_effort", "huge" }, .{ "skills_dirs", "{}" }, .{ "base_url", "not-a-url" }, .{ "api_key_env", "A=B" }, .{ "aa_api_key_env", "1X" } }) |bad|
         try t.expectError(error.InvalidConfig, config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = bad[0], .text = bad[1] }}));
@@ -959,7 +960,7 @@ test "MCP definitions reject ambiguous and unsafe fields offline" {
     }
 }
 
-test "write pricing parses and displays exact decimals and replaces the whole price" {
+test "user pricing parses and displays exact decimals" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -968,15 +969,12 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     try tmp.dir.createDirPath(t.io, "user");
     try tmp.dir.createDirPath(t.io, ".hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "user/models.json", .data =
-        \\{"version":1,"models":{"a":{"price":{"input":4,"cached_input":1,"cache_write":5,"output":8}},"b":{"price":{"input":0,"cache_write":18446744073.7095516150,"output":0}}}}
+        \\{"version":1,"models":{"a":{"price":{"input":4,"cached_input":1,"cache_write":5,"output":8}},"b":{"price":{"input":0,"cache_write":18446744073.7095516150,"output":0}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
     });
-    const path = ".hanu/models.json";
-    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
-        \\{"version":1,"models":{"a":{"price":{"input":1,"output":2}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
-    });
+    const path = "user/models.json";
     const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null);
     for ([_][]const u8{
-        \\{"input":1,"output":2}
+        \\{"input":4,"cached_input":1,"cache_write":5,"output":8}
         ,
         \\{"input":0,"cache_write":18446744073.709551615,"output":0}
         ,
@@ -989,7 +987,7 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     for ([_][]const u8{ "-1", "1e2", "1.2E-3", "0.0000000001", "18446744073.709551616", "18446744074", "null", "\"5\"" }) |bad| {
         const raw = try mem.concat(a, u8, &.{ "{\"version\":1,\"models\":{\"a\":{\"price\":{\"input\":4,\"output\":8,\"cache_write\":", bad, "}}}}" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
-        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", null, null, null));
+        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null));
     }
 }
 
@@ -1170,7 +1168,7 @@ test "setup save validates staged config and both catalogs against project, envi
 
 fn saveKey(a: std.mem.Allocator, dir: std.Io.Dir, cfg: config.Config, key: []const u8) !void {
     var writes = config.files.Writes.initFill(null);
-    writes.set(.credentials, try config.credentials.prepare(a, t.io, cfg.home, cfg.api, cfg.urls.base, key, null));
+    writes.set(.credentials, try config.credentials.prepare(a, t.io, cfg.home, cfg.settings.providerName(), cfg.api, cfg.urls.base, key, null));
     var done: config.files.Completed = .empty;
     try config.files.publish(a, t.io, dir, writes, &done);
 }
@@ -1228,6 +1226,13 @@ test "setup auth skips saved reads for live, invalid, worker and offline credent
     try saveKey(a, tmp.dir, cfg, "fixture-detail");
     try t.expectEqualStrings("fixture-detail", (try config.auth.load(a, t.io, cfg, &env)).key);
 
+    // An unknown flat ID still uses the configured flat API and its saved key.
+    try env.put("HANU_MODEL", "detail");
+    const unlisted = try config.gateway(a, t.io, tmp.dir, &env, &.{}, .{ .purpose = .models, .catalog_id = "vendor/unlisted" }, true);
+    try t.expect(unlisted.cfg.api == .messages);
+    try t.expectEqualStrings("fixture-detail", unlisted.credential.key);
+    _ = env.swapRemove("HANU_MODEL");
+
     // A real saved read needs memory. None of the short-circuits below may try it.
     const no_read = t.failing_allocator;
     try t.expectError(error.OutOfMemory, config.auth.load(no_read, t.io, cfg, &env));
@@ -1240,10 +1245,12 @@ test "setup auth skips saved reads for live, invalid, worker and offline credent
     try t.expect((try config.auth.load(no_read, t.io, cfg, &env)).source == .env);
     try env.put("HANU_API_KEY", &@as([8193]u8, @splat('x')));
     try t.expectError(error.InvalidCredential, config.auth.load(no_read, t.io, cfg, &env));
-    const r = try config.catalog.report(t.allocator, t.io, cfg, &env, .{ .id = "detail", .offline = true }, "hanu/test");
+    const opts: config.schema.ResolveOptions = .{ .purpose = .models, .catalog_id = "detail" };
+    const offline = try config.gateway(a, t.io, tmp.dir, &env, &.{}, opts, false);
+    const r = try config.catalog.report(t.allocator, t.io, offline, .{ .id = "detail", .offline = true }, "hanu/test");
     defer r.arena.deinit();
     try t.expectEqualStrings("detail", r.query.?);
-    try t.expectError(error.InvalidCredential, config.catalog.report(t.allocator, t.io, cfg, &env, .{ .id = "detail" }, "hanu/test"));
+    try t.expectError(error.InvalidCredential, config.gateway(a, t.io, tmp.dir, &env, &.{}, opts, true));
 }
 
 test "setup batch includes the trailing newline in the 64 KiB limit" {
@@ -1357,7 +1364,7 @@ test "credentials stage a private atomic replacement, preserve other providers a
     var writes = files.Writes.initFill(null);
     var done: files.Completed = .empty;
     const base = "https://example.test/proxy/v1";
-    writes.set(.credentials, try credentials.prepare(a, t.io, home, .messages, base, "original", null));
+    writes.set(.credentials, try credentials.prepare(a, t.io, home, null, .messages, base, "original", null));
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, path, .{}));
     try files.publish(a, t.io, tmp.dir, writes, &done);
     try t.expect(done.contains(.credentials));
@@ -1365,8 +1372,8 @@ test "credentials stage a private atomic replacement, preserve other providers a
     defer old.close(t.io);
     const before = try old.stat(t.io);
     try t.expectEqual(0o600, before.permissions.toMode() & 0o7777);
-    const stale = try credentials.prepare(a, t.io, home, .messages, base, "stale", null);
-    writes.set(.credentials, try credentials.prepare(a, t.io, home, .responses, base ++ "/responses/", "second", null));
+    const stale = try credentials.prepare(a, t.io, home, null, .messages, base, "stale", null);
+    writes.set(.credentials, try credentials.prepare(a, t.io, home, null, .responses, base ++ "/responses/", "second", null));
     try files.publish(a, t.io, tmp.dir, writes, &done);
     const after = try tmp.dir.statFile(t.io, path, .{});
     try t.expect(after.inode != before.inode);
@@ -1378,7 +1385,7 @@ test "credentials stage a private atomic replacement, preserve other providers a
     try t.expect(mem.find(u8, bytes, "original") != null and mem.find(u8, bytes, "second") != null);
     try t.expect(mem.find(u8, bytes, "/responses/") == null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "malformed" });
-    try t.expectError(error.InvalidCredentials, credentials.prepare(a, t.io, home, .responses, base, "new", null));
+    try t.expectError(error.InvalidCredentials, credentials.prepare(a, t.io, home, null, .responses, base, "new", null));
 }
 
 test "credentials require explicit confirmation for non-loopback HTTP and an absolute HOME" {
@@ -1390,12 +1397,12 @@ test "credentials require explicit confirmation for non-loopback HTTP and an abs
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const prepare = config.credentials.prepare;
     const remote = "http://localhost.example:1234/proxy";
-    try t.expectError(error.MissingHome, prepare(a, t.io, "relative", .responses, remote, "fixture", null));
-    try t.expectError(error.InsecureHttp, prepare(a, t.io, home, .responses, remote, "fixture", null));
-    _ = try prepare(a, t.io, home, .responses, remote, "fixture", remote);
-    try t.expectError(error.InsecureHttp, prepare(a, t.io, home, .responses, "http://127.example", "fixture", remote));
+    try t.expectError(error.MissingHome, prepare(a, t.io, "relative", null, .responses, remote, "fixture", null));
+    try t.expectError(error.InsecureHttp, prepare(a, t.io, home, null, .responses, remote, "fixture", null));
+    _ = try prepare(a, t.io, home, null, .responses, remote, "fixture", remote);
+    try t.expectError(error.InsecureHttp, prepare(a, t.io, home, null, .responses, "http://127.example", "fixture", remote));
     for ([_][]const u8{ "http://127.0.0.1:8317", "http://[::1]/v1", "http://localhost/v1", "https://example.org" }) |url|
-        _ = try prepare(a, t.io, home, .responses, url, "fixture", null);
+        _ = try prepare(a, t.io, home, null, .responses, url, "fixture", null);
 }
 
 test "HTTP key warning skips loopback and HTTPS, warns on non-loopback HTTP, and redacts reflected secrets" {
@@ -1568,5 +1575,42 @@ test "model patches keep unrelated literals, edit prices together and never inje
     for ([_][]const u8{ "0.0000000001", "-1", "1E2", "01", "1,\"x\":1", "1." }) |bad| {
         patch.fields.set(.output, bad);
         try t.expectError(error.InvalidPrice, patch.apply(a, orig));
+    }
+}
+
+test "named provider validation, single slash split and flat override isolation" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const key = "providers";
+    const body = "{\"api_key_env\":\"LOCAL_TOKEN\",\"base_url\":\"https://gw.invalid\",\"extra_headers\":{\"x-zone\":\"only-local\"},\"store\":true,\"transport\":\"sse\"}";
+    try t.expectError(error.UserOnlyKey, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = key, .text = "{}" }}));
+    for ([_][]const u8{ "", "Bad", "a/b", "x.y", "-a", "1a", "abcdefghijklmnopqrstuvwxyz0123456" }) |bad| {
+        const text = try a.print("{{\"{s}\":{s}}}", .{ bad, body });
+        try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = text }}));
+    }
+    const map = "{\"abc-1_\":" ++ body ++ "}";
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = key, .text = map }});
+    try env.put("LOCAL_TOKEN", "local-only");
+    try env.put("HANU_BASE_URL", "https://flat.invalid");
+    try env.put("HANU_API_KEY_ENV", "FLAT_TOKEN");
+    try env.put("FLAT_TOKEN", "other");
+    try env.put("HANU_EXTRA_HEADERS", "{\"x-only-flat\":\"flat-value\"}");
+    const flags = [_][]const u8{ "--model", "abc-1_/a/b", "--api-key-env", "FLAT_TOKEN", "--extra-headers", "{\"x-override\":\"ignored\"}" };
+    for ([_]config.schema.ResolveOptions{ .run, .probe, .models }) |purpose| {
+        const route = try config.gateway(a, t.io, tmp.dir, &env, &flags, purpose, true);
+        const s = route.cfg.settings;
+        try t.expectEqualStrings("a/b", s.wireModel());
+        try t.expectEqualStrings("https://gw.invalid", route.cfg.urls.base);
+        try t.expectEqualStrings("local-only", route.credential.key);
+        try t.expectEqual(1, s.extra_headers.len);
+        try t.expectEqualStrings("only-local", s.extra_headers[0].value);
+        try t.expect(s.store and s.transport == .sse);
+        try t.expectError(error.ProviderBaseConflict, config.resolve(a, t.io, tmp.dir, &env, &(flags ++ .{ "--base-url", "https://flat.invalid" }), purpose));
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "abc-1_/" }, purpose));
     }
 }

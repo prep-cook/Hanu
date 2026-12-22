@@ -569,3 +569,32 @@ test "selection environment locks only the affected keys" {
     const flag = try f.choose(null, .low, true);
     try t.expect(flag.env == null and flag.flag and flag.install.?.effort == .low);
 }
+
+test "named selection never crosses providers, even at identical bases" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write(user,
+        \\{"model":"one/A","providers":{"one":{"base_url":"https://proxy.invalid","api_key_env":"KEY"},"two":{"base_url":"https://proxy.invalid","api_key_env":"KEY"}}}
+    );
+    try f.write(catalog,
+        \\{"version":1,"models":{"A":{},"one/A":{},"one/B":{},"two/A":{}}}
+    );
+    try f.start();
+    const svc = f.selection.service();
+    const current: rt.Selection = .{ .model = "one/A", .effort = .low };
+    const list = try svc.load(svc.ctx, f.a(), current);
+    try t.expectEqual(4, list.rows.len);
+    for (list.rows) |r| {
+        const ok = std.mem.startsWith(u8, r.model, "one/");
+        try t.expectEqual(ok, r.disabled == null);
+        const choice: Model.Choice = .{ .versions = list.versions, .model = r.model, .effort = .high, .save = false };
+        if (ok) {
+            const result = try svc.confirm(svc.ctx, f.a(), current, choice);
+            try t.expectEqualStrings(r.model, result.install.?.model);
+        } else try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), current, choice));
+    }
+    try f.write(user, "{}");
+    const changed = try svc.load(svc.ctx, f.a(), current);
+    for (changed.rows) |r| if (!std.mem.eql(u8, r.model, current.model)) try t.expect(r.disabled != null);
+}

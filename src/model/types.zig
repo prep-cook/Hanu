@@ -597,6 +597,12 @@ pub const TurnSummary = struct {
     }
 };
 
+/// Strip only the provider selected for this reference, not slashes in the model ID.
+pub fn wireModel(id: []const u8, provider_name: ?[]const u8) []const u8 {
+    const name = provider_name orelse return id;
+    return id[name.len + 1 ..];
+}
+
 pub const SessionInit = struct {
     initial_shell: ShellSnapshot,
     base_env_hash: BlobHash,
@@ -618,13 +624,30 @@ pub const SessionInit = struct {
 };
 
 pub const ModelTurn = struct {
+    pub const Selection = struct { model: []const u8, provider: ?[]const u8, effort: Effort };
+
     model: []const u8 = "",
+    provider: ?[]const u8 = null,
+    effort: ?Effort = null,
     assistant_text: []const u8 = "",
     reasoning_summary: []const u8 = "",
     tool_calls: []const Call = &.{},
     opaque_blobs: []const BlobHash = &.{},
     usage: MeterSnapshot = .{},
     status: enum { completed, incomplete } = .completed,
+
+    // Do not add null fields to the bytes covered by old journal hashes.
+    pub fn jsonStringify(turn: ModelTurn, j: *std.json.Stringify) !void {
+        try j.beginObject();
+        inline for (@typeInfo(ModelTurn).@"struct".field_names) |name| {
+            const field = @field(turn, name);
+            if (@typeInfo(@TypeOf(field)) != .optional or field != null) {
+                try j.objectField(name);
+                try j.write(field);
+            }
+        }
+        try j.endObject();
+    }
 };
 
 pub const ToolExec = struct {

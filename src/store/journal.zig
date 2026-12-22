@@ -226,20 +226,30 @@ pub fn Replay(comptime Session: type) type {
             return .{ .io = io, .gpa = a, .dir = dir, .journal = log, .blobs = blobs, .working = working, .meta_mem = .init(a) };
         }
 
-        /// Keep former key variables out of the child environment, even for live forks.
-        pub fn inspectKeyNames(a: A, arena: A, io: Io, dir: Io.Dir, current: []const []const u8) ![]const []const u8 {
+        /// Read one published head for role, former private variables and model.
+        pub fn inspectLaunch(a: A, arena: A, io: Io, dir: Io.Dir, role: ?m.Role) !struct {
+            identity: metadata.Identity,
+            head: m.NodeId,
+            names: []const []const u8,
+            last: ?m.ModelTurn.Selection,
+        } {
             var s = try handles(a, io, dir, .inspect);
             defer s.close();
-            _ = try scanJournal(&s, a, .root, null);
-            if (s.nodes.items.len == 0) return error.MissingSessionInit;
+            const nodes = try publishedLineage(&s, role);
             const root = s.nodes.items[0].kind.session_init;
-            if (root.key_names.len > 4) return error.InvalidNode;
-            const meta = try metadata.readMeta(s.meta_mem.allocator(), io, dir);
-            var names = std.StringArrayHashMapUnmanaged(void).empty;
-            for ([_][]const []const u8{ root.key_names, meta.private_env, current }) |set| for (set) |name| {
-                try names.put(arena, try arena.dupe(u8, name), {});
-            };
-            return names.keys();
+            const names = try mem.concat(arena, []const u8, &.{ root.key_names, s.meta.private_env });
+            for (names) |*name| name.* = try arena.dupe(u8, name.*);
+            var it = mem.reverseIterator(nodes);
+            const last: ?m.ModelTurn.Selection = while (it.next()) |node| {
+                if (node.kind != .model_turn) continue;
+                const turn = node.kind.model_turn;
+                break .{
+                    .effort = turn.effort orelse break null,
+                    .model = try arena.dupe(u8, turn.model),
+                    .provider = if (turn.provider) |name| try arena.dupe(u8, name) else null,
+                };
+            } else null;
+            return .{ .identity = try s.meta.identity(), .head = s.meta.head, .names = names, .last = last };
         }
 
         /// Recovery's checks of a stored session, without repairing anything.
@@ -408,15 +418,20 @@ pub fn Replay(comptime Session: type) type {
         pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
             var s = try handles(a, io, dir, .inspect);
             defer s.close();
-            const tmp = s.meta_mem.allocator();
-            const meta = try metadata.readMeta(tmp, io, s.dir);
-            s.meta = meta;
-            _ = try scanJournal(&s, a, meta.head, null);
-            try checkPublished(&s, meta.head);
-            for (try s.tree().lineage(tmp, meta.head)) |node| {
+            for (try publishedLineage(&s, null)) |node| {
                 try std.json.Stringify.value(node.*, .{}, w);
                 try w.writeByte('\n');
             }
+        }
+
+        fn publishedLineage(s: *Session, role: ?m.Role) ![]const *const m.EventNode {
+            const tmp = s.meta_mem.allocator();
+            s.meta = try metadata.readMeta(tmp, s.io, s.dir);
+            if (role) |expected| if ((try s.meta.identity()).role != expected) return error.RoleMismatch;
+            _ = try scanJournal(s, s.gpa, s.meta.head, null);
+            if (s.nodes.items.len == 0) return error.MissingSessionInit;
+            try checkPublished(s, s.meta.head);
+            return s.tree().lineage(tmp, s.meta.head);
         }
 
         pub fn advance(e: m.Epoch) !m.Epoch {

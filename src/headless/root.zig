@@ -37,7 +37,7 @@ pub fn startCode(err: anyerror) u8 {
 }
 
 pub fn writeStartError(out: *Io.Writer, err: anyerror) !void {
-    try writeStartMessage(out, err, if (err == error.MissingCredential) "missing credential; no request sent" else @errorName(err));
+    try writeStartMessage(out, err, @errorName(err));
 }
 
 pub fn writeStartMessage(out: *Io.Writer, err: anyerror, message: []const u8) !void {

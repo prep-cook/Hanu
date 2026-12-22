@@ -301,6 +301,7 @@ pub const strings: Strings = .{
         .launch = "已保存并应用。Hanu 无法在此启动。",
         .locked = "已设置此值，未保存。按 s 应用。",
         .flag = "已保存并应用。下次启动时以命令行选项为准。",
+        .other_provider = "服务商不同。请用 --model 启动 Hanu。",
         .restart = "连接配置不同，请重启后再使用此模型。",
         .budget = "请在 /config 修正上下文预算后重启。",
         .required = "请先按 ← 或 → 选择推理强度。",

@@ -1,5 +1,5 @@
 """Responses and Chat through the real CLI, including interactive Advisor and cross-API replay."""
-import hashlib, json, pathlib, subprocess, sys
+import hashlib, json, os, pathlib, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Reject, Terminal, answer, complete, exe, locate, project, setup, tool
 
@@ -397,6 +397,8 @@ if __name__ == '__main__':
     catalog = {k: dict(api='chat_completions', profile=v, default_effort='high',
                        price=dict(input=4, cached_input=1, output=8)) for k, v in PROFILES.items()}
     catalog[KIMI]['price']['cache_write'] = 5
+    prices = {k: dict(price=v.pop('price')) for k, v in catalog.items()}
+    (pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json').write_text(json.dumps(dict(version=1, models=prices)))
     (project / '.hanu/models.json').write_text(json.dumps(dict(version=1, models=catalog)))
     kimi_limits()
     responses_fallback()

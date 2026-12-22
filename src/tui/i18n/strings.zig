@@ -261,6 +261,7 @@ pub const Picker = struct {
     launch: []const u8,
     locked: []const u8,
     flag: []const u8,
+    other_provider: []const u8,
     restart: []const u8,
     budget: []const u8,
     required: []const u8,
