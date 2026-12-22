@@ -12,7 +12,7 @@ from fixture import Lab, answer, complete, exe, locate, outputs, project, setup,
 
 setup()
 args = ['--json-events', '-p', 'go']
-catalog = project / '.hanu/models.json'
+catalog = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json'
 with Lab('unpriced', lambda *_: ([complete('end', answer('ok'))], False)) as lab:
     error, = lab.cli(*args, '--max-cost', '1', '--hard-limits', code=2)
     assert error['start_error']['code'] == 'CostUnenforceable' and not lab.wires

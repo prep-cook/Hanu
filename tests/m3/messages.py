@@ -338,7 +338,7 @@ if __name__ == '__main__':
     models[SONNET]['max_tokens'] = 64000
     models['unpriced'] = dict(api='messages', price=dict(input=4, output=8))
     models[GLM] = dict(api='chat_completions', profile='glm')
-    (project/'.hanu/models.json').write_text(json.dumps(dict(version=1, models=models)))
+    (pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json').write_text(json.dumps(dict(version=1, models=models)))
     for case in (catalog, catalog_limit, fallback_limit, unsupported_effort, probe, recorded, resume, errors, drops, limits):
         if len(sys.argv) == 1 or case.__name__ in sys.argv[1:]:
             case()

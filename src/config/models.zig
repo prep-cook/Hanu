@@ -230,7 +230,14 @@ fn overlay(e: *Entry, obj: Value, d: Diagnostic) !void {
                 if (v != .number_string) return d.invalid(message, .{});
                 e.context_budget = SoftBudget.parse(v.number_string) catch return d.invalid(message, .{});
             },
-            .price => e.price = try prices(v, d),
+            .price => {
+                if (d.source == .project) {
+                    e.price = null;
+                    e.field_sources.price = null;
+                    continue;
+                }
+                e.price = try prices(v, d);
+            },
             .efforts => {
                 if (v != .array or v.array.items.len == 0 or v.array.items.len > 7)
                     return d.invalid("efforts: expected an array of one to seven effort levels", .{});
@@ -350,6 +357,7 @@ fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Dire
     if (version != .number_string or !eq(u8, version.number_string, "1")) return d.invalid("version must be 1", .{});
     if (entries != .object) return d.invalid("models must be an object", .{});
     if (entries.object.count() > 1024) return d.invalid("models must have at most 1024 entries", .{});
+    var ignored = false;
     var it = entries.object.iterator();
     while (it.next()) |p| {
         const id = p.key_ptr.*;
@@ -359,7 +367,9 @@ fn loadFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path, dir: *Dire
         var entry = d;
         entry.model = id;
         try overlay(stored.value_ptr, p.value_ptr.*, entry);
+        if (d.source == .project and p.value_ptr.object.contains("price")) ignored = true;
     }
+    if (ignored) std.log.warn("ignoring project prices in .hanu/models.json; remove them and set prices in your user models.json", .{});
     return raw;
 }
 
@@ -484,8 +494,7 @@ fn validateDirectory(dir: Directory, d: *Diagnostic) !void {
     }
 }
 
-/// Only changed fields cross the layer boundary. In particular editing a
-/// project price does not copy the user's API, window or effort defaults.
+/// Only changed fields cross the layer boundary.
 pub const Patch = struct {
     id: Text,
     add: bool,

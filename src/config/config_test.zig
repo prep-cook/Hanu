@@ -240,8 +240,8 @@ test "provider options are layered, extra headers validated, skill paths usable 
     try tmp.dir.createDirPath(t.io, ".hanu/skills/ex");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/skills/ex/SKILL.md", .data = "---\nname: ex\ndescription: example\n---\n" });
     try tmp.dir.createDirPath(t.io, ".config/hanu");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"extra_headers\":{\"X-Test\":\"file\",\"X-Used\":\"y\"}}" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"reasoning_effort\":\"low\",\"store\":true,\"ws_soft_ttl_s\":30,\"ws_idle_ttl_s\":5}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"store\":true,\"extra_headers\":{\"X-Test\":\"file\",\"X-Used\":\"y\"}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"reasoning_effort\":\"low\",\"ws_soft_ttl_s\":30,\"ws_idle_ttl_s\":5}" });
     try env.put("HANU_WS_IDLE_TTL_S", "10");
     try env.put("HANU_EXTRA_HEADERS", "{\"x-test\":\"env\"}");
     const s = (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--no-store", "--reasoning-effort", "high", "--ws-soft-ttl-s", "45" }, .run)).settings;
@@ -466,8 +466,7 @@ test "scoped model settings never borrow another window, budget, or effort" {
     try t.expectEqualStrings("low", b.settings.reasoning_effort);
     try t.expect(b.directory.get("B").?.aa_slug == null);
     const priced = b.directory.get("B").?;
-    try t.expectEqual(.project, priced.field_sources.price.?);
-    try t.expect(priced.price.?.cached_input == null);
+    try t.expect(priced.price == null and priced.field_sources.price == null);
     try t.expectEqual(.user, b.directory.get("C").?.field_sources.price.?);
     try t.expect(b.directory.get("D").?.price == null);
     try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "B", "--effort", "max" }, .run));
@@ -544,6 +543,8 @@ test "strict catalog keys, unicode model IDs and diagnostic scopes" {
     defer ar.deinit();
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.createDirPath(t.io, ".hanu");
     for ([_][]const u8{
         "{\"version\":1,\"version\":1,\"models\":{}}",
@@ -555,14 +556,14 @@ test "strict catalog keys, unicode model IDs and diagnostic scopes" {
         "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":1,\"cache\":0,\"output\":2}}}}",
         "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":0.0000000001,\"output\":2}}}}",
     }) |bad| {
-        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = bad });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data = bad });
         try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .models));
     }
     for ([_][]const u8{ "a\u{a0}b", "a\u{1680}b", "a\u{2007}b", "a\u{202f}b", "a\u{205f}b", "a\u{3000}b" }) |id|
         try t.expect(!config.models.validId(id));
     try t.expect(config.models.validId("vendor/模型"));
     try t.expectError(error.InvalidModelsCatalog, config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe));
-    try tmp.dir.deleteFile(t.io, ".hanu/models.json");
+    try tmp.dir.deleteFile(t.io, ".config/hanu/models.json");
     try env.put("HANU_AA_API_KEY_ENV", "1BAD");
     try env.put("HANU_CONTEXT_BUDGET", "bad");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"context_budget\":\"bad\",\"model\":\"m\",\"skills_dirs\":[\"test\"]}" });
@@ -714,7 +715,7 @@ test "config set writes the user or project file and refuses user-only keys in t
     try config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = "base_url", .text = "https://gw/v1" }});
     try config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = "context_budget", .text = "1000" }});
     try config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = "[\"skills\"]" }});
-    for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "extra_headers" }) |name|
+    for ([_][]const u8{ "base_url", "api_key_env", "aa_api_key_env", "worker_api_key_env", "extra_headers", "store" }) |name|
         try t.expectError(error.UserOnlyKey, config.set(g, t.io, tmp.dir, &env, .project, &.{.{ .name = name, .text = "x" }}));
     for ([_][2][]const u8{ .{ "theme", "Bad" }, .{ "retry.max_attempts", "0" }, .{ "store", "maybe" }, .{ "context_budget", "1.5" }, .{ "reasoning_effort", "huge" }, .{ "skills_dirs", "{}" }, .{ "base_url", "not-a-url" }, .{ "api_key_env", "A=B" }, .{ "aa_api_key_env", "1X" } }) |bad|
         try t.expectError(error.InvalidConfig, config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = bad[0], .text = bad[1] }}));
@@ -959,7 +960,7 @@ test "MCP definitions reject ambiguous and unsafe fields offline" {
     }
 }
 
-test "write pricing parses and displays exact decimals and replaces the whole price" {
+test "user pricing parses and displays exact decimals" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -968,15 +969,12 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     try tmp.dir.createDirPath(t.io, "user");
     try tmp.dir.createDirPath(t.io, ".hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "user/models.json", .data =
-        \\{"version":1,"models":{"a":{"price":{"input":4,"cached_input":1,"cache_write":5,"output":8}},"b":{"price":{"input":0,"cache_write":18446744073.7095516150,"output":0}}}}
+        \\{"version":1,"models":{"a":{"price":{"input":4,"cached_input":1,"cache_write":5,"output":8}},"b":{"price":{"input":0,"cache_write":18446744073.7095516150,"output":0}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
     });
-    const path = ".hanu/models.json";
-    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data =
-        \\{"version":1,"models":{"a":{"price":{"input":1,"output":2}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
-    });
+    const path = "user/models.json";
     const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null);
     for ([_][]const u8{
-        \\{"input":1,"output":2}
+        \\{"input":4,"cached_input":1,"cache_write":5,"output":8}
         ,
         \\{"input":0,"cache_write":18446744073.709551615,"output":0}
         ,
@@ -989,7 +987,7 @@ test "write pricing parses and displays exact decimals and replaces the whole pr
     for ([_][]const u8{ "-1", "1e2", "1.2E-3", "0.0000000001", "18446744073.709551616", "18446744074", "null", "\"5\"" }) |bad| {
         const raw = try mem.concat(a, u8, &.{ "{\"version\":1,\"models\":{\"a\":{\"price\":{\"input\":4,\"output\":8,\"cache_write\":", bad, "}}}}" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
-        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", null, null, null));
+        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null));
     }
 }
 

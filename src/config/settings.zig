@@ -404,7 +404,7 @@ pub const keys = [_]Key{
     .{ .name = "language", .env = "HANU_LANGUAGE", .kind = .string },
     .{ .name = "tui", .env = "HANU_TUI", .kind = .string, .user_only = true },
     .{ .name = "transport", .env = "HANU_TRANSPORT", .kind = .string },
-    .{ .name = "store", .env = "HANU_STORE", .kind = .boolean },
+    .{ .name = "store", .env = "HANU_STORE", .kind = .boolean, .user_only = true },
     .{ .name = "handoff_note", .env = "HANU_HANDOFF_NOTE", .kind = .boolean },
     .{ .name = "ws_soft_ttl_s", .env = "HANU_WS_SOFT_TTL_S", .kind = .integer },
     .{ .name = "ws_idle_ttl_s", .env = "HANU_WS_IDLE_TTL_S", .kind = .integer },

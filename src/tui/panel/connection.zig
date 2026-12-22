@@ -80,6 +80,7 @@ pub const Update = struct {
 };
 
 pub const State = struct {
+    project: bool = false,
     revision: ?Revision = null,
     catalog: ?Text = null,
     binding: ?Binding = null,
@@ -344,7 +345,8 @@ pub fn fieldAt(n: *const Connection, pos: usize) Field {
     return @fromBackingInt(@intCast(if (n.api != .messages and pos >= @backingInt(Field.max_tokens)) pos + 1 else pos));
 }
 pub fn fieldCount(n: *const Connection) usize {
-    return std.enums.values(Field).len - @as(usize, @intFromBool(n.api != .messages));
+    const end: usize = if (n.state.project) @backingInt(Field.input) else std.enums.values(Field).len;
+    return end - @as(usize, @intFromBool(n.api != .messages));
 }
 pub fn controlCount(n: *const Connection) usize {
     return 4 + @as(usize, @intFromBool(n.op.paste())) + @as(usize, @intFromBool(n.state.headers.len != 0));

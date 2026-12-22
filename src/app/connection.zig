@@ -63,19 +63,13 @@ fn catalogPatch(a: A, inputs: *const config.Inputs, target: files.Target, p: Net
     const source = if (target == .user) inputs.trusted.user.?.get(id) orelse models.Entry{} else old;
     var patch: models.Patch = .{ .id = id, .add = p.add };
     if (entry == null or p.provider != kind(old.transportApi()) or (target == .user and source.api == null and old.api != null)) patch.api = api(p.provider);
-    var rates = false;
     inline for (std.enums.values(models.Patch.Field)) |field| {
         const f = @field(Net.Field, @tagName(field));
         const value = p.values.get(f);
         if (!eql(u8, before.get(f), value)) {
             patch.fields.set(field, value);
-            if (@backingInt(field) >= @backingInt(models.Patch.Field.input)) rates = true;
+            if (target == .project and @backingInt(field) >= @backingInt(models.Patch.Field.input)) return error.UserOnlyKey;
         }
-    }
-    // Price is a single field in the catalog overlay, not four independent
-    // overrides. A new project price needs its unchanged siblings too.
-    if (rates and source.field_sources.price != target) {
-        inline for (.{ "input", "output", "cached_input", "cache_write" }) |name| patch.fields.set(@field(models.Patch.Field, name), p.values.get(@field(Net.Field, name)));
     }
     return patch.apply(a, inputs.trusted.catalogs.get(target));
 }
@@ -229,7 +223,7 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
     const old = config.version(store.original);
     if (net.revision) |rev| if (!std.meta.eql(rev.credentials, old)) return error.FileChanged;
     const revision = Net.Revision{ .files = if (saving) batch.inputs.versions() else batch.versions, .credentials = old };
-    var state: Net.State = .{ .revision = revision, .provider = p };
+    var state: Net.State = .{ .revision = revision, .provider = p, .project = req.scope == .project };
     for (std.enums.values(Net.Provider)) |k| if (store.has(api(k))) {
         state.saved.insert(k);
     };

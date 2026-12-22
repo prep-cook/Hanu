@@ -86,8 +86,8 @@ test "a hard cost cap reports the missing model price or Kimi write rate at star
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const p = try Project.init(ar.allocator(), tmp.dir);
-    try tmp.dir.createDirPath(t.io, ".hanu");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data =
         \\{"version":1,"models":{
         \\  "unpriced":{"api":"responses"},
         \\  "kimi":{"api":"chat_completions","profile":"kimi","price":{"input":4,"output":8}}
@@ -143,9 +143,9 @@ test "catalog errors explain syntax, schema, and entry constraints" {
         .{ .json = "{\"version\":2,\"models\":{}}", .reason = "version must be 1" },
         .{ .json = "{\"version\":1,\"models\":[]}", .reason = "models must be an object" },
         .{ .json = "{\"version\":1,\"models\":{\"x y\":{}}}", .reason = "model id \"x y\" is not allowed" },
-        .{ .json = "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":1}}}}", .reason = "model \"m\": price: missing output rate" },
         .{ .json = "{\"version\":1,\"models\":{\"m\":{\"efforts\":[\"ultra\"]}}}", .reason = "model \"m\": effort \"ultra\" is not a valid level" },
     };
+    try expectCatalogFailure(.{ .user = "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":1}}}}" }, "~/.config/hanu/models.json", "model \"m\": price: missing output rate");
     for (cases) |case| try expectCatalogFailure(.{ .project = case.json }, ".hanu/models.json", case.reason);
 }
 
@@ -457,4 +457,21 @@ test "continue and explicit resume explain permission errors" {
         const r = try p.run(&.{ "-c", "--json-events" }, 0);
         try t.expect(std.mem.find(u8, r.stderr, try p.a.print("skipped {s}: permission denied", .{id})) != null);
     }
+}
+
+test "project cannot enable storage or disable a hard cost limit with a zero price" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"a":{"price":{"input":0,"output":0}},"b":{"price":{"input":0,"output":0}}}}
+    });
+    const r = try p.run(&.{ "--json-events", "--max-cost", "1", "--hard-limits", "--model", "a" }, 2);
+    try t.expectEqual(1, std.mem.count(u8, r.stderr, "ignoring project prices"));
+    try t.expect(std.mem.find(u8, r.stdout, "CostUnenforceable") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"store\":true}" });
+    try p.failure(&.{ "--json-events", "--no-store" }, 1, "InvalidConfig", "InvalidConfig");
 }

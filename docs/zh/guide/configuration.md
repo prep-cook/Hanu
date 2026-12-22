@@ -1,6 +1,6 @@
 # 配置
 
-优先级为 **CLI > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。用户可在配置文件所在目录添加模型目录文件 `models.json`。模型 ID 相同时，`.hanu/models.json` 逐字段覆盖用户设置。
+优先级为 **CLI > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 内建默认值**。用户配置取绝对 `$XDG_CONFIG_HOME/hanu/config.json`，否则取 `$HOME/.config/hanu/config.json`（需要绝对 `HOME`）。用户可在配置文件所在目录添加模型目录文件 `models.json`。模型 ID 相同时，`.hanu/models.json` 可逐字段覆盖用户设置，但不能设置 `price`。
 
 在项目目录中执行 `hanu config show` 可查看各项配置的生效值和来源。例如，`project` 表示该值来自 `.hanu/config.json`，`env` 表示该值来自环境变量。命令输出会隐藏请求头的值。
 
@@ -10,7 +10,7 @@
 
 如果历史记录超出模型的上下文窗口，用 `/rewind` 回到较早的轮次，或用 `/branch NAME ID` 从该轮创建分支。`/compact` 也需要完整历史。
 
-信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers`、`tui` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
+信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`store`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers`、`tui` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。在 Git 工作树内时查找到工作树根目录为止；不在 Git 工作树内时只检查启动目录。符号链接仅在解析后的目标严格位于该根目录内时生效。Advisor 不查找该文件。
 
@@ -145,7 +145,7 @@ Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采�
 
 ## 价格和用量
 
-在 `models.json` 的模型条目中添加 `price`。以下单价仅供演示，单位为美元/百万 token，请按实际账单填写。单价须为非负十进制数，不能用科学计数法，小数部分最多九位（不计末尾的零）。项目中的 `price` 会整体覆盖用户为同一模型配置的 `price`。用 `hanu model show ID` 或 `hanu model list -c id -c price` 核对生效的单价。
+在 `models.json` 的模型条目中添加 `price`。以下单价仅供演示，单位为美元/百万 token，请按实际账单填写。单价须为非负十进制数，不能用科学计数法，小数部分最多九位（不计末尾的零）。只能在用户目录中设置 `price`。如果项目条目含有 `price`，Hanu 会警告一次，并将该模型的单价视为未知，即使用户已设置单价。用 `hanu model show ID` 或 `hanu model list -c id -c price` 核对生效的单价。
 
 ```json
 {"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}

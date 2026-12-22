@@ -52,7 +52,7 @@ def reply(body, i, conn):
 
 setup()
 price = {'price': {'input': 1, 'output': 1}}
-(project / '.hanu/models.json').write_text(json.dumps({'version': 1, 'models': {'fixture': price, 'worker': price}}))
+(pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json').write_text(json.dumps({'version': 1, 'models': {'fixture': price, 'worker': price}}))
 with Lab('worker', reply, mode='sse', retry={'enabled': False}) as lab:
     lab.srv.RequestHandlerClass = WorkerGateway
     path = pathlib.Path.home() / '.config/hanu/credentials'

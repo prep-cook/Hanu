@@ -510,22 +510,21 @@ test "project locks follow the schema, including collections; environment locks 
             try t.expectEqual(0, r.entries.len);
             try t.expectEqual(1, r.effective_count);
         }
-        if (!r.user_only and !r.is("store")) continue;
+        if (!r.user_only) continue;
         var panel: Panel = .{ .scope = .project, .rows = data.rows, .selected = i };
         try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = '\r' }, false));
         try t.expectEqual(Panel.Mode.list, panel.mode);
         try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 'r' }, false));
         if (Panel.Connection.special(r)) continue;
-        if (r.user_only) {
-            try t.expectError(error.UserOnlyKey, config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = r.key, .text = null }}));
-        } else {
+        try t.expectError(error.UserOnlyKey, config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = r.key, .text = null }}));
+        if (r.is("store")) {
             try t.expectEqualStrings("true", r.value);
             try t.expectEqualStrings("HANU_STORE", r.env.?);
             try t.expect(r.locked(.user));
             try t.expectError(error.InvalidConfig, apply(&adapter, a, .{ .action = .save, .changes = &.{.{ .key = "store", .text = "false", .original = null }} }));
         }
     }
-    try t.expectEqual(7, locks);
+    try t.expectEqual(8, locks);
 }
 
 test "interactive validation and save keep project and flag overrides above user previews" {
@@ -605,11 +604,11 @@ test "directory sync failure after replace accepts the saved file without offeri
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
     const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
-    try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "store", .text = "false" }});
-    const data = try apply(&adapter, a, .{ .scope = .project });
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "store", .text = "false" }});
+    const data = try apply(&adapter, a, .{ .scope = .user });
     const req: Panel.Request = .{
         .action = .save,
-        .scope = .project,
+        .scope = .user,
         .version = data.version,
         .changes = &.{.{ .key = "store", .text = "true", .original = "false" }},
     };
@@ -623,7 +622,7 @@ test "directory sync failure after replace accepts the saved file without offeri
         return err;
     };
     panel.accept(saved, req, result);
-    const bytes = try tmp.dir.readFileAlloc(t.io, ".hanu/config.json", a, .unlimited);
+    const bytes = try tmp.dir.readFileAlloc(t.io, ".config/hanu/config.json", a, .unlimited);
     try t.expect(std.meta.eql(version(bytes), panel.version));
     try t.expect(std.mem.find(u8, bytes, "true") != null);
     try t.expectEqual(Panel.Notice.saved_unsynced, panel.notice);

@@ -146,11 +146,11 @@ def main():
             # The shell moved, but Project still means the launch directory.
             term.submit('/config', None)
             see(term, 'Write to: User')
-            os.write(term.fd, b']' + b'\x1b[B' * 8 + b'\r \r\x13')
+            os.write(term.fd, b']' + b'\x1b[B' * 7 + b'\r]\r\x13')
             see(term, 'Enter save')
             os.write(term.fd, b'\r')
             see(term, 'Restart now')
-            assert json.loads((project / '.hanu/config.json').read_bytes())['store'] is True
+            assert json.loads((project / '.hanu/config.json').read_bytes())['transport'] == 'sse'
             assert not (project / 'changed/.hanu/config.json').exists()
             close(term, 'FINISHED')
             assert len(lab.wires) == 2

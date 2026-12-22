@@ -1,6 +1,6 @@
 # Configuration
 
-Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from absolute `$XDG_CONFIG_HOME/hanu/config.json`, otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). The optional user catalog `models.json` goes beside the user config. `.hanu/models.json` overrides individual fields for matching model IDs.
+Precedence is **CLI > `HANU_*` environment > `.hanu/config.json` > user config > built-in defaults**. User config is read from absolute `$XDG_CONFIG_HOME/hanu/config.json`, otherwise `$HOME/.config/hanu/config.json` (requires an absolute `HOME`). The optional user catalog `models.json` goes beside the user config. For matching model IDs, `.hanu/models.json` can override individual fields except `price`.
 
 Run `hanu config show` in the project directory to see each effective value and its source. For example, `project` means the value comes from `.hanu/config.json`, and `env` means an environment variable overrides it. Hanu hides header values.
 
@@ -10,7 +10,7 @@ If the gateway refuses the connection, start it at the reported address or corre
 
 If the history exceeds the model’s context window, use `/rewind` to select an earlier turn or `/branch NAME ID` to start a branch there. `/compact` needs the full history too.
 
-Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers`, `tui` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have only environment overrides. Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
+Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `store`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers`, `tui` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have only environment overrides. Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
 
 For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. Inside a Git worktree, the search starts at the launch directory and stops at the worktree root; outside Git, Hanu checks only the launch directory. Symlinks are followed only when their resolved target stays strictly inside that root; Advisor skips the search.
 
@@ -145,7 +145,7 @@ If a response stops at `max_tokens`, raise `max_tokens` in the model’s `models
 
 ## Pricing and usage
 
-Add `price` to the model entry in `models.json`. Replace these example rates with your own in USD per million tokens. Use nonnegative decimals without exponents and at most nine fractional digits, excluding trailing zeros. A project `price` replaces the entire user price for that model. Check the rates with `hanu model show ID` or `hanu model list -c id -c price`.
+Add `price` to the model entry in `models.json`. Replace these example rates with your own in USD per million tokens. Use nonnegative decimals without exponents and at most nine fractional digits, excluding trailing zeros. Set `price` only in the user catalog. If a project entry contains `price`, Hanu warns once and treats that model’s price as unknown, even if the user catalog lists a price. Check the rates with `hanu model show ID` or `hanu model list -c id -c price`.
 
 ```json
 {"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}
