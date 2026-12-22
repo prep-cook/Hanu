@@ -3,6 +3,7 @@
 const std = @import("std");
 const v = @import("vaxis");
 const Config = @import("config.zig");
+const Effort = @import("hanu_model").Effort;
 const Model = @import("model.zig");
 const Choice = @import("../model_choice.zig");
 const List = @import("../list_cursor.zig");
@@ -94,6 +95,7 @@ pub const State = struct {
     remote: bool = false,
     mask_url: bool = false,
     edited: Text = "",
+    allowed: std.EnumArray(Provider, std.EnumSet(Effort)) = .initFill(.full),
     saved: std.EnumSet(Provider) = .empty,
     models: []const Choice.Row = &.{},
     by_provider: std.EnumArray(Provider, []const Choice.Row) = .initFill(&.{}),
@@ -247,9 +249,48 @@ fn invalidate(c: *Config) void {
     c.notice = .none;
 }
 
-fn cycle(comptime E: type, current: E, back: bool) E {
-    const values = std.enums.values(E);
-    return values[(@as(usize, @backingInt(current)) + (if (back) values.len - 1 else 1)) % values.len];
+fn step(index: usize, count: usize, back: bool) usize {
+    return (index + (if (back) count - 1 else 1)) % count;
+}
+
+fn cycle(current: Provider, back: bool) Provider {
+    const values = std.enums.values(Provider);
+    return values[step(@backingInt(current), values.len, back)];
+}
+
+pub fn operations(n: *const Connection) []const Operation {
+    return if (n.state.saved.contains(n.provider)) &.{ .keep, .environment, .replace, .remove } else &.{ .keep, .environment, .save };
+}
+
+pub const EffortOptions = [std.enums.values(Effort).len + 2]Text; // Inherit and a possibly stale draft.
+
+/// The empty value removes the explicit default. Use the same choices for
+/// navigation and display, including edits to the supported levels above.
+pub fn efforts(n: *const Connection, options: *EffortOptions) []const Text {
+    const supported = n.fields.getPtrConst(.efforts).text();
+    var levels = n.state.allowed.get(n.api);
+    if (supported.len != 0) {
+        var selected: std.EnumSet(Effort) = .empty;
+        var parts = std.mem.splitScalar(u8, supported, ',');
+        while (parts.next()) |part| {
+            if (std.meta.stringToEnum(Effort, std.mem.trim(u8, part, " "))) |level| selected.insert(level);
+        }
+        levels.setIntersection(selected);
+    }
+    options[0] = "";
+    var count: usize = 1;
+    var it = levels.iterator();
+    while (it.next()) |level| {
+        options[count] = @tagName(level);
+        count += 1;
+    }
+    return options[0..count];
+}
+
+pub fn effortIndex(n: *const Connection, options: []const Text) ?usize {
+    const current = n.fields.getPtrConst(.default_effort).text();
+    for (options, 0..) |value, i| if (eql(u8, value, current)) return i;
+    return null;
 }
 
 pub fn fieldAt(n: *const Connection, pos: usize) Field {
@@ -329,8 +370,16 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
         if (f == .provider) {
             if (change and !n.choosing) {
                 if (!n.adding and eql(u8, n.state.model, n.fields.getPtrConst(.id).text())) n.state.wipe();
-                n.api = cycle(Provider, n.api, cp == '[');
+                n.api = cycle(n.api, cp == '[');
                 for ([_]Field{ .efforts, .default_effort, .max_tokens }) |field| n.fields.getPtr(field).set("");
+                c.notice = .none;
+            }
+        } else if (f == .default_effort) {
+            if (change) {
+                var options: EffortOptions = undefined;
+                const values = n.efforts(&options);
+                const i = step(n.effortIndex(values) orelse 0, values.len, cp == '[');
+                n.fields.getPtr(f).set(values[i]);
                 c.notice = .none;
             }
         } else if (f != .id or n.adding) return c.textKey(n.fields.getPtr(f), k, pasted, false);
@@ -369,18 +418,16 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
         c.notice = .none;
         if (c.focus == 0) {
             invalidate(c);
-            n.provider = cycle(Provider, n.provider, cp == '[');
+            n.provider = cycle(n.provider, cp == '[');
             c.field.set(if (n.provider == n.state.provider) n.state.url else "");
             c.command.set(if (n.provider == n.state.provider) n.state.variable else "HANU_API_KEY");
         } else if (c.focus == 3) {
             n.state.wipe();
             c.hidden.wipe();
             c.require_secret = false;
-            const saved = n.state.saved.contains(n.provider);
-            while (true) {
-                n.op = cycle(Operation, n.op, cp == '[');
-                if (n.op == .keep or n.op == .environment or (if (saved) n.op != .save else n.op == .save)) break;
-            }
+            const ops = n.operations();
+            const i = std.mem.findScalar(Operation, ops, n.op) orelse 0;
+            n.op = ops[step(i, ops.len, cp == '[')];
         } else n.clear_headers = !n.clear_headers;
     }
     return .none;

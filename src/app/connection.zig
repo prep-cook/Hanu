@@ -84,6 +84,14 @@ fn less(_: void, l: Choice.Row, r: Choice.Row) bool {
     return std.mem.lessThan(u8, l.model, r.model);
 }
 
+fn levelsFor(entry: models.Entry) std.EnumSet(models.Effort) {
+    var levels: std.EnumSet(models.Effort) = .empty;
+    for (std.enums.values(models.Effort)) |level| if (entry.supports(level) orelse true) {
+        levels.insert(level);
+    };
+    return levels;
+}
+
 fn catalog(state: *Net.State, a: A, inputs: *const config.Inputs, s: schema.Settings) !void {
     const dir = inputs.directory;
     const rows = try a.alloc(Choice.Row, dir.count() + @as(usize, @intFromBool(!dir.contains(s.model))));
@@ -91,17 +99,13 @@ fn catalog(state: *Net.State, a: A, inputs: *const config.Inputs, s: schema.Sett
     for (rows) |*row| {
         const id = try a.dupe(u8, if (keys.next()) |k| k.* else s.model);
         const e = dir.get(id) orelse models.Entry{};
-        var levels: std.EnumSet(models.Effort) = .empty;
-        for (std.enums.values(models.Effort)) |level| if (e.supports(level) orelse true) {
-            levels.insert(level);
-        };
         const effort = if (eql(u8, id, s.model)) s.reasoning_effort else e.selectEffort(null, false) catch "";
         row.* = .{
             .model = id,
             .provider = kind(e.transportApi()),
             .fields = try fields(a, id, e),
             .notes = if (e.notes) |text| try a.dupe(u8, text) else null,
-            .levels = levels,
+            .levels = levelsFor(e),
             .effort = std.meta.stringToEnum(models.Effort, effort),
             .price = e.price,
             .context_window = e.context_window orelse 0,
@@ -112,6 +116,7 @@ fn catalog(state: *Net.State, a: A, inputs: *const config.Inputs, s: schema.Sett
     std.mem.sort(Choice.Row, rows, {}, less);
     state.models = rows;
     for (std.enums.values(Net.Provider)) |p| {
+        state.allowed.set(p, levelsFor(.{ .api = std.meta.stringToEnum(models.Api, @tagName(api(p))).? }));
         var list: std.ArrayList(Choice.Row) = .empty;
         for (rows) |row| if (row.provider == p) {
             try list.append(a, row);

@@ -30,7 +30,7 @@ To store a key in `/config`, choose User:
 
 1. Open Provider. Use `[` and `]` to choose the provider and `↑` and `↓` to move between fields. Check `base_url` and `api_key_env`. You can clear extra headers when changing destinations.
 2. On API key, choose Save or Replace. Press `↓` and type or paste the key. Blank input never deletes a key. Choose Remove to delete the record. Use environment requires a nonempty variable. If you unset it later, Hanu still checks for a matching saved key.
-3. Press `Enter` to stage. If you changed providers, choose a model or press `a` to add one. Separate supported efforts with commas, for example `low,high`. Press `e` to edit a model’s prices. `Ctrl+G` returns to the Config list.
+3. Press `Enter` to stage. If you changed providers, choose a model or press `a` to add one. Separate supported efforts with commas, for example `low,high`. Use `[` and `]` to choose the default effort. Press `e` to edit a model’s prices in USD per million tokens. `Ctrl+G` returns to the Config list.
 4. Press `Ctrl+S`. Check the destination, header names and key source before pressing `Enter`. Non-loopback HTTP requires a second confirmation. After saving, choose Later to keep the current connection or Restart now to reload settings and resume this session.
 
 Switching providers resets `api_key_env` to `HANU_API_KEY`. If review warns that commands in new sessions can read the old variable, unset it in your shell before starting a new session.

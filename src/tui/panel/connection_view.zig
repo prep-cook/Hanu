@@ -20,9 +20,14 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
     const x = kit.marginAt(win.width);
     const body = theme.strip(kit.panel(win), x, win.width);
     const bottom = win.height - 1;
+    const choosing = switch (c.mode) {
+        .connect => c.focus == 0 or c.focus == 3,
+        .model_edit => n.fieldAt(c.focus) == .default_effort or (n.fieldAt(c.focus) == .provider and !n.choosing),
+        else => false,
+    };
     const hints: []const Text = switch (c.mode) {
         .models => if (n.state.catalog != null) &.{ w.stage, w.check, w.back, w.add, w.modify } else &.{ w.add, w.modify, w.stage, w.back, w.cycle },
-        .connect, .model_edit => &.{ w.stage, w.back, w.navigate, w.cycle },
+        .connect, .model_edit => if (choosing) &.{ w.stage, w.back, w.cycle, if (body.width < 70) "↑/↓" else w.navigate } else &.{ w.stage, w.back, w.navigate },
         .summary => &.{ if (c.net.state.remote) w.proceed else w.save, w.back },
         .http => &.{ w.http_accept, w.back },
         .partial => &.{w.reload},
@@ -64,8 +69,8 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
             } else hint = w.no_entries;
         },
         .model_edit, .connect => {
-            fields(c, area, pal, w);
-            hint = if (c.mode == .connect) w.key_hint else if (n.fieldAt(c.focus) == .efforts) w.efforts_hint else w.price_units;
+            try fields(c, a, area, pal, words);
+            hint = if (c.mode == .connect) w.key_hint else if (n.fieldAt(c.focus) == .efforts) w.efforts_hint else "";
         },
         .restart => {
             if (height >= 4) {
@@ -107,7 +112,27 @@ fn text(line: anytype, win: v.Window, pal: *const Palette, active: bool, bg: v.C
     if (active) win.showCursor(theme.width(shown[0 .. line.cursor - (line.len - shown.len)]), 0);
 }
 
-fn fields(c: *Config, win: v.Window, pal: *const Palette, w: *const Words) void {
+fn choices(a: A, win: v.Window, pal: *const Palette, active: bool, items: []const Text, selected: usize) !void {
+    if (!active) {
+        _ = pal.write(win, 0, 0, items[selected], .{ .fg = pal.text });
+        return;
+    }
+    const focus: v.Style = .{ .fg = pal.focus, .bg = pal.composer_bg, .bold = true };
+    const other: v.Style = .{ .fg = pal.subtle, .bg = pal.composer_bg };
+    if (kit.hintWidth(items) > win.width) {
+        const compact = try a.print("{s} {s} {s} {d}/{d}", .{ kit.glyph.previous, items[selected], kit.glyph.newest, selected + 1, items.len });
+        if (theme.width(compact) <= win.width) _ = pal.write(win, 0, 0, compact, focus);
+        return;
+    }
+    var x: u16 = 0;
+    for (items, 0..) |label, i| {
+        if (i != 0) x = pal.write(win, 0, x, kit.glyph.sep, other);
+        x = pal.write(win, 0, x, label, if (i == selected) focus else other);
+    }
+}
+
+fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i18n.Strings) !void {
+    const w = &words.config;
     const n = &c.net;
     const model = c.mode == .model_edit;
     const count = if (model) n.fieldCount() else n.controlCount();
@@ -115,6 +140,7 @@ fn fields(c: *Config, win: v.Window, pal: *const Palette, w: *const Words) void 
     var longest: u16 = 0;
     var slots: [10]usize = undefined;
     const spaced = win.height >= count + 3;
+    var prices: ?usize = null;
     var total: usize = 0;
     for (0..count) |i| {
         labels[i] = if (model) w.model_fields[@backingInt(n.fieldAt(i))] else switch (i) {
@@ -127,11 +153,18 @@ fn fields(c: *Config, win: v.Window, pal: *const Palette, w: *const Words) void 
         };
         longest = @max(longest, theme.width(labels[i]));
         if (spaced and (if (model) i == 2 or n.fieldAt(i) == .input else i == 1 or i == 3 or (i + 1 == count and n.state.headers.len != 0))) total += 1;
+        if (model and n.fieldAt(i) == .input) {
+            prices = total;
+            total += 1;
+        }
         slots[i] = total;
         total += 1;
     }
     n.scroll.page = win.height;
     n.scroll.fit(total, slots[c.focus], slots[c.focus] + 1);
+    if (prices) |slot| if (n.scroll.at(slot, 0)) |y| {
+        _ = pal.write(win, y, 0, w.price_units, .{ .fg = pal.accent, .bold = true });
+    };
     for (labels[0..count], 0..) |label, i| {
         const y = n.scroll.at(slots[i], 0) orelse continue;
         const active = c.focus == i;
@@ -139,30 +172,44 @@ fn fields(c: *Config, win: v.Window, pal: *const Palette, w: *const Words) void 
         if (active) pal.bar(win, y, bg);
         _ = pal.write(win, y, 0, label, .{ .fg = if (active) pal.accent else pal.subtle, .bold = active, .bg = bg });
         const value = win.child(.{ .x_off = longest + 2, .y_off = y, .height = 1 });
-        const choice: Text = if (model) blk: {
+        if (if (model) n.fieldAt(i) == .provider else i == 0) {
+            const providers = std.enums.values(Net.Provider);
+            var items: [providers.len]Text = undefined;
+            for (providers, &items) |p, *item| item.* = p.label();
+            try choices(a, value, pal, active and !n.choosing, &items, @backingInt(if (model) n.api else n.provider));
+        } else if (model) {
             const f = n.fieldAt(i);
-            if (f == .provider) break :blk n.api.label();
-            text(n.fields.getPtrConst(f), value, pal, active and (f != .id or n.adding), bg);
-            continue;
+            if (f == .default_effort) {
+                var options: Net.EffortOptions = undefined;
+                const items = n.efforts(&options);
+                const selected = n.effortIndex(items) orelse items.len;
+                // If editing the supported list invalidated the old default,
+                // keep it visible until the user chooses its replacement.
+                if (selected == items.len) options[selected] = n.fields.getPtrConst(f).text();
+                const labels_effort = options[0..@max(items.len, selected + 1)];
+                labels_effort[0] = w.inherits;
+                for (labels_effort) |*item| if (std.mem.eql(u8, item.*, "none")) {
+                    item.* = words.settings.none;
+                };
+                try choices(a, value, pal, active, labels_effort, selected);
+            } else text(n.fields.getPtrConst(f), value, pal, active and (f != .id or n.adding), bg);
         } else switch (i) {
-            0 => n.provider.label(),
-            1, 2 => {
-                text(if (i == 1) &c.field else &c.command, value, pal, active, bg);
-                continue;
+            1, 2 => text(if (i == 1) &c.field else &c.command, value, pal, active, bg),
+            3 => {
+                const ops = n.operations();
+                var items: [w.operations.len]Text = undefined;
+                for (ops, 0..) |op, j| items[j] = w.operations[@backingInt(op)];
+                try choices(a, value, pal, active, items[0..ops.len], std.mem.findScalar(Net.Operation, ops, n.op) orelse 0);
             },
-            3 => w.operations[@backingInt(n.op)],
-            else => blk: {
-                if (i == 4 and n.op.paste()) {
-                    const mask = c.hidden.mask(value.width);
-                    _ = pal.write(value, 0, 0, mask.text, .{ .fg = pal.text, .bg = bg });
-                    if (active) value.showCursor(mask.caret, 0);
-                    continue;
-                }
-                break :blk if (n.clear_headers) "[x]" else "[ ]";
+            else => if (i == 4 and n.op.paste()) {
+                const mask = c.hidden.mask(value.width);
+                _ = pal.write(value, 0, 0, mask.text, .{ .fg = pal.text, .bg = bg });
+                if (active) value.showCursor(mask.caret, 0);
+            } else {
+                _ = pal.write(value, 0, 0, if (n.clear_headers) "[x]" else "[ ]", .{ .fg = pal.text, .bg = bg });
+                if (active) _ = kit.flushRight(pal, value, 0, w.toggle, .{ .fg = pal.subtle, .bg = bg }, 5);
             },
-        };
-        _ = pal.write(value, 0, 0, choice, .{ .fg = if (active) pal.focus else pal.text, .bg = bg, .bold = active });
-        if (active) _ = kit.flushRight(pal, value, 0, w.cycle, .{ .fg = pal.subtle, .bg = bg }, theme.width(choice) + 2);
+        }
     }
     if (!model and win.height >= total + 3) {
         const y: u16 = @intCast(total + 1);

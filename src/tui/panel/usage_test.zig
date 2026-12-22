@@ -1435,3 +1435,46 @@ test "Config translates sources, empty keys and saved providers in list, detail 
         }
     }
 }
+
+test "Config choice rows show whole options and cycling hints above a labeled price group" {
+    const i18n = @import("../i18n.zig");
+    const Net = @import("config.zig").Connection;
+    for (std.enums.values(m.Language)) |lang| for ([_]u16{ 60, 120 }) |cols| {
+        var ar = std.heap.ArenaAllocator.init(testing.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const win = try testWindow(a, cols, if (cols == 60) 20 else 40);
+        const w = &i18n.of(lang).config;
+        var panel: Settings = .{ .tab = .config };
+        defer panel.deinit();
+        const c = &panel.config;
+        c.rows = &.{.{ .key = "provider", .value = "Responses", .source = "models.json" }};
+        Net.open(c);
+        _ = c.key(.{ .codepoint = '[' }, false);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const row = try rowText(a, win, 4);
+        try testing.expect(has(row, "Claude Messages") and !has(row, kit.glyph.ellipsis));
+        try testing.expect(has(row, if (cols == 60) "5/5" else "DeepSeek"));
+        const x = theme.width(row[0..mem.find(u8, row, "Claude Messages").?]);
+        try testing.expectEqual(theme.palette(.main).focus, win.readCell(x, 4).?.style.fg);
+        try testing.expect(has(try screenText(a, win), w.cycle));
+        c.focus = 3;
+        c.net.state.saved.insert(.messages);
+        _ = c.key(.{ .codepoint = ']' }, false);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const ops = try rowText(a, win, 9);
+        try testing.expect(has(ops, w.operations[1]) and !has(ops, kit.glyph.ellipsis));
+        try testing.expect(has(ops, "2/4") or (has(ops, w.operations[3]) and has(ops, w.operations[4])));
+        try testing.expect(has(try screenText(a, win), w.cycle));
+        Net.edit(c, true);
+        c.net.fields.getPtr(.efforts).set("low,high");
+        c.focus = 3;
+        _ = c.key(.{ .codepoint = '[' }, false);
+        try testing.expectEqualStrings("high", c.net.fields.getPtrConst(.default_effort).text());
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const screen = try screenText(a, win);
+        try testing.expect(has(screen, "low · high") and has(screen, w.cycle));
+        try testing.expect(mem.find(u8, screen, w.price_units).? < mem.find(u8, screen, w.model_fields[6]).?);
+        try testing.expect(!has(try rowText(a, win, win.height - 2), w.price_units));
+    };
+}

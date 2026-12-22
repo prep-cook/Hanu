@@ -36,6 +36,7 @@ pub const glyph = struct {
     pub const gutter = "│";
     /// The newest queued input, the one Alt+Up edits.
     pub const newest = "›";
+    pub const previous = "‹";
     /// The composer scrolled past its first row.
     pub const more = "⋮";
     pub const ellipsis = theme.ellipsis;

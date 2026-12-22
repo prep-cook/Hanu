@@ -165,14 +165,15 @@ def provider_change():
     with Terminal('provider') as t:
         keys(t, b'/config\r\r[' + DOWN + b'https://messages.invalid' + DOWN*2 + b']]' + DOWN + paste(FIRST) + b'\r', 'Choose a model')
         keys(t, b'a', 'Max output')
-        keys(t, b'orion' + DOWN*2 + b'low,high' + DOWN + b'high' + DOWN + b'10000' + DOWN + b'900\r' + REVIEW, 'Enter save')
+        keys(t, b'orion' + DOWN*2 + b'low,high' + DOWN + b'[' + DOWN + b'10000' + DOWN + b'900\r' + REVIEW, 'Enter save')
         see(t, 'https://messages.invalid/v1/messages')
         see(t, 'HANU_API_KEY')
         see(t, 'Commands in new sessions can read OPENAI_KEY.')
         assert b'old-provider-fixture' not in t.raw
         keys(t, b'\r', 'Restart now')
         assert 'saved (Messages)' in cli('status')
-        assert json.loads(CATALOG.read_bytes())['models']['orion']['max_tokens'] == 900
+        orion = json.loads(CATALOG.read_bytes())['models']['orion']
+        assert orion['max_tokens'] == 900 and orion['default_effort'] == 'high'
         assert json.loads(CONFIG.read_bytes())['model'] == 'orion'
         assert 'responses' in json.loads(KEYS.read_bytes())['providers']
         keys(t, b'\r\x1b[Z', 'atlas')
@@ -266,7 +267,7 @@ def main():
             keys(t, MODEL + b'\r', 'a add')
             keys(t, b'a', 'USD')
             # ID, provider, supported levels, default, window, four rates.
-            keys(t, b'aster' + DOWN*2 + b'low,high' + DOWN + b'high' + DOWN + b'8192' + DOWN + b'0.123456789' + DOWN + b'2.5000\r', '$0.123456789/$2.5')
+            keys(t, b'aster' + DOWN*2 + b'low,high' + DOWN + b'[' + DOWN + b'8192' + DOWN + b'0.123456789' + DOWN + b'2.5000\r', '$0.123456789/$2.5')
             keys(t, BACK, 'Pending:')
             keys(t, REVIEW, 'models.json')
             keys(t, b'\r', 'Restart now')
