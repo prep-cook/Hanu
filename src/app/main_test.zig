@@ -97,8 +97,8 @@ test "parsed launch flags reach /resume relaunch argv without the old session or
         .exit => return error.TestUnexpectedResult,
     };
     // Match the Carry that main passes to tui.run after entering -C.
-    const carry: relaunch.Carry = .{ .moved = parsed.cwd != null, .flags = parsed.flags };
-    const got = try relaunch.argv(a, "/opt/hanu", "/work/rel", carry, "next", null, "bbbb");
+    const carry: relaunch.Carry = .{ .moved = parsed.cwd != null, .flags = parsed.carry };
+    const got = try relaunch.argv(a, "/opt/hanu", "/work/rel", carry, .{ .id = "next", .project = "bbbb" });
     const want: []const []const u8 = &.{ "/opt/hanu", "-C", "/work/rel", "--retry-max-delay-ms", "500", "--no-store", "--resume", "next", "--resume-project", "bbbb" };
     try t.expectEqualDeep(want, got);
 }

@@ -68,7 +68,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
                 text = hc('read', '--json', '--lines', n, ui)['text']
                 assert text.count(marker) == 1 and '\x1b' not in text, (n, marker, text)
         hc('run', '--bg', '--no-parent', '--no-notify', '--name', ui, '--cwd', str(project),
-           'env', 'HC_TEST=h', 'REX_TEST=r', 'hanu')
+           'env', 'HC_TEST=h', 'REX_TEST=r', 'HANU_TUI=fullscreen', 'hanu')
         status('idle')
         visible('Message Hanu…')
         check_idle()

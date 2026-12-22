@@ -217,17 +217,23 @@ pub const Args = struct {
     older_s: u64 = 0,
     project: bool = false,
     query: config.catalog.Query = .{},
-    /// Options for config, as spelled; a /resume relaunch carries them over.
+    /// Options for config, as spelled, with what `--resume-choice` replaces.
     flags: []const Text = &.{},
-    /// The project /resume checked before it started this process; only its
-    /// relaunch passes `--resume-project`.
+    /// The same without that choice: what a relaunch carries over.
+    carry: []const Text = &.{},
+    /// The project directory the relaunching process had; only a relaunch
+    /// passes `--resume-project`.
     resume_project: ?Text = null,
+    /// What /model or /effort chose before /tui reopened this session. It
+    /// takes the place of `--model` and `--effort`, for this session only.
+    resume_choice: config.Choice = .{},
     /// `--resume` without a session id: open the /resume picker at start.
     pick: bool = false,
 };
 
-/// Added by the /resume relaunch alone, so neither listed nor suggested.
+/// Added by a relaunch alone, so neither listed nor suggested.
 pub const resume_project = "--resume-project";
+pub const resume_choice = "--resume-choice";
 
 pub const Option = enum {
     literal,
@@ -245,6 +251,7 @@ pub const Option = enum {
     handoff_note,
     no_handoff_note,
     resume_project,
+    resume_choice,
     task_value,
     cont,
     column,
@@ -371,6 +378,7 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--no-handoff-note", rule(.no_handoff_note, .run, .none, .many) },
     .{ "--fork", rule(.fork, .run, .none, .single) },
     .{ resume_project, rule(.resume_project, .run, .internal, .single) },
+    .{ resume_choice, rule(.resume_choice, .run, .internal, .single) },
     .{ "--cursor", rule(.task_value, .task, .task, .many) },
     .{ "--timeout-s", rule(.task_value, .task, .task, .many) },
 };
@@ -385,7 +393,7 @@ pub fn lookup(word: Text, object: bool) ?Rule {
 pub fn reserved(word: Text, include_help: bool) bool {
     const r = options.get(word) orelse return false;
     return switch (r.kind) {
-        .resume_project, .task_value => false,
+        .resume_project, .resume_choice, .task_value => false,
         .help, .version => include_help,
         else => true,
     };

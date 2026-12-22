@@ -897,9 +897,9 @@ test "/help: headings, keys and one description column inside the margins at 120
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]u16{ 120, 60 }) |cols| {
+    inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]u16{ 120, 60 }) |cols| for ([_]bool{ false, true }) |full| {
         const words = i18n.of(lang);
-        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .lang = lang };
+        var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low", .lang = lang, .ui = .{ .fullscreen = full } };
         const pal = ui.palette();
         var o: O = .{ .help = .{} };
         const w = try testScreen(a, cols, 60);
@@ -913,20 +913,20 @@ test "/help: headings, keys and one description column inside the margins at 120
             };
         };
         var keys: u16 = 0;
-        for (words.help.groups) |g| for (g.rows) |r| {
+        for (0..words.help.groups.len) |i| for (words.help.rows(i, full)) |r| {
             keys = @max(keys, theme.width(r.key));
         };
         const desc_x = kit.margin + keys + 2;
         // Each key bold at the margin, its description plain in the shared column.
         var rows: usize = 0;
-        for (words.help.groups) |g| {
+        for (words.help.groups, 0..) |g, i| {
             const heading = for (2..59) |y| {
                 if (std.mem.eql(u8, try screenRow(a, w, @intCast(y)), try std.fmt.allocPrint(a, "  {s}", .{g.title}))) break @as(u16, @intCast(y));
             } else return error.TestUnexpectedResult;
             try t.expectEqual(pal.accent, w.readCell(kit.margin, heading).?.style.fg);
             try t.expect(w.readCell(kit.margin, heading).?.style.bold);
             var y = heading + 1;
-            for (g.rows) |r| {
+            for (words.help.rows(i, full)) |r| {
                 try t.expectEqualStrings(r.key, std.mem.trim(u8, try cellSpan(a, w, y, 0, desc_x), " "));
                 try t.expect(w.readCell(kit.margin, y).?.style.bold);
                 const first = try cellSpan(a, w, y, desc_x, cols);
@@ -940,7 +940,7 @@ test "/help: headings, keys and one description column inside the margins at 120
                 rows += 1;
             }
         }
-        try t.expectEqual(20, rows);
+        try t.expectEqual(@as(usize, if (full) 22 else 21), rows);
         try t.expectEqualStrings("Ctrl+B", words.help.groups[0].rows[3].key);
         // The warning in its colour, after the glyph.
         const warn = for (2..59) |y| {

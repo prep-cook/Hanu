@@ -8,6 +8,7 @@ const theme = @import("theme.zig");
 const i18n = @import("i18n.zig");
 const overlays = @import("panel/overlays.zig");
 const Settings = @import("panel/settings.zig");
+const Config = @import("panel/config.zig");
 const Editor = @import("editor.zig").Editor;
 const slash = @import("slash.zig");
 const A = std.mem.Allocator;
@@ -169,16 +170,7 @@ pub fn Commands(comptime App: type) type {
                 try PanelIO.openSettings(s, entry);
                 return s.editor.clear(s.a);
             }
-            if (std.mem.eql(u8, line, "/tui")) {
-                const words = &@import("i18n.zig").of(s.view.lang).config;
-                const fallback = std.mem.eql(u8, s.display.requested, "fullscreen");
-                var buf: [256]u8 = undefined;
-                try s.note(try std.fmt.bufPrint(&buf, "{s}: {s} ({s}) · {s}{s}{s}", .{
-                    words.requested,                                   s.display.requested,                  s.display.source, words.active,
-                    if (fallback) @import("ui.zig").glyph.sep else "", if (fallback) words.fallback else "",
-                }));
-                return s.editor.clear(s.a);
-            }
+            if (localArg(line, "/tui")) |arg| return switchMode(s, arg);
             if (localArg(line, "/copy")) |arg| {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
@@ -274,6 +266,86 @@ pub fn Commands(comptime App: type) type {
             }
             try s.editor.remember(s.a, raw);
             s.editor.clear(s.a);
+        }
+
+        const Mode = enum { default, fullscreen };
+
+        /// What /model or /effort chose. The reopened session reads it as typed options.
+        fn choice(s: *App) !?[]const u8 {
+            if (!s.chosen.effort) return null;
+            const live = s.engine.selection();
+            return try std.json.Stringify.valueAlloc(s.a, .{
+                .model = if (s.chosen.model) live.model else null,
+                .effort = @tagName(live.effort),
+            }, .{});
+        }
+
+        /// /tui MODE saves the user setting and reopens this session in that mode;
+        /// alone it shows the mode. A refusal keeps the file, the screen and the draft.
+        fn switchMode(s: *App, arg: []const u8) !void {
+            const words = i18n.of(s.view.lang);
+            if (arg.len == 0) return showMode(s);
+            const mode = std.meta.stringToEnum(Mode, arg) orelse return s.note(words.tui.usage);
+            const switching = (mode == .fullscreen) != s.view.ui.fullscreen;
+            if (switching) if (try unsettled(s)) |why| return s.note(why);
+            const service = s.config orelse return s.note(words.config.failed);
+            var ar = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
+            defer ar.deinit();
+            const a = ar.allocator();
+            const now = service.apply(service.ctx, a, .{}) catch return s.note(words.config.failed);
+            const row = for (now.rows) |r| {
+                if (r.is("tui")) break r;
+            } else unreachable;
+            if (row.env != null) return s.note(words.tui.env);
+            // Allocate before the save: nothing may fail between it and the restart.
+            var next = if (switching) try s.same() else null;
+            defer if (next) |n| n.free(s.a);
+            if (next) |*n| n.choice = try choice(s);
+            if (!std.mem.eql(u8, row.value, arg)) {
+                const saved = service.apply(service.ctx, a, .{
+                    .action = .save,
+                    .version = now.version,
+                    .changes = &.{.{ .key = "tui", .text = arg, .original = row.original }},
+                }) catch |err| return s.note(if (err == error.FileChanged) words.tui.stale else words.config.failed);
+                s.display = saved.display;
+                if (saved.dir_sync_failed) std.log.warn("display mode saved, but the directory sync failed", .{});
+            } else s.display = now.display;
+            const same = next orelse return showMode(s);
+            next = null;
+            s.editor.clear(s.a);
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.reopen(same);
+        }
+
+        /// Why this process cannot be replaced now, or null.
+        fn unsettled(s: *App) !?[]const u8 {
+            const words = &i18n.of(s.view.lang).tui;
+            if (!try Worker.joinFinished(s) or s.worker != null) return words.turn;
+            if (s.engine.steered != 0 or s.engine.mail().tail != 0) return words.queued;
+            if (s.engine.readiness().pending != 0 or s.engine.canAutoWake()) return words.tasks;
+            return null;
+        }
+
+        /// The active mode, and the saved one when the next start changes it.
+        fn showMode(s: *App) !void {
+            const words = i18n.of(s.view.lang);
+            const w = &words.tui;
+            const active: Mode = if (s.view.ui.fullscreen) .fullscreen else .default;
+            const set = std.meta.stringToEnum(Mode, s.display.requested).?;
+            const by = if (std.mem.eql(u8, s.display.source, "env")) "HANU_TUI" else if (std.mem.eql(u8, s.display.source, "user")) "config.json" else words.config.sources.default;
+            var buf: [128]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buf);
+            try out.print("{s}{s}", .{ w.active, modeName(w, active) });
+            if (set != active) try out.print("{s}{s}{s}{s}{s}{s}", .{ @import("ui.zig").glyph.sep, w.set[0], modeName(w, set), w.set[1], by, w.set[2] });
+            try s.note(out.buffered());
+            s.editor.clear(s.a);
+        }
+
+        fn modeName(w: *const i18n.Strings.Tui, mode: Mode) []const u8 {
+            return switch (mode) {
+                inline else => |tag| @field(w.modes, @tagName(tag)),
+            };
         }
 
         /// /rename NAME names this session as `hanu -n` does; alone it shows the name.

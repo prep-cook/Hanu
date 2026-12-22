@@ -85,8 +85,8 @@ const Builder = struct {
 
 /// Lay out `words` in `width` columns into `text`, rows split by `\n`, with
 /// one mark per row in `marks`. No row is wider than `width`, except a key
-/// wider than the window.
-pub fn build(a: A, words: *const i18n.Strings.Help, width: u16, text: *std.ArrayList(u8), marks: *std.ArrayList(Mark)) !void {
+/// wider than the window. Fullscreen chat has keys of its own.
+pub fn build(a: A, words: *const i18n.Strings.Help, fullscreen: bool, width: u16, text: *std.ArrayList(u8), marks: *std.ArrayList(Mark)) !void {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     const tmp = ar.allocator();
@@ -100,17 +100,17 @@ pub fn build(a: A, words: *const i18n.Strings.Help, width: u16, text: *std.Array
         try b.line(0, &words.intro, .{ .bold = .{ intro, intro + theme.width(words.intro[1]) } });
     } else try b.wrapped(0, w, try std.mem.concat(tmp, u8, &words.intro), .text);
     var keys: u16 = 0;
-    for (words.groups) |g| for (g.rows) |r| {
+    for (0..words.groups.len) |i| for (words.rows(i, fullscreen)) |r| {
         keys = @max(keys, theme.width(r.key));
     };
     // Descriptions share one column right of the widest key, or each goes
     // under its own key when that column would be too narrow.
     const column = keys + gap;
     const beside = w >= column + narrow;
-    for (words.groups) |g| {
+    for (words.groups, 0..) |g, i| {
         try b.line(0, &.{}, .{});
         try b.line(0, &.{g.title}, .{ .role = .heading });
-        for (g.rows) |r| {
+        for (words.rows(i, fullscreen)) |r| {
             const key = theme.width(r.key);
             const bold: Mark = .{ .bold = .{ 0, key } };
             const about = b.source + r.key.len + (column - key);

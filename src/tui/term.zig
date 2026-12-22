@@ -173,6 +173,12 @@ pub fn close(io: Io, tty: *v.tty.PosixTty) void {
     if (builtin.os.tag != .macos) tty.fd.close(io); // closing /dev/tty may block on macOS
 }
 
+/// Discard what was typed and not read yet.
+pub fn dropInput() void {
+    const fd = Io.File.stdin().handle;
+    posix.tcsetattr(fd, .FLUSH, posix.tcgetattr(fd) catch return) catch {};
+}
+
 pub fn size(tty: *v.Tty) !v.Winsize {
     var sz = try tty.getWinsize();
     if (sz.cols == 0) sz.cols = 80;
@@ -220,6 +226,7 @@ pub fn Terminal(comptime App: type) type {
         pub fn signaled(s: *App) bool {
             if (Signals.exit.swap(false, .acq_rel)) {
                 s.quitting = true;
+                s.stopped = true;
                 if (Signals.hangup.swap(false, .acq_rel)) s.hung_up = true;
             }
             return s.quitting;

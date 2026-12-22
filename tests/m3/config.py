@@ -29,7 +29,7 @@ def main():
         see(term, 'Source     flag')
         keys(b'\r\x13', 'No pending changes')
         assert user.read_bytes() == user_before
-        keys(END, 'Next start')
+        keys(END, 'Applies on next start')
         keys(HOME + b']', 'User only')
         keys(b'\r' + DOWN * 7 + b'\r', 'Enter stage')
         keys(b']\r', 'Pending: 1')  # ws -> sse
@@ -68,8 +68,7 @@ def main():
         close(term)
         assert user.read_bytes() == saved
         term.submit('/tui', None)
-        see(term, 'Requested: fullscreen')
-        see(term, 'Active: inline')
+        see(term, 'Display mode: inline · set to fullscreen (config.json)')
         term.submit('/config', None)
         see(term, 'Write to: User')
         keys(END + UP + b'\r]\r\x13\r', '已儲存')

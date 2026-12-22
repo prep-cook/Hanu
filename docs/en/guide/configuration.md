@@ -184,7 +184,7 @@ If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, Hanu counts
 
 In chat, `/status` shows the current session and key source. `/config` lists where each setting came from. `/usage` and `/cost` open Usage. Use `Tab` or `→` to cycle through Status, Config, Usage and Stats. `Shift+Tab` or `←` goes back. Scroll with `↑`/`↓` and close with `Esc`.
 
-In Config, press `[` or `]` to choose the user or project file. Press `Enter` to edit a setting and again to stage it, or `r` to reset it. Press `Ctrl+S` to review and `Enter` to save. `Esc` discards unsaved changes. Settings supplied by environment variables are read-only. Language and theme changes apply on save. `/tui` shows the requested display mode (`tui` or `HANU_TUI`) and the active mode. Both `default` and `fullscreen` currently use inline chat. Other changes apply next session.
+In Config, press `[` or `]` to choose the user or project file. Press `Enter` to edit a setting and again to stage it, or `r` to reset it. Press `Ctrl+S` to review and `Enter` to save. `Esc` discards unsaved changes. Settings supplied by environment variables are read-only. Language and theme changes apply on save. `tui` applies on the next start; to switch now, use [`/tui`](commands.md). Other changes apply next session.
 
 Open `skills_dirs` in either file, or `extra_headers` and `mcp_servers` in the user file. Press `a` to add, `e` to edit or `d` to remove an entry. In the directory list, use `[` and `]` to change the search order. In a form, use `↑` and `↓` to switch fields. Press `Enter` to stage the entry and `Ctrl+G` to return to the main list. Header values and literal arguments are masked on screen but stored as plaintext. Switching tabs or suspending Hanu clears unsaved masked input.
 

@@ -2872,8 +2872,7 @@ test "a failed relaunch, an allocation included, is reported once with the sessi
     var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
     var out = Io.Writer.Allocating.init(t.allocator);
     defer out.deinit();
-    var id = "next".*;
-    try t.expectEqual(1, App.relaunchOrSay(failing.allocator(), t.io, "/", .{}, .{ .id = &id }, &out.writer));
+    try t.expectEqual(1, App.relaunchOrSay(failing.allocator(), t.io, "/", .{}, .{ .id = "next" }, &out.writer));
     try t.expectEqualStrings("could not relaunch: OutOfMemory · hanu --resume next\n", out.written());
 }
 
@@ -2921,8 +2920,7 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     defer s.view.deinit();
     defer Worker.stop(&s);
     defer s.closeOverlay();
-    defer if (s.next) |id| s.a.free(id);
-    defer if (s.next_project) |b| s.a.free(b);
+    defer if (s.next) |n| n.free(s.a);
     r.observer = Worker.observer(&s);
     try s.decoder.feed(&s, "/resume\r");
     const list = &s.overlay.?.sessions;
@@ -2936,7 +2934,7 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     // Keys read together with Enter belong to no session: this one has ended.
     try s.decoder.feed(&s, "\r/rename departing\r");
     try t.expect(s.overlay == null and s.quitting);
-    try t.expectEqualStrings("other", s.next.?);
+    try t.expectEqualStrings("other", s.next.?.id);
     const kept = (try rt.inventory.readName(t.allocator, t.io, cur)).?;
     defer t.allocator.free(kept);
     try t.expectEqualStrings("here", kept);
@@ -2978,8 +2976,7 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     defer s.view.deinit();
     defer Worker.stop(&s);
     defer s.closeOverlay();
-    defer if (s.next) |id| s.a.free(id);
-    defer if (s.next_project) |b| s.a.free(b);
+    defer if (s.next) |n| n.free(s.a);
     r.observer = Worker.observer(&s);
     try s.decoder.feed(&s, "/resume\r");
     try t.expectEqual(4, s.overlay.?.sessions.index.entries.len);
@@ -3051,9 +3048,7 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     defer s.view.deinit();
     defer Worker.stop(&s);
     defer s.closeOverlay();
-    defer if (s.next) |id| s.a.free(id);
-    defer if (s.next_project) |b| s.a.free(b);
-    defer if (s.next_dir) |d| s.a.free(d);
+    defer if (s.next) |n| n.free(s.a);
     r.observer = Worker.observer(&s);
     try s.decoder.feed(&s, "/resume\r");
     try t.expectEqual(2, s.overlay.?.sessions.index.entries.len);
@@ -3082,8 +3077,8 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     try t.expectEqualStrings(work, list.index.chosen().?.elsewhere.?);
     try s.decoder.feed(&s, "\r");
     try t.expect(s.quitting);
-    try t.expectEqualStrings("far", s.next.?);
-    try t.expectEqualStrings(work, s.next_dir.?);
+    try t.expectEqualStrings("far", s.next.?.id);
+    try t.expectEqualStrings(work, s.next.?.dir.?);
 }
 
 test "/rename names this session under the rule hanu -n applies; alone it shows the name" {
@@ -4064,9 +4059,7 @@ test "/resume preview, choose and rename reject a symlinked project directory un
     defer s.view.deinit();
     defer Worker.stop(&s);
     defer s.closeOverlay();
-    defer if (s.next) |id| s.a.free(id);
-    defer if (s.next_project) |b| s.a.free(b);
-    defer if (s.next_dir) |d| s.a.free(d);
+    defer if (s.next) |n| n.free(s.a);
     r.observer = Worker.observer(&s);
     try s.decoder.feed(&s, "/resume\r");
 
@@ -4246,6 +4239,127 @@ test "Ctrl+B hint starts strictly after two seconds from spawn without output" {
     try t.expect(std.mem.endsWith(u8, try screenRow(a, wide, 7), " Wait (↓ 0 tokens) · Ctrl+B Ctrl+B to run in background · Esc to interrupt"));
     try projection.update(&s.view, .rollback);
     try t.expect(s.view.movable == null);
+}
+
+/// One saved `tui` value behind Config.Service.
+const ModeFile = struct {
+    value: []const u8 = "default",
+    source: []const u8 = "default",
+    save_error: ?anyerror = null,
+    saves: usize = 0,
+
+    fn apply(ctx: *const anyopaque, a: std.mem.Allocator, req: App.Config.Request) !App.Config.Result {
+        const f: *ModeFile = @ptrCast(@alignCast(@constCast(ctx)));
+        if (req.action == .save) {
+            if (f.save_error) |err| return err;
+            f.saves += 1;
+            f.value = if (std.mem.eql(u8, req.changes[0].text.?, "fullscreen")) "fullscreen" else "default";
+            f.source = "user";
+        }
+        const rows = try a.alloc(App.Config.Row, 1);
+        rows[0] = .{ .key = "tui", .value = f.value, .source = f.source, .env = if (std.mem.eql(u8, f.source, "env")) "HANU_TUI" else null };
+        return .{ .version = null, .rows = rows, .display = .{ .requested = f.value, .source = f.source } };
+    }
+};
+
+test "/tui MODE saves the setting and reopens this session; a refusal keeps the file, screen and draft" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .interactive = true,
+        .identity = .{ .role = .advisor },
+        .link = .{ .url = "http://fixture.invalid", .key = "fixture" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    var file: ModeFile = .{};
+    s.config = .{ .ctx = &file, .apply = ModeFile.apply };
+    const words = &i18n.of(.en).tui;
+    const refuse = struct {
+        fn check(app: *App, f: *const ModeFile, draft: []const u8, why: []const u8) !void {
+            const saves = f.saves;
+            app.editor.clear(app.a);
+            try app.decoder.feed(app, draft);
+            try app.decoder.feed(app, "\r");
+            try t.expectEqualStrings(why, app.view.hint.items);
+            try t.expectEqualStrings(draft, app.editor.bytes.items);
+            try t.expect(!app.quitting and app.next == null and f.saves == saves);
+        }
+    }.check;
+
+    for ([_][]const u8{ "/tui full", "/tui fullscreen now" }) |bad| try refuse(&s, &file, bad, words.usage);
+    s.worker = .{ .any_future = null, .result = {} };
+    try refuse(&s, &file, "/tui fullscreen", words.turn);
+    s.worker = null;
+    file.source = "env";
+    try refuse(&s, &file, "/tui fullscreen", words.env);
+    file.source = "default";
+    file.save_error = error.FileChanged;
+    try refuse(&s, &file, "/tui fullscreen", words.stale);
+    file.save_error = error.AccessDenied;
+    try refuse(&s, &file, "/tui fullscreen", i18n.of(.en).config.failed);
+    file.save_error = null;
+    try t.expect(try Worker.ctl(&s, .{ .steer = "later" }));
+    try refuse(&s, &file, "/tui fullscreen", words.queued);
+    r.clearInputs();
+    r.armed = true;
+    try rt.testWatches(&r, &.{"true"});
+    try refuse(&s, &file, "/tui fullscreen", words.tasks);
+    r.slots.get(0).?.awaitWorker();
+    try t.expect(try r.drainBackground());
+    try refuse(&s, &file, "/tui fullscreen", words.tasks); // its result is about to start a turn
+    r.armed = false;
+
+    // The current mode needs no restart, so a turn does not stop it.
+    s.worker = .{ .any_future = null, .result = {} };
+    try s.decoder.feed(&s, "\x15/tui default\r");
+    try t.expectEqualStrings("Display mode: inline", s.view.hint.items);
+    try t.expect(s.editor.bytes.items.len == 0 and !s.quitting and file.saves == 0);
+    s.worker = null;
+
+    try s.decoder.feed(&s, "/tui fullscreen\rlost");
+    defer if (s.next) |n| n.free(s.a);
+    try t.expect(s.quitting and file.saves == 1 and s.editor.bytes.items.len == 0);
+    const project = try tmp.dir.realPathFileAlloc(t.io, "..", t.allocator);
+    defer t.allocator.free(project);
+    try t.expectEqualStrings("test", s.next.?.id);
+    try t.expectEqualStrings(Io.Dir.path.basename(project), s.next.?.project.?);
+    try t.expectEqual(null, s.next.?.choice);
+    try t.expectEqual(0, s.editor.history.items.len);
+}
+
+test "bare /tui names the active mode, and a different saved one with what set it" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    for ([_]struct { bool, []const u8, []const u8, m.Language, []const u8 }{
+        .{ false, "default", "default", .en, "Display mode: inline" },
+        .{ true, "fullscreen", "env", .en, "Display mode: fullscreen" },
+        .{ false, "fullscreen", "user", .en, "Display mode: inline · set to fullscreen (config.json)" },
+        .{ true, "default", "default", .en, "Display mode: fullscreen · set to inline (default)" },
+        .{ false, "fullscreen", "env", .@"zh-TW", "顯示模式：行內 · 已設為全螢幕（HANU_TUI）" },
+        .{ true, "default", "user", .@"zh-CN", "显示模式：全屏 · 已设为行内（config.json）" },
+    }) |c| {
+        s.view.ui.fullscreen = c[0];
+        s.display = .{ .requested = c[1], .source = c[2] };
+        s.view.lang = c[3];
+        try s.decoder.feed(&s, "/tui\r");
+        try t.expectEqualStrings(c[4], s.view.hint.items);
+        try t.expectEqual(0, s.editor.bytes.items.len);
+    }
+    for ([_][2][]const u8{ .{ "/tui", "/tui " }, .{ "/tui ", "/tui fullscreen" }, .{ "/tui d", "/tui default" } }) |c| {
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, c[0]);
+        try s.decoder.feed(&s, "\t");
+        try t.expectEqualStrings(c[1], s.editor.bytes.items);
+    }
 }
 
 test "Config suspends previews on tab switch and discards without touching live state" {
