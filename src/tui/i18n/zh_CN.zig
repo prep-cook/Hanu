@@ -124,6 +124,7 @@ pub const strings: Strings = .{
         .headers = "附加请求头",
         .clear_headers = "清除附加请求头",
         .file = "密钥文件",
+        .visible_variable = .{ "新会话中的命令可以读取 ", "。" },
         .plaintext_key = "Bash 和 MCP 程序可读取此明文文件。",
         .http_title = "允许通过 HTTP 明文发送？",
         .http_warning = "HTTP 不会加密传输的密钥和请求头。",

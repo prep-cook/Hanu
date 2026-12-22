@@ -33,6 +33,8 @@ To store a key in `/config`, choose User:
 3. Press `Enter` to stage. If you changed providers, choose a model or press `a` to add one. Separate supported efforts with commas, for example `low,high`. Press `e` to edit a model’s prices. `Ctrl+G` returns to the Config list.
 4. Press `Ctrl+S`. Check the destination, header names and key source before pressing `Enter`. Non-loopback HTTP requires a second confirmation. After saving, choose Later to keep the current connection or Restart now to reload settings and resume this session.
 
+Switching providers resets `api_key_env` to `HANU_API_KEY`. If review warns that commands in new sessions can read the old variable, unset it in your shell before starting a new session.
+
 Changing `api_key_env` does not require a new session. On resume or `--fork`, Hanu checks the launch environment without the key variables recorded at session creation (names only). If the fingerprint differs, Hanu tries again without the current key variables too. Commands inherit neither set. Other changes to compared variables still block resume. Older sessions without recorded names keep the old check using the current settings.
 
 ## Limit Advisor background tasks

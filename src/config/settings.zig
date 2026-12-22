@@ -226,6 +226,11 @@ pub const Settings = struct {
         try s.apply(arena, bytes, layer, target == .user, options.purpose);
     }
 
+    pub fn privateVariable(s: *const Settings, name: []const u8) bool {
+        if (s.worker_api_key_env) |worker| if (mem.eql(u8, worker, name)) return true;
+        return @import("hanu_model").reservedEnv(name, &s.credentialNames());
+    }
+
     pub fn credentialNames(s: *const Settings) [3][]const u8 {
         return .{ default_aa_env, s.aa_api_key_env, s.api_key_env };
     }

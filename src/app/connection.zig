@@ -276,6 +276,21 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
     // Never render a credential as part of the reviewed route. Reject a
     // misleading review instead of allowing a masked destination to be saved.
     const secrets = transport.Secrets{ .key = paste, .headers = s.extra_headers };
+    // Compare the original file (or inherited default) with the entire
+    // draft. A name still used by another credential stays private.
+    var exposed: std.ArrayList(Text) = .empty;
+    if (!saving) for (req.changes) |change| {
+        const name = if (eql(u8, change.key, "api_key_env"))
+            change.original orelse (schema.Settings{}).api_key_env
+        else if (eql(u8, change.key, "worker_api_key_env") or eql(u8, change.key, "aa_api_key_env"))
+            change.original orelse continue
+        else
+            continue;
+        if (s.privateVariable(name) or !ctx.env.contains(name)) continue;
+        try checkReflection(store, secrets, live, name);
+        try exposed.append(a, try a.dupe(u8, name));
+    };
+    state.exposed = exposed.items;
     const url_masked = secrets.reflected(cfg.urls.http) or secrets.reflected(s.base_url);
     if (url_masked and net.binding != null) return error.ReflectedSecret;
     state.mask_url = url_masked;

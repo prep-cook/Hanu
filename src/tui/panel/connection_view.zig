@@ -211,6 +211,11 @@ fn review(c: *const Config, a: A, width: u16, words: *const i18n.Strings) ![]con
             try lines.pair(width, key_width, if (r.is("model")) w.target else r.key, value);
         }
     }
+    if (s.exposed.len != 0) try lines.blank();
+    for (s.exposed) |name| {
+        const warning = try a.print("{s}{s}{s}", .{ w.visible_variable[0], name, w.visible_variable[1] });
+        try lines.wrapped(width, 0, warning, .warning);
+    }
     if (s.remote) {
         try lines.blank();
         try lines.wrapped(width, 0, w.http_warning, .warning);

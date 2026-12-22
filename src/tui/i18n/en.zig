@@ -124,6 +124,7 @@ pub const strings: Strings = .{
         .headers = "Headers",
         .clear_headers = "Clear headers",
         .file = "Key file",
+        .visible_variable = .{ "Commands in new sessions can read ", "." },
         .plaintext_key = "Bash and MCP programs can read this plaintext file.",
         .http_title = "Confirm unencrypted HTTP",
         .http_warning = "HTTP exposes the key and headers in transit.",

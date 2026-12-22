@@ -260,6 +260,7 @@ pub const Config = struct {
     headers: []const u8,
     clear_headers: []const u8,
     file: []const u8,
+    visible_variable: [2][]const u8,
     plaintext_key: []const u8,
     http_title: []const u8,
     http_warning: []const u8,

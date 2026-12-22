@@ -160,12 +160,16 @@ def model_edit():
 
 
 def provider_change():
-    CONFIG.write_text(json.dumps(dict(model='atlas', base_url='https://atlas.invalid')))
+    os.environ['OPENAI_KEY'] = 'old-provider-fixture'
+    CONFIG.write_text(json.dumps(dict(api_key_env='OPENAI_KEY', model='atlas', base_url='https://atlas.invalid')))
     with Terminal('provider') as t:
         keys(t, b'/config\r\r[' + DOWN + b'https://messages.invalid' + DOWN*2 + b']]' + DOWN + paste(FIRST) + b'\r', 'Choose a model')
         keys(t, b'a', 'Max output')
         keys(t, b'orion' + DOWN*2 + b'low,high' + DOWN + b'high' + DOWN + b'10000' + DOWN + b'900\r' + REVIEW, 'Enter save')
         see(t, 'https://messages.invalid/v1/messages')
+        see(t, 'HANU_API_KEY')
+        see(t, 'Commands in new sessions can read OPENAI_KEY.')
+        assert b'old-provider-fixture' not in t.raw
         keys(t, b'\r', 'Restart now')
         assert 'saved (Messages)' in cli('status')
         assert json.loads(CATALOG.read_bytes())['models']['orion']['max_tokens'] == 900
@@ -174,6 +178,7 @@ def provider_change():
         keys(t, b'\r\x1b[Z', 'atlas')
         close(t)
     scan(t)
+    del os.environ['OPENAI_KEY']
     print('PASS provider change through filtered catalog, Messages limit, three-file save and Later')
 
 
@@ -195,6 +200,7 @@ def variable_change():
             with Terminal(sid, ['--session-id', sid]) as t:
                 seq = HOME + DOWN*2 + b'\r' + HOME + b'\x1b[3~'*7 + name.encode() + b'\r'
                 keys(t, b'/config\r' + seq + REVIEW, 'Enter save')
+                see(t, 'Commands in new sessions can read OLD_KEY.')
                 keys(t, b'\r', 'Restart now')
                 if sid == 'restart':
                     at = len(t.raw)

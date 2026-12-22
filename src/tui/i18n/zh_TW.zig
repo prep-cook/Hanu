@@ -124,6 +124,7 @@ pub const strings: Strings = .{
         .headers = "額外標頭",
         .clear_headers = "清除額外標頭",
         .file = "金鑰檔案",
+        .visible_variable = .{ "新工作階段的指令可以讀取 ", "。" },
         .plaintext_key = "Bash 和 MCP 程式可讀取這個明文檔案。",
         .http_title = "允許以 HTTP 明文傳送？",
         .http_warning = "HTTP 不會加密傳送的金鑰和標頭。",

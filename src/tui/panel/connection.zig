@@ -88,6 +88,7 @@ pub const State = struct {
     destination: Text = "",
     variable: Text = "",
     headers: Text = "",
+    exposed: []const Text = &.{},
     source: Text = "",
     source_kind: enum { none, env, saved } = .none,
     model: Text = "",
