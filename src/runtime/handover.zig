@@ -68,6 +68,7 @@ pub fn Job(comptime Runtime: type) type {
                     .host_env = try entries(a, env),
                     .private_env = r.opts.private_env,
                     .worker_env = r.opts.worker_env,
+                    .archive_max = r.opts.background.archive_max,
                     .spill = &j.writer.interface,
                     .spill_path = try a.dupe(u8, dest),
                     .call_id = id,
@@ -238,11 +239,11 @@ pub fn Job(comptime Runtime: type) type {
             defer a.publish(s.io);
             a.begin();
             sink.finish(&j.writer.interface);
-            if (sink.incomplete) {
+            if (sink.write_failed) {
                 a.progress.observed_bytes = sink.total;
                 return a.fail(.write);
             }
-            Store.adoptArchive(s.io, s.scratch, j.file, j.opts.spill_path, s.id, if (sink.spilled) sink.total else 0) catch {
+            Store.adoptArchive(s.io, s.scratch, j.file, j.opts.spill_path, s.id, sink.saved) catch {
                 a.progress.observed_bytes = sink.total;
                 return a.fail(.identity);
             };

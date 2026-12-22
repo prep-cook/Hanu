@@ -112,7 +112,7 @@ test "spill prefix SHA-256: first threshold, crossing chunk and rest exactly onc
     const actual = try tmp.dir.readFileAlloc(t.io, "spill", g, .unlimited);
     try t.expectEqual(m.BlobHash.of(&input), m.BlobHash.of(actual));
     try t.expectEqualSlices(u8, &input, actual);
-    try t.expect(s.spilled and !s.incomplete);
+    try t.expect(s.spilled and !s.write_failed);
     try t.expectEqual(@as(usize, 48 * 1024), Sink.payload_capacity);
     const model = try s.headTail(g);
     try t.expectEqualSlices(u8, input[0..4096], model[0..4096]);
@@ -133,7 +133,7 @@ test "line threshold with unterminated last line; write failure still drains" {
     try t.expect(!s.spilled);
     feed(&s, &writer, "x");
     s.finish(&writer);
-    try t.expect(s.spilled and !s.incomplete);
+    try t.expect(s.spilled and !s.write_failed);
     try t.expectEqualStrings(&lines, writer.buffered()[0..200]);
     const shown = try s.headTail(t.allocator);
     defer t.allocator.free(shown);
@@ -142,7 +142,7 @@ test "line threshold with unterminated last line; write failure still drains" {
     var failed: Sink = .{};
     for (0..400) |_| feed(&failed, &fw, &lines);
     failed.finish(&fw);
-    try t.expect(failed.incomplete);
+    try t.expect(failed.write_failed);
     try t.expectEqual(@as(u64, 80000), failed.total);
 }
 
@@ -618,6 +618,33 @@ test "inherited output descriptors cannot keep a finished shell waiting for EOF"
     const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "sleep 1 & printf ended" }, options(tmp.dir, &w, &stop));
     try t.expect(r.log_incomplete and !r.timed_out and r.duration_ms < 900);
     try t.expectEqualStrings("ended", r.head_tail_output);
+}
+
+test "foreground archive_max keeps the prefix, drains to exit and reports only discarded bytes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    var stop = bash.Cancellation.init(false);
+    for ([_]u64{ 3, 200003 }) |limit| {
+        var writer = Io.Writer.Allocating.init(a);
+        var opts = options(tmp.dir, &writer.writer, &stop);
+        opts.archive_max = limit;
+        const r = try bash.run(a, t.io, &env, shell, .{ .command = "printf 'abc%0199997d' 0; printf end >&2; exit 7" }, opts);
+        try t.expectEqual(@as(?u8, 7), r.exit_code);
+        try t.expectEqual(200003, r.total_bytes);
+        try t.expectEqual(limit, writer.written().len);
+        try t.expectEqualStrings("abc", writer.written()[0..3]);
+        try t.expectEqual(limit == 3, r.log_incomplete);
+        if (limit == 3) {
+            try t.expect(mem.endsWith(u8, r.head_tail_output, "end\n[archive: saved 3/200003 B · cut archive_max at byte 3 (incomplete)]"));
+        } else {
+            try t.expect(mem.endsWith(u8, r.head_tail_output, "end"));
+        }
+    }
 }
 
 test "real stdout and stderr continue draining after archive write failure" {

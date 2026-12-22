@@ -197,7 +197,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 Linux 后台 Bash 在运行命令前尝试将 `oom_score_adj` 设为当前值与 500 中较大者。所有后代进程（包括守护进程）都会继承此值。读写失败不影响启动。进程若收到 `SIGKILL`，结果记录信号 9，不推断原因。
 
-**前台输出。** `exec/sink.zig` 读取合并后的输出。达到任一溢出阈值时，刷新之前的字节，并将后续原始字节流式写入 `artifacts/<epoch>-<sha256(call_id)>.log`。绝不把模型 ID 用作路径组成部分。成功归档的字节完全一致。
+**前台输出。** `exec/sink.zig` 读取合并后的输出。达到任一溢出阈值时，刷新之前的字节，并将后续原始字节流式写入 `artifacts/<epoch>-<sha256(call_id)>.log`。绝不把模型 ID 用作路径组成部分。最多保存 `background.archive_max` 字节。丢弃第一个字节时，设置 `log_incomplete`，并在工具结果中报告 `cut archive_max` 和字节偏移量。继续读取管道，更新预览和尾部输出。交接到后台后才计入后台任务的归档总量。
 
 对两类归档，写入失败时继续排空并设置 `log_incomplete`。
 

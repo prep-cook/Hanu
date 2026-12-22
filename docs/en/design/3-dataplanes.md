@@ -183,7 +183,7 @@ Flush and sync the file, check the open descriptor against the path and size, th
 
 On Linux, background Bash tries to set `oom_score_adj` to the greater of its current value and 500 before running the command. All descendants inherit the adjustment, including daemons. Read or write failure does not block launch. A `SIGKILL` result reports signal 9 without guessing the cause.
 
-**Foreground output.** `exec/sink.zig` reads the merged stream. At either overflow threshold, flush prior bytes and stream subsequent raw bytes to `artifacts/<epoch>-<sha256(call_id)>.log`. Never use model IDs as path components. Successful archives are byte-exact.
+**Foreground output.** `exec/sink.zig` reads the merged stream. At either overflow threshold, flush prior bytes and stream subsequent raw bytes to `artifacts/<epoch>-<sha256(call_id)>.log`. Never use model IDs as path components. Save at most `background.archive_max` bytes. On the first discarded byte, set `log_incomplete` and report `cut archive_max` with the byte offset in the tool result. Keep draining the pipe and updating the preview and tail. The live background budget applies only after handover.
 
 For both kinds of archive, keep draining on write failure and set `log_incomplete`.
 

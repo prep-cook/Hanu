@@ -79,6 +79,7 @@ pub const Options = struct {
     scratch: Io.Dir,
     host_env: []const m.EnvEntry = &.{},
     worker_env: []const m.EnvEntry = &.{},
+    archive_max: u64 = (m.task.Policy{}).archive_max,
     spill: *Io.Writer,
     spill_path: []const u8,
     call_id: []const u8,
@@ -346,7 +347,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         break :blk null;
     } else blk: {
         const fg = try tmp.create(Sink);
-        fg.* = .{};
+        fg.* = .{ .archive_max = opts.archive_max };
         break :blk fg;
     };
     const start = now(io);
@@ -409,7 +410,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
             .head_tail_output = if (task != null) "" else try sink.?.headTail(arena),
             .total_bytes = if (task) |bg| bg.archive.progress.observed_bytes else sink.?.total,
             .spill_path = if (task != null or sink.?.spilled) opts.spill_path else null,
-            .log_incomplete = flags.cut_short or if (task) |bg| bg.archive.progress.log_incomplete else sink.?.incomplete,
+            .log_incomplete = flags.cut_short or if (task) |bg| bg.archive.progress.log_incomplete else sink.?.write_failed or sink.?.cut(),
             .duration_ms = @intCast(now(io) - start),
         },
         .candidate = next,
