@@ -483,6 +483,8 @@ const max_columns = 48; // bound stack storage per table, independent of termina
 const Column = struct {
     alignment: enum { left, center, right } = .left,
     natural: u16 = 2,
+    /// The widest run that does not wrap without splitting a word.
+    word: u16 = 2,
     width: u16 = 0,
 };
 
@@ -516,9 +518,58 @@ fn measure(cols: []Column, line: []const u8) void {
     for (cols) |*c| {
         var it: Inline = .{ .base = .{}, .rest = p.next() orelse break };
         var n: u16 = 0;
-        while (it.next()) |span| n +|= t.width(span.text);
+        var word: u16 = 0;
+        while (it.next()) |span| {
+            var graphemes = v.unicode.graphemeIterator(span.text);
+            while (graphemes.next()) |g| {
+                const glyph = g.bytes(span.text);
+                const w = v.gwidth.gwidth(glyph, .unicode);
+                n +|= w;
+                // A wide glyph, as in CJK text, may end a row anywhere.
+                word = if (units.isSpace(glyph)) 0 else if (w > 1) w else word +| w;
+                c.word = @max(c.word, word);
+            }
+        }
         c.natural = @max(c.natural, n);
     }
+}
+
+/// Short columns keep their natural width and the long ones share the rest
+/// evenly. When the words alone overflow, as many columns as can keep theirs
+/// whole, the shortest words first.
+fn fit(cols: []Column, room: usize) void {
+    var order: [max_columns]u8 = undefined;
+    for (order[0..cols.len], 0..) |*o, i| o.* = @intCast(i);
+    mem.sort(u8, order[0..cols.len], cols, shorterWord);
+    var free = room -| 2 * cols.len;
+    for (order[0..cols.len]) |i| {
+        const extra = cols[i].word - 2;
+        if (extra <= free) free -= extra else cols[i].word = 2;
+    }
+    var level: u16 = 2;
+    while (level < room and sum(cols, level + 1) <= room) level += 1;
+    var spare = room -| sum(cols, level);
+    for (cols) |*c| {
+        c.width = clamped(c.*, level);
+        if (spare != 0 and clamped(c.*, level + 1) > c.width) {
+            c.width += 1;
+            spare -= 1;
+        }
+    }
+}
+
+fn shorterWord(cols: []const Column, l: u8, r: u8) bool {
+    return cols[l].word < cols[r].word;
+}
+
+fn clamped(c: Column, level: u16) u16 {
+    return @max(c.word, @min(c.natural, level));
+}
+
+fn sum(cols: []const Column, level: u16) usize {
+    var n: usize = 0;
+    for (cols) |c| n += clamped(c, level);
+    return n;
 }
 
 fn border(l: *Layout, off: usize, cols: []Column, pad: u16, symbols: [3][]const u8) !void {
@@ -595,19 +646,7 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
         end += line.len + 1;
     }
     const pad: u16 = @intFromBool(l.width >= count * 5 + 1);
-    var budget: usize = l.width - 1 - count * (1 + 2 * pad);
-    var total: usize = 0;
-    for (cols) |c| total += c.natural;
-    // Reserve the minimum, then distribute spare cells in proportion to demand.
-    budget = @min(total, budget) - count * 2;
-    total -= count * 2;
-    for (cols) |*c| {
-        const extra = c.natural - 2;
-        const share = budget * extra / @max(1, total);
-        c.width = @intCast(share + 2);
-        total -= extra;
-        budget -= share;
-    }
+    fit(cols, l.width - 1 - count * (1 + 2 * pad));
     try l.border(start, cols, pad, .{ "╭", "┬", "╮" });
     try l.tableRow(start, s[start .. pos.* - 1], cols, pad, true);
     try l.border(pos.*, cols, pad, .{ "├", "┼", "┤" });
@@ -623,4 +662,46 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
 
 test {
     _ = @import("markdown_test.zig");
+}
+
+test "a table that cannot keep every word whole keeps as many as it can, never fewer than a proportional split" {
+    const T = std.testing;
+    for ([_][2]u16{ .{ 8, 7 }, .{ 12, 4 } }, [_]u16{ 8, 2 }, [_][2]u16{ .{ 6, 7 }, .{ 9, 4 } }) |natural, first, want| {
+        var cols = [_]Column{ .{ .natural = natural[0], .word = @max(first, natural[0]) }, .{ .natural = natural[1], .word = if (natural[1] == 4) 2 else natural[1] } };
+        fit(&cols, 13);
+        try T.expectEqualSlices(u16, &want, &.{ cols[0].width, cols[1].width });
+    }
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    for (0..2000) |_| {
+        var storage: [6]Column = undefined;
+        var words: [6]u16 = undefined;
+        const cols = storage[0..random.intRangeAtMost(usize, 1, 6)];
+        var total: usize = 0;
+        for (cols, words[0..cols.len]) |*c, *word| {
+            c.* = .{ .natural = random.intRangeAtMost(u16, 2, 40) };
+            c.word = random.intRangeAtMost(u16, 2, c.natural);
+            word.* = c.word;
+            total += c.natural;
+        }
+        const room = random.intRangeAtMost(usize, cols.len * 2, 120);
+        fit(cols, room);
+        // The previous widths: spare cells in proportion to demand.
+        var budget = @min(total, room) - cols.len * 2;
+        var demand = total - cols.len * 2;
+        var before: usize = 0;
+        var after: usize = 0;
+        var used: usize = 0;
+        for (cols, words[0..cols.len]) |c, word| {
+            const extra = c.natural - 2;
+            const share = budget * extra / @max(1, demand);
+            demand -= extra;
+            budget -= share;
+            before += @intFromBool(share + 2 >= word);
+            after += @intFromBool(c.width >= word);
+            used += c.width;
+        }
+        try T.expect(after >= before);
+        try T.expectEqual(@min(total, room), used);
+    }
 }
