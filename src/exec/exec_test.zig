@@ -620,6 +620,30 @@ test "inherited output descriptors cannot keep a finished shell waiting for EOF"
     try t.expectEqualStrings("ended", r.head_tail_output);
 }
 
+test "the longest command Linux accepts runs; one more byte proves that nothing started" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = "/" };
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    var spawned = false;
+    var opts = options(tmp.dir, &w, &stop);
+    opts.spawned = &spawned;
+    const command = try a.alloc(u8, 32 * std.heap.pageSize());
+    @memset(command, 'x');
+    command[0..2].* = ": ".*;
+    try t.expectError(error.CommandTooLong, bash.run(a, t.io, &env, shell, .{ .command = command }, opts));
+    try t.expect(!spawned);
+    command[1..3].* = ": ".*;
+    const r = try bash.run(a, t.io, &env, shell, .{ .command = command[1..] }, opts);
+    try t.expect(spawned and r.exit_code == 0);
+}
+
 test "foreground archive_max keeps the prefix, drains to exit and reports only discarded bytes" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

@@ -36,6 +36,7 @@ pub fn Job(comptime Runtime: type) type {
         authorized: Io.Event = .unset,
         slot: ?*bg.Slot = null,
         out: anyerror!m.ToolExec = error.NotStarted,
+        started: bool = false,
         private: ?Store.CallFiles = null,
 
         pub fn create(r: *Runtime, token: Mail.MoveToken, call: m.Call, shell: m.ShellSnapshot, file: Io.File, dest: []const u8, env: []const m.EnvEntry, private: ?Store.CallFiles) !*Self {
@@ -64,6 +65,7 @@ pub fn Job(comptime Runtime: type) type {
                 .shell = .{ .cwd = try a.dupe(u8, shell.cwd), .env_delta = try entries(a, shell.env_delta) },
                 .transfer = .{ .ptr = j, .spawned = spawned },
                 .opts = .{
+                    .spawned = &j.started,
                     .scratch = r.session.dir,
                     .host_env = try entries(a, env),
                     .private_env = r.opts.private_env,

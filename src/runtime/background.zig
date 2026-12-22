@@ -390,6 +390,7 @@ pub const Slot = struct {
             .worker_env = w.worker_env,
             .host_env = w.host_env,
             .background = &s.bg,
+            .spawned = &s.bg.spawned,
             .spill = if (file == null) &discard else &writer.interface,
             .spill_path = s.path,
             .call_id = s.id,

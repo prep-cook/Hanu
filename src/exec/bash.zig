@@ -74,6 +74,8 @@ pub const Transfer = struct {
 pub const Options = struct {
     transfer: ?*Transfer = null,
     background: ?*Background = null,
+    /// Set once a child exists. An error while this is false proves that nothing ran.
+    spawned: ?*bool = null,
     private_env: []const []const u8 = &.{},
     preview: ?Preview = null,
     scratch: Io.Dir,
@@ -299,6 +301,36 @@ const background_prelude = if (builtin.os.tag == .linux)
 else
     "";
 
+/// Linux limits each argument, macOS the arguments and environment together.
+fn argumentLimit() usize {
+    return if (builtin.os.tag == .linux) 32 * std.heap.pageSize() - 1 else 1024 * 1024;
+}
+
+/// Spawn reports E2BIG as SystemResources, like a shortage of processes or memory.
+fn tooLong(argv: []const []const u8, env: *const Map) bool {
+    const limit = argumentLimit();
+    if (builtin.os.tag == .linux) {
+        for (argv) |arg| if (arg.len > limit) return true;
+        return false;
+    }
+    // Darwin also counts one pointer per string and the padded executable path.
+    var total = argv[0].len + 2 * @sizeOf(usize);
+    for (argv) |arg| total += arg.len + 1 + @sizeOf(usize);
+    var it = env.iterator();
+    while (it.next()) |entry| total += entry.key_ptr.len + entry.value_ptr.len + 2 + @sizeOf(usize);
+    return total > limit;
+}
+
+/// Tell the model why a call has no output.
+pub fn launchError(arena: A, err: anyerror, spec: m.CommandSpec) ![]const u8 {
+    const scope = if (builtin.os.tag == .linux) "one argument" else "the command and environment together";
+    return switch (err) {
+        error.CommandTooLong => arena.print("CommandTooLong: the command is {d} bytes; this system allows {d} bytes for " ++ scope ++ ". The command did not run.", .{ spec.command.len, argumentLimit() }),
+        error.CwdTooLong => "CwdTooLong: the working directory path, or a name in it, is too long. The command did not run.",
+        else => @errorName(err),
+    };
+}
+
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     const pending = try capture(arena, io, base, shell, spec, opts);
     // A cancellation racing an already exited background child cannot rewrite its status.
@@ -354,12 +386,16 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     if (builtin.is_test) if (opts.transfer) |move| {
         if (move.spawning) |probe| try probe(move.ptr);
     };
-    var child = try @import("child.zig").spawn(io, spawn);
+    var child = @import("child.zig").spawn(io, spawn) catch |err| return switch (err) {
+        error.SystemResources => if (tooLong(spawn.argv, &env)) error.CommandTooLong else err,
+        error.NameTooLong => error.CwdTooLong, // bash was already found at its own path
+        else => err,
+    };
+    if (opts.spawned) |flag| flag.* = true;
     Io.Threaded.closeFd(pipe[1]);
     write_open = false;
     if (opts.transfer) |move| move.spawned(move.ptr, now(io));
     if (opts.background) |bg| {
-        bg.spawned = true;
         if (bg.on_spawn) |callback| callback.notify(callback.ptr);
         bg.endStartup(io);
     }
