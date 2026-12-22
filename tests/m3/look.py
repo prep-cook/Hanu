@@ -1,8 +1,8 @@
 """The theme follows the terminal's background, and symbols follow what it can draw."""
-import os, pathlib, re, sys
+import json, os, pathlib, re, sys
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import QUERY, Lab, Terminal, answer, complete, setup, wait
+from fixture import QUERY, Lab, Terminal, answer, complete, setup, users, wait
 from pty_overlay import reaped
 
 WHITE, BLACK = (b'\x1b]11;rgb:' + b'/'.join([c] * 3) + b'\x1b\\' for c in (b'ffff', b'0000'))
@@ -27,17 +27,14 @@ def themes():
             with patch.dict(os.environ, HANU_TUI=mode, HANU_THEME='auto'), Terminal(f'look-{mode}-{name}', background=reply) as term:
                 composer(term, '^❯ ' + draft)
                 other = DARK if colour == LIGHT else LIGHT
-                assert colour in term.raw and other not in term.raw, (mode, name)
+                term.until(0, [colour])
+                # Fullscreen may paint dark first when the answer is slow.
+                assert other not in term.raw or (mode, colour) == ('fullscreen', LIGHT), (mode, name)
                 assert term.raw.count(QUERY) == 1 and term.raw.count(QUERY + b'\x1b[6n') == 1
                 if name == 'silent':
-                    os.write(term.fd, WHITE)  # too late: nothing changes until `auto` is asked for again
-                    os.write(term.fd, b'x')
-                    composer(term, '^❯ x$')
-                    assert LIGHT not in term.raw
-                    os.write(term.fd, b'\x15')
-                    term.submit('/theme auto', None)
+                    os.write(term.fd, b'x' + WHITE + b'y')  # a late answer still counts, and is not text
+                    composer(term, '^❯ xy$')
                     term.until(0, [LIGHT])
-                    assert term.raw.count(QUERY) == 1
                 os.write(term.fd, b'\x15')
             print('PASS look:', mode, name, flush=True)
 
@@ -52,6 +49,86 @@ def explicit():
             assert term.raw.count(QUERY) == 1
             composer(term, '^❯ Message Hanu')
         print('PASS look: explicit', mode, flush=True)
+
+
+def startup():
+    """While the query is unanswered, input, the first prompt, /tui and exit act as they always do."""
+    asked = []
+    def reply(body, i, conn):
+        asked.append(users(body)[-1])
+        return [complete(str(i), answer('ok'))], False
+    def leave(term):
+        os.write(term.fd, b'\x15\x03\x03')
+        wait(lambda: term.pump(.05) or term.closed, 'exit')
+        assert reaped(term.pid) == 0
+        term.exited = True
+    answers = WHITE + b'\x1b[1;1R'
+    with patch.dict(os.environ, HANU_TUI='fullscreen'), Lab('look-startup', reply):
+        with Terminal('look-order', ['first'], silent=True, ready=QUERY) as term:
+            os.write(term.fd, b'second\rdraft')
+            os.write(term.fd, answers)
+            wait(lambda: term.pump(.02) or len(asked) == 2, 'both prompts')
+            assert asked == ['first', 'second'], asked
+            composer(term, '^❯ draft$')
+            leave(term)
+        print('PASS look: startup order', flush=True)
+    with patch.dict(os.environ, HANU_TUI=''), Lab('look-restart', reply):
+        del os.environ['HANU_TUI']
+        config = pathlib.Path(os.environ['XDG_CONFIG_HOME'])/'hanu/config.json'
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), tui='fullscreen')))
+        with Terminal('look-restart', silent=True, ready=QUERY) as term:
+            os.write(term.fd, b'/tui default\r')
+            wait(lambda: term.pump(.02) or term.closed or term.raw.count(QUERY) == 2, 'relaunch')
+            assert not term.closed
+            os.write(term.fd, answers)
+            composer(term, '^❯ Message Hanu')
+            assert term.screen.primary is None
+        print('PASS look: startup restart', flush=True)
+
+
+def handback():
+    """A reply that arrives while Hanu leaves goes to Hanu, not to the shell."""
+    for mode in ('default', 'fullscreen'):
+        for name, keys in [('exit', b'\x03\x03'), ('suspend', b'\x1a')]:
+            with patch.dict(os.environ, HANU_TUI=mode), Terminal(f'look-{mode}-{name}', shell=True, silent=True, ready=QUERY) as term:
+                at = len(term.raw)
+                os.write(term.fd, keys)
+                term.pump(.1)
+                os.write(term.fd, WHITE + b'\x1b[1;1R')
+                term.until(at, [term.prompt])
+                os.write(term.fd, b'echo do""ne\r')
+                term.until(at, [b'done'])
+                assert b'rgb' not in term.raw[at:] and b'1R' not in term.raw[at:], bytes(term.raw[at:])
+                if name == 'suspend':
+                    term.silent = False
+                    os.write(term.fd, b'fg\r')
+                    term.until(at, [LIGHT])  # the answer was kept
+                    os.write(term.fd, b'\x03\x03')
+                    term.until(at, [b'hanu session log ', b'Hanu session not saved:'])
+                os.write(term.fd, b'exit\r')
+                wait(lambda: term.pump(.05) or term.closed, 'exit')
+                reaped(term.pid)
+                term.exited = True
+            print('PASS look: handback', mode, name, flush=True)
+
+
+def broken():
+    folder = pathlib.Path(os.environ['XDG_CONFIG_HOME'])/'hanu/themes'
+    folder.mkdir(parents=True)
+    for mode in ('default', 'fullscreen'):
+        (folder/'main.json').write_text('{')
+        with patch.dict(os.environ, HANU_TUI=mode), Terminal('look-main-' + mode, background=WHITE) as term:
+            term.until(0, [LIGHT])
+        (folder/'main.json').unlink()
+        (folder/'dawn.json').write_text('{')
+        with patch.dict(os.environ, HANU_TUI=mode, HANU_THEME='mist'), Terminal('look-dawn-' + mode, background=WHITE) as term:
+            term.submit('/theme auto', None)
+            composer(term, 'Invalid theme')
+            assert DARK not in term.raw and LIGHT not in term.raw
+        with patch.dict(os.environ, HANU_TUI=mode), Terminal('look-plain-' + mode, background=WHITE) as term:
+            term.until(0, [LIGHT, b'Invalid theme'])  # its own dawn instead
+        (folder/'dawn.json').unlink()
+        print('PASS look: broken', mode, flush=True)
 
 
 def shown(term):
@@ -83,7 +160,11 @@ def symbols():
 
 if __name__ == '__main__':
     setup()
+    cases = dict(themes=themes, explicit=explicit, broken=broken, handback=handback, symbols=symbols)
+    names = sys.argv[1:] or [*cases, 'startup']
     with Lab('look', lambda body, i, conn: ([complete(str(i), answer('Saved ✓ in `a…b`\n\n- one\n\n| a | b |\n|---|---|\n| 1 | 2 |'))], False)):
-        themes()
-        explicit()
-        symbols()
+        for name in names:
+            if name in cases:
+                cases[name]()
+    if 'startup' in names:
+        startup()

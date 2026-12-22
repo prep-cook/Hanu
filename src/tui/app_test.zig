@@ -318,6 +318,8 @@ test "Home and PgUp with an empty draft open the viewer; with a draft Home and E
 }
 
 test "theme completion, selection and cycling stay local even with a busy worker" {
+    theme.background = .dark;
+    defer theme.background = null;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -378,6 +380,8 @@ test "theme completion, selection and cycling stay local even with a busy worker
 }
 
 test "user themes are discovered on demand, same-name reload is atomic and failed drafts survive" {
+    theme.background = .dark;
+    defer theme.background = null;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

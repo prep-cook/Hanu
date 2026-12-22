@@ -6,6 +6,8 @@ const v = @import("vaxis");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const posix = std.posix;
+const decoder = @import("decoder.zig");
+const theme = @import("theme.zig");
 
 /// Best-effort panic reset. Wait out a handback on another thread, never
 /// ourselves. Leave the descriptor for serve; later releases do nothing.
@@ -232,10 +234,38 @@ pub fn Terminal(comptime App: type) type {
             return s.quitting;
         }
 
+        /// A reply still on its way is Hanu's, not that of whoever reads the
+        /// terminal next. Keys read with it go, as in the flush after it.
+        fn takeReply(s: *App) void {
+            if (comptime !@hasField(v.Tty, "termios")) return;
+            const Replies = struct {
+                pub fn event(_: *@This(), e: decoder.Event) !void {
+                    if (e == .background) theme.background = if (e.background) .light else .dark;
+                }
+            };
+            var replies: Replies = .{};
+            var d: decoder.Decoder = .{ .cpr_pending = s.decoder.cpr_pending };
+            var buf: [256]u8 = undefined;
+            defer std.crypto.secureZero(u8, &buf);
+            defer std.crypto.secureZero(u8, &d.buf);
+            while (d.cpr_pending != 0 and !s.hung_up and !Handback.recovered) {
+                const left = s.unanswered(App.answer_ms);
+                if (left == 0) break;
+                const ready = waitReady(s.io, ttyFd(s), ttyFd(s), left) catch break;
+                if (ready.count == 0) break;
+                const got = s.tty.read(&buf) catch break;
+                if (got == 0) break;
+                d.feed(&replies, buf[0..got]) catch break;
+            }
+            s.asked = null;
+            s.decoder.cpr_pending = 0;
+        }
+
         /// Idempotent until acquire. Finish committed rows, reset vaxis and hc,
         /// then restore the line discipline. After SIGHUP never wait for output.
         pub fn release(s: *App) void {
             if (!s.held) return;
+            takeReply(s);
             s.held = false;
             // At exit the worker may still publish until shutdown joins it.
             s.view.mutex.lockUncancelable(s.io);

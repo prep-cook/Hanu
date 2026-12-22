@@ -481,9 +481,10 @@ class Terminal:
     process group, and pid is the shell's."""
     prompt = b'M3-SHELL$ '
 
-    def __init__(self, name, args=(), shell=False, *, nofile=None, sentinel=None, ready=None, background=None):
+    def __init__(self, name, args=(), shell=False, *, nofile=None, sentinel=None, ready=None, background=None, silent=False):
         self.raw = bytearray()
         self.miss_caret = False
+        self.silent = silent  # answers nothing: the test writes the replies
         self.screen = Screen(32, 110)
         self.screen.background = background
         self.exited = self.closed = False
@@ -544,7 +545,9 @@ class Terminal:
         self.screen.feed(block)
         while self.screen.replies:
             reply = self.screen.replies.pop(0)
-            if self.miss_caret:
+            if self.silent:
+                pass
+            elif self.miss_caret:
                 self.miss_caret = False
             else:
                 os.write(self.fd, reply)

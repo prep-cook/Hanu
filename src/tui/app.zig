@@ -112,8 +112,10 @@ region: Region,
 saved: @FieldType(@FieldType(v.Vaxis, "state"), "cursor") = .{},
 caret: ?[2]u16 = null,
 page_break: bool = false,
-/// `auto` was chosen before anyone asked for the background: the reply recolours.
-recolour: bool = false,
+/// `auto` waits for the background to choose its palette.
+follow: bool = false,
+/// When the background query without an answer yet was sent.
+asked: ?i64 = null,
 /// The session to continue in a new process once this one has ended.
 next: ?relaunch.Next = null,
 /// Chosen here with /model or /effort, or before /tui reopened the session.
@@ -312,10 +314,15 @@ pub fn event(s: *App, e: framing.Event) !void {
             } else try s.editor.endPaste(s.a);
             s.paste_overlay = null;
         },
-        .cursor_position => |p| s.caret = .{ p.row, p.col },
+        .cursor_position => |p| {
+            s.caret = .{ p.row, p.col };
+            // Terminals answer in order: one that skipped the colour has none to give.
+            if (s.asked != null) theme.background = theme.background orelse .dark;
+            s.asked = null;
+        },
         .background => |light| {
             theme.background = if (light) .light else .dark;
-            if (s.recolour) s.followBackground() catch return s.note(s.view.words().bad_theme);
+            s.follow = s.follow or s.view.ui.active.name.auto();
         },
         .query => {
             try s.view.mutex.lock(s.io);
@@ -555,10 +562,6 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         s.view.cwd_dirty = false;
         std.process.setCurrentPath(s.io, s.view.cwd.items) catch |err| try s.view.note(@errorName(err));
     }
-    if (theme.background == null and !s.recolour and s.view.ui.active.name.auto()) {
-        s.recolour = true;
-        try w.writeAll(v.ctlseqs.osc11_query);
-    }
     if (s.view.pending.items.len != 0) {
         try w.writeAll(s.view.pending.items);
         try w.flush();
@@ -592,14 +595,69 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     return Worker.pollWait(s, -1);
 }
 
-/// `auto` again, now that the background is known.
+/// How long a reply to the background query may take, and how much of that the
+/// first frame waits.
+pub const answer_ms = 500;
+const hold_ms = 100;
+
+/// What is left of `ms` since the background query, 0 once answered.
+pub fn unanswered(s: *App, ms: i64) i32 {
+    const at = s.asked orelse return 0;
+    return @intCast(std.math.clamp(at + ms - Io.Clock.awake.now(s.io).toMilliseconds(), 0, ms));
+}
+
+/// The caller sends `CSI 6n` next, whose reply ends the wait for this one.
+fn askBackground(s: *App) !void {
+    s.follow = true;
+    s.asked = Io.Clock.awake.now(s.io).toMilliseconds();
+    try s.tty.writer().writeAll(v.ctlseqs.osc11_query);
+}
+
+/// Under `auto`, ask for the background once and load the palette it decides.
+/// No answer in time counts as dark.
 fn followBackground(s: *App) !void {
-    s.recolour = false;
-    if (!s.view.ui.active.name.auto()) return;
-    const active = try theme.load(s.a, s.io, s.config_dir, "auto");
+    const running = s.view.ui.active.name.auto();
+    if (theme.background == null) {
+        if (!running and !s.follow) return;
+        if (s.asked == null) {
+            try s.askBackground();
+            return s.askCaret();
+        }
+        if (s.unanswered(answer_ms) != 0) return;
+        theme.background = .dark;
+    }
+    if (!s.follow) return;
+    s.follow = false;
+    const active = theme.load(s.a, s.io, s.config_dir, "auto") catch |err| switch (err) {
+        error.InvalidTheme => blk: {
+            try s.note(s.view.words().bad_theme);
+            if (!running) return;
+            break :blk theme.plain();
+        },
+        else => return err,
+    };
+    if (!running) return s.chooseTheme(active);
     try s.view.mutex.lock(s.io);
     defer s.view.mutex.unlock(s.io);
     s.view.ui.active = active;
+    s.repaint = true;
+}
+
+/// Install what `/theme` named and say so.
+pub fn chooseTheme(s: *App, active: theme.Active) !void {
+    s.follow = false;
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    s.view.ui.active = active;
+    s.repaint = true;
+    var buf: [64]u8 = undefined;
+    try s.view.note(try std.fmt.bufPrint(&buf, "{s}{s}", .{ s.view.words().theme, active.name.text() }));
+}
+
+fn askCaret(s: *App) !void {
+    s.decoder.cpr_pending +|= 1;
+    try s.tty.writer().writeAll(v.ctlseqs.cursor_position_request);
+    try s.tty.writer().flush();
 }
 
 /// Send `CSI 6n` and read input until the reply or the deadline. Keys that
@@ -608,18 +666,18 @@ pub fn awaitCaret(s: *App, ms: i64) !?[2]u16 {
     // vaxis's test tty has no descriptor outside Linux; there is no terminal to ask.
     if (comptime !@hasField(v.Tty, "fd")) return null;
     s.caret = null;
-    s.decoder.cpr_pending +|= 1;
-    try s.tty.writer().writeAll(v.ctlseqs.cursor_position_request);
-    try s.tty.writer().flush();
+    try s.askCaret();
     const deadline = Io.Clock.awake.now(s.io).toMilliseconds() + ms;
     // A Ctrl+Z read meanwhile releases the terminal: stop reading it.
-    while (s.caret == null and !s.quitting and s.held) {
-        const left = deadline - Io.Clock.awake.now(s.io).toMilliseconds();
-        if (left <= 0) break;
+    // An earlier request's reply says nothing about now: wait for the last.
+    while (s.decoder.cpr_pending != 0 and !s.quitting and s.held) {
+        const left = @max(0, deadline - Io.Clock.awake.now(s.io).toMilliseconds());
         const ready = try term.waitReady(s.io, Terminal.ttyFd(s), s.wake_fds[0], @intCast(left));
-        if (ready.count == 0 or !try s.pump(ready)) break;
+        if (ready.count == 0) {
+            s.caret = null;
+            s.decoder.cpr_pending = 0;
+        } else if (!try s.pump(ready)) break;
     }
-    if (s.caret == null) s.decoder.cpr_pending = 0;
     s.repaint = true;
     return s.caret;
 }
@@ -661,7 +719,9 @@ pub fn loop(s: *App, initial: ?[]const u8) !void {
         // After Ctrl+Z nothing touches the terminal until this job owns it.
         if (!s.held) try Terminal.reacquire(s);
         if (s.quitting) break;
-        if (s.repaint and s.held) {
+        if (s.held) try s.followBackground();
+        const hold = if (s.drawn) 0 else s.unanswered(hold_ms);
+        if (s.repaint and s.held and hold == 0) {
             interval = try s.draw(&frame);
             s.drawn = true;
         }
@@ -679,6 +739,8 @@ pub fn loop(s: *App, initial: ?[]const u8) !void {
                 continue;
             }
         }
+        const reply = if (hold != 0) hold else s.unanswered(answer_ms);
+        if (reply != 0) timeout = if (timeout < 0) reply else @min(reply, timeout);
         // Even an otherwise idle terminal needs one frame when Ctrl+C expires.
         if (s.editor.armed != null) {
             const left = s.editor.exitWait(s.view.now());
@@ -916,19 +978,12 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     try vx.setBracketedPaste(tty.writer(), true);
     try tty.writer().writeAll("\x1b[?u");
     try tty.writer().flush();
-    // Terminals answer in order, so the caret's reply also ends the wait for a
-    // colour that never comes. No answer in time counts as dark.
-    const ask = theme.background == null and active.name.auto();
-    if (ask) try tty.writer().writeAll(v.ctlseqs.osc11_query);
-    if (ask or !app.view.ui.fullscreen) {
-        const caret = try app.awaitCaret(if (app.view.ui.fullscreen) 200 else 500);
+    if (!app.view.ui.fullscreen) {
+        if (theme.background == null and active.name.auto()) try app.askBackground();
+        const caret = try app.awaitCaret(answer_ms);
         if (app.quitting) return;
-        if (ask) {
-            theme.background = theme.background orelse .dark;
-            try app.followBackground();
-        }
         // After a Ctrl+Z read while waiting, the loop starts the region on `fg`.
-        if (app.held and !app.view.ui.fullscreen) try Terminal.startRegion(&app, try term.size(&tty), caret);
+        if (app.held) try Terminal.startRegion(&app, try term.size(&tty), caret);
     }
     started = true;
     if (prefs.started) |ready| ready.* = true;

@@ -381,13 +381,20 @@ fn loadUser(a: A, io: Io, config_dir: ?[]const u8, name: Name) !Palette {
     return parseJson(a, buf[0..n]);
 }
 
+/// `auto` in Hanu's own colours: the background is not known yet, or the
+/// user's file for it is broken.
+pub fn plain() Active {
+    return .{ .name = Name.init("auto").?, .colors = switch (background orelse .dark) {
+        .dark => palette(.main).*,
+        .light => palette(.dawn).*,
+        .console => console_palette,
+    } };
+}
+
 pub fn load(a: A, io: Io, config_dir: ?[]const u8, raw: []const u8) !Active {
     const name = Name.init(raw) orelse return error.InvalidTheme;
-    const file = if (!name.auto()) name else switch (background orelse .dark) {
-        .dark => Name.init("main").?,
-        .light => Name.init("dawn").?,
-        .console => return .{ .name = name, .colors = console_palette },
-    };
+    if (name.auto() and (background == null or background == .console)) return plain();
+    const file = if (!name.auto()) name else Name.init(if (background == .light) "dawn" else "main").?;
     const colors = loadUser(a, io, config_dir, file) catch |err| switch (err) {
         error.FileNotFound => palette(std.meta.stringToEnum(Builtin, file.text()) orelse return error.InvalidTheme).*,
         error.Canceled, error.OutOfMemory => return err,
@@ -570,6 +577,10 @@ test "auto takes the user's own main or dawn after the background, and is never 
         \\{"base":"dawn","colors":{"text":"#123456"}}
     });
     try t.expectEqual(rgb(0x123456), (try load(t.allocator, t.io, root, "auto")).colors.text);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "themes/main.json", .data = "{" });
+    background = null; // main.json may not be the one to read
+    try t.expectEqualDeep(plain().colors, (try load(t.allocator, t.io, root, "auto")).colors);
+    try tmp.dir.deleteFile(t.io, "themes/main.json");
     background = .console;
     try t.expectEqualDeep(console_palette, (try load(t.allocator, t.io, root, "auto")).colors);
     try t.expectEqual(palette(.main).text, (try load(t.allocator, t.io, root, "main")).colors.text);
