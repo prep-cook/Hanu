@@ -8,9 +8,22 @@ Hanu is a terminal coding agent for Linux and macOS whose model uses one tool, `
 
 <p align="center"><img src="docs/assets/chat.en.png" alt="Hanu fixes a failing test: a grouped Bash summary, the test output, a short answer and the diff of cart.py"></p>
 
-## Build
+## Install
 
-Requires Linux or macOS, Zig `0.17.1`, `bash`, and an `env` supporting `-0` on `PATH`. From the repository root:
+Requires Linux or macOS, and `bash` and an `env` supporting `-0` on `PATH`.
+
+```sh
+v=0.1.0-alpha target=x86_64-linux       # or aarch64-linux, aarch64-macos
+curl -fLO https://github.com/prep-cook/Hanu/releases/download/v$v/hanu-$v-$target.tar.gz
+tar -xzf hanu-$v-$target.tar.gz hanu
+mkdir -p ~/.local/bin && install -m 755 hanu ~/.local/bin/   # or another directory on PATH
+```
+
+The [release page](https://github.com/prep-cook/Hanu/releases) has the checksums and known limits. The macOS binary is not notarized: after downloading it with a browser, run `xattr -d com.apple.quarantine hanu`.
+
+## Build from source
+
+Requires Zig `0.17.1` as well. From the repository root:
 
 ```sh
 zig build                 # Installs to zig-out/bin/hanu; first TUI build fetches pinned dependencies
