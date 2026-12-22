@@ -185,8 +185,6 @@ def objects():
 
 
 def resume_environment():
-    import fcntl, pty, termios
-
     env = dict(os.environ, TMUX_PANE='%1', TERM='screen', SSH_CONNECTION='first')
     sid = json.loads(invoke(env, 'advisor', '--json-events').stdout.splitlines()[0])['start']['session_id']
     env.update(TMUX_PANE='%77', TERM='xterm', SSH_CONNECTION='second')
@@ -194,33 +192,16 @@ def resume_environment():
         resumed = invoke(env, *args, '--json-events')
         assert json.loads(resumed.stdout.splitlines()[0])['start']['session_id'] == sid
     env['PATH'] += ':/changed'
-    message = f'session {sid}: a compared environment variable changed'
-    for args in (('--resume', sid, '--json-events'), ('-c',)):
-        failed = invoke(env, *args, code=1, error='error: ' + message)
-        assert 'start a new session' in failed.stderr and 'panic' not in failed.stderr
-        if '--json-events' in args:
-            failure = json.loads(failed.stdout)['start_error']
-            assert failure['code'] == 'BaseEnvironmentMismatch' and message in failure['message']
-
-    def controlling_tty():
-        os.setsid()
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-    master, tty = pty.openpty()
-    try:
-        failed = subprocess.run([exe, 'advisor', '-c'], env=env, cwd=project, stdin=tty, stdout=tty,
-                                stderr=subprocess.PIPE, text=True, timeout=8, preexec_fn=controlling_tty)
-        assert failed.returncode == 1 and 'error: ' + message in failed.stderr, failed.stderr
-    finally:
-        os.close(tty)
-        os.close(master)
+    notice = 'Launch environment differs'
+    for args in (('--resume', sid), ('-c',)):
+        assert invoke(env, *args, '--json-events').stdout.count(notice) == (args[0] == '--resume')
     journal = locate(sid) / 'session.jsonl'
     for data in (b'', b'{"torn'):
         journal.write_bytes(data)
         failed = invoke(env, '--resume', sid, '--json-events', code=1)
         assert json.loads(failed.stdout)['start_error']['code'] == 'MissingSessionInit'
         assert journal.read_bytes() == data
-    print('PASS resume across terminals, reject a changed PATH and distinguish a missing session_init', flush=True)
+    print('PASS resume across terminals, report a changed PATH and distinguish a missing session_init', flush=True)
 
 
 def roles(mode):

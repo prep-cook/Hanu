@@ -2918,9 +2918,10 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     const list = &s.overlay.?.sessions;
     try t.expectEqual(4, list.index.entries.len);
     for (list.index.entries) |e| {
-        const want: Index.State = if (std.mem.eql(u8, e.id, "cur")) .current else if (std.mem.eql(u8, e.id, "held")) .busy else if (std.mem.eql(u8, e.id, "away")) .foreign else .free;
+        const want: Index.State = if (std.mem.eql(u8, e.id, "cur")) .current else if (std.mem.eql(u8, e.id, "held")) .busy else .free;
         try t.expectEqual(want, e.state);
     }
+    try list.search("other");
     try t.expectEqualStrings("other", list.index.chosen().?.id);
     // Keys read together with Enter belong to no session: this one has ended.
     try s.decoder.feed(&s, "\r/rename departing\r");

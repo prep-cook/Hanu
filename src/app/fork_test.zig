@@ -236,17 +236,19 @@ test "catalog error explains why a symlink cannot be read" {
     try expectCatalogFailure(.{ .symlink = true }, ".hanu/models.json", "file must not be a symbolic link");
 }
 
-test "fork rejects a changed base before reserving the destination" {
+test "fork compares against its immediate source, never updating that source" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     var p = try Project.init(ar.allocator(), tmp.dir);
     try p.env.put("PATH", "/changed");
-    try p.failure(&fork, 1, "BaseEnvironmentMismatch", "session source");
-    try p.absent();
-    try tmp.dir.createDir(t.io, try p.a.print("{s}/copy", .{p.sessions}), .default_dir);
-    try p.failure(&fork, 1, "BaseEnvironmentMismatch", "session source");
+    const notice = "Launch environment differs";
+    try t.expectEqual(1, std.mem.count(u8, (try p.run(&fork, 0)).stdout, notice));
+    const second = try p.run(&.{ "--resume", "copy", "--fork", "--json-events" }, 0);
+    try t.expectEqual(0, std.mem.count(u8, second.stdout, notice));
+    const source = try p.run(&.{ "--resume", "source", "--json-events" }, 0);
+    try t.expectEqual(1, std.mem.count(u8, source.stdout, notice));
 }
 
 test "fork rejects an invalid live key before reserving the destination" {

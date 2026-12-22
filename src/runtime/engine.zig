@@ -28,11 +28,11 @@ pub const taskRequest = m.task.request;
 pub const openArchiveAt = Store.openArchiveAt;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
-pub const inspectEnvironment = Store.inspectEnvironment;
+pub const inspectKeyNames = Store.inspectKeyNames;
+pub const environment_notice = m.feedback.environment_notice;
 pub const ForkFailure = Store.ForkFailure;
 pub const fork = Store.fork;
 pub const worktreeRoot = project_instructions.worktreeRoot;
-pub const fingerprint = exec.snapshot.fingerprint;
 pub const gitLaunch = exec.gitLaunch;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 
@@ -53,7 +53,6 @@ pub const Options = struct {
     live_steering: bool = false,
     defer_navigation: bool = false,
     identity: Identity = .{},
-    resume_hash: ?m.BlobHash = null,
     private_env: []const []const u8 = &.{},
     worker_env: []const m.EnvEntry = &.{},
     parent_ledger: ?[]const u8 = null,
@@ -301,14 +300,14 @@ provider_error: ?[]const u8 = null,
 budget: m.Budget,
 
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
-    const hash = opts.resume_hash orelse try fingerprint(a, base);
+    const hash = try exec.snapshot.fingerprint(a, base);
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     exec.TurnDiff.sweep(io);
     const git = exec.gitLaunch(ar.allocator(), io, base, cwd) catch m.GitLaunch{};
     var session: Store = undefined;
     const prompt = if (resuming) recovered: {
-        session = try Store.recover(a, io, dir, git, hash, opts.identity);
+        session = try Store.recover(a, io, dir, .{ .git = git, .private_env = opts.private_env }, hash, opts.identity);
         errdefer session.close();
         const root = (try session.tree().get(.root)).kind.session_init;
         break :recovered try opts.instructions(a, io, root.initial_shell.cwd);

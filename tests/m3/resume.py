@@ -14,8 +14,8 @@ def main():
         else:
             q=users(b)[-1]
             if q=='BASE':out=[tool('persist','cd state && export KEPT=baseline TERM=dumb DISPLAY=:99 SSH_AUTH_SOCK=/tmp/agent.sock')]
-            elif q=='ALT':out=[answer('alternate answer')]
-            elif q=='CHECK':out=[tool('verify',verify)]
+            elif q=='ALT':out=[tool('alternate', 'export KEPT=alternate')]
+            elif q=='CHECK':out=[tool(f'verify-{i}', verify + f'; printf ":%s" "$FRESH" >> {check}')]
             # DESIGN §6: live rollback retires the call ID for the entire session.
             elif state[0]=='bash':out=[tool(f'unjoined-{i}',f'echo "$$" > {active}; sleep 40')]
             elif state[0]=='stream':
@@ -30,9 +30,21 @@ def main():
         assert check.read_text() == expected_env, check.read_text()
         check.unlink()
         os.environ.update(TERM='screen', DISPLAY=':1', SSH_AUTH_SOCK='/tmp/other.sock')
-        rn('-p','/branch feature');rn('-p','ALT');meta2,_,_=lab.snapshot(sd,'alt');rn('-p','/branch parked');rn('-p',f'/rewind {meta1["head"]}')
+        rn('-p','/branch feature');rn('-p','ALT');meta2,_,_=lab.snapshot(sd,'alt')
+        os.environ.update(KEPT='new base', FRESH='changed')
+        rn('-p','/branch parked');rn('-p',f'/rewind {meta1["head"]}')
         restored=rn()[0]['start'];expected={'main':meta1['head'],'feature':meta2['head'],'parked':meta1['head']};assert restored['branch']=='parked' and {x['name']:x['head'] for x in restored['branches']}==expected and restored['meter']==meta1['usage']
-        rn('-p','/branch feature');assert rn()[0]['start']['head']==meta2['head'];rn('-p','CHECK');assert check.read_text()==expected_env,check.read_text();assert 'previous_response_id' not in lab.wires[-2][1] and users(lab.wires[-2][1])==['BASE','ALT','CHECK'];print('headless restart: three retained pointers, meter, cwd/env and tool continuation',flush=True)
+        for branch in ('parked', 'feature', 'main'):
+            if branch != 'parked':
+                rn('-p', '/branch ' + branch)
+            assert rn()[0]['start']['head'] == expected[branch]
+            rn('-p', 'CHECK')
+            value = expected_env.replace('baseline', 'alternate') if branch == 'feature' else expected_env
+            assert check.read_text() == value + ':changed', check.read_text()
+            check.unlink()
+            assert 'previous_response_id' not in lab.wires[-2][1]
+            assert users(lab.wires[-2][1]) == (['BASE', 'ALT', 'CHECK'] if branch == 'feature' else ['BASE', 'CHECK'])
+        print('headless restart: rewind and branch restore older deltas over the new environment', flush=True)
         for work in ('stream','bash','retry'):
             for cmd in (f'/rewind {meta1["head"]}','/branch saved root','/segment','/clear'):
                 state[0]='normal';rn('-p',f'/branch main {meta1["head"]}');state[0]=work;release.clear();pending.clear();active.unlink(missing_ok=True)

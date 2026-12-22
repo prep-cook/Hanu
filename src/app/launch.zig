@@ -176,28 +176,10 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         if (json) try headless.writeStartMessage(out, error.InvalidConfig, msg);
         return 1;
     };
-    const parent = cfg.settings.api_key_env;
-    const gateway: []const []const u8 = if (source) |name| &.{ parent, name } else &.{parent};
     const credentials = cfg.settings.credentialNames();
     const current: []const []const u8 = if (source) |name| &(credentials ++ [_][]const u8{name}) else &credentials;
-    const recorded = if (resumed) |d| try runtime.inspectEnvironment(init.gpa, arena, init.io, d) else null;
-    const names = if (recorded) |r| r.names else &.{};
-    const private = try std.mem.concat(arena, []const u8, &.{ names, current });
-    // Version 1 counted AA variables. Roots without names use today's exclusions.
-    const v1 = identity.env_hash_version == 1;
-    var base = try runtime.baseEnvironment(arena, init.environ_map, if (v1) gateway else if (names.len != 0) names else current);
-    const first = if (recorded != null) try runtime.fingerprint(init.gpa, &base) else null;
-    // Always filter both sets for children, including when a pre-existing
-    // variable contributed to the original fingerprint and now holds a key.
-    for (private) |name| _ = base.swapRemove(name);
-    const resume_hash = if (recorded) |r| matched: {
-        if (first.?.eql(r.hash)) break :matched first.?;
-        if (!v1 and names.len != 0) {
-            const retry = try runtime.fingerprint(init.gpa, &base);
-            if (retry.eql(r.hash)) break :matched retry;
-        }
-        return error.BaseEnvironmentMismatch;
-    } else null;
+    const private = if (resumed) |d| try runtime.inspectKeyNames(init.gpa, arena, init.io, d, current) else current;
+    var base = try runtime.baseEnvironment(arena, init.environ_map, private);
     if (entry.api == null or entry.api == .unknown) startup.apiUnconfirmed();
     const creating = session == null or parsed.fork;
     const id = if (creating) parsed.new_id orelse try runtime.inventory.newId(arena, init.io) else session.?;
@@ -262,7 +244,6 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .store = cfg.settings.store,
         .skills = lines,
         .identity = identity,
-        .resume_hash = resume_hash,
         .private_env = private,
         .worker_env = if (worker) |value| &.{
             .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" },
@@ -345,7 +326,6 @@ fn sourceMessage(arena: std.mem.Allocator, parsed: cli.Args, sid: ?[]const u8, m
 
 pub fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     const msg = switch (err) {
-        error.BaseEnvironmentMismatch => try arena.print("session {s}: a compared environment variable changed (e.g. PATH, HOME or an API key); restore it or start a new session", .{id}),
         error.RecordHashMismatch => try arena.print("session {s} cannot be resumed (RecordHashMismatch): the journal is damaged or was written by an older Hanu; start a new session", .{id}),
         error.MissingCredential => try arena.print("session {s}: missing credential; no request sent", .{id}),
         else => try arena.print("session {s}: {t}", .{ id, err }),

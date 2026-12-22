@@ -53,6 +53,14 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
     defer if (c.handoff) |info| info.cancel(r.io);
     try c.v.start(r, launch.version, launch.resumed, launch.forked_from, c.handoff);
     started.* = true;
+    if (r.session.environment_changed) {
+        if (launch.json) {
+            try r.report(.{ .diagnostic = rt.environment_notice });
+        } else {
+            try c.v.err.writeAll(rt.environment_notice ++ "\n");
+            try c.v.err.flush();
+        }
+    }
     if (r.opts.limits.max_turns == 0 or r.opts.limits.max_cost_microusd == 0 or r.opts.limits.timeout_ms == 0) try r.observeLimits(!c.active);
     try HeadlessHost.emit(c.v, .{ .cwd = r.position().cwd });
     try HeadlessHost.emit(c.v, .{ .status = .idle });
@@ -95,7 +103,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     const started = launch.started orelse &local;
     return runSession(gpa, io, dir, env, cwd, opts, launch, started) catch |err| {
         if (!started.* and launch.forked_from != null) return err;
-        if (err == error.WriteFailed or err == error.BaseEnvironmentMismatch or
+        if (err == error.WriteFailed or
             (!started.* and launch.resumed and err == error.RecordHashMismatch)) return err;
         std.log.warn("{t}", .{err});
         if (!started.* and launch.json) {

@@ -17,6 +17,7 @@ turn: Turn,
 config: Config,
 picker: Picker,
 chat: Chat,
+environment_notice: []const u8,
 
 pub const Chat = struct {
     thought: []const u8,

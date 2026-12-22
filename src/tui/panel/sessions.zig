@@ -51,10 +51,10 @@ fn hide(s: *Sessions) void {
     s.shown_facts = "";
 }
 
-pub fn load(gpa: A, io: Io, root: Io.Dir, env: m.BlobHash, scope: Index.Scope) !Sessions {
+pub fn load(gpa: A, io: Io, root: Io.Dir, scope: Index.Scope) !Sessions {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    return init(gpa, try Index.collect(gpa, ar.allocator(), io, root, env, scope), scope);
+    return init(gpa, try Index.collect(gpa, ar.allocator(), io, root, scope), scope);
 }
 
 /// Mark `id` of `project` as `state`, as a recheck found it, and keep `q` as the filter.

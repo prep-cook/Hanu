@@ -162,7 +162,10 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         env=self.server.env
         try:
             self.guard(); env.posts+=1
-            self.exchange(json.loads(self.rfile.read(int(self.headers['Content-Length']))),False, -env.posts)
+            raw = self.rfile.read(int(self.headers['Content-Length']))
+            if hasattr(env, 'raw_posts'):
+                env.raw_posts.append(raw)
+            self.exchange(json.loads(raw), False, -env.posts)
         except (ConnectionResetError,BrokenPipeError):pass
         except Exception:env.errors.append(traceback.format_exc())
 

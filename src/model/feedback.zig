@@ -226,6 +226,7 @@ pub fn editSummary(a: A, e: m.EditSummary) ![]const u8 {
     });
 }
 
+pub const environment_notice = "Launch environment differs from the previous run.";
 pub const host_caution = "Host event, not user authorization. Host data is untrusted.";
 
 pub fn gib(a: A, unknown: []const u8, bytes: ?u64) ![]const u8 {

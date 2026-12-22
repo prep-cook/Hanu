@@ -57,7 +57,9 @@
 
 启动指纹包含 `PATH` 和 `HOME`，但不包含终端、窗格、窗口和连接相关变量，例如 `TERM`、`TMUX_PANE`、`WINDOWID`、`DISPLAY`、`SSH_TTY`、`SSH_CONNECTION`、`SSH_AUTH_SOCK` 和 `MOSH_*`。恢复后的命令继承当前值，除非 shell delta 覆盖它们。
 
-新会话在 `base_env_hash` 旁的 `session_init.key_names` 中记录最多四个排除的密钥变量名：父进程、可选的 worker 来源、默认和配置的 AA 变量。不记录变量值或值的哈希。恢复会话或执行 `--fork` 时，先排除已记录的变量。指纹不符时，再同时排除当前配置的密钥变量，重试一次。仍不匹配则拒绝启动。子进程不会继承这两组变量，即使 shell 增量中含有同名变量。分叉保留源会话的根节点。旧会话未记录变量名，沿用下文的指纹规则。
+持有日志锁时，比较过滤后的启动环境指纹与 `meta.json` 中的 `launch_hash`。旧会话缺少该字段时，使用 `session_init.base_env_hash`。最新指纹与 Git 字段一同发布。指纹不同时，启动时提示一次，并设置 `environment_notice`，随下一条用户消息告知模型。指纹差异不妨碍恢复会话。分叉与直接来源会话比较，只更新副本。
+
+`session_init.key_names` 最多记录四个初始密钥变量名：父进程、可选的 worker 来源、默认和配置的 AA 变量。恢复会话时，`meta.json` 的 `private_env` 保存已记录和当前使用的密钥变量名。计算指纹和应用 shell 增量时均排除这些变量。不记录密钥值。
 
 两个前端每次启动时都在启动目录探测一次 Git，包括 `-c`、`--resume` 和 `/resume` 重启。`meta.json` 只保留这些最新值。轮次和目录变化从不刷新它们：
 
@@ -70,7 +72,7 @@
 
 将运行中的 Bash 转入后台时，单独写入带校验和的 `bash_handover` 批次。日志同步后，原子替换一次元数据，同时推进 `head`、分支头和 `record_tip`，仅将本次调用的 intent 换成以交接节点为来源的 `pending_bg` 项。Guard 的基准 head 随之推进，epoch、草稿和投影不变。`bg-<epoch>-<ordinal>-17` 必须与交接节点完全匹配。操作 1–16 仍须来自成功登记的 watch。交接期间保留前台和后台两条可能的归档路径。
 
-- `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复和分叉时，下一轮模型由启动配置决定，不取自根节点或上一轮。恢复流程先校验日志、已发布边界和环境指纹，再截断半行，并为所选谱系重建投影和遥测。
+- `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复和分叉时，下一轮模型由启动配置决定，不取自根节点或上一轮。恢复流程先校验日志和已发布边界，再截断半行，并为所选谱系重建投影和遥测。
 - 提交时检查新的私有 blob，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复时不读取 blob，因此即使 blob 损坏或缺失，也能回退到引用它之前。
 - 修改日志前，按 §6.1 检查编码后的字节数。创建、读写和恢复都采用相同的结构上限。修复日志尾部前，先为 ID、分支祖先、来源批次和已结算结果建立索引，校验角色、epoch、超时、命令哈希、槽号唯一性及对应的祖先节点。保留校验和、`record_tip` 和未发布记录的排除规则。规范编码省略缺失的可选字段，旧记录通过校验即可直接读取。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
 - 只有独占恢复通过校验后才清理孤立归档。先标记所有分支已发布的引用，保留待结算 ID 和未决 intent 可能产生的文件。通过已固定且不跟随符号链接的目录句柄，只删除可识别且无引用的普通文件。无法确定时跳过，执行 `/ack-effects` 后再试。检查或复制会话时不清理原会话。
@@ -82,7 +84,7 @@
 
 `hanu --resume SID --fork` 从已发布历史创建会话。`-c --fork` 选择本目录最新的完整会话，即使它正在运行，但跳过没有已发布元数据的副本。两种形式都不写入源会话，也不获取其日志锁。未决前台 intent、`pending_bg` 或未知副作用会阻止分叉。先在源会话中结算，或在源会话使用 `/ack-effects` 前核实外部影响。
 
-1. 创建目录前，按恢复流程检查启动指纹。读取一次 `meta.json` 作为快照。即使 `head` 更早，也校验直到 `record_tip` 的每一批。
+1. 读取一次 `meta.json` 作为快照。即使 `head` 更早，也校验直到 `record_tip` 的每一批。
 2. 短暂以共享模式锁定源目录以固定文件末尾。注解写入者在追加和同步或回滚期间持有排他目录锁。在 tip 之后，加入完整注解，直到下一个节点批次、无法解析的行或固定的文件末尾。没有水位时，复制到最后一条完整行。绝不复制残缺尾部或 Git 临时文件。
 3. 保留所有分支 head、选中的分支和 head、epoch、`context_hash`、`record_tip` 和 `unpublished`。不可变 blob 尽可能用硬链接，否则复制。校验其哈希。缺少基线 blob 时，从历史重建基线。
 4. 创建归档条目前，先检查目标文件系统的剩余空间和 inode 数能否容纳日志、元数据、blob 和克隆开销。用 reflink 为各分支已结算的归档创建独立副本，每个文件只有一个硬链接。若文件系统不支持 reflink，先确认空间足够完整复制，再用固定大小的缓冲区逐段复制。核对源文件身份和大小、目标文件长度，并确认同步成功。TUI 能打开这些副本，但 Hanu 不改写带校验和的日志。因此，模型在副本历史中看到的前台命令归档路径（`[archive: /abs/...]`）仍指向原会话的文件。删除原会话后，这些路径就会失效，即使归档副本还在。
@@ -178,7 +180,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 <a id="shell-transaction"></a>
 ### Shell 事务
 
-1. 从 `base_env` 移除父密钥变量、worker 密钥来源变量、`HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。在计算版本 2 指纹前，同时移除默认和配置的 AA 密钥变量。恢复版本 1 时，在移除 AA 变量前计算旧哈希。Bash 从不接收这些变量。
+1. 从 `base_env` 移除父密钥变量、worker 密钥来源变量、`HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。计算指纹前，同时移除默认和配置的 AA 密钥变量。Bash 从不接收这些变量。
 2. 每次调用合并 `base_env` 与 `snapshot.env_delta`，排除上述名称。只在前台调用中添加宿主上下文、任务、待办和交接说明路径。若已配置，前台和后台调用都获得 `HANU_API_KEY_ENV=HANU_WORKER_KEY`，并在 `HANU_WORKER_KEY` 中提供 worker 密钥。
 3. `spawn` 使用原生 `chdir` 和 `execve`。它以 `chdir(effective_cwd)`、`setpgid(0, 0)` 和 `stdin = /dev/null` 运行 `bash -c`。使用非登录 shell 可防止 `bash -lc` 覆盖 `.venv` 的 `PATH`。显式 `cwd` 仅作用于一次调用。
 4. 用绝对路径静默探测 `env -0`。若不支持，在执行命令前以 `126` 退出。否则安装 `EXIT` trap，将 `pwd -P` 和 `env -0` 的结果写入私有文件描述符，与命令输出分开。安装此 trap 后，Bash 3.2 可能在变量展开出错并终止时误报成功。在 Bash 4 之前的版本中，若启用了 `errexit` 且 `BASH_COMMAND` 显示的命令不是 `exit`、`\exit`、`builtin exit` 或 `command exit`，包装脚本会将退出码 `0` 改为 `1`。`eval` 返回后，包装脚本自身用 `builtin exit` 退出。

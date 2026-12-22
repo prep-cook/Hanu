@@ -565,3 +565,27 @@ test "S3 replay wide archive counters on every attempt within the notice bound" 
         for ([_][]const u8{ "archive_total", "cut_offset", "sync" }) |word| try t.expect(std.mem.find(u8, body, word) != null);
     }
 }
+
+test "environment notice has identical bytes on send and replay across codecs" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const endpoint = "https://example.org/v1";
+    const live: common.Input = .{ .model = "m", .instructions = "fixed", .environment_notice = true, .messages = &.{ "first", "second" } };
+    const replay: common.Input = .{ .model = "m", .instructions = "fixed", .history = &.{
+        .{ .kind = .user, .text = "first", .environment_notice = true },
+        .{ .kind = .user, .text = "second" },
+    } };
+    var bodies: [2][3][]const u8 = undefined;
+    for (&bodies, [_]common.Input{ live, replay }) |*out, in| {
+        out.* = .{
+            try c.encode(a, .sse, in, null),
+            (try @import("chat.zig").encode(a, .glm, endpoint, in)).body,
+            (try @import("messages.zig").encode(a, endpoint, in)).body,
+        };
+    }
+    for (bodies[0], bodies[1]) |sent, restored| {
+        try t.expectEqual(1, std.mem.count(u8, sent, m.feedback.environment_notice));
+        try t.expectEqualStrings(sent, restored);
+    }
+}

@@ -74,7 +74,14 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         _ = try s.selectHead("main", head, null);
         try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, note));
     }
-    try t.expectError(error.BaseEnvironmentMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, m.BlobHash.of("changed"), .{}));
+    for ([_]bool{ true, false, true }, 0..) |changed, i| {
+        const hash = if (i < 2) m.BlobHash.of("changed") else init().base_env_hash;
+        var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, hash, .{});
+        defer s.close();
+        try t.expectEqual(changed, s.environment_changed);
+        try t.expect(s.meta.launch_hash.?.eql(hash));
+        try t.expect(s.meta.environment_notice);
+    }
 }
 
 test "invalid, oversized and unauthorized drafts never replace the closed baseline" {
@@ -1852,7 +1859,7 @@ test "fork takes only the published prefix and its assets across branches withou
         try t.expectEqualStrings(before[i].bytes, try dst.readFileAlloc(t.io, p, a, .unlimited));
         try t.expectEqual(i >= 6, (try src.statFile(t.io, p, .{})).inode == (try dst.statFile(t.io, p, .{})).inode);
     }
-    var resumed = try S.recover(t.allocator, t.io, dst, .{ .git_branch = "new" }, init().base_env_hash, .{ .role = .advisor });
+    var resumed = try S.recover(t.allocator, t.io, dst, .{ .git = .{ .git_branch = "new" } }, init().base_env_hash, .{ .role = .advisor });
     defer resumed.close();
     try t.expectEqualStrings("new", resumed.meta.git_branch);
     try t.expectEqualStrings(baseline, try resumed.getBlob(a, copy.context_hash));
@@ -2844,7 +2851,7 @@ test "non-UTF-8 bytes in meta.cwd and intent details never corrupt meta.json or 
     try t.expectEqualStrings("/work/\u{fffd}", meta.intent_details[0].cwd);
     try t.expectEqualStrings("desc \u{fffd}", meta.intent_details[0].description.?);
 
-    var recovered = try S.recover(t.allocator, t.io, tmp.dir, bad_git, bad_init.base_env_hash, .{});
+    var recovered = try S.recover(t.allocator, t.io, tmp.dir, .{ .git = bad_git }, bad_init.base_env_hash, .{});
     defer recovered.close();
     try t.expectEqualStrings("/tmp/next-\u{fffd}", recovered.meta.cwd);
     try t.expectEqualStrings("/tmp/next-\xff", (try recovered.snapshot(a)).shell.cwd);

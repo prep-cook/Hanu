@@ -160,6 +160,7 @@ pub const strings: Strings = .{
         .call_ok = "completed",
         .call_bg = "moved to background",
     },
+    .environment_notice = "Launch environment differs from the previous run.",
     .turn = .{
         .live = .{ "Baking", "Brewing", "Simmering", "Sautéing", "Plating", "Whisking", "Braising", "Searing" },
         .past = .{ "Baked for N", "Brewed for N", "Simmered for N", "Sautéed for N", "Plated for N", "Whisked for N", "Braised for N", "Seared for N" },
@@ -284,7 +285,7 @@ pub const strings: Strings = .{
         .headers = "Headers",
         .clear_headers = "Clear headers",
         .file = "Key file",
-        .visible_variable = .{ "Commands in new sessions can read ", "." },
+        .visible_variable = .{ "Commands can read ", " in any session that never used it as a key." },
         .plaintext_key = "Bash and MCP programs can read this plaintext file.",
         .http_title = "Confirm unencrypted HTTP",
         .http_warning = "HTTP exposes the key and headers in transit.",

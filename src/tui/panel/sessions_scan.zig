@@ -7,14 +7,13 @@ const Io = std.Io;
 const mem = std.mem;
 const Index = @This();
 
-pub const State = enum { free, current, busy, foreign, incomplete, gone, moved };
+pub const State = enum { free, current, busy, incomplete, gone, moved };
 
 pub fn stateText(st: State) []const u8 {
     return switch (st) {
         .free => "",
         .current, .incomplete, .moved => @tagName(st),
         .busy => "in use",
-        .foreign => "other env",
         .gone => "removed",
     };
 }
@@ -29,8 +28,6 @@ pub const Session = struct {
     /// The journal's head node when listed: the preview reads up to it.
     head: ?u64 = null,
     busy: bool = false,
-    /// Launched in another stable environment, so `--resume` from here fails.
-    foreign: bool = false,
     /// Background tasks are registered and not yet settled.
     bg: bool = false,
     size: ?u64 = null,
@@ -48,7 +45,6 @@ pub const Session = struct {
         if (here and mem.eql(u8, s.id, current)) return .current;
         if (s.missing) return .incomplete;
         if (s.busy) return .busy;
-        if (s.foreign) return .foreign;
         return if (!here and s.launch == null) .incomplete else .free;
     }
 };
@@ -121,8 +117,8 @@ sel: ?usize = null,
 here_name: []const u8 = "",
 
 /// Read each journal once, under `scope.here` or across all projects.
-pub fn collect(gpa: A, tmp: A, io: Io, root: Io.Dir, env: m.BlobHash, scope: Scope) ![]const Session {
-    var c: Collect = .{ .gpa = gpa, .tmp = tmp, .env = env, .scope = scope };
+pub fn collect(gpa: A, tmp: A, io: Io, root: Io.Dir, scope: Scope) ![]const Session {
+    var c: Collect = .{ .gpa = gpa, .tmp = tmp, .scope = scope };
     if (scope.all) {
         try rt.inventory.each(io, root, &c);
     } else {
@@ -136,7 +132,6 @@ pub fn collect(gpa: A, tmp: A, io: Io, root: Io.Dir, env: m.BlobHash, scope: Sco
 const Collect = struct {
     gpa: A,
     tmp: A,
-    env: m.BlobHash,
     scope: Scope,
     list: std.ArrayList(Session) = .empty,
 
@@ -161,7 +156,6 @@ const Collect = struct {
                 error.Canceled => return err,
                 else => true,
             }),
-            .foreign = !own and !sameEnv(&sv, c.env),
             .bg = if (sv.meta) |md| md.pending_bg.len != 0 else false,
             .size = size,
             .missing = size == null,
@@ -212,16 +206,6 @@ pub fn placed(gpa: A, io: Io, launch: []const u8, project: []const u8) bool {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(canon, &digest, .{});
     return mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), project);
-}
-
-/// Defer old hash versions and unreadable roots to `--resume`.
-fn sameEnv(sv: *const rt.inventory.Salvage, env: m.BlobHash) bool {
-    const md = sv.meta orelse return true;
-    if (md.env_hash_version != 2) return true;
-    for (sv.batches) |b| if (b.verified) for (b.nodes) |n| {
-        if (n.id == .root and n.kind == .session_init) return n.kind.session_init.base_env_hash.eql(env);
-    };
-    return true;
 }
 
 pub fn newer(list: []const Session, l: usize, r: usize) bool {

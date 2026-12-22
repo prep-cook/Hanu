@@ -298,6 +298,7 @@ pub fn Turn(comptime Runtime: type) type {
             const rows = try provider.codec.rows(tmp, snap.bytes, tail);
             return r.link.prepare(tmp, budget, .{
                 .instructions = r.prompt,
+                .environment_notice = msgs.len != 0 and r.session.meta.environment_notice,
                 .history = rows,
                 .background = if (full) snap.background else &.{},
                 .running = if (sample) |v| v.running else null,
@@ -449,6 +450,7 @@ pub fn Turn(comptime Runtime: type) type {
                     try msgs.append(a, msg);
                     try nodes.append(a, .{ .user_message = .{ .text = msg, .source = .steer } });
                 }
+                if (msgs.items.len != 0) nodes.items[0].user_message.environment_notice = r.session.meta.environment_notice;
                 Controls.dropSteering(r);
                 Controls.publishSteering(r, false);
                 try r.report(.{ .steering_count = 0 });

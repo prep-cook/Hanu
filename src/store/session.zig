@@ -35,7 +35,7 @@ pub const TurnFiles = journal_format.TurnFiles;
 pub const BatchEnd = journal_format.BatchEnd;
 pub const Line = journal_format.Line;
 pub const verify = replay.verify;
-pub const inspectEnvironment = replay.inspectEnvironment;
+pub const inspectKeyNames = replay.inspectKeyNames;
 pub const writeLog = replay.writeLog;
 pub const boundary = replay.boundary;
 pub const editSummary = replay.editSummary;
@@ -70,6 +70,7 @@ gpa: A,
 dir: Io.Dir,
 blobs: Io.Dir,
 working: Io.Dir,
+environment_changed: bool = false,
 journal: Io.File,
 resident: std.ArrayList(std.heap.ArenaAllocator.State) = .empty,
 meta_mem: std.heap.ArenaAllocator,
@@ -136,12 +137,15 @@ pub fn create(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, init: m.SessionInit, 
     s.meta.setGit(git);
     s.meta.role = role;
     s.meta.env_hash_version = 2;
+    s.meta.launch_hash = init.base_env_hash;
     const root: m.EventNode = .{ .id = .root, .parent_id = null, .kind = .{ .session_init = init } };
     _ = try s.publish(ar.allocator(), &.{root}, s.meta);
     return s;
 }
 
-pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.BlobHash, expected: Identity) !Session {
+pub const Launch = struct { git: m.GitLaunch = .{}, private_env: []const []const u8 = &.{} };
+
+pub fn recover(a: A, io: Io, dir: Io.Dir, launch: Launch, base_env_hash: m.BlobHash, expected: Identity) !Session {
     var s = try replay.handles(a, io, dir, .recover);
     errdefer s.close();
     var ar = std.heap.ArenaAllocator.init(a);
@@ -150,9 +154,16 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, base_env_hash: m.Blo
     const meta = try readMeta(s.meta_mem.allocator(), io, s.dir);
     if (!std.meta.eql(expected, try meta.identity())) return error.RoleMismatch;
     // Validate every complete record and the selected reference BEFORE repairing the torn tail.
-    const checked = try replay.validate(&s, a, tmp, meta, base_env_hash);
+    const checked = try replay.validate(&s, a, tmp, meta);
     var next = meta;
-    next.setGit(git);
+    next.setGit(launch.git);
+    // A different writer may have added a private name between preflight and locking.
+    for (meta.private_env) |name| if (!m.reservedEnv(name, launch.private_env)) return error.SessionChanged;
+    next.private_env = launch.private_env;
+    const previous = meta.launch_hash orelse s.nodes.items[0].kind.session_init.base_env_hash;
+    s.environment_changed = !previous.eql(base_env_hash);
+    next.launch_hash = base_env_hash;
+    next.environment_notice = meta.environment_notice or s.environment_changed;
     next.unpublished = checked.excluded;
     next.record_tip = s.ends.items[s.ends.items.len - 1];
     next.epoch = checked.epoch;
@@ -576,6 +587,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         try s.check(g);
         var next = s.meta;
         next.pending_bg = try metadata.plan(s, a, g.background, nodes);
+        if (human) next.environment_notice = false;
         if (reset_auto) next.auto_used = 0;
         break s.publish(a, nodes, next) catch |err| {
             if (err != error.ContextTooLarge or !s.usable) return err;

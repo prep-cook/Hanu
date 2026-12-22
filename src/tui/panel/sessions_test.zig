@@ -62,7 +62,7 @@ const noon: i64 = 1_797_422_400_000;
 /// ones, given oldest first.
 fn sample() [7]Session {
     return .{
-        .{ .id = "away0001", .first = "started in another shell", .role = .agent, .last_ms = noon - 4 * hour, .foreign = true },
+        .{ .id = "away0001", .first = "started in another shell", .role = .agent, .last_ms = noon - 4 * hour, .missing = true },
         .{ .id = "0000old0", .first = "port the exporter", .role = .agent, .last_ms = noon - 3 * std.time.ms_per_day, .size = 21_400_000 },
         .{ .id = "busy1234aaaa", .first = "review PR 12", .role = .advisor, .last_ms = noon - 2 * hour, .busy = true },
         .{ .id = "named567", .name = "billing split", .first = "split the billing module", .role = .agent, .last_ms = noon - 5 * hour, .bg = true, .size = 683_213 },
@@ -120,7 +120,7 @@ test "resume picker: entries own the Git fields from the latest launch" {
         .session_id = "saved",
     }, false, .{});
     run.deinit();
-    var s = try load(testing.allocator, io, tmp.dir, try rt.fingerprint(a, &env), .{ .current = "cur", .here = "here", .now_ms = noon });
+    var s = try load(testing.allocator, io, tmp.dir, .{ .current = "cur", .here = "here", .now_ms = noon });
     defer s.deinit();
     const entry = s.index.chosen().?;
     try testing.expectEqualStrings("topic", entry.git_branch);
@@ -153,10 +153,10 @@ test "resume picker: sessions in use are never selected; Enter opens the selecti
     var s = try init(testing.allocator, &list, local);
     defer s.deinit();
     try testing.expectEqual(State.busy, s.index.entries[3].state);
-    try testing.expectEqual(State.foreign, s.index.entries[4].state);
+    try testing.expectEqual(State.incomplete, s.index.entries[4].state);
     _ = try press(&s, v.Key.down);
     try testing.expectEqualStrings("fresh999", s.index.chosen().?.id);
-    // Down skips the session in use and the one from another environment.
+    // Down skips the session in use and the incomplete one.
     _ = try press(&s, v.Key.down);
     try testing.expectEqualStrings("named567", s.index.chosen().?.id);
     _ = try press(&s, v.Key.up);
@@ -270,7 +270,7 @@ test "resume picker: two-line entries, the title, the search and scope lines and
     try testing.expectEqualStrings("    review PR 12", try rowText(a, w, 15));
     try testing.expectEqualStrings("    2h ago · advisor · in use", try rowText(a, w, 16));
     try testing.expectEqual(pal.muted, w.readCell(4, 15).?.style.fg);
-    try testing.expectEqualStrings("    4h ago · other env", try rowText(a, w, 19));
+    try testing.expectEqualStrings("    4h ago · incomplete", try rowText(a, w, 19));
     try testing.expectEqualStrings("    billing split", try rowText(a, w, 21));
     try testing.expectEqualStrings("    5h ago · 667.2KB · bg", try rowText(a, w, 22));
     try testing.expectEqualStrings("    Dec 13 · 20.4MB", try rowText(a, w, 25));
@@ -1017,14 +1017,13 @@ test "sessions scan propagates error.Canceled and rejects symlinked project dire
     try root.symLink(testing.io, outside_abs, "proj_link", .{ .is_directory = true });
 
     // Symlinked project directory under sessions root is rejected for direct load and skipped for all-projects scan.
-    const fp = try rt.fingerprint(testing.allocator, &env);
-    if (load(testing.allocator, testing.io, root, fp, .{
+    if (load(testing.allocator, testing.io, root, .{
         .current = "other",
         .now_ms = 0,
         .here = "proj_link",
         .all = false,
     })) |_| return error.TestUnexpectedResult else |err| try testing.expect(err == error.NotDir or err == error.SymLinkLoop);
-    var all = try load(testing.allocator, testing.io, root, fp, .{
+    var all = try load(testing.allocator, testing.io, root, .{
         .current = "other",
         .now_ms = 0,
         .here = "projA",
@@ -1060,7 +1059,7 @@ test "sessions scan propagates error.Canceled and rejects symlinked project dire
         var noop: Noop = .{};
         try testing.expectError(error.Canceled, each(io, root, &noop));
         CancelOpen.calls = 0;
-        try testing.expectError(error.Canceled, load(testing.allocator, io, root, fp, .{
+        try testing.expectError(error.Canceled, load(testing.allocator, io, root, .{
             .current = "other",
             .now_ms = 0,
             .here = "projA",

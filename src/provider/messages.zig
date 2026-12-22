@@ -86,7 +86,10 @@ const History = struct {
         if (h.pending.len != 0 and row.kind != .tool_output) return error.UnclosedCalls;
         switch (row.kind) {
             .background_result => return error.BackgroundReplayUnsupported,
-            .user => try h.append(.user, .{ .text = try common.wireText(a, row.text orelse return error.InvalidRow) }),
+            .user => {
+                if (row.environment_notice orelse false) try h.append(.user, .{ .text = "Host: " ++ m.feedback.environment_notice });
+                try h.append(.user, .{ .text = try common.wireText(a, row.text orelse return error.InvalidRow) });
+            },
             .note => try h.append(.assistant, .{ .text = try common.noteText(a, row) }),
             .assistant => try h.assistant(row, blobs),
             .tool_output => {
@@ -109,6 +112,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     var history: History = .{ .arena = a, .producer = producer };
     for (in.history) |row| try history.add(row, in.blobs);
     if (history.pending.len != 0) return error.UnclosedCalls;
+    if (in.environment_notice) try history.append(.user, .{ .text = "Host: " ++ m.feedback.environment_notice });
     for (in.messages) |text| try history.add(.{ .kind = .user, .text = text }, &.{});
     const cache = .{ .type = "ephemeral" };
     const system = .{ .type = "text", .text = try common.wireText(a, in.instructions), .cache_control = cache };

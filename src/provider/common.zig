@@ -59,6 +59,7 @@ pub const Input = struct {
     history: []const m.context.Row = &.{},
     blobs: []const m.context.ResolvedBlob = &.{},
     messages: []const []const u8 = &.{},
+    environment_notice: bool = false,
     instructions: []const u8 = "",
     model: []const u8,
     cache_key: ?[]const u8 = null,

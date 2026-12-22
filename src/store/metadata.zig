@@ -34,6 +34,9 @@ pub const Fork = struct { session: []const u8 };
 pub const Meta = struct {
     role: ?m.Role = null,
     env_hash_version: u8 = 1,
+    launch_hash: ?m.BlobHash = null,
+    private_env: []const []const u8 = &.{},
+    environment_notice: bool = false,
     git_branch: []const u8 = "",
     git_worktree: []const u8 = "",
     git_common_dir: []const u8 = "",
@@ -146,7 +149,7 @@ pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     return meta;
 }
 
-/// Read-only preflight for selecting prompt and fingerprint. Rechecked under the journal lock.
+/// Read-only preflight for selecting the prompt. Rechecked under the journal lock.
 pub fn inspectIdentity(a: A, io: Io, dir: Io.Dir) !Identity {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();

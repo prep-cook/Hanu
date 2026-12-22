@@ -160,6 +160,7 @@ pub const strings: Strings = .{
         .call_ok = "已完成",
         .call_bg = "已移到后台",
     },
+    .environment_notice = "启动环境与上次运行时不同。",
     .turn = .{
         .live = .{ "烘焙中", "冲泡中", "炖煮中", "翻炒中", "摆盘中", "搅打中", "焖煮中", "煎封中" },
         .past = .{ "烘焙了 N", "冲泡了 N", "炖煮了 N", "翻炒了 N", "摆盘了 N", "搅打了 N", "焖煮了 N", "煎封了 N" },
@@ -284,7 +285,7 @@ pub const strings: Strings = .{
         .headers = "附加请求头",
         .clear_headers = "清除附加请求头",
         .file = "密钥文件",
-        .visible_variable = .{ "新会话中的命令可以读取 ", "。" },
+        .visible_variable = .{ "从未用 ", " 作为密钥变量的会话中，命令可以读取它。" },
         .plaintext_key = "Bash 和 MCP 程序可读取此明文文件。",
         .http_title = "允许通过 HTTP 明文发送？",
         .http_warning = "HTTP 不会加密传输的密钥和请求头。",

@@ -328,9 +328,7 @@ pub fn PanelIO(comptime App: type) type {
             };
             defer root.close(s.io);
             const now = Io.Clock.real.now(s.io).toMilliseconds();
-            // `--resume` refuses a session launched in another stable environment.
-            const env = try rt.fingerprint(s.a, s.engine.base);
-            return Sessions.load(s.a, s.io, root, env, .{
+            return Sessions.load(s.a, s.io, root, .{
                 .current = s.engine.opts.session_id,
                 .now_ms = now,
                 .here = Io.Dir.path.basename(project),

@@ -160,6 +160,7 @@ pub const strings: Strings = .{
         .call_ok = "已完成",
         .call_bg = "已移到背景",
     },
+    .environment_notice = "啟動環境與上次執行時不同。",
     .turn = .{
         .live = .{ "烘焙中", "沖泡中", "燉煮中", "拌炒中", "擺盤中", "攪打中", "燜煮中", "煎封中" },
         .past = .{ "烘焙了 N", "沖泡了 N", "燉煮了 N", "拌炒了 N", "擺盤了 N", "攪打了 N", "燜煮了 N", "煎封了 N" },
@@ -284,7 +285,7 @@ pub const strings: Strings = .{
         .headers = "額外標頭",
         .clear_headers = "清除額外標頭",
         .file = "金鑰檔案",
-        .visible_variable = .{ "新工作階段的指令可以讀取 ", "。" },
+        .visible_variable = .{ "從未用 ", " 作為金鑰變數的工作階段中，指令可以讀取它。" },
         .plaintext_key = "Bash 和 MCP 程式可讀取這個明文檔案。",
         .http_title = "允許以 HTTP 明文傳送？",
         .http_warning = "HTTP 不會加密傳送的金鑰和標頭。",

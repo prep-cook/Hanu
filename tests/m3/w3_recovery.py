@@ -80,6 +80,7 @@ def crash(lab):
             p.kill()
             p.wait()
 
+    os.environ['AFTER_CRASH'] = 'different'
     args = ['--resume', sd.name]
     journal = (sd / 'session.jsonl').read_bytes()
     # Fork the actual crash image BEFORE recovery so each frontend independently
@@ -87,6 +88,8 @@ def crash(lab):
     for sid in ('plain-ack', 'json-ack'):
         shutil.copytree(sd, sd.with_name(sid), symlinks=True)
     rows = lab.cli(*args, '--json-events')
+    notice = 'Launch environment differs from the previous run.'
+    assert {'diagnostic': notice} in rows
     assert rows[0]['start']['unknown_effects'] == [dict(call_id='uncertain', command=cmd, cwd=str(project))], rows[0]
     assert rows[0]['start']['auto_rerun'] is False and rows[-1] == {'status': {'idle': {}}}
     facts = ['EffectsUnknown', 'call_id="uncertain"', f'command="{cmd}"', f'cwd="{project}"',
@@ -124,6 +127,7 @@ def crash(lab):
         assert (sd / 'session.jsonl').read_bytes() == journal and len(lab.wires) == before + 1
         t.submit('CONTINUE')
         assert 'continued' in frame(t)
+        assert lab.wires[-1][1]['input'][-2] == dict(role='developer', content=notice)
     assert lab.cli(*args, '--json-events')[0]['start']['unknown_effects'] == []
     ack = plain(lab, '--resume', 'plain-ack', '-p', '/ack-effects')
     assert '[effects acknowledged: 1] branch=main head=#0' in ack and WORKSPACE in ack, ack
