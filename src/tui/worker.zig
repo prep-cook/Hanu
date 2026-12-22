@@ -154,7 +154,7 @@ pub fn Worker(comptime App: type) type {
                             const receipt = try s.a.print("{s} {s} #{d} · {s} {d} · {s}", .{ s.view.words().unlocked, ack.branch, @backingInt(ack.head), s.view.words().acknowledged, ack.cleared, s.view.words().workspace });
                             defer s.a.free(receipt);
                             try s.view.note(receipt);
-                        } else try s.view.note(s.view.words().workspace);
+                        } else if (e.reconciled.action != .cancel) try s.view.note(s.view.words().workspace);
                     },
                     else => {
                         const serial = if (s.overlay) |*o| o.focusedCall(&s.view) else null;
