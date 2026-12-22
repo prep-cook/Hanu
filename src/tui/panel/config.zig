@@ -11,13 +11,15 @@ const A = std.mem.Allocator;
 const Text = []const u8;
 const Config = @This();
 
+pub const Connection = @import("connection.zig");
+pub const rate = @import("model.zig").rate;
 pub const Hidden = @import("hidden.zig");
 
 pub const Secret = struct {
     bytes: []u8,
     missing: bool = false,
 
-    fn wipe(secret: *Secret) void {
+    pub fn wipe(secret: *Secret) void {
         std.crypto.secureZero(u8, secret.bytes);
         secret.missing = true;
     }
@@ -57,7 +59,7 @@ pub const Entry = struct {
 
 pub const Scope = enum { user, project };
 pub const Group = enum { connection, model, retry, tools, appearance };
-pub const Action = enum { none, load, scope, stage, reset, preview, save };
+pub const Action = enum { none, load, scope, stage, reset, preview, save, restart };
 pub const Display = struct { requested: Text = "default", source: Text = "default" };
 pub const Row = struct {
     group: Group = .connection,
@@ -96,8 +98,7 @@ pub const Row = struct {
     }
 
     pub fn locked(r: Row, scope: Scope) bool {
-        return (r.user_only and scope == .project) or r.env != null or
-            r.is("base_url") or r.is("api_key_env") or r.is("worker_api_key_env") or r.is("aa_api_key_env");
+        return (r.user_only and scope == .project) or r.env != null;
     }
 };
 
@@ -108,6 +109,8 @@ pub const Request = struct {
     version: ?[32]u8 = null,
     changes: []const Change = &.{},
     preview: Text = "",
+    connection: Connection.Update = .{},
+    picker: ?struct { add: bool, id: Text } = null,
 };
 pub const Result = struct {
     rows: []const Row,
@@ -116,14 +119,19 @@ pub const Result = struct {
     language: ?i18n.Language = null,
     display: Display = .{},
     dir_sync_failed: bool = false,
+    state: Connection.State = .{},
+    restart: bool = false,
+    partial: Text = "",
 };
 pub const Service = struct {
     ctx: *const anyopaque,
     apply: *const fn (*const anyopaque, A, Request) anyerror!Result,
 };
 
-pub const Mode = enum { list, form, review, collection, entry };
-pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, bad_paste, duplicate };
+pub const Mode = enum { list, form, review, collection, entry, connect, models, model_edit, summary, http, restart, partial };
+pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, bad_paste, duplicate, need_key, bad_key, binding, bad_price, bad_model, unsafe, no_env, no_store };
+net: Connection = .{},
+partial: Text = "",
 arena: ?std.heap.ArenaAllocator = null,
 rows: []const Row = &.{},
 version: ?[32]u8 = null,
@@ -148,6 +156,7 @@ staged_language: ?i18n.Language = null,
 form_palette: ?theme.Active = null,
 
 pub fn suspendSecrets(c: *Config) void {
+    c.net.state.wipe();
     if (c.hidden.line.len != 0) c.require_secret = true;
     c.hidden.wipe();
     for (c.rows) |row| for (row.entries) |e| {
@@ -157,11 +166,12 @@ pub fn suspendSecrets(c: *Config) void {
     if (c.rejected()) return;
     if (c.require_secret or c.missing()) {
         c.notice = .reenter;
-        if (c.mode == .review) c.mode = .list;
+        if (c.mode == .review or c.mode == .summary or c.mode == .http) c.mode = .list;
     }
 }
 
 fn missing(c: *const Config) bool {
+    if (c.net.state.missing()) return true;
     for (c.rows) |row| for (row.entries) |e| {
         if (e.missing()) return true;
     };
@@ -174,7 +184,7 @@ pub fn deinit(c: *Config) void {
 }
 
 pub fn count(c: *const Config) usize {
-    var n: usize = 0;
+    var n: usize = @intFromBool(c.net.state.catalog != null);
     for (c.rows) |r| n += @intFromBool(r.pending());
     return n;
 }
@@ -211,10 +221,37 @@ fn copy(a: A, s: ?Text) !?Text {
 
 pub fn request(c: *const Config, a: A, action: Action) !Request {
     if (action == .preview) return .{ .action = action, .preview = try a.dupe(u8, c.input()) };
-    if (action == .load or action == .scope) return .{ .action = action, .scope = if (action == .scope and c.scope == .user) .project else .user };
+    if (action == .load) return .{ .scope = c.scope };
+    if (action == .scope) return .{ .action = action, .scope = if (c.scope == .user) .project else .user };
+    const net = try Connection.update(c, a, action);
+    const connecting = Connection.stagingConnection(c, action);
+    const choosing = action == .stage and (c.mode == .models or (c.mode == .model_edit and c.net.choosing));
     var changes: std.ArrayList(Change) = .empty;
     for (c.rows, 0..) |r, i| {
-        const editing = i == c.selected and action != .save;
+        if (Connection.special(r)) continue;
+        const editing = i == c.selected and (action == .reset or (action == .stage and (c.mode == .form or c.mode == .entry or c.mode == .collection)));
+        if (choosing and (r.is("model") or r.is("reasoning_effort"))) {
+            const text: ?Text = if (net.patch) |patch| blk: {
+                if (r.is("model")) break :blk patch.values.get(.id);
+                const effort = patch.values.get(.default_effort);
+                break :blk if (effort.len == 0) null else effort;
+            } else if (r.is("model")) c.net.form.?.row().model else @tagName(c.net.form.?.effort.?);
+            if (!r.locked(c.scope)) try changes.append(a, .{ .key = try a.dupe(u8, r.key), .text = try copy(a, text), .original = try copy(a, r.original) });
+            continue;
+        }
+        if (connecting) {
+            if (r.is("extra_headers") and c.net.clear_headers) {
+                try changes.append(a, .{ .key = "extra_headers", .entries = &.{}, .original = try copy(a, r.original) });
+                continue;
+            }
+            if (r.is("base_url") or r.is("api_key_env")) {
+                const text = if (r.is("base_url")) net.binding.?.url else net.binding.?.variable;
+                if (!std.mem.eql(u8, text, r.value)) {
+                    try changes.append(a, .{ .key = try a.dupe(u8, r.key), .text = text, .original = try copy(a, r.original) });
+                    continue;
+                }
+            }
+        }
         if (!editing and !r.pending()) continue;
         if (r.collection and !(editing and action == .reset) and (editing or r.target != null)) {
             try changes.append(a, .{ .key = try a.dupe(u8, r.key), .original = try copy(a, r.original), .entries = try c.entries(a, r, editing) });
@@ -223,15 +260,20 @@ pub fn request(c: *const Config, a: A, action: Action) !Request {
         const text = if (!editing) r.target else if (action == .reset) null else c.input();
         try changes.append(a, .{ .key = try a.dupe(u8, r.key), .text = try copy(a, text), .original = try copy(a, r.original) });
     }
-    return .{ .action = action, .scope = c.scope, .version = c.version, .changes = changes.items };
+    return .{ .action = action, .scope = c.scope, .version = c.version, .changes = changes.items, .connection = net };
 }
 
 pub fn accept(c: *Config, arena: std.heap.ArenaAllocator, req: Request, result: Result) void {
+    const choosing = c.net.choosing;
+    const provider = c.net.provider;
     const collection = req.action == .stage and (c.mode == .entry or c.mode == .collection);
     c.deinit();
     c.require_secret = false;
     c.arena = arena;
     c.rows = result.rows;
+    c.net = .{ .state = result.state };
+    c.partial = result.partial;
+    c.selected = @min(c.selected, c.rows.len -| 1);
     c.version = result.version;
     c.scope = req.scope;
     c.mode = if (collection) .collection else .list;
@@ -245,11 +287,29 @@ pub fn accept(c: *Config, arena: std.heap.ArenaAllocator, req: Request, result: 
         });
         c.items.list.reveal = true;
     }
+    if (result.partial.len != 0) c.mode = .partial else if (result.restart) c.mode = .restart else if (req.connection.patch) |patch| {
+        if (!choosing) {
+            c.net.provider = provider;
+            Connection.models(c, false, patch.values.get(.id));
+        }
+    }
     c.list.reveal = true;
     c.notice = if (result.dir_sync_failed) .saved_unsynced else if (req.action == .save) .saved else .none;
     c.form_palette = null;
     c.staged_palette = if (req.action == .save) null else result.palette;
     c.staged_language = if (req.action == .save) null else result.language;
+    if (req.picker) |pick| {
+        for (c.rows, 0..) |r, i| if (r.is("model")) {
+            c.selected = i;
+            break;
+        };
+        Connection.models(c, false, pick.id);
+        if (!pick.add and (c.net.form == null or !std.mem.eql(u8, pick.id, c.net.form.?.row().model))) {
+            c.notice = .stale;
+            return;
+        }
+        Connection.edit(c, pick.add);
+    }
 }
 
 fn flat(p: *Picker, n: usize, cp: u21) bool {
@@ -270,10 +330,32 @@ pub fn scroll(c: *Config, by: i64) void {
         .review => c.review.list.scroll(by),
         .collection, .entry => c.items.list.scroll(by),
         .form => if (!c.busy) c.choice.list.scroll(by),
+        .models => if (c.net.form) |*form| form.move(by),
+        else => c.net.scroll.scroll(by),
     }
 }
 
-fn back(c: *Config) Action {
+pub fn back(c: *Config) Action {
+    if (c.mode == .partial) return .load;
+    if (c.mode == .http) {
+        c.mode = .summary;
+        c.net.visible = false;
+        c.net.scroll = .{};
+        return .none;
+    }
+    if (c.mode == .model_edit) {
+        c.mode = .models;
+        c.notice = .none;
+        return .none;
+    }
+    if (c.mode == .models and c.net.choosing) {
+        c.mode = .connect;
+        c.net.choosing = false;
+        c.focus = if (c.net.op.paste()) 4 else 0;
+        c.net.scroll = .{};
+        c.notice = if (c.require_secret) .reenter else .none;
+        return .none;
+    }
     c.hidden.wipe();
     c.require_secret = false;
     c.mode = if (c.mode == .entry) .collection else .list;
@@ -287,6 +369,11 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
     const cp = k.codepoint;
     const plain = k.matchExact(cp, .{});
     if (!pasted and k.matchExact('g', .{ .ctrl = true })) return c.back();
+    if (c.mode == .models and !c.net.choosing and !pasted and k.matchExact('s', .{ .ctrl = true })) c.mode = .list;
+    switch (c.mode) {
+        .list, .form, .review, .collection, .entry => {},
+        else => return Connection.key(c, k, pasted),
+    }
     if (c.mode == .collection or c.mode == .entry) return c.collectionKey(k, pasted);
     if (c.mode == .form) {
         if (c.busy) return .none;
@@ -321,11 +408,15 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
         if (c.busy) return .none;
         if (c.missing()) {
             c.notice = .reenter;
+        } else if (c.net.state.mask_url and Connection.review(c)) {
+            c.notice = .unsafe;
         } else if (c.count() == 0) {
             c.notice = .empty;
         } else {
             c.notice = .none;
-            c.mode = .review;
+            c.mode = if (Connection.review(c)) .summary else .review;
+            c.net.scroll = .{};
+            c.net.visible = false;
             c.review = .{};
         }
         return .none;
@@ -345,7 +436,19 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
         v.Key.enter, 'r' => {
             const r = c.current();
             if (c.busy or r.locked(c.scope)) return .none;
-            if (cp == 'r') return if (r.target != null) .reset else .none;
+            if (cp == 'r') {
+                if (Connection.special(r)) return .none;
+                if (r.target != null and (r.is("base_url") or r.is("api_key_env") or r.is("model"))) c.net.state.wipe();
+                return if (r.target != null) .reset else .none;
+            }
+            if (Connection.connectionRow(r)) {
+                Connection.open(c);
+                return .none;
+            }
+            if (r.is("model")) {
+                Connection.models(c, false, null);
+                return .none;
+            }
             if (r.collection) {
                 c.items = .{};
                 c.mode = .collection;
@@ -422,13 +525,13 @@ fn openEntry(c: *Config, add: bool) void {
     if (c.require_secret) c.notice = .reenter;
 }
 
-fn rejected(c: *const Config) bool {
+pub fn rejected(c: *const Config) bool {
     return c.notice == .hidden_limit or c.notice == .bad_paste;
 }
 
 pub fn rejectHiddenInput(c: *Config) void {
     if (c.rejected()) return;
-    if (c.mode != .entry or c.focus == 0 or c.focus != c.fields() - 1) return;
+    if (!Connection.hidden(c) and (c.mode != .entry or c.focus == 0 or c.focus != c.fields() - 1)) return;
     c.hidden.wipe();
     c.require_secret = true;
     c.notice = .bad_paste;
@@ -461,13 +564,7 @@ fn collectionKey(c: *Config, k: v.Key, pasted: bool) Action {
     if (c.busy) return .none;
     // Ordinary keys may be the tail of a paste without bracket markers.
     // Neither a new paste nor a focus change can acknowledge the error.
-    if (c.rejected()) {
-        if (!pasted and (k.matchExact(v.Key.backspace, .{}) or k.matchExact('u', .{ .ctrl = true }))) {
-            c.hidden.wipe();
-            c.notice = .none;
-        }
-        return .none;
-    }
+    if (c.rejected()) return c.recover(k, pasted);
     const fields_len = c.fields();
     if (plain and (cp == v.Key.up or cp == v.Key.down)) {
         if (c.notice != .too_long) c.focus = if (cp == v.Key.up) c.focus -| 1 else @min(fields_len - 1, c.focus + 1);
@@ -495,7 +592,15 @@ fn collectionKey(c: *Config, k: v.Key, pasted: bool) Action {
     return c.textKey(if (c.focus == 1) &c.command else &c.bindings, k, pasted, false);
 }
 
-fn textKey(c: *Config, f: anytype, k: v.Key, pasted: bool, comptime hidden: bool) Action {
+pub fn recover(c: *Config, k: v.Key, pasted: bool) Action {
+    if (!pasted and (k.matchExact(v.Key.backspace, .{}) or k.matchExact('u', .{ .ctrl = true }))) {
+        c.hidden.wipe();
+        c.notice = .none;
+    }
+    return .none;
+}
+
+pub fn textKey(c: *Config, f: anytype, k: v.Key, pasted: bool, comptime hidden: bool) Action {
     const limit: Notice = if (hidden) .hidden_limit else .too_long;
     const cp = k.codepoint;
     if (pasted and cp == v.Key.enter) {
@@ -528,6 +633,10 @@ fn textKey(c: *Config, f: anytype, k: v.Key, pasted: bool, comptime hidden: bool
         return .none;
     };
     if (c.notice == limit) return .none;
+    if (!hidden and !Connection.publicText(bytes)) {
+        c.notice = limit;
+        return .none;
+    }
     if (f.insert(bytes)) {
         c.notice = .none;
     } else {
@@ -557,7 +666,7 @@ test "root brackets only switch scope; form brackets only cycle; busy freezes dr
 
 test "busy review cannot save; reset and pasted shortcuts never activate the wrong action" {
     const t = std.testing;
-    var c: Config = .{ .rows = &.{.{ .key = "model", .source = "user", .value = "test", .target = "test" }} };
+    var c: Config = .{ .rows = &.{.{ .key = "context_budget", .group = .model, .source = "user", .value = "test", .target = "test" }} };
     const enter: v.Key = .{ .codepoint = v.Key.enter };
     try t.expectEqual(Action.none, c.key(.{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false));
     try t.expectEqual(Action.reset, c.key(.{ .codepoint = 'r' }, false));
@@ -584,7 +693,7 @@ test "unchanged forms keep inherited values out of the draft and preserve staged
     const t = std.testing;
     const enter: v.Key = .{ .codepoint = v.Key.enter };
     var c: Config = .{ .rows = &.{
-        .{ .key = "model", .source = "flag", .value = "launch" },
+        .{ .key = "context_budget", .group = .model, .source = "flag", .value = "launch" },
         .{ .key = "theme", .source = "user", .value = "custom", .choices = &.{ "main", "moon" } },
         .{ .key = "store", .source = "default", .value = "false", .choices = &.{ "false", "true" }, .original = "true" },
     } };

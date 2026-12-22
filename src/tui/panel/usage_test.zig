@@ -802,7 +802,7 @@ test "Config keeps the caret, controls and error inside short and split frames" 
     defer ar.deinit();
     const a = ar.allocator();
     var panel: Settings = .{ .tab = .config };
-    panel.config.rows = &.{.{ .key = "model", .value = "很長的模型名稱", .source = "project" }};
+    panel.config.rows = &.{.{ .key = "worker_api_key_env", .value = "很長的變數名稱", .source = "project" }};
     _ = panel.key(.{ .codepoint = v.Key.enter }, false);
     panel.config.notice = .invalid;
     for ([_]u16{ 1, 18, 60, 95, 96, 120, 60 }) |cols| {
@@ -1319,6 +1319,66 @@ test "collection forms separate fields when tall and keep every field when compa
                 if (i != 0 and stride == 3) try testing.expect(theme.width(try rowText(a, win, y - 1)) <= 53);
                 try testing.expect(mem.endsWith(u8, try rowText(a, win, y + 1), if (i == count - 1) "*****" else "x"));
             }
+        }
+    }
+}
+
+test "connection cells keep both margins, mask replacements and wrap the reviewed proxy on resize" {
+    const Config = @import("config.zig");
+    const Net = Config.Connection;
+    const token = "TokenForMaskedField";
+    const base = "http://gateway.invalid/" ++ "proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/" ++ "end-of-path";
+    for (std.enums.values(@import("../i18n.zig").Language)) |lang| {
+        var panel: Settings = .{ .tab = .config };
+        defer panel.deinit();
+        const c = &panel.config;
+        c.rows = &.{.{ .key = "provider", .value = "Responses", .source = "models.json" }};
+        c.net.state = .{ .url = base, .base = base, .destination = base ++ "/responses", .variable = "TEST_VARIABLE", .headers = "X-Proxy", .remote = true };
+        Net.open(c);
+        c.net.op = .save;
+        c.focus = 4;
+        try testing.expect(c.hidden.line.insert(token));
+        for ([_]u16{ 60, 120, 60 }) |cols| {
+            var ar = std.heap.ArenaAllocator.init(testing.allocator);
+            defer ar.deinit();
+            const a = ar.allocator();
+            for ([_]u16{ 1, 4, 7, 20, 40 }) |height| {
+                const win = try testWindow(a, cols, height);
+                c.mode = .connect;
+                try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+                const shown = try screenText(a, win);
+                try testing.expect(!has(shown, token) and !has(shown, "******"));
+                if (height >= 20) {
+                    try testing.expect(has(shown, "*****"));
+                    for (4..height - 2) |y| {
+                        const line = try rowText(a, win, @intCast(y));
+                        try testing.expect(line.len == 0 or mem.startsWith(u8, line, "  "));
+                        try testing.expect(theme.width(line) <= cols - 2);
+                    }
+                }
+                c.mode = .http;
+                c.net.scroll = .{};
+                try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+                if (height < 10) try testing.expect(!c.net.visible);
+                if (height >= 20) {
+                    _ = panel.key(.{ .codepoint = v.Key.end }, false);
+                    try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+                    try testing.expect(c.net.visible);
+                    try testing.expect(has(try screenText(a, win), "end-of-path"));
+                }
+            }
+        }
+        Net.edit(c, true);
+        c.net.fields.getPtr(.id).set("很長的模型名稱很長的模型名稱很長的模型名稱很長的模型名稱很長的模型名稱");
+        c.net.fields.getPtr(.input).set("0.000000001");
+        for ([_]u16{ 60, 120, 60 }) |cols| {
+            var ar = std.heap.ArenaAllocator.init(testing.allocator);
+            defer ar.deinit();
+            const a = ar.allocator();
+            const win = try testWindow(a, cols, 20);
+            try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+            const screen = try screenText(a, win);
+            try testing.expect(has(screen, "0.000000001") and !has(screen, token));
         }
     }
 }

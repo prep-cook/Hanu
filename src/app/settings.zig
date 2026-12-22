@@ -6,6 +6,7 @@ const tui = @import("tui");
 const Panel = tui.Config;
 const schema = config.schema;
 const Adapter = @This();
+const connection = @import("connection.zig");
 const A = std.mem.Allocator;
 const Text = []const u8;
 
@@ -176,7 +177,7 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
             dst.* = .{
                 .name = change.key,
                 .text = change.text,
-                .preserve_entries = key.kind == .list or key.kind == .headers or key.kind == .servers,
+                .preserve_entries = true,
             };
             if (change.entries) |entries| {
                 if (key.kind == .list) {
@@ -198,29 +199,50 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
             }
         }
         edit = try config.Edit.prepare(tmp, self.io, self.project, self.env, target, changes);
-        // Edit.save also checks under lock. This check extends that protection
+        // files.publish also checks under lock. This check extends that protection
         // back to the first displayed snapshot, across staging and review.
         if (!std.meta.eql(req.version, version(edit.?.write.original))) return error.FileChanged;
         options.config_json = edit.?.write.bytes;
     }
-    const items = try config.explain(tmp, self.io, self.project, self.env, options);
+    var batch = try connection.prepare(self, tmp, req, options, edit);
+    raw = batch.raw;
+    const items = try config.describe(tmp, batch.cfg.settings, raw);
     const saving = req.action == .save;
-    if (saving and edit == null) return error.InvalidConfig;
     const root = try json(tmp, raw orelse "{}");
-    const rows = try a.alloc(Panel.Row, items.len);
-    var result: Panel.Result = .{ .rows = rows, .version = if (edit != null and !saving) req.version else version(raw) };
-    var index: usize = 0;
+    const rows = try a.alloc(Panel.Row, items.len + 2);
+    var result: Panel.Result = .{
+        .rows = rows,
+        .version = if (edit != null and !saving) req.version else version(raw),
+        .state = try connection.project(self, tmp, a, req, &batch),
+    };
+    const local = batch.inputs.directory.get(result.state.model) orelse config.models.Entry{};
+    rows[0] = .{ .key = "provider", .source = if (local.api == null) "default" else "models.json", .value = result.state.provider.label(), .user_only = true };
+    var index: usize = 1;
     for (std.enums.values(Panel.Group)) |section| {
         for (items, config.keys, 0..) |item, key, key_index| {
             if (group(item.key) != section) continue;
+            if (std.mem.eql(u8, item.key, "worker_api_key_env")) {
+                const state = &result.state;
+                const live = state.source_kind == .env;
+                const saved = state.source_kind == .saved;
+                rows[index] = .{
+                    .key = "api_key",
+                    .source = if (live) "env" else if (saved) "saved" else "",
+                    .value = if (live) state.variable else if (saved) state.provider.label() else state.source,
+                    .user_only = true,
+                    .changed = state.op().writes(),
+                };
+                index += 1;
+            }
             const row = &rows[index];
             index += 1;
-            const field = if (item.target) |s| try scalar(a, s) else null;
+            const masked = result.state.mask_url and std.mem.eql(u8, item.key, "base_url");
+            const field = if (item.target) |s| if (masked) "*****" else try scalar(a, s) else null;
             row.* = .{
                 .group = section,
                 .key = key.name,
                 .source = item.source,
-                .value = try scalar(a, item.value),
+                .value = if (masked) "*****" else try scalar(a, item.value),
                 .target = field,
                 .original = field,
                 .choices = try self.choices(a, key),
@@ -239,6 +261,8 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
             if (row.is("tui")) result.display = .{ .requested = @tagName(std.meta.stringToEnum(schema.Display, row.value).?), .source = row.source };
             for (req.changes) |change| {
                 if (!row.is(change.key)) continue;
+                if (masked) return error.ReflectedSecret;
+                if ((row.is("base_url") or row.is("api_key_env")) and std.mem.eql(u8, row.source, "flag")) return error.BindingConflict;
                 if (row.locked(req.scope)) return error.InvalidConfig;
                 if (!saving) row.original = if (change.original) |s| try a.dupe(u8, s) else null;
                 if (!saving) if (change.entries) |entries| {
@@ -264,11 +288,13 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
         }
     }
     if (saving) {
-        var completed: config.files.Completed = undefined;
-        edit.?.save(tmp, self.io, self.project, self.env, self.flags, .initFill(null), &completed) catch |err| {
-            if (err != error.DirectorySyncFailed or !completed.contains(.@"config.json")) return err;
-            result.dir_sync_failed = true;
-        };
+        result.restart = batch.writes.get(.@"models.json") != null or batch.writes.get(.credentials) != null;
+        for (req.changes) |change| {
+            if (group(change.key) == .connection or std.mem.eql(u8, change.key, "model")) result.restart = true;
+        }
+        if (result.state.mask_url and result.restart) return error.ReflectedSecret;
+        if (result.state.remote and result.restart and !std.mem.eql(u8, req.connection.confirmed_base orelse return error.InsecureHttp, result.state.base)) return error.InsecureHttp;
+        try connection.publish(self, tmp, &batch, &result);
     }
     return result;
 }
@@ -467,11 +493,11 @@ test "project locks follow the schema, including collections; environment locks 
     try env.put("HANU_EXTRA_HEADERS", "{\"x-token\":\"not-for-the-panel\"}");
     const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
     const data = try apply(&adapter, a, .{ .scope = .project });
-    try t.expectEqual(config.keys.len, data.rows.len);
+    try t.expectEqual(config.keys.len + 2, data.rows.len);
     var locks: usize = 0;
     var seen: [config.keys.len]bool = @splat(false);
     for (data.rows, 0..) |r, i| {
-        for (config.keys, 0..) |key, j| {
+        if (!Panel.Connection.special(r)) for (config.keys, 0..) |key, j| {
             if (!r.is(key.name)) continue;
             try t.expect(!seen[j]);
             seen[j] = true;
@@ -489,6 +515,7 @@ test "project locks follow the schema, including collections; environment locks 
         try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = '\r' }, false));
         try t.expectEqual(Panel.Mode.list, panel.mode);
         try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 'r' }, false));
+        if (Panel.Connection.special(r)) continue;
         if (r.user_only) {
             try t.expectError(error.UserOnlyKey, config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = r.key, .text = null }}));
         } else {
@@ -537,7 +564,7 @@ test "interactive validation and save keep project and flag overrides above user
     try t.expectEqualStrings("\"moon\"", items[comptime schema.keyIndex("theme")].value);
 }
 
-test "user scope shows the endpoint and credential variable sources but rejects edits and resets" {
+test "user scope exposes the connection editor and credential variable fields" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -562,13 +589,7 @@ test "user scope shows the endpoint and credential variable sources but rejects 
             try t.expectEqualStrings(field.text.?, row.value);
             var panel: Panel = .{ .rows = data.rows, .selected = i };
             try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = '\r' }, false));
-            try t.expectEqual(Panel.Mode.list, panel.mode);
-            try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 'r' }, false));
-            try t.expectError(error.InvalidConfig, apply(&adapter, a, .{
-                .action = .save,
-                .version = data.version,
-                .changes = &.{.{ .key = row.key, .text = null, .original = row.target }},
-            }));
+            try t.expectEqual(if (Panel.Connection.connectionRow(row)) Panel.Mode.connect else Panel.Mode.form, panel.mode);
             break;
         } else return error.MissingRow;
     }
@@ -592,8 +613,8 @@ test "directory sync failure after replace accepts the saved file without offeri
         .version = data.version,
         .changes = &.{.{ .key = "store", .text = "true", .original = "false" }},
     };
-    config.files.fail_dir_sync_for_test = true;
-    defer config.files.fail_dir_sync_for_test = false;
+    config.files.fail_sync_at_for_test = .@"config.json";
+    defer config.files.fail_sync_at_for_test = null;
     var panel: Panel = .{ .mode = .review };
     defer panel.deinit();
     var saved = std.heap.ArenaAllocator.init(t.allocator);
@@ -606,6 +627,8 @@ test "directory sync failure after replace accepts the saved file without offeri
     try t.expect(std.meta.eql(version(bytes), panel.version));
     try t.expect(std.mem.find(u8, bytes, "true") != null);
     try t.expectEqual(Panel.Notice.saved_unsynced, panel.notice);
+    try t.expectEqual(Panel.Mode.restart, panel.mode);
+    _ = panel.key(.{ .codepoint = '\r' }, false);
     try t.expectEqual(Panel.Mode.list, panel.mode);
     try t.expectEqual(0, panel.count());
     try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 's', .mods = .{ .ctrl = true } }, false));
@@ -637,7 +660,7 @@ test "each key in both scopes; staged collections preserve order, spelling and u
         for (config.keys) |k| {
             for (result.rows) |r| {
                 if (!r.is(k.name)) continue;
-                const locked = (scope == .project and k.user_only) or r.is("base_url") or std.mem.endsWith(u8, k.name, "api_key_env");
+                const locked = scope == .project and k.user_only;
                 try t.expectEqual(locked, r.locked(scope));
                 if (r.is("skills_dirs")) try t.expectEqualStrings(if (scope == .user) "z" else "b", r.entries[0].name);
                 if (r.is("extra_headers") and scope == .user) try t.expect(r.entries[0].secret == null);
@@ -771,4 +794,112 @@ test "adapter wipes the raw config and all parsed secret copies in scratch" {
 
 test {
     _ = @import("selection_test.zig");
+}
+
+test "connection binds the paste after overrides, refuses reflections and wipes scratch even on error" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const storage = try a.alloc(u8, 2 * 1024 * 1024);
+    @memset(storage, 0);
+    var backing = std.heap.FixedBufferAllocator.init(storage);
+    var adapter: Adapter = .{ .gpa = backing.allocator(), .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    const loaded = try apply(&adapter, a, .{});
+    const token = "offlineExampleValue";
+    var secret: Panel.Secret = .{ .bytes = try a.dupe(u8, token) };
+    const url = "https://gateway.invalid/v1";
+    var changes = [_]Panel.Change{.{ .key = "base_url", .text = url }};
+    var req: Panel.Request = .{ .action = .stage, .changes = &changes, .connection = .{ .revision = loaded.state.revision, .binding = .{ .provider = .responses, .url = url, .variable = "HANU_API_KEY", .op = .save, .secret = &secret } } };
+    req.scope = .project;
+    try t.expectError(error.UserOnlyKey, apply(&adapter, a, req));
+    req.scope = .user;
+    adapter.flags = &.{ "--base-url", "https://elsewhere.invalid" };
+    try t.expectError(error.BindingConflict, apply(&adapter, a, req));
+    adapter.flags = &.{ "--api-key-env", "OTHER" };
+    try t.expectError(error.BindingConflict, apply(&adapter, a, req));
+    adapter.flags = &.{};
+    changes[0].text = url ++ "/" ++ token;
+    req.connection.binding.?.url = changes[0].text.?;
+    try t.expectError(error.ReflectedSecret, apply(&adapter, a, req));
+    changes[0].text = url;
+    req.connection.binding.?.url = url;
+    req.action = .save;
+    secret.bytes = secret.bytes[0..0];
+    try t.expectError(error.InvalidCredential, apply(&adapter, a, req));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".config", .{}));
+    secret.bytes = try a.dupe(u8, token);
+    _ = try apply(&adapter, a, req);
+    try t.expect(std.mem.find(u8, storage, token) == null);
+    try t.expectError(error.FileChanged, apply(&adapter, a, req));
+    try t.expect(std.mem.find(u8, storage, token) == null);
+}
+
+test "connection reports each prefix of a three-file publication and never retries a partial save" {
+    const t = std.testing;
+    const Net = Panel.Connection;
+    for (std.enums.values(config.files.Destination), 0..) |at, i| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var env = std.process.Environ.Map.init(a);
+        try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+        const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+        const loaded = try apply(&adapter, a, .{});
+        var secret: Panel.Secret = .{ .bytes = try a.dupe(u8, "offlineTestKey") };
+        var patch: Net.Patch = .{ .add = true, .provider = .messages, .values = .initFill("") };
+        patch.values.set(.id, "orion");
+        patch.values.set(.max_tokens, "2048");
+        const url = "https://gateway.invalid";
+        var req: Panel.Request = .{ .action = .stage, .changes = &.{ .{ .key = "base_url", .text = url }, .{ .key = "model", .text = "orion" } }, .connection = .{ .revision = loaded.state.revision, .patch = patch, .binding = .{ .provider = .messages, .url = url, .variable = "HANU_API_KEY", .op = .save, .secret = &secret } } };
+        const staged = try apply(&adapter, a, req);
+        req.connection.patch = null;
+        req.connection.catalog = staged.state.catalog;
+        req.action = .save;
+        config.files.fail_sync_at_for_test = at;
+        defer config.files.fail_sync_at_for_test = null;
+        const result = try apply(&adapter, a, req);
+        try t.expectEqualStrings(([_]Text{ "models.json", "models.json, credentials", "" })[i], result.partial);
+        try t.expectEqual(i == 2, result.restart);
+        try t.expectEqual(i == 2, result.dir_sync_failed);
+        for (std.enums.values(config.files.Destination), 0..) |file, j| {
+            const path = try a.print(".config/hanu/{s}", .{@tagName(file)});
+            if (j <= i) _ = try tmp.dir.statFile(t.io, path, .{}) else try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, path, .{}));
+        }
+    }
+}
+
+test "catalog previews reject budgets broken by a non-selected window and provider overrides" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data =
+        \\{"version":1,"models":{"local":{"api":"messages","context_window":8192,"context_budget":4096,"max_tokens":64}}}
+    });
+    const loaded = try apply(&adapter, a, .{ .scope = .project });
+    var req: Panel.Request = .{ .action = .stage, .scope = .project, .connection = .{ .revision = loaded.state.revision, .patch = .{ .add = false, .provider = .messages, .values = .initFill("") } } };
+    const values = &req.connection.patch.?.values;
+    values.set(.id, "local");
+    values.set(.max_tokens, "64");
+    values.set(.context_window, "2048");
+    try t.expectError(error.InvalidConfig, apply(&adapter, a, req));
+    values.set(.context_window, "8192");
+    values.set(.max_tokens, "");
+    req.connection.patch.?.provider = .kimi;
+    try t.expectError(error.InvalidModelsCatalog, apply(&adapter, a, req));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu/models.json", .{}));
 }

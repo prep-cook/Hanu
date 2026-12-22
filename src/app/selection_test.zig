@@ -286,8 +286,8 @@ test "selection publication: locked target fails before rename, failed sync acce
         try t.expectError(error.WouldBlock, f.choose("A", .high, true));
         try t.expectError(error.FileNotFound, f.bytes(user));
     }
-    config.files.fail_dir_sync_for_test = true;
-    defer config.files.fail_dir_sync_for_test = false;
+    config.files.fail_sync_at_for_test = .@"config.json";
+    defer config.files.fail_sync_at_for_test = null;
     const result = try f.choose("A", .high, true);
     try t.expect(result.dir_sync_failed and result.install.?.effort == .high);
     try f.start();

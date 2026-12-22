@@ -227,7 +227,7 @@ fn single(a: A, text: Text) !Text {
     return clean.items;
 }
 
-fn rate(a: A, n: u64) !Text {
+pub fn rate(a: A, n: u64) !Text {
     const scale = m.Price.scale;
     if (n % scale == 0) return a.print("{d}", .{n / scale});
     return std.mem.trimEnd(u8, try a.print("{d}.{d:0>9}", .{ n / scale, n % scale }), "0");
@@ -280,7 +280,7 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: 
     } else if (effort) {
         _ = kit.hints(pal, w, h - 3, kit.item_x, &.{words.cycle}, .default);
     } else {
-        _ = kit.hints(pal, w, h - 3, kit.item_x, &.{ words.move, words.cycle }, .default);
+        _ = kit.hints(pal, w, h - 3, kit.item_x, &.{ words.move, words.cycle, words.model_keys }, .default);
     }
     kit.footer(pal, win, h - 1, &.{ words.save, words.session }, &.{words.cancel});
 }

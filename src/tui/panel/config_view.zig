@@ -16,6 +16,12 @@ const Palette = theme.Palette;
 const list_width = 48;
 const list_top = 4;
 
+fn labelFor(w: *const Words, r: Config.Row) Text {
+    if (r.is("provider")) return w.provider;
+    if (r.is("api_key")) return w.key_action;
+    return r.key;
+}
+
 fn display(a: A, w: *const Words, row: Config.Row, text: Text) !Text {
     if (std.mem.eql(u8, text, "0")) {
         if (row.is("context_window")) return w.zero_window;
@@ -44,6 +50,7 @@ fn message(c: *const Config, a: A, w: *const Words) !Text {
     if (row.env) |name| return a.print("{s} {s}", .{ w.env, name });
     if (row.user_only and c.scope == .project) return w.user_only;
     if (row.locked(c.scope)) return w.read_only;
+    if (row.is("api_key")) return w.key_hint;
     if (row.is("tui")) return w.fallback;
     if (c.mode != .list and row.collection and !row.is("skills_dirs")) return w.plaintext;
     return "";
@@ -51,16 +58,21 @@ fn message(c: *const Config, a: A, w: *const Words) !Text {
 
 pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.Language) !void {
     const words = i18n.of(lang);
+    switch (c.mode) {
+        .list, .form, .entry, .collection, .review => {},
+        else => return @import("connection_view.zig").render(c, a, win, pal, words),
+    }
     const w = &words.config;
     const x = kit.marginAt(win.width);
     const body = theme.strip(kit.panel(win), x, win.width);
     const bottom = win.height - 1;
     const keys: []const Text = if (c.rows.len == 0 or c.busy) &.{words.settings.switch_tab} else switch (c.mode) {
-        .list => if (c.current().locked(c.scope)) &.{ w.check, words.settings.switch_tab } else &.{ w.edit, w.reset, w.check, words.settings.switch_tab },
+        .list => if (c.current().locked(c.scope)) &.{ w.check, words.settings.switch_tab } else if (Config.Connection.special(c.current())) &.{ w.edit, w.check, words.settings.switch_tab } else &.{ w.edit, w.reset, w.check, words.settings.switch_tab },
         .form => &.{ w.stage, w.back, if (c.current().choices.len == 0) w.move else if (c.current().boolean()) w.toggle else w.cycle },
         .collection => if (c.current().is("skills_dirs")) &.{ w.add, w.modify, w.remove, w.reorder, w.back } else &.{ w.add, w.modify, w.remove, w.back },
         .entry => &.{ w.stage, w.back, w.navigate, w.move },
         .review => &.{ w.save, w.back },
+        else => unreachable,
     };
     var n = keys.len;
     while (n > 0 and kit.hintWidth(keys[0..n]) + 2 + theme.width(words.settings.close) > body.width) n -= 1;
@@ -83,6 +95,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
         .form, .entry => words.settings.switch_tab,
         .collection => w.back,
         .review => w.review,
+        else => unreachable,
     };
     _ = kit.flushRight(pal, body, 2, hint, .{ .fg = pal.subtle }, end +| 2);
     if (bottom <= list_top + 1) return;
@@ -91,6 +104,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
         .entry => if (room >= 16 and c.fields() == 4) 12 else 10,
         .form, .review, .collection => 8,
         .list => 6,
+        else => unreachable,
     };
     const detail_height = if (split) room else @min(room, stacked);
     const list_height = if (split) room + @as(u16, @intFromBool(!wide_note)) else room -| (detail_height + 1);
@@ -142,7 +156,8 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
         const bg = kit.listRow(pal, win, y, on, .default);
         const start = x +| @min(width / 2, 24);
         const stop = win.width -| 11;
-        const label = if (r.pending()) try a.print("* {s}", .{r.key}) else r.key;
+        const name = labelFor(w, r);
+        const label = if (r.pending()) try a.print("* {s}", .{name}) else name;
         const key_width = if (width >= 32) start - x - 1 else width;
         _ = pal.write(win, y, x, try kit.cut(a, label, key_width), .{ .fg = if (r.pending()) pal.warning else if (r.locked(c.scope)) pal.subtle else pal.text, .bold = on, .bg = bg });
         if (width < 32) continue;
@@ -166,9 +181,24 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
     const w = &words.config;
     const row = c.current();
     const timing = if (row.is("language") or row.is("theme")) w.live else if (row.is("tui")) w.next_start else w.next;
-    const end = pal.write(win, top, 0, row.key, .{ .fg = pal.accent, .bold = true });
+    const end = pal.write(win, top, 0, labelFor(w, row), .{ .fg = pal.accent, .bold = true });
     _ = kit.flushRight(pal, win, top, timing, .{ .fg = pal.subtle }, end +| 1);
     if (height < 2) return;
+    if (Config.Connection.special(row)) {
+        const state = &c.net.state;
+        const key = row.is("api_key");
+        const names = if (key) [_]Text{ words.settings.source, w.variable, w.file } else [_]Text{ w.provider, "model", "base_url" };
+        const vals = if (key) [_]Text{ state.source, state.variable, "~/.config/hanu/credentials" } else [_]Text{ row.value, state.model, if (state.mask_url) "*****" else state.base };
+        var col: u16 = 0;
+        for (names) |name| col = @max(col, theme.width(name) + 2);
+        for (names, vals, 0..) |name, val, i| {
+            if (i + 2 >= height) break;
+            const y = top + 2 + @as(u16, @intCast(i));
+            _ = pal.write(win, y, 0, name, .{ .fg = pal.subtle });
+            _ = pal.write(win, y, col, try kit.cut(a, val, win.width -| col), .{ .fg = pal.text });
+        }
+        return;
+    }
     if (c.mode == .collection or c.mode == .entry) return collection(c, a, win, top + 1, height - 1, pal, w);
     const limit = top + height;
     var y = top + 1;

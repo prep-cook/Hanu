@@ -26,7 +26,7 @@ const Mouse = @import("../decoder.zig").Mouse;
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
 /// `agents` and `stats` request a reader after the view lock is released.
-pub const Action = union(enum) { none, close, logs, pager, agents, stats, model: bool, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action };
+pub const Action = union(enum) { none, close, logs, pager, agents, stats, model: bool, catalog: bool, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action };
 
 /// App lends the view under its mutex. Keep ordinals, never pointers into
 /// the growing transcript or copies of unselected logs.
@@ -138,6 +138,7 @@ pub const Overlay = union(enum) {
             .transcript => return viewerKey(ui, k, pasted),
             .progress => return progressKey(&o.progress, ui, k, pasted),
             .model => |*p| {
+                if (!pasted and p.form.mode == .model and p.form.visible and (k.matchExact('a', .{}) or k.matchExact('e', .{}))) return .{ .catalog = k.codepoint == 'a' };
                 const before = p.form.picker.selected;
                 const effort = p.form.effort;
                 const action = p.form.key(k, pasted);

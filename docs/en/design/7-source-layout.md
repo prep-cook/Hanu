@@ -11,6 +11,7 @@ Inside `src/provider`:
 Inside `src/app/`:
 
 - `settings.zig` adapts Config and model selection requests to the launch directory, environment and flags. It keeps saved secrets out of the TUI, validates collection edits offline and uses the same writer as the CLI.
+- `connection.zig` checks the catalog and credential binding for Config, prepares writes and reports the files replaced.
 - `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`.
 - `main.zig` dispatches commands. `launch.zig` checks the launch directory, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
 
@@ -54,5 +55,6 @@ Inside `src/tui/`:
 - `panel_io.zig` manages session and preview reads, usage snapshots, agent ledgers and plan reads. `panel/overlays.zig` dispatches the tagged union. `panel/picker.zig` draws rewind and log lists. `panel/text_viewer.zig` uses `panel/find.zig` for search and `panel/pager.zig` for archive windows.
 - `panel/sessions_scan.zig` scans and filters without libvaxis. `panel/sessions.zig` handles keys, preview and drawing. `panel/progress.zig` follows work by ID. `panel/context.zig` and `panel/help.zig` draw the context and help panels.
 - `panel/model.zig` draws the model and effort form and handles its keys. `panel_io.zig` loads the catalog and submits an owned choice outside the view lock.
+- `panel/connection.zig` combines the model picker and hidden field in Config. `panel/connection_view.zig` draws the forms, review, HTTP confirmation and restart options.
 - `panel/settings.zig` owns tab navigation and scrolling. `panel/status.zig` shows the running session. `panel/config.zig` owns the draft and previews. `panel/hidden.zig` masks input and wipes buffers. `panel/config_view.zig` draws the list, form and review. `panel/usage.zig` and `panel/stats.zig` share the table layout in `panel/report.zig`. `panel/stats.zig` draws Overview and Models and formats the selected text report.
 - `list_cursor.zig` and `line_input.zig` provide allocation-free viewport and single-line editing state. Locales share `i18n/strings.zig`. Only tests load sibling `*_test.zig` files, including `app_test.zig`, `view_test.zig`, `markdown_test.zig` and those in `panel/`.

@@ -5,7 +5,11 @@ const rt = @import("hanu_runtime");
 const Text = []const u8;
 const A = std.mem.Allocator;
 
+const Connection = @import("panel/connection.zig");
+
 pub const Row = struct {
+    provider: Connection.Provider = .responses,
+    fields: Connection.Fields = .initFill(""),
     model: Text,
     notes: ?Text,
     levels: std.EnumSet(m.Effort),

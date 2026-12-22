@@ -92,6 +92,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `settings.py` (fast, TUI) | CLI and running Status, credential sources, Config sources, Usage and lazy Stats, resize, suspend and busy Esc |
 | `model_picker.py` (fast, TUI) | Inline model and effort choices, busy refusals, config precedence, WS and SSE replay, resume, fork, costs and headless slash handling |
 | `config.py` (fast, TUI) | Scalar forms, scopes, CLI parity, review, reset, previews and stale saves |
+| `config_connection.py` (fast, TUI) | Offline catalog edits, credential isolation, HTTP confirmation and both restart paths |
 | `config_collections.py` (fast, TUI) | Skills order, header and MCP validation, per-key masking, suspend, paste rejection, tab re-entry, journal isolation and viewer copy |
 | `groups.py` (fast, TUI) | three Bash calls in one turn commit as one group line with the failing call's tail |
 | `pty_overlay.py` | completion, pager, themes, OSC, selection, links, Bash hierarchy and queue |

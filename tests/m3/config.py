@@ -25,30 +25,34 @@ def main():
         term.submit('/config', None)
         see(term, 'Write to: User')
         user_before = user.read_bytes()
-        keys(DOWN * 10 + b'\r', 'Enter stage')  # inherited --effort
+        keys(DOWN * 12 + b'\r', 'Enter stage')  # inherited --effort
         see(term, 'Source     flag')
         keys(b'\r\x13', 'No pending changes')
         assert user.read_bytes() == user_before
         keys(END, 'Next start')
         keys(HOME + b']', 'User only')
-        keys(b'\r' + DOWN * 5 + b'\r', 'Enter stage')
+        keys(b'\r' + DOWN * 7 + b'\r', 'Enter stage')
         keys(b']\r', 'Pending: 1')  # ws -> sse
         keys(b'[', 'Save or discard')
         keys(DOWN + b'\r \r', 'Pending: 2')  # store
         keys(DOWN + b'\r' + b'\x7f' * 4 + b'wrong\r', 'Invalid value')
         assert path.read_bytes() == before
         keys(b'\x7f' * 5 + b'1200\r', 'Pending: 3')
-        keys(DOWN * 2 + b'\r\x1b[200~q[r]\x1b[201~\r', 'Pending: 4')  # model
+        keys(DOWN * 2 + b'\ra\x1b[200~fixtureq[r]\x1b[201~\r', 'fixtureq[r]')
+        keys(b'\r', 'Pending: 6')  # catalog, model and effort
         keys(DOWN + b'\r', 'Enter stage')  # keep --effort out of this batch too
         keys(b'\r' + UP + b'\x13', 'Enter save')
         assert path.read_bytes() == before
+        keys(b'\r', 'Restart now')
         keys(b'\r', 'Saved')
-        expected = dict(json.loads(before), transport='sse', store=True, ws_soft_ttl_s=1200, model='fixtureq[r]')
+        expected = dict(json.loads(before), transport='sse', store=True, ws_soft_ttl_s=1200, model='fixtureq[r]', reasoning_effort='medium')
         assert json.loads(path.read_bytes()) == expected
         cli = subprocess.check_output([exe, 'config', 'show'], cwd=project).decode()
         assert all(any(l.startswith(k + ' ') and json.dumps(expected[k]) in l and l.endswith('project')
                        for l in cli.splitlines()) for k in ('transport', 'store', 'ws_soft_ttl_s', 'model'))
-        keys(b'r\x13\r', 'inherits')
+        keys(b'r\x13', 'Enter save')
+        keys(b'\r', 'Restart now')
+        keys(b'\r', 'inherits')
         del expected['model']
         assert json.loads(path.read_bytes()) == expected
         keys(END + b'\r', 'User only')
