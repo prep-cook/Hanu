@@ -98,7 +98,7 @@ def frozen():
     assert image() == before
     for args in (('--resume', sid), resume):
         rejected = invoke(env, *args, code=1, error=f'session {sid} cannot be resumed')
-        assert 'older Hanu' in rejected.stderr and 'start a new session' in rejected.stderr
+        assert 'written by an older version' in rejected.stderr and 'RecordHashMismatch' not in rejected.stderr
         if '--json-events' in args:
             failure = json.loads(rejected.stdout)['start_error']
             assert failure['code'] == 'RecordHashMismatch' and failure['message'] in rejected.stderr
@@ -184,43 +184,48 @@ def objects():
     print('PASS -C first; session list/show/export/rm and config show/get/set on the recovered session', flush=True)
 
 
-def resume_environment():
-    import fcntl, pty, termios
+def unreadable():
+    with Lab('unreadable', lambda b, i, c: ([complete(str(i), answer('ok'))], False)) as lab:
+        for sid in ('good', 'older', 'damaged'):
+            lab.cli('--session-id', sid, '-p', sid, '--json-events')
+        old = locate('older') / 'meta.json'
+        old.write_text(json.dumps(dict(json.loads(old.read_bytes()), legacy_field=True)))
+        (locate('damaged') / 'meta.json').write_bytes(b'{')
+        rows = {row['id']: row for row in json.loads(invoke(os.environ, 'session', 'list', '-f', 'json').stdout)}
+        for sid, why in [('older', 'written by another version'), ('damaged', 'damaged')]:
+            assert not rows[sid]['complete']
+            for extra in ([], ['--fork']):
+                for mode in ([], ['--json-events']):
+                    r = invoke(os.environ, '--resume', sid, *extra, *mode, code=1, error=why)
+                    assert 'InvalidMeta' not in r.stderr and sid in r.stderr
+                    if mode:
+                        assert why in json.loads(r.stdout)['start_error']['message']
+        for extra in ([], ['--fork']):
+            r = invoke(os.environ, '-c', *extra, '--json-events')
+            assert 'skipped older: written by another version' in r.stderr and 'skipped damaged: damaged' in r.stderr, r
+            start = json.loads(r.stdout.splitlines()[0])['start']
+            assert (start['forked_from'] or start['session_id']) == 'good'
+    print('PASS unreadable sessions: list, --resume, --fork and -c', flush=True)
 
+
+def resume_environment():
     env = dict(os.environ, TMUX_PANE='%1', TERM='screen', SSH_CONNECTION='first')
-    sid = json.loads(invoke(env, 'advisor', '--json-events').stdout.splitlines()[0])['start']['session_id']
+    sid = json.loads(invoke(env, 'advisor', '-n', 'work', '--json-events').stdout.splitlines()[0])['start']['session_id']
     env.update(TMUX_PANE='%77', TERM='xterm', SSH_CONNECTION='second')
     for args in (('--resume', sid), ('-c',), ('advisor', '-c')):
         resumed = invoke(env, *args, '--json-events')
         assert json.loads(resumed.stdout.splitlines()[0])['start']['session_id'] == sid
     env['PATH'] += ':/changed'
-    message = f'session {sid}: a compared environment variable changed'
-    for args in (('--resume', sid, '--json-events'), ('-c',)):
-        failed = invoke(env, *args, code=1, error='error: ' + message)
-        assert 'start a new session' in failed.stderr and 'panic' not in failed.stderr
-        if '--json-events' in args:
-            failure = json.loads(failed.stdout)['start_error']
-            assert failure['code'] == 'BaseEnvironmentMismatch' and message in failure['message']
-
-    def controlling_tty():
-        os.setsid()
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-    master, tty = pty.openpty()
-    try:
-        failed = subprocess.run([exe, 'advisor', '-c'], env=env, cwd=project, stdin=tty, stdout=tty,
-                                stderr=subprocess.PIPE, text=True, timeout=8, preexec_fn=controlling_tty)
-        assert failed.returncode == 1 and 'error: ' + message in failed.stderr, failed.stderr
-    finally:
-        os.close(tty)
-        os.close(master)
+    notice = 'Launch environment differs'
+    for args in (('--resume', sid), ('-c',)):
+        assert invoke(env, *args, '--json-events').stdout.count(notice) == (args[0] == '--resume')
     journal = locate(sid) / 'session.jsonl'
     for data in (b'', b'{"torn'):
         journal.write_bytes(data)
         failed = invoke(env, '--resume', sid, '--json-events', code=1)
         assert json.loads(failed.stdout)['start_error']['code'] == 'MissingSessionInit'
         assert journal.read_bytes() == data
-    print('PASS resume across terminals, reject a changed PATH and distinguish a missing session_init', flush=True)
+    print('PASS resume across terminals, report a changed PATH and distinguish a missing session_init', flush=True)
 
 
 def roles(mode):
@@ -291,5 +296,6 @@ diagnostics()
 frozen()
 objects()
 resume_environment()
+unreadable()
 for transport in ('sse', 'ws'):
     roles(transport)

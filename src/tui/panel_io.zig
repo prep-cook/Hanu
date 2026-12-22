@@ -315,7 +315,7 @@ pub fn PanelIO(comptime App: type) type {
         /// This directory's sessions, or every project's, or null once a note says
         /// they cannot be read.
         fn readSessions(s: *App, all: bool) !?Sessions {
-            const unreadable = "Cannot read the sessions";
+            const unreadable = i18n.of(s.view.lang).sessions.unreadable;
             var ar = std.heap.ArenaAllocator.init(s.a);
             defer ar.deinit();
             const project = s.engine.sessionDir().realPathFileAlloc(s.io, "..", ar.allocator()) catch {
@@ -328,9 +328,8 @@ pub fn PanelIO(comptime App: type) type {
             };
             defer root.close(s.io);
             const now = Io.Clock.real.now(s.io).toMilliseconds();
-            // `--resume` refuses a session launched in another stable environment.
-            const env = try rt.fingerprint(s.a, s.engine.base);
-            return Sessions.load(s.a, s.io, root, env, .{
+            return Sessions.load(s.a, s.io, root, .{
+                .lang = s.view.lang,
                 .current = s.engine.opts.session_id,
                 .now_ms = now,
                 .here = Io.Dir.path.basename(project),
@@ -374,8 +373,8 @@ pub fn PanelIO(comptime App: type) type {
             const pick = try p.copy(ar.allocator());
             s.previews.concurrent(s.io, loadPreview, .{ s, tv, ar, pick, width }) catch |err| {
                 // The preview says why it is empty.
-                var buf: [64]u8 = undefined;
-                try showPreview(s, p, tv, width, &.{}, try std.fmt.bufPrint(&buf, "Cannot read the transcript: {t}", .{err}));
+                var buf: [128]u8 = undefined;
+                try showPreview(s, p, tv, width, &.{}, try std.fmt.bufPrint(&buf, "{s}: {t}", .{ i18n.of(s.view.lang).sessions.preview_failed, err }));
                 ar.deinit();
                 s.a.destroy(ar);
             };
@@ -434,7 +433,7 @@ pub fn PanelIO(comptime App: type) type {
                 s.a.destroy(tv);
                 return;
             };
-            try list.?.showTranscript(p.project, p.id, tv, width, why orelse try Sessions.previewFacts(ar.allocator(), e, nodes));
+            try list.?.showTranscript(p.project, p.id, tv, width, why orelse try list.?.previewFacts(ar.allocator(), e, nodes));
         }
 
         /// A preview laid out for another width is read again at this one, on the worker.
@@ -471,6 +470,7 @@ pub fn PanelIO(comptime App: type) type {
             fresh.index.filter = f;
             try fresh.index.keep(fresh.arena.allocator(), &old.index);
             try fresh.search(old.query.text());
+            if (old.index.chosen()) |e| _ = fresh.index.select(e.project, e.id);
             old.deinit();
             old.* = fresh;
             owned = false;
@@ -487,7 +487,8 @@ pub fn PanelIO(comptime App: type) type {
                 if (p.elsewhere) |dir| if (!Index.placed(s.a, s.io, dir, p.project)) break :check .moved;
                 break :check Index.recheck(s.a, s.io, project, p.id) catch |err| switch (err) {
                     error.OutOfMemory => return err,
-                    else => break :check .incomplete,
+                    error.PermissionDenied, error.AccessDenied => break :check .denied,
+                    else => break :check .damaged,
                 };
             } orelse {
                 const id = try s.a.dupe(u8, p.id);
@@ -518,17 +519,17 @@ pub fn PanelIO(comptime App: type) type {
             const old = sessionList(s) orelse return;
             fresh.index.filter = old.index.filter;
             try fresh.index.keep(fresh.arena.allocator(), &old.index);
-            try fresh.refresh(old.query.text(), p.project, p.id, why);
-            old.deinit();
-            old.* = fresh;
-            owned = false;
-            var buf: [96]u8 = undefined;
-            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} {s}", .{ p.id[0..@min(p.id.len, 8)], switch (why) {
-                .busy => "is now in use by another Hanu",
-                .incomplete => "cannot be resumed: its journal is incomplete or unreadable",
-                .moved => "cannot be resumed: its launch directory is gone or moved",
-                else => "no longer exists",
-            } }));
+            try fresh.search(old.query.text());
+            if (fresh.refuse(p.project, p.id, why)) {
+                old.deinit();
+                old.* = fresh;
+                owned = false;
+            } else {
+                // Removed or renamed out of the filter: leave its disabled row in place.
+                _ = old.refuse(p.project, p.id, why);
+            }
+            var buf: [160]u8 = undefined;
+            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s}{s}", .{ old.words.cannot, why.text(old.words) }));
         }
 
         /// Ctrl+R in /resume: name `p` under its journal lock, so a session another
@@ -554,13 +555,13 @@ pub fn PanelIO(comptime App: type) type {
             switch (outcome) {
                 .done => {
                     try list.renamed(p.id, p.project, name);
-                    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "renamed {s}: {s}", .{ short, name }));
+                    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} {s}: {s}", .{ list.words.renamed, short, name }));
                 },
                 .held => {
-                    try list.refresh(list.query.text(), p.project, p.id, .busy);
-                    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} is in use by another Hanu: not renamed", .{short}));
+                    _ = list.refuse(p.project, p.id, .busy);
+                    try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s}: {s}", .{ short, list.words.rename_busy }));
                 },
-                .failed => |err| try s.view.showFeedback(try std.fmt.bufPrint(&buf, "Cannot rename {s}: {t}", .{ short, err })),
+                .failed => |err| try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s} {s}: {t}", .{ list.words.rename_failed, short, err })),
             }
         }
     };

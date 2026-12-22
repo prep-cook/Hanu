@@ -683,7 +683,17 @@ pub const BashHandover = struct {
 pub const NodeKind = union(enum) {
     bash_handover: BashHandover,
     session_init: SessionInit,
-    user_message: struct { text: []const u8, source: enum { prompt, steer } = .prompt },
+    user_message: struct {
+        text: []const u8,
+        source: enum { prompt, steer } = .prompt,
+        environment_notice: bool = false,
+
+        // Keep the exact checksum input for messages written before this field.
+        pub fn jsonStringify(msg: @This(), j: *std.json.Stringify) !void {
+            if (msg.environment_notice) return j.write(.{ .text = msg.text, .source = msg.source, .environment_notice = true });
+            try j.write(.{ .text = msg.text, .source = msg.source });
+        }
+    },
     model_turn: ModelTurn,
     tool_exec: ToolExec,
     context_edit: struct { prev_hash: BlobHash, snapshot_blob: BlobHash }, // snapshot_blob is also the post hash

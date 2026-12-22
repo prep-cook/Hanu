@@ -64,7 +64,7 @@
 <a id="23-prompt-and-meter"></a>
 ## 2.3 提示词与计量
 
-运行时在创建会话或恢复时用 `model/prompt.zig` 构建一次头。请求复用 `r.prompt`。头顺序为：`start_dir`、`os`、`shell`、指令、Skills 索引。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 保留该根和原始 `prompt_hash`。版本或 Skills 变化可能改变头。头稳定不能保证命中上游缓存。
+运行时在创建会话或恢复时用 `model/prompt.zig` 构建一次头。请求复用 `r.prompt`。如果启动环境有变化，在下一条用户消息前插入宿主提示，不改动头。发布消息时，在节点和投影行中记录 `environment_notice:true`，并清除待发送标记。重试、工具调用后的请求和再次恢复会话时，提示的位置不变。Responses 使用开发者消息，Chat 使用系统消息，Messages 使用带 `Host:` 前缀的独立文本块。头顺序为：`start_dir`、`os`、`shell`、指令、Skills 索引。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 保留该根和原始 `prompt_hash`。版本或 Skills 变化可能改变头。头稳定不能保证命中上游缓存。
 
 `/model` 和 `/effort` 不修改 `session_init`、`r.prompt` 或投影。其余输入固定时，调整推理强度只能改变 `reasoning.effort`（Responses WS 和 SSE）、`reasoning_effort`（Chat）或 `output_config.effort`（Messages）的字符串值。请求体的其他字节必须完全一致。
 

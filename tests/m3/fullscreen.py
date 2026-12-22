@@ -23,7 +23,7 @@ class Full(Terminal):
     def __init__(self, name, *, shell=False, resume=None, early=False):
         old = sessions()
         super().__init__('full-' + name, ['--resume', resume] if resume else (), shell, sentinel=PRIMARY, ready=CLEAR if early else None)
-        self.sid = resume or (sessions() - old).pop()
+        self.sid = resume or (None if early else (sessions() - old).pop())
         if early:
             assert b'Message Hanu' not in self.raw
             return
@@ -56,6 +56,9 @@ class Full(Terminal):
             assert not any(s in outside for s in (SECRET.encode(), b'Message Hanu', b'\x1b[J', b'\x1b[2J')), outside[:500]
 
     def summary(self, turns):
+        if self.sid not in sessions():
+            assert turns == 0
+            return b'Hanu session not saved: no messages.\r\n'
         return f'Hanu session {self.sid} · {10*turns} input / {3*turns} output tokens · hanu --resume {self.sid}\r\n'.encode()
 
     def finish(self, turns, code=0, extra=b''):

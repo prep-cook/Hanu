@@ -17,7 +17,7 @@ fn stable(k: []const u8) bool {
     return true;
 }
 
-// A different terminal or connection must not block resume, but shell overrides still persist.
+// Ignore terminal and connection changes for notices, not for shell overrides.
 fn fingerprinted(k: []const u8) bool {
     if (!stable(k) or mem.startsWith(u8, k, "MOSH_")) return false;
     for ([_][]const u8{

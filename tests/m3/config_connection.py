@@ -168,7 +168,7 @@ def provider_change():
         keys(t, b'orion' + DOWN*2 + b'low,high' + DOWN + b'[' + DOWN + b'10000' + DOWN + b'900\r' + REVIEW, 'Enter save')
         see(t, 'https://messages.invalid/v1/messages')
         see(t, 'HANU_API_KEY')
-        see(t, 'Commands in new sessions can read OPENAI_KEY.')
+        see(t, 'Commands can read OPENAI_KEY in any session that never used it as a key.')
         assert b'old-provider-fixture' not in t.raw
         keys(t, b'\r', 'Restart now')
         assert 'saved (Messages)' in cli('status')
@@ -201,7 +201,7 @@ def variable_change():
             with Terminal(sid, ['--session-id', sid]) as t:
                 seq = HOME + DOWN*2 + b'\r' + HOME + b'\x1b[3~'*7 + name.encode() + b'\r'
                 keys(t, b'/config\r' + seq + REVIEW, 'Enter save')
-                see(t, 'Commands in new sessions can read OLD_KEY.')
+                see(t, 'Commands can read OLD_KEY in any session that never used it as a key.')
                 keys(t, b'\r', 'Restart now')
                 if sid == 'restart':
                     at = len(t.raw)
@@ -215,10 +215,12 @@ def variable_change():
             resume = ['--resume', sid, '--json-events']
             for extra in ([], ['--fork', '--session-id', sid+'-copy']):
                 with patch.dict(os.environ, OTHER='different'):
-                    failed, = lab.cli(*resume, *extra, code=1)
-                    assert failed['start_error']['code'] == 'BaseEnvironmentMismatch'
-                lab.cli(*resume, *extra, '-p', 'check')
+                    lab.cli(*resume, *extra, '-p', 'check')
                 (project/'private').unlink()
+            # The fork retains both earlier names when the provider changes again.
+            os.environ["HANU_API_KEY"] = "fixture-only"
+            lab.cli("--resume", sid+"-copy", "--api-key-env", "HANU_API_KEY", "--json-events", "-p", "check")
+            (project/"private").unlink()
             journal = (locate(sid)/'session.jsonl').read_bytes()
             assert b'old-fixture' not in journal + t.raw and b'fixture-only' not in journal + t.raw
             assert 'OLD_KEY' in json.loads(journal.splitlines()[0])['nodes'][0]['kind']['session_init']['key_names']

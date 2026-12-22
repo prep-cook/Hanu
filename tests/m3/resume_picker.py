@@ -21,8 +21,76 @@ def panel(lines):
     assert lines[4] == '▔' * len(lines[4]) and len(lines[4]) == 110 and lines[5] == '  Resume session', lines[4:6]
 
 
+def edges(lab):
+    def show(t, keys, text):
+        if keys:
+            os.write(t.fd, keys)
+        wait(lambda: t.pump(.03) or text in '\n'.join(t.screen.lines()), text, 8)
+        return t.screen.lines()
+
+    # Empty sessions with a name or an extra branch remain selectable.
+    lab.cli('--session-id', 'branch-only', '-p', '/branch side', '--json-events')
+    with Terminal('no-messages', ('--resume',)) as t:
+        lines = show(t, b'', 'This folder: project · 2 sessions')
+        assert any('archive' in line for line in lines) and any('branch-only' in line for line in lines)
+        show(t, b'\x1b', 'Message Hanu')
+    for sid in sessions():
+        lab.cli('session', 'rm', sid)
+    assert not sessions()
+    with Terminal('none', ('--resume',)) as t:
+        lines = show(t, b'', 'This folder: project · 0 sessions')
+        show(t, b'\x1b', 'Message Hanu')
+        assert not any('Ctrl+A' in line for line in lines)
+    assert not sessions()
+    lab.cli('--session-id', 'legacy', '-p', 'Legacy notes', '--json-events')
+    with Terminal('one', ('--resume',)) as t:
+        show(t, b'', 'This folder: project · 1 session')
+        assert '  ❯ Legacy notes' in show(t, b'\x1b[A\x1b[B', '❯ Legacy notes')
+        show(t, b'\x1b', 'Message Hanu')
+    lab.cli('--session-id', 'bad', '-p', 'Damaged notes', '--json-events')
+    meta = fixture.locate('legacy')/'meta.json'
+    meta.write_text(json.dumps(dict(json.loads(meta.read_bytes()), legacy_field=True)))
+    (fixture.locate('bad')/'meta.json').write_bytes(b'{')
+    with Terminal('unreadable', ('--resume',)) as t:
+        lines = show(t, b'', '❯ Damaged notes')
+        assert any('written by another version' in line for line in lines)
+        show(t, b'\x1b[B', '❯ Legacy notes')
+        show(t, b'\r', 'Cannot resume: written by another version')
+        show(t, b'\x1b[A', '❯ Damaged notes')
+        show(t, b'\r', 'Cannot resume: damaged')
+        show(t, b'\x1b', 'Message Hanu')
+        t.submit('still here')
+        assert users(lab.wires[-1][1]) == ['still here']
+    # A separate launch folder makes the expansion hint appear. Filter it
+    # out again with Ctrl+A; the original folder keeps its own count.
+    other = fixture.P('/tmp/other')
+    other.mkdir()
+    lab.cli('-C', str(other), '-p', 'Other project', '--json-events')
+    with Terminal('all-projects', ('--resume',)) as t:
+        show(t, b'', '3 sessions · Ctrl+A all projects')
+        show(t, b'\x01', 'All projects · 4 sessions')
+        show(t, b'\x01', 'This folder: project · 3 sessions')
+        show(t, b'\x1b', 'Message Hanu')
+    for sid in sessions():
+        lab.cli('session', 'rm', sid)
+    print('PASS empty, single and only unreadable rows; arrows and Enter', flush=True)
+
+
 def main():
     setup()
+
+    assert not sessions()
+    with Terminal('untouched', ('--resume',)) as empty:
+        os.write(empty.fd, b'\x1b')
+        wait(lambda: empty.pump(.02) or 'Message Hanu' in '\n'.join(empty.screen.lines()), 'closed')
+        live, = sessions()
+        with Terminal('other-process'):
+            assert len(sessions()) == 2
+        assert sessions() == [live]
+    assert not sessions()
+    with Terminal('named', ('-n', 'archive')):
+        pass
+    assert len(sessions()) == 1
 
     release = threading.Event()
     def reply(body, i, conn):
@@ -35,6 +103,7 @@ def main():
         return [complete(str(i), answer('answer to ' + users(body)[-1]))], False
 
     with Lab('resume-picker', reply) as lab:
+        edges(lab)
         first = lab.cli('-n', 'alpha', '-p', 'FIRST', '--json-events')[0]['start']['session_id']
         with Terminal('resume-picker') as term:
             term.submit('SECOND')
@@ -49,18 +118,17 @@ def main():
 
             _, lines = key(b'/resume\r', 'Resume session')
             panel(lines)
-            assert lines[7] == '  ⌕ type to search' and lines[8].startswith('    ') and lines[8].strip(), lines[7:9]
+            assert lines[7] == '  ⌕ type to search' and lines[6] == '  This folder: project · 2 sessions · Ctrl+A all projects', lines[6:8]
             # Two-line entries: the title, then the facts dim below.
             at = next(i for i, line in enumerate(lines) if 'SECOND' in line)
             assert lines[at] == '    SECOND' and lines[at + 1].startswith('    now · ') and lines[at + 1].endswith('current'), lines[at:at + 2]
             at = next(i for i, line in enumerate(lines) if line.strip(' ❯') == 'alpha')
             assert lines[at] == '  ❯ alpha' and lines[at + 1].startswith('    now · '), lines[at:at + 2]
-            assert lines[-2:] == ['  Space to preview · Enter to resume · Ctrl+A to show all projects · Ctrl+B to only show current branch',
-                                  '  Ctrl+W to show all worktrees · Ctrl+R to rename · Esc to close'], lines[-2:]
+            assert '↑/↓ move · Space preview · Enter resume' in ' '.join(lines[-2:]) and lines[-1].endswith('Esc close'), lines[-2:]
             print('picker:\n' + '\n'.join(lines[:10]), flush=True)
             # Space previews the transcript in the main view's cells; Esc goes back.
             _, lines = key(b' ', 'answer to FIRST')
-            assert any('FIRST' in line and 'answer' not in line for line in lines) and lines[-1] == '  ↑/↓ to scroll · Enter to resume · Esc to go back', lines
+            assert any('FIRST' in line and 'answer' not in line for line in lines) and lines[-1] == '  ↑/↓ scroll · Enter resume · Esc back', lines
             _, lines = key(b'\x1b', 'type to search')
             panel(lines)
             key(b'\x1b', 'Message Hanu')
@@ -85,7 +153,7 @@ def main():
             panel(lines)
             # A search with no match says so; Esc clears it first.
             _, lines = key(b'zzz', 'No sessions match')
-            assert '  No sessions match "zzz".' in lines and lines[-1] == '  Esc to clear', lines
+            assert '  No sessions match "zzz"' in lines and lines[-1] == '  Esc clear', lines
             _, lines = key(b'\x1b', 'type to search')
             _, lines = key(b'alp', '⌕ alp')
             assert not any('SECOND' in line for line in lines) and any(line == '  ❯ alpha' for line in lines), lines
@@ -120,18 +188,18 @@ def main():
             assert 'Hanu' in lines[0] and 'Resume session' not in '\n'.join(lines), lines[:4]
             assert any(line.startswith('◆ Hanu') for line in lines[-3:]), lines[-3:]
             assert len(sessions()) == len(before) + 1
-            # /resume again and switch: the empty session stays, as the others do.
+            # /resume again and switch: discard this scratch directory before exec.
             at = len(term.raw)
             os.write(term.fd, b'/resume\r')
             wait(lambda: term.pump(.02) or any('Resume session' in line for line in term.screen.lines()), 'Resume session', 8)
             os.write(term.fd, b'alp')
             wait(lambda: term.pump(.02) or any('⌕ alp' in line for line in term.screen.lines()), 'filter', 8)
             os.write(term.fd, b'\r')
-            term.until(at, [b'hanu session log '])
-            term.until(term.raw.find(b'hanu session log ', at), [term.osc('idle')])
+            term.until(at, [b'Hanu session not saved:'])
+            term.until(term.raw.find(b'Hanu session not saved:', at), [term.osc('idle')])
             term.pump(.3)
             after = sessions()
-            assert len(after) == len(before) + 1 and set(before) <= set(after), (after, before)
+            assert len(after) == len(before) and before == after, (after, before)
             # The old process restored the terminal before exec: the new one saved cooked
             # mode, so its own exit leaves cooked mode, not the raw mode a skipped restore leaves.
             at = len(term.raw)

@@ -34,6 +34,9 @@ pub const Fork = struct { session: []const u8 };
 pub const Meta = struct {
     role: ?m.Role = null,
     env_hash_version: u8 = 1,
+    launch_hash: ?m.BlobHash = null,
+    private_env: []const []const u8 = &.{},
+    environment_notice: bool = false,
     git_branch: []const u8 = "",
     git_worktree: []const u8 = "",
     git_common_dir: []const u8 = "",
@@ -134,7 +137,13 @@ pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     if (version != .number_string or !(mem.eql(u8, version.number_string, "1") or mem.eql(u8, version.number_string, "2"))) return error.InvalidMeta;
     if (file.bytes.len - wire.pending_bg.bytes > c.max_bytes) return error.InvalidMeta;
     m.task.strict(u32, wire.auto_used) catch return error.InvalidMeta;
-    const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
+    const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => err,
+        // Wire already checked the JSON syntax. Don't silently drop fields
+        // from an incompatible schema when rewriting the publication.
+        error.UnknownField => error.IncompatibleSession,
+        else => error.InvalidMeta,
+    };
     try checkMetaSize(meta);
     _ = try meta.identity();
     // Both log and recovery binary-search this exclusion set.
@@ -146,7 +155,7 @@ pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     return meta;
 }
 
-/// Read-only preflight for selecting prompt and fingerprint. Rechecked under the journal lock.
+/// Read-only preflight for selecting the prompt. Rechecked under the journal lock.
 pub fn inspectIdentity(a: A, io: Io, dir: Io.Dir) !Identity {
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();

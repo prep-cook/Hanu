@@ -71,7 +71,7 @@ pub fn regular(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
     const flags: posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
     const fd = posix.openat(dir.handle, path, flags, 0) catch |err| switch (err) {
         error.SymLinkLoop => return error.NotRegular,
-        error.FileNotFound, error.NameTooLong => return err,
+        error.FileNotFound, error.NameTooLong, error.AccessDenied, error.PermissionDenied => return err,
         else => return error.OpenFailed,
     };
     const f: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };

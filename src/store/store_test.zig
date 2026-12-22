@@ -74,7 +74,14 @@ test "valid edit before new nodes, stable branch head, torn tail repaired after 
         _ = try s.selectHead("main", head, null);
         try t.expect(std.mem.startsWith(u8, (try s.snapshot(a)).bytes, note));
     }
-    try t.expectError(error.BaseEnvironmentMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, m.BlobHash.of("changed"), .{}));
+    for ([_]bool{ true, false, true }, 0..) |changed, i| {
+        const hash = if (i < 2) m.BlobHash.of("changed") else init().base_env_hash;
+        var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, hash, .{});
+        defer s.close();
+        try t.expectEqual(changed, s.environment_changed);
+        try t.expect(s.meta.launch_hash.?.eql(hash));
+        try t.expect(s.meta.environment_notice);
+    }
 }
 
 test "invalid, oversized and unauthorized drafts never replace the closed baseline" {
@@ -1852,7 +1859,7 @@ test "fork takes only the published prefix and its assets across branches withou
         try t.expectEqualStrings(before[i].bytes, try dst.readFileAlloc(t.io, p, a, .unlimited));
         try t.expectEqual(i >= 6, (try src.statFile(t.io, p, .{})).inode == (try dst.statFile(t.io, p, .{})).inode);
     }
-    var resumed = try S.recover(t.allocator, t.io, dst, .{ .git_branch = "new" }, init().base_env_hash, .{ .role = .advisor });
+    var resumed = try S.recover(t.allocator, t.io, dst, .{ .git = .{ .git_branch = "new" } }, init().base_env_hash, .{ .role = .advisor });
     defer resumed.close();
     try t.expectEqualStrings("new", resumed.meta.git_branch);
     try t.expectEqualStrings(baseline, try resumed.getBlob(a, copy.context_hash));
@@ -2844,7 +2851,7 @@ test "non-UTF-8 bytes in meta.cwd and intent details never corrupt meta.json or 
     try t.expectEqualStrings("/work/\u{fffd}", meta.intent_details[0].cwd);
     try t.expectEqualStrings("desc \u{fffd}", meta.intent_details[0].description.?);
 
-    var recovered = try S.recover(t.allocator, t.io, tmp.dir, bad_git, bad_init.base_env_hash, .{});
+    var recovered = try S.recover(t.allocator, t.io, tmp.dir, .{ .git = bad_git }, bad_init.base_env_hash, .{});
     defer recovered.close();
     try t.expectEqualStrings("/tmp/next-\u{fffd}", recovered.meta.cwd);
     try t.expectEqualStrings("/tmp/next-\xff", (try recovered.snapshot(a)).shell.cwd);
@@ -3118,4 +3125,59 @@ test "private call files reject oversized todos on both seed and import without 
     try s.working.writeFile(t.io, .{ .sub_path = files.todo, .data = large });
     try t.expectError(error.TodoTooLarge, files.accept(a));
     try t.expectEqualStrings("original", try s.working.readFileAlloc(t.io, "todo.md", a, .unlimited));
+}
+
+test "untouched cleanup preserves each independent reason to keep a session" {
+    const Case = enum { uncertain, branch, invalid_id, directory, journal, name };
+    inline for (std.meta.tags(Case)) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const id = if (case == .invalid_id) "bad.id" else "scratch";
+        const dir = try tmp.dir.createDirPathOpen(t.io, id, .{ .open_options = .{ .iterate = true } });
+        defer dir.close(t.io);
+        var s = try S.create(t.allocator, t.io, dir, .{}, init(), .agent);
+        defer s.close();
+        switch (case) {
+            .uncertain => s.usable = false,
+            .branch => _ = try s.selectHead("side", .root, null),
+            .invalid_id => {},
+            .directory => {
+                // The replacement points at the same journal. Only the directory changed.
+                try tmp.dir.rename(id, tmp.dir, "previous", t.io);
+                const fresh = try tmp.dir.createDirPathOpen(t.io, id, .{});
+                defer fresh.close(t.io);
+                try dir.hardLink("session.jsonl", fresh, "session.jsonl", t.io, .{});
+            },
+            .journal => try fs.atomic(t.io, dir, "session.jsonl", "replacement"),
+            .name => try S.inventory.writeName(t.io, dir, "keep"),
+        }
+        try t.expect(!try s.discardUntouched(tmp.dir, id));
+        _ = try tmp.dir.statFile(t.io, id, .{});
+    }
+}
+
+test "untouched cleanup holds the original journal lock through unlink" {
+    const Probe = struct {
+        var locked: bool = false;
+        fn unlink(_: ?*anyopaque, dir: std.Io.Dir, path: []const u8) std.Io.Dir.DeleteFileError!void {
+            if (std.mem.eql(u8, path, "session.jsonl")) {
+                locked = S.inventory.running(t.io, dir) catch unreachable;
+                return error.AccessDenied;
+            }
+            return dir.deleteFile(t.io, path);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.createDirPathOpen(t.io, "scratch", .{});
+    defer dir.close(t.io);
+    var io = t.io;
+    var hooks = io.vtable.*;
+    hooks.dirDeleteFile = Probe.unlink;
+    io.vtable = &hooks;
+    var s = try S.create(t.allocator, io, dir, .{}, init(), .agent);
+    defer s.close();
+    try t.expectError(error.AccessDenied, s.discardUntouched(tmp.dir, "scratch"));
+    try t.expect(Probe.locked);
+    _ = try dir.statFile(t.io, "session.jsonl", .{});
 }

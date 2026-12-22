@@ -55,8 +55,12 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         const commit = try s.commit(guard, &.{ .{ .user_message = .{ .text = "setup" } }, .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "one", .args = spec }} } }, .{ .tool_exec = result } }, 1000);
         try t.expect(commit.diagnostic == null and s.tree().nodes[1].kind == .context_edit);
     }
+    try base.put("DROP", "after");
+    try base.put("EXAMPLE", "current");
+    try base.put("PATH", try a.print("{s}:/changed", .{base.get("PATH").?}));
+    const latest = try bash.snapshot.fingerprint(a, &base);
     {
-        var s = try Store.recover(t.allocator, t.io, root, .{}, base_hash, .{});
+        var s = try Store.recover(t.allocator, t.io, root, .{}, latest, .{});
         defer s.close();
         const pre = try s.snapshot(a);
         try t.expect(std.mem.endsWith(u8, pre.shell.cwd, "/sub"));
@@ -65,7 +69,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
         try t.expect(std.mem.find(u8, pre.bytes, "\"description\":\"" ++ description ++ "\"") != null);
         const g = try s.begin(a, .human);
         const spec: m.CommandSpec = .{ .command =
-            \\[[ -z ${DROP+x} && $VIRTUAL_ENV == "$PWD/.venv" && $PATH == "$VIRTUAL_ENV/bin:"* && $(<"$HANU_CONTEXT_FILE") == *'known baseline'* ]] || exit 3
+            \\[[ $EXAMPLE == current && $PATH != *:/changed && -z ${DROP+x} && $VIRTUAL_ENV == "$PWD/.venv" && $PATH == "$VIRTUAL_ENV/bin:"* && $(<"$HANU_CONTEXT_FILE") == *'known baseline'* ]] || exit 3
             \\printf 'broken draft' > "$HANU_CONTEXT_FILE"
             \\printf '%040000d' 0; printf '%040000d' 0 >&2
         };
@@ -102,6 +106,7 @@ test "two closed local turns across restart, atomic good/bad edits, real dual-pi
     }
     var resumed = try Store.recover(t.allocator, t.io, root, .{}, base_hash, .{});
     defer resumed.close();
+    try t.expect(resumed.environment_changed);
     try t.expectEqual(@as(usize, 0), resumed.meta.intents.len);
     const g = try resumed.begin(a, .human);
     try t.expectError(error.CallAlreadyExecuted, resumed.markIntent(g, .{ .call_id = "two" }));

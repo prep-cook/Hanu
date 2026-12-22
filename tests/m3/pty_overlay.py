@@ -989,8 +989,8 @@ def check_signals():
                     assert code == 0 and cooked(term.fd), (code, after[-400:])
                     assert BP_RESET in after and after.index(BP_RESET) < after.index(CLEAR), after[-400:]
                     # After a hangup nothing that could block follows the handback.
-                    assert (b'hanu session log ' in after) == (sig == signal.SIGTERM), after[-400:]
-                    if sig == signal.SIGTERM: assert after.index(CLEAR) < after.index(b'hanu session log '), after[-400:]
+                    assert (b'Hanu session ' in after) == (sig == signal.SIGTERM), after[-400:]
+                    if sig == signal.SIGTERM: assert after.index(CLEAR) < after.index(b'Hanu session '), after[-400:]
                     assert term.screen.primary is None, 'left on the alternate screen'
                     if state == 'viewer': assert b'\x1b[?1002;1003;1004;1006;1016l' in after and b'\x1b[?1049l' in after
                     if state == 'busy':
@@ -1128,7 +1128,7 @@ def check_suspend():
             term.until(at, [b'status='])
             term.until(term.raw.index(b'status=', at), [term.prompt])
             after = bytes(term.raw[at:])
-            assert b'status=0' in after and b'hanu session log ' not in after, after[-600:]
+            assert b'status=0' in after and b'Hanu session ' not in after, after[-600:]
             assert not any(seq in after for seq in (b'\x1b[?2026h', b'\x1b[6n', CLEAR)), after[-600:]
             os.write(term.fd, b'exit\r')
             assert reaped(term.pid) == 0
@@ -1200,7 +1200,7 @@ def check_exec():
             while not term.closed: term.pump(.05)
             after = bytes(term.raw[at:])
             assert code == 1 and cooked(term.fd), (code, after[-600:])
-            assert after.index(CLEAR) < after.index(b'hanu session log ') < after.index(hint), after[-600:]
+            assert after.index(CLEAR) < after.index(b'Hanu session ') < after.index(hint), after[-600:]
             assert after.count(b'FileNotFound') == 1, 'reported more than once: ' + repr(after[-600:])
             assert term.screen.primary is None
             print('exec failure:\n' + '\n'.join(line for line in term.screen.lines() if line.strip()), flush=True)

@@ -34,6 +34,7 @@ pub const Row = struct {
     id: ?[]const u8 = null,
     tokens_est: ?u64 = null,
     text: ?[]const u8 = null,
+    environment_notice: ?bool = null,
     tool_calls: ?[]const m.Call = null,
     opaque_ref: ?[]const u8 = null,
     opaque_refs: ?[]const []const u8 = null,
@@ -49,6 +50,7 @@ pub const Row = struct {
     }
 
     pub fn checkSpelling(row: Row, raw: []const u8) !void {
+        if (row.environment_notice != null and row.kind != .user) return error.InvalidRow;
         if (row.kind != .background_result) return;
         var buf: [126]u8 = undefined;
         const canonical = try std.fmt.bufPrint(&buf, "{{\"kind\":\"background_result\",\"id\":\"{s}\"}}", .{try row.backgroundId()});
@@ -316,7 +318,7 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
             .user_message => |msg| {
                 if (pending.len != 0) return error.UnclosedCalls;
                 staged_users += 1;
-                if (i > start) try appendRow(a, &out, .{ .kind = .user, .text = msg.text });
+                if (i > start) try appendRow(a, &out, .{ .kind = .user, .text = msg.text, .environment_notice = if (msg.environment_notice) true else null });
                 closed = false;
             },
             .model_turn => |turn| {

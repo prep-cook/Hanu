@@ -91,7 +91,10 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
             try developer(a, &items, content);
         },
         .note => try items.append(a, try value(a, .{ .role = "assistant", .content = try common.noteText(a, row) })),
-        .user => try items.append(a, try value(a, .{ .role = "user", .content = try common.wireText(a, row.text orelse return error.InvalidRow) })),
+        .user => {
+            if (row.environment_notice orelse false) try developer(a, &items, m.feedback.environment_notice);
+            try items.append(a, try value(a, .{ .role = "user", .content = try common.wireText(a, row.text orelse return error.InvalidRow) }));
+        },
         .assistant => {
             for (row.refs()) |ref| {
                 if (try hydrate(a, ref, in)) |item| try items.append(a, item);
@@ -137,6 +140,7 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
         try developer(a, &items, try a.print("[background_archive] {s}\n{s}\nArchive incomplete. The task can keep running. " ++ m.feedback.host_caution, .{ info, try m.feedback.facts(a, .{ .running = @intCast(in.running.?), .memory = in.memory }) }));
     }
     if (in.running != null or omitted != 0) try developer(a, &items, try m.feedback.backgroundSummary(a, in.running, in.memory, omitted));
+    if (in.environment_notice) try developer(a, &items, m.feedback.environment_notice);
     for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = try common.wireText(a, msg) }));
     return std.json.Stringify.valueAlloc(a, .{
         .type = if (wire == .ws) @as(?[]const u8, "response.create") else null,

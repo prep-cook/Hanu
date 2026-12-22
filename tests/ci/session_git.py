@@ -85,7 +85,7 @@ class SessionGit(unittest.TestCase):
         self.check_git(self.launch(self.repo, 'one'), 'heads/topic', self.repo)
 
     def test_detached(self):
-        self.launch(self.repo, 'one')
+        self.launch(self.repo, 'one', '--session-id', 'one', '-n', 'work')
         self.git('-C', self.repo, 'switch', '-q', '--detach')
         self.check_git(self.launch(self.repo, 'one', '-c'), '', self.repo)
 

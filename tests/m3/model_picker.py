@@ -274,8 +274,8 @@ def relaunch():
             press(t, b'dest', '❯ destination')
             at = len(t.raw)
             os.write(t.fd, b'\r')
-            t.until(at, [b'hanu session log '])
-            t.until(t.raw.find(b'hanu session log ', at), [t.osc('idle')])
+            t.until(at, [b'Hanu session not saved:'])
+            t.until(t.raw.find(b'Hanu session not saved:', at), [t.osc('idle')])
             t.submit('after')
             last = lab.wires[-1][1]
             assert users(last) == ['original', 'after'] and last['prompt_cache_key'] == target

@@ -675,7 +675,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
         if (kind == .transcript or kind == .progress or kind == .settings or kind == .model or kind == .help) continue;
         if (kind == .sessions) {
             // A real session picker cannot fall through to a document viewer.
-            var panel: O = .{ .sessions = try Sessions.init(a, &.{ .{ .id = "one" }, .{ .id = "two" } }, .{ .current = "me", .now_ms = 0 }) };
+            var panel: O = .{ .sessions = try Sessions.init(a, &.{ .{ .id = "one", .first = "one" }, .{ .id = "two", .first = "two" } }, .{ .current = "me", .now_ms = 0 }) };
             defer panel.deinit(a);
             try panel.render(&ui, a, win, pal);
             try t.expect(!try panel.mouse(&ui, .{ .col = 17, .row = 3, .kind = .press, .button = .left }));

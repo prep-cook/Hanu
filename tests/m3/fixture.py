@@ -162,7 +162,10 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         env=self.server.env
         try:
             self.guard(); env.posts+=1
-            self.exchange(json.loads(self.rfile.read(int(self.headers['Content-Length']))),False, -env.posts)
+            raw = self.rfile.read(int(self.headers['Content-Length']))
+            if hasattr(env, 'raw_posts'):
+                env.raw_posts.append(raw)
+            self.exchange(json.loads(raw), False, -env.posts)
         except (ConnectionResetError,BrokenPipeError):pass
         except Exception:env.errors.append(traceback.format_exc())
 
@@ -620,7 +623,7 @@ class Terminal:
         try:
             at = len(self.raw)
             os.write(self.fd, b'\x03\x03')
-            self.until(at, [b'hanu session log '])
+            self.until(at, [b'hanu session log ', b'Hanu session not saved:'])
             if self.shell:
                 # The shell exits with Hanu's status.
                 self.until(at, [self.prompt])

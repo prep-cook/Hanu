@@ -83,7 +83,10 @@ pub fn encode(a: A, profile: common.Profile, endpoint: []const u8, in: common.In
     if (in.instructions.len != 0) try messages.append(a, try Message.text(a, "system", in.instructions));
     for (in.history) |row| try messages.append(a, switch (row.kind) {
         .background_result => return error.BackgroundReplayUnsupported,
-        .user => try Message.text(a, "user", row.text orelse return error.InvalidRow),
+        .user => blk: {
+            if (row.environment_notice orelse false) try messages.append(a, try Message.text(a, "system", m.feedback.environment_notice));
+            break :blk try Message.text(a, "user", row.text orelse return error.InvalidRow);
+        },
         .note => .{ .role = "assistant", .content = .{ .string = try common.noteText(a, row) } },
         .assistant => try assistant(&stream, row, in.blobs),
         .tool_output => blk: {
@@ -92,6 +95,7 @@ pub fn encode(a: A, profile: common.Profile, endpoint: []const u8, in: common.In
             break :blk msg;
         },
     });
+    if (in.environment_notice) try messages.append(a, try Message.text(a, "system", m.feedback.environment_notice));
     for (in.messages) |msg| try messages.append(a, try Message.text(a, "user", msg));
     const tool = .{ .type = "function", .function = .{ .name = "bash", .description = common.bash_description, .parameters = common.ArgSchema } };
     const body = try stringify(a, .{

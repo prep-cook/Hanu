@@ -226,28 +226,24 @@ pub fn Replay(comptime Session: type) type {
             return .{ .io = io, .gpa = a, .dir = dir, .journal = log, .blobs = blobs, .working = working, .meta_mem = .init(a) };
         }
 
-        /// Read the immutable root without locking a live fork source. Recovery
-        /// checks the computed fingerprint again under the writer lock.
-        pub fn inspectEnvironment(a: A, arena: A, io: Io, dir: Io.Dir) !struct { hash: m.BlobHash, names: []const []const u8 } {
+        /// Keep former key variables out of the child environment, even for live forks.
+        pub fn inspectKeyNames(a: A, arena: A, io: Io, dir: Io.Dir, current: []const []const u8) ![]const []const u8 {
             var s = try handles(a, io, dir, .inspect);
             defer s.close();
             _ = try scanJournal(&s, a, .root, null);
-            try checkRoot(&s, null);
+            if (s.nodes.items.len == 0) return error.MissingSessionInit;
             const root = s.nodes.items[0].kind.session_init;
             if (root.key_names.len > 4) return error.InvalidNode;
-            const names = try arena.alloc([]const u8, root.key_names.len);
-            for (names, root.key_names) |*out, name| out.* = try arena.dupe(u8, name);
-            return .{ .hash = root.base_env_hash, .names = names };
+            const meta = try metadata.readMeta(s.meta_mem.allocator(), io, dir);
+            var names = std.StringArrayHashMapUnmanaged(void).empty;
+            for ([_][]const []const u8{ root.key_names, meta.private_env, current }) |set| for (set) |name| {
+                try names.put(arena, try arena.dupe(u8, name), {});
+            };
+            return names.keys();
         }
 
-        fn checkRoot(s: *const Session, hash: ?m.BlobHash) !void {
-            if (s.nodes.items.len == 0) return error.MissingSessionInit;
-            if (hash) |h| if (!s.nodes.items[0].kind.session_init.base_env_hash.eql(h)) return error.BaseEnvironmentMismatch;
-        }
-
-        /// Recovery's checks of a stored session, without repairing anything. A null base hash
-        /// skips the one check that depends on the caller's environment.
-        pub fn validate(s: *Session, a: A, tmp: A, meta: Meta, base_env_hash: ?m.BlobHash) !struct {
+        /// Recovery's checks of a stored session, without repairing anything.
+        pub fn validate(s: *Session, a: A, tmp: A, meta: Meta) !struct {
             scan: Scan,
             excluded: []const m.NodeId,
             snap: c.WorkingSnapshot,
@@ -255,7 +251,7 @@ pub fn Replay(comptime Session: type) type {
         } {
             s.meta = meta;
             const scan = try scanJournal(s, a, null, null);
-            try checkRoot(s, base_env_hash);
+            if (s.nodes.items.len == 0) return error.MissingSessionInit;
             if (meta.record_tip) |tip| if (endIndex(s, tip) == null) return error.InvalidMeta;
             var excluded: std.ArrayList(m.NodeId) = .empty;
             for (meta.unpublished) |id| {
@@ -288,13 +284,13 @@ pub fn Replay(comptime Session: type) type {
             return .{ .scan = scan, .excluded = excluded.items, .snap = snap, .epoch = epoch };
         }
 
-        /// Succeeds exactly when recovery would accept the session, identity and environment
+        /// Succeeds exactly when recovery would accept the session, identity
         /// aside. Read-only and lock-free, like writeLog.
         pub fn verify(a: A, io: Io, dir: Io.Dir) !void {
             var s = try handles(a, io, dir, .inspect);
             defer s.close();
             const tmp = s.meta_mem.allocator();
-            _ = try validate(&s, a, tmp, try metadata.readMeta(tmp, io, s.dir), null);
+            _ = try validate(&s, a, tmp, try metadata.readMeta(tmp, io, s.dir));
         }
 
         /// Copy one publication without taking the journal lock. The launcher owns the

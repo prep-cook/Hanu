@@ -59,6 +59,7 @@ const Batch = struct {
 pub const Salvage = struct {
     meta: ?metadata.Meta,
     meta_error: ?[]const u8 = null,
+    read_error: ?anyerror = null,
     batches: []const Batch,
     /// Root to head through every parsed batch; unverified batches only link it.
     lineage: []const Step = &.{},
@@ -108,6 +109,7 @@ fn salvage(a: A, io: Io, dir: Io.Dir, stop: Stop) !Salvage {
     sv.meta = metadata.readMeta(a, io, dir) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
         sv.meta_error = @errorName(err);
+        sv.read_error = err;
         break :blk null;
     };
     var batches: std.ArrayList(Batch) = .empty;
@@ -116,9 +118,9 @@ fn salvage(a: A, io: Io, dir: Io.Dir, stop: Stop) !Salvage {
         defer journal.close(io);
         sv.journal_mtime_ms = (try journal.stat(io)).mtime.toMilliseconds();
         try scan(a, io, journal, sv.meta, &batches, &bad, stop);
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => try bad.append(a, .{ .line = 0, .reason = @errorName(err) }),
+    } else |err| {
+        sv.read_error = err;
+        if (err != error.FileNotFound) try bad.append(a, .{ .line = 0, .reason = @errorName(err) });
     }
     sv.batches = batches.items;
     sv.bad = bad.items;
