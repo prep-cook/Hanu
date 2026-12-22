@@ -10,5 +10,5 @@
             .lazy = true,
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "THIRD_PARTY_LICENSES" },
 }
