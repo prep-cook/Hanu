@@ -19,6 +19,7 @@ const A = std.mem.Allocator;
 const posix = std.posix;
 const term = @import("term.zig");
 const i18n = @import("i18n.zig");
+const history = @import("transcript.zig");
 const projection = @import("projection.zig");
 
 const Opener = @import("opener.zig").Opener(App);
@@ -283,6 +284,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                         break :blk null;
                     }
                     if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
+                        if (s.view.ui.fullscreen and s.view.ui.chat.anchor != null) try Frame.ensureTranscript(s);
                         _ = try Commands.openLog(s, .smart);
                         return;
                     }
@@ -352,13 +354,14 @@ pub fn event(s: *App, e: framing.Event) !void {
                     try s.view.mutex.lock(s.io);
                     defer s.view.mutex.unlock(s.io);
                     switch (action) {
-                        // Scrollback is the terminal's. PgUp and Home open the viewer.
-                        .page_up, .home => {
+                        .page_up, .home, .page_down, .end => if (s.view.ui.fullscreen) {
+                            try Frame.ensureTranscript(s);
+                            history.navigate(&s.view, &s.view.ui.chat, k.k.codepoint);
+                        } else if (action == .page_up or action == .home) {
                             s.overlay = overlays.transcript(&s.view);
                             try Frame.ensureTranscript(s);
                             _ = try s.overlay.?.key(&s.view, k.k, false);
                         },
-                        .page_down, .end => {},
                         .thinking => s.overlay = overlays.progressView(&s.view),
                         .card => s.overlay = overlays.transcript(&s.view),
                         else => unreachable,
@@ -374,18 +377,17 @@ pub fn event(s: *App, e: framing.Event) !void {
 pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     _ = frame.reset(.retain_capacity);
     var size = try term.size(s.tty);
-    // A taller primary screen holds the frame up to 200 ms for the caret.
-    const moved = size.rows != s.region.rows or size.cols != s.region.cols;
     // The picker's state is read only under the lock.
-    const full = blk: {
+    const alternate = s.view.ui.fullscreen or blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         break :blk Frame.fullWindow(s);
     };
     // Ask for the caret on the primary screen, not the alternate one.
-    if (moved and !full and s.terminal.state.alt_screen) try Frame.leaveOverlay(s, s.tty.writer(), size.rows, size.cols);
+    const moved = !alternate and (size.rows != s.region.rows or size.cols != s.region.cols);
+    if (moved and s.terminal.state.alt_screen) try Frame.leaveOverlay(s, s.tty.writer(), size.rows, size.cols);
     var caret: ?[2]u16 = null;
-    if (!full and s.region.change(size.rows, size.cols) == .taller) {
+    if (!alternate and s.region.change(size.rows, size.cols) == .taller) {
         caret = try s.awaitCaret(200);
         // A signal or a Ctrl+Z read while waiting: paint nothing.
         if (s.quitting or !s.held) return -1;
@@ -596,8 +598,12 @@ pub fn relaunchOrSay(gpa: A, io: Io, cwd: []const u8, carry: relaunch.Carry, nex
     return 1;
 }
 
-pub fn writeExitLine(out: *Io.Writer, id: []const u8) void {
-    out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ id, id, id }) catch {};
+const Tokens = struct { input: u64, output: u64 };
+
+pub fn writeExitLine(out: *Io.Writer, id: []const u8, tokens: ?Tokens) void {
+    if (tokens) |t| {
+        out.print("Hanu session {s} · {d} input / {d} output tokens · hanu --resume {s}\n", .{ id, t.input, t.output, id }) catch {};
+    } else out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ id, id, id }) catch {};
     out.flush() catch {};
 }
 
@@ -625,12 +631,14 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     defer launch_dir.close(io);
     defer std.process.setCurrentDir(io, launch_dir) catch {};
     var ttybuf: [16384]u8 = undefined;
-    var tty = try term.open(io, &ttybuf);
+    const fullscreen = false;
+    var tty = try term.open(io, &ttybuf, fullscreen);
     // Whether Hanu still owned the terminal once shutdown had joined everything.
     var owned = false;
+    var tokens: ?Tokens = null;
     defer {
         term.close(io, &tty);
-        if (started and owned) writeExitLine(out, opts.session_id);
+        if (started and owned) writeExitLine(out, opts.session_id, tokens);
     }
     var vx = try term.init(io, gpa, base);
     defer term.deinit(&vx, gpa);
@@ -645,7 +653,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .a = gpa,
             .io = io,
             .host = host,
-            .ui = .{ .active = active },
+            .ui = .{ .active = active, .fullscreen = fullscreen },
             .lang = prefs.language,
             .tmux = base.get("TMUX") != null,
             .zone = if (zone) |*z| z else null,
@@ -683,6 +691,10 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     };
     defer {
         owned = Terminal.stopEngine(&app, &engine, owned);
+        if (started and app.view.ui.fullscreen) {
+            const usage = app.view.budget.usage;
+            tokens = .{ .input = usage.input, .output = usage.output };
+        }
         // No /resume relaunch starts a TUI without the terminal.
         if (!owned) {
             term.disown(io);
@@ -698,7 +710,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         // The receipts of stopped background slots too, unless the terminal
         // is not Hanu's any more: then nothing is written.
         owned = Terminal.owns(&app);
-        if (owned) Frame.printLate(&app) else term.disown(io);
+        if (!owned) term.disown(io) else if (!app.view.ui.fullscreen) Frame.printLate(&app);
     }
     // Startup lines sit under the header.
     app.view.notices = try prefs.take_log(logs.allocator());
@@ -714,16 +726,17 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     try projection.update(&app.view, .{ .cwd = engine.position().cwd });
     try projection.update(&app.view, .{ .status = .idle });
     // Layout supplies measured grapheme widths. Do not force an unqueried global terminal mode.
+    if (app.view.ui.fullscreen) try Frame.enter(&app, tty.writer(), try term.size(&tty));
     try vx.enableDetectedFeatures(tty.writer());
     try vx.setBracketedPaste(tty.writer(), true);
     try tty.writer().writeAll("\x1b[?u");
     try tty.writer().flush();
-    // Start the region at the shell's cursor, bottom-anchored.
-    const caret = try app.awaitCaret(500);
-    // SIGTERM or SIGHUP while waiting: nothing was drawn, nothing to resume.
-    if (app.quitting) return;
-    // After a Ctrl+Z read while waiting, the loop starts the region on `fg`.
-    if (app.held) try Terminal.startRegion(&app, try term.size(&tty), caret);
+    if (!app.view.ui.fullscreen) {
+        const caret = try app.awaitCaret(500);
+        if (app.quitting) return;
+        // After a Ctrl+Z read while waiting, the loop starts the region on `fg`.
+        if (app.held) try Terminal.startRegion(&app, try term.size(&tty), caret);
+    }
     started = true;
     if (prefs.started) |ready| ready.* = true;
     // Lines logged since, as during the caret wait, follow the restored history.

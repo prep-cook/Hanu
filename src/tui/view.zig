@@ -140,10 +140,11 @@ ui: struct {
     /// Another view's pool to intern links in, one that outlives this view's
     /// painted cells: the /resume preview's links stay readable after it closes.
     borrowed_links: ?*Doc.LinkPool = null,
+    fullscreen: bool = false,
     chat: Viewport = .{ .surface = .chat },
     transcript: Viewport = .{ .surface = .transcript },
     progress: Viewport = .{ .surface = .progress },
-    layout: ?struct { key: Viewport.Layout, count: usize, wraps_valid: bool = true } = null,
+    layout: ?struct { key: Viewport.Layout, count: usize, wraps_valid: bool = true, move_hint: bool = false, hint_until: ?i64 = null } = null,
     // The primary screen owns rows before commit. Lineage requires publication.
     commit: struct { block: usize = 0, row: usize = 0 } = .{},
     live_top: u16 = 0, // first row of the last live frame

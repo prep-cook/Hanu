@@ -223,6 +223,8 @@ class Screen:
         self.scrollback, self.replies = [], []
         self.ops = collections.Counter()
         self.syncs, self.syncing = 0, False
+        self.cursor_visible = True
+        self.mouse_modes = set()
         self.erased = 0  # syncs completed before the latest ED (ops['ED'] counts every ED)
         self.tail = b''
 
@@ -416,7 +418,11 @@ class Screen:
             self.ops['CSI ' + final] += 1  # unmodelled, e.g. DECSTBM 'r'
 
     def _mode(self, mode, on):
-        if mode == 2026:
+        if mode == 25:
+            self.cursor_visible = on
+        elif mode in (1000, 1002, 1003, 1004, 1006, 1016):
+            (self.mouse_modes.add if on else self.mouse_modes.discard)(mode)
+        elif mode == 2026:
             self.syncs += self.syncing and not on
             self.syncing = on
         elif mode == 1049 and on and self.primary is None:
@@ -458,7 +464,7 @@ class Terminal:
     process group, and pid is the shell's."""
     prompt = b'M3-SHELL$ '
 
-    def __init__(self, name, args=(), shell=False, *, nofile=None):
+    def __init__(self, name, args=(), shell=False, *, nofile=None, sentinel=None, ready=None):
         self.raw = bytearray()
         self.miss_caret = False
         self.screen = Screen(32, 110)
@@ -477,9 +483,11 @@ class Terminal:
                     resource.setrlimit(resource.RLIMIT_NOFILE, nofile)
                 os.chdir(project)
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 110, 0, 0))
+                if sentinel:
+                    os.write(1, sentinel + b'\n')
                 if shell:
                     os.environ['PS1'] = self.prompt.decode()
-                    os.execv(shutil.which('bash'), ['bash', '--norc', '--noprofile', '-i'])
+                    os.execv(shutil.which('bash'), ['bash', '--norc', '--noprofile', *(['--noediting'] if sentinel else []), '-i'])
                 os.execv(exe, ['hanu', *args])
             finally:
                 os._exit(127)
@@ -487,7 +495,7 @@ class Terminal:
             if shell:
                 self.until(0, [self.prompt])
                 os.write(self.fd, ' '.join([exe, *args]).encode() + b'\r')
-            self.until(0, [self.osc('idle')])
+            self.until(0, [ready or self.osc('idle')])
             self.pump(.08)
         except BaseException:
             self._close()

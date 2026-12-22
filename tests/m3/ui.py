@@ -46,10 +46,63 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
                 return stream(),False
             else:raise AssertionError(u)
         return [complete('r'+str(i),*items)],False
-    with Lab('ui',reply) as lab:
+    multiline = 'first line\nsecond line'
+    def fullscreen_reply(b, i, c):
+        if i == 1:
+            cmd = 'cd known && printf "%s:%s" "$HC_TEST" "$REX_TEST" > inherited'
+            return [complete('full1', tool('cd', cmd))], False
+        if i == 2:
+            return [complete('full2', answer('EARLY-HC'))], False
+        def events():
+            yield {'type':'response.output_text.delta', 'delta':'in flight HC'}
+            started.set()
+            release.wait(20)
+            text = '\n'.join(f'visible-{n}' for n in range(150))
+            yield complete('full3', answer(text + '\nPUBLISHED-HC'))
+        return events(), False
+
+    def fullscreen():
+        def visible(marker):
+            find(marker)
+            for n in ('0', '60'):
+                text = hc('read', '--json', '--lines', n, ui)['text']
+                assert text.count(marker) == 1 and '\x1b' not in text, (n, marker, text)
+        hc('run', '--bg', '--no-parent', '--no-notify', '--name', ui, '--cwd', str(project),
+           'env', 'HC_TEST=h', 'REX_TEST=r', 'hanu')
+        status('idle')
+        visible('Message Hanu…')
+        check_idle()
+        hc('send', '--if', 'idle', '--wait', '--timeout', '10', ui, multiline)
+        status('done')
+        visible('EARLY-HC')
+        assert users(lab.wires[0][1]) == [multiline] and len(lab.wires) == 2
+        assert (project/'known'/'inherited').read_text() == 'h:r'
+        wait(lambda: status('done').get('foreground', {}).get('cwd') == str(project/'known'), 'committed cwd')
+        send('stream')
+        assert started.wait(5)
+        status('working')
+        visible('in flight HC')
+        release.set()
+        hc('wait', '--timeout', '10', ui)
+        status('done')
+        visible('PUBLISHED-HC')
+        keys('home')
+        visible('EARLY-HC')
+        keys('ctrl+o')
+        visible('Transcript')
+        keys('q')
+        visible('EARLY-HC')
+        keys('end')
+        visible('PUBLISHED-HC')
+        exit_ui()
+        print('PASS fullscreen hc: active alternate grid at 0 and 60 lines', flush=True)
+
+    full = sys.argv[1:] == ['fullscreen']
+    with Lab('ui', fullscreen_reply if full else reply) as lab:
         try:
             start=hc('server','start');pid=start['pid'];assert pid>1 and start['live']==0 and start['finished']==0 and os.path.samefile(f'/proc/{pid}/exe','/tmp/bin/herdr-core')
             assert P('/tmp/run/herdr-core/default.sock').is_socket() and not hc('ls','--all')['terminals'];print('exclusive disposable hc',start,flush=True)
+            if full: return fullscreen()
             launch();sd=locate();meta=lambda:json.loads((sd/'meta.json').read_text())
             assert '◆ Hanu' in find('Message Hanu…');check_idle()
             keys('ctrl+o');find('Transcript');keys('ctrl+o')

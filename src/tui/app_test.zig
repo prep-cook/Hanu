@@ -4637,7 +4637,7 @@ fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
     try inlineFrame(&s, a, 40, 80, null);
     Terminal.release(&s);
     Frame.printLate(&s);
-    App.writeExitLine(w, view.session_id);
+    App.writeExitLine(w, view.session_id, null);
     return w.buffered();
 }
 
@@ -4755,7 +4755,7 @@ const page_up = "\x1b[5~";
 const page_down = "\x1b[6~";
 const wheel_up = "\x1b[<64;4;3M";
 
-fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool) !@import("viewport.zig") {
+fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool, full: bool) !@import("viewport.zig") {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -4776,7 +4776,8 @@ fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool) !@imp
     // The test TTY reports 80x40. Only the preceding frame has the old size.
     const cols: u16 = if (change == .resize_width or change == .a_rewrap_and_resize) 32 else 80;
     const rows: u16 = if (change == .resize_height or change == .a_rewrap_and_resize) 74 else 40;
-    try s.region.start(&vx, w, rows, cols, 0);
+    s.view.ui.fullscreen = full;
+    if (!full) try s.region.start(&vx, w, rows, cols, 0);
     var text: std.ArrayList(u8) = .empty;
     for (0..98) |n| try text.print(a, "a{d:0>2}{s}\n", .{ n, if (n < 17) " long enough to wrap at the old width" else "" });
     if (change == .b_toggle_thinking_at_end) _ = try s.view.block(.thought, text.items, false);
@@ -4788,7 +4789,7 @@ fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool) !@imp
         try picker.showTranscript("", "other", tv, cols, "");
         break :preview tv;
     } else viewer: {
-        try s.decoder.feed(&s, "\x0f");
+        if (!full) try s.decoder.feed(&s, "\x0f");
         break :viewer &s.view;
     };
     try projection.update(view, .{ .text = text.items });
@@ -4818,9 +4819,14 @@ fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool) !@imp
         try s.decoder.feed(&s, key);
         try t.expectEqual(0, counted.allocations);
     } else try s.decoder.feed(&s, key);
-    const vp = view.ui.transcript;
+    const vp = if (full) view.ui.chat else view.ui.transcript;
     try t.expect(history.ready(view, &vp));
     try Frame.paint(&s, a, w, 40, 80, null);
+    if (full) {
+        try t.expect(s.overlay == null and s.region.rows == 0);
+        try t.expectEqualDeep(vp, view.ui.chat);
+        return vp;
+    }
     try t.expectEqualDeep(vp, view.ui.transcript);
     if (std.mem.eql(u8, key, page_up)) switch (change) {
         .d_retry_answer_as_thought => try t.expectEqual(0, vp.selection.port.top),
@@ -4831,19 +4837,69 @@ fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool) !@imp
     return vp;
 }
 
+test "the model picker covers the bottom of fullscreen chat at its own height" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const w = tty.writer();
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, w);
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.closeOverlay();
+    s.tty = &tty;
+    s.terminal = &vx;
+    s.held = true;
+    s.view.ui.fullscreen = true;
+    var text: std.ArrayList(u8) = .empty;
+    const long: [60]u8 = @splat('z');
+    for (0..60) |n| try text.print(a, "chat {d:0>2} {s}\n", .{ n, long });
+    try projection.update(&s.view, .{ .text = text.items });
+    const rows = [_]@import("model_choice.zig").Row{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }};
+    s.overlay = .{ .model = .{
+        .arena = .init(s.a),
+        .versions = @splat(null),
+        .form = try @import("panel/model.zig").Form.init(&rows, "m", "m", .low, .model),
+    } };
+    const height = s.overlay.?.model.height();
+    const title = i18n.of(.en).picker.switch_model;
+    // The test TTY reports 80x40; one row is too short for the picker.
+    for ([_]u16{ 40, 1 }) |total| {
+        try Frame.paint(&s, a, w, total, 80, null);
+        const top = total -| height;
+        for (0..total) |y| {
+            const line = try screenRow(a, vx.window(), @intCast(y));
+            errdefer std.debug.print("rows={d}, y={d}: {s}\n", .{ total, y, line });
+            try t.expectEqual(total == 40 and y == top + 1, std.mem.indexOf(u8, line, title) != null);
+            try t.expectEqual(y < top, std.mem.indexOf(u8, line, "zzz") != null);
+        }
+        try t.expect(!vx.screen.cursor_vis);
+    }
+}
+
 test "transcript scroll matches a paint between the change and the key" {
     for (std.enums.values(ScrollChange)) |change| {
         for ([_][]const u8{ page_up, page_down, "\x1b[H", "\x1b[F", wheel_up }) |key| {
             errdefer std.debug.print("change={t}, key={any}\n", .{ change, key });
-            try std.testing.expectEqualDeep(try scrollAfter(change, key, true), try scrollAfter(change, key, false));
+            try std.testing.expectEqualDeep(try scrollAfter(change, key, true, false), try scrollAfter(change, key, false, false));
+            if (change != .preview and change != .b_toggle_thinking_at_end) {
+                try std.testing.expectEqualDeep(try scrollAfter(change, key, true, true), try scrollAfter(change, key, false, true));
+            }
         }
     }
 }
 
 test "twenty wheel steps on unchanged rows move sixty lines without a paint" {
     const burst: [20][wheel_up.len]u8 = @splat(wheel_up.*);
-    const vp = try scrollAfter(.open, std.mem.asBytes(&burst), true);
+    const vp = try scrollAfter(.open, std.mem.asBytes(&burst), true, false);
     try std.testing.expectEqual(1, vp.selection.port.top);
+    const chat = try scrollAfter(.open, std.mem.asBytes(&burst), true, true);
+    try std.testing.expectEqual(60, chat.selection.port.total - chat.selection.port.height - chat.selection.port.top);
 }
 
 test "viewer parity: retry replaces a streamed thought with an answer at the same byte" {
@@ -4895,6 +4951,11 @@ test "viewer parity: an edge drag to the painted bottom follows new output" {
 }
 
 test "viewer parity: one Page Up from chat writes only the target frame" {
+    try onePage(false);
+    try onePage(true);
+}
+
+fn onePage(full: bool) !void {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -4914,13 +4975,30 @@ test "viewer parity: one Page Up from chat writes only the target frame" {
     s.tty = &tty;
     s.terminal = &vx;
     s.held = true;
-    try s.region.start(&vx, w, 40, 80, 0);
+    s.view.ui.fullscreen = full;
+    if (!full) try s.region.start(&vx, w, 40, 80, 0);
     var text: std.ArrayList(u8) = .empty;
-    for (0..100) |n| try text.print(a, "row {d}\n", .{n});
+    for (0..100) |n| try text.print(a, "row {d}{s}\n", .{ n, if (n < 10) " wraps only at the narrower width" else "" });
     try projection.update(&s.view, .{ .user = text.items });
     const start = w.buffered().len;
     try s.decoder.feed(&s, "\x1b[5~");
     try Frame.paint(&s, a, w, 40, 80, null);
     try t.expectEqual(1, std.mem.count(u8, w.buffered()[start..], v.ctlseqs.sync_set));
-    try t.expectEqualStrings("  row 27", try screenRow(a, vx.window(), 2));
+    if (!full) return t.expectEqualStrings("  row 27", try screenRow(a, vx.window(), 2));
+    const vp = &s.view.ui.chat;
+    const port = &vp.selection.port;
+    try t.expectEqual(port.height - 1, port.total - port.top - port.height);
+    const top = port.top;
+    try t.expectEqualStrings("  row 29", try screenRow(a, vx.window(), 0));
+    const anchor = vp.anchor.?;
+    try projection.update(&s.view, .{ .text = "another line" });
+    try Frame.paint(&s, a, w, 20, 16, null);
+    try t.expectEqualStrings("  row 29", try screenRow(a, vx.window(), 0));
+    try t.expect(port.top > top);
+    try t.expectEqualDeep(anchor, vp.anchor.?);
+    try t.expectEqual(1, std.mem.count(u8, w.buffered(), v.ctlseqs.smcup));
+    try t.expectEqual(0, std.mem.count(u8, w.buffered(), v.ctlseqs.rmcup));
+    try t.expectEqual(0, s.view.ui.commit.block);
+    try s.decoder.feed(&s, "\x1b[F");
+    try t.expect(vp.anchor == null);
 }

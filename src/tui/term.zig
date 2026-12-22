@@ -16,7 +16,10 @@ pub fn recover() void {
     if (v.tty.global_tty) |*tty| {
         Handback.recovered = true;
         const w = tty.writer();
-        w.writeAll(v.ctlseqs.csi_u_pop ++ v.ctlseqs.mouse_reset ++ v.ctlseqs.bp_reset ++ v.ctlseqs.rmcup) catch {};
+        w.writeAll(v.ctlseqs.csi_u_pop ++ v.ctlseqs.mouse_reset ++ v.ctlseqs.bp_reset) catch {};
+        if (Handback.fullscreen) w.writeAll(v.ctlseqs.sync_reset ++ v.ctlseqs.sgr_reset ++ "\x1b]22;default\x1b\\") catch {};
+        // Inline reprints also hide the cursor before painting.
+        w.writeAll(v.ctlseqs.rmcup ++ v.ctlseqs.show_cursor) catch {};
         w.flush() catch {};
         if (comptime @hasField(v.Tty, "termios")) posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
     }
@@ -29,6 +32,7 @@ pub const Handback = struct {
     var owner: std.atomic.Value(std.Thread.Id) = .init(0);
     /// A panic handed the terminal back; `release` leaves it alone.
     pub var recovered = false;
+    var fullscreen = false;
 
     pub fn lock() void {
         const me = std.Thread.getCurrentId();
@@ -149,7 +153,7 @@ pub fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i3
     }
 }
 
-pub fn open(io: Io, ttybuf: []u8) !v.tty.PosixTty {
+pub fn open(io: Io, ttybuf: []u8, fullscreen: bool) !v.tty.PosixTty {
     // Bypass PosixTty.init: its SIGWINCH thread would reset the discipline
     // again after release, even from the background. Signals wakes us instead.
     const tty: v.tty.PosixTty = tty: {
@@ -157,6 +161,7 @@ pub fn open(io: Io, ttybuf: []u8) !v.tty.PosixTty {
         errdefer f.close(io);
         break :tty .{ .io = io, .fd = f, .termios = try v.tty.PosixTty.makeRaw(f.handle), .tty_writer = f.writerStreaming(io, ttybuf) };
     };
+    Handback.fullscreen = fullscreen;
     v.tty.global_tty = tty;
     return tty;
 }
@@ -246,7 +251,7 @@ pub fn Terminal(comptime App: type) type {
                     _ = posix.system.fcntl(fd, posix.F.SETFL, flags | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")));
                 }
             };
-            Frame.finishScreen(s);
+            if (!s.view.ui.fullscreen) Frame.finishScreen(s);
             const vx = s.terminal;
             const w = s.tty.writer();
             if (vx.screen_last.mouse_shape != .default) w.print(v.ctlseqs.osc22_mouse_shape, .{"default"}) catch {};
@@ -254,7 +259,10 @@ pub fn Terminal(comptime App: type) type {
             vx.screen_last.mouse_shape = .default;
             s.pointer = null;
             const unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
-            vx.resetState(w) catch {};
+            // A failed fullscreen startup before entry enabled no modes.
+            // resetState outside alternate would erase primary rows.
+            if (!s.view.ui.fullscreen or vx.state.alt_screen) vx.resetState(w) catch {};
+            vx.state.mouse = false;
             if (unicode) w.writeAll(v.ctlseqs.unicode_reset) catch {};
             w.writeAll(@import("term_proto").clear) catch {};
             w.flush() catch {};
@@ -274,6 +282,7 @@ pub fn Terminal(comptime App: type) type {
             s.held = true;
             v.tty.global_tty = s.tty.*;
             const w = s.tty.writer();
+            if (s.view.ui.fullscreen) try Frame.enter(s, w, try size(s.tty));
             try s.terminal.enableDetectedFeatures(w);
             try s.terminal.setBracketedPaste(w, true);
         }
@@ -295,13 +304,13 @@ pub fn Terminal(comptime App: type) type {
         pub fn reacquire(s: *App) !void {
             if (signaled(s) or !foreground(s)) return;
             try acquire(s);
-            const caret = try s.awaitCaret(500);
+            const caret = if (s.view.ui.fullscreen) null else try s.awaitCaret(500);
             // A Ctrl+Z or a signal read while waiting wins.
             if (!s.held or s.quitting) return;
-            const sz = try size(s.tty);
+            const sz = if (s.view.ui.fullscreen) null else try size(s.tty);
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
-            try startRegion(s, sz, caret);
+            if (sz) |grid| try startRegion(s, grid, caret);
             s.stale = false;
             // release told hc `clear`; the next frame repeats the current state.
             try s.view.emitStatus();

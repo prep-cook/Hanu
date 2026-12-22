@@ -851,7 +851,7 @@ def reaped(pid, seconds=8):
     raise AssertionError('no exit')
 
 
-def check_tmux():
+def check_tmux(fullscreen=False):
     """Optional Linux check in a normal pane, using its native copy-mode search."""
     def mux(*args):
         return subprocess.check_output(['tmux', '-L', 'panel', *args], cwd=project, text=True, timeout=8)
@@ -867,6 +867,8 @@ def check_tmux():
         sid = lab.cli('-p', 'old', '--json-events')[0]['start']['session_id']
         mux('new-session', '-d', '-x', '110', '-y', '32', 'bash --norc --noprofile -i')
         try:
+            if fullscreen:
+                keys('echo PRIMARY-SENTINEL', 'Enter')
             keys(f'{exe} --resume {sid}', 'Enter')
             see('REPLAY-END')
             see('Message Hanu')
@@ -876,10 +878,19 @@ def check_tmux():
                 keys('q', 'C-t', 'o'); see('read-only'); see('REPLAY-END')
                 keys('q'); see('Message Hanu')
             print(f'tmux: five viewer/follow round trips on 1500 rows: {time.monotonic()-start:.3f}s', flush=True)
-            assert marker not in screen() and mux('capture-pane', '-p', '-S', '-').count(marker) == 1
-            mux('copy-mode'); keys('-X', 'search-backward', marker)
-            assert marker in mux('display-message', '-p', '#{copy_cursor_line}')
-            keys('-X', 'cancel')
+            if fullscreen:
+                for mouse, width in (('off', '70'), ('on', '100')):
+                    mux('set-option', '-g', 'mouse', mouse)
+                    mux('resize-window', '-x', width, '-y', '24')
+                    keys('Home'); see(marker)
+                    keys('End'); see('REPLAY-END')
+                    assert marker not in screen()
+                keys('Home'); see(marker)
+            else:
+                assert marker not in screen() and mux('capture-pane', '-p', '-S', '-').count(marker) == 1
+                mux('copy-mode'); keys('-X', 'search-backward', marker)
+                assert marker in mux('display-message', '-p', '#{copy_cursor_line}')
+                keys('-X', 'cancel')
             for panel in (False, True):
                 if panel:
                     keys('C-o'); see('Transcript')
@@ -894,8 +905,15 @@ def check_tmux():
                 if panel:
                     see('Transcript'); keys('q')
                 see('Message Hanu')
-                assert tag in mux('capture-pane', '-p', '-S', '-')
+                if fullscreen: see(marker)
+                else: assert tag in mux('capture-pane', '-p', '-S', '-')
             keys('C-c', 'C-c'); see('Hanu session ' + sid)
+            if fullscreen:
+                history = mux('capture-pane', '-p', '-S', '-')
+                assert marker not in history and 'REPLAY-END' not in history and tag in history
+                assert history.count('Hanu session ' + sid) == 1
+                mux('copy-mode'); keys('-X', 'search-backward', 'PRIMARY-SENTINEL')
+                assert 'PRIMARY-SENTINEL' in mux('display-message', '-p', '#{copy_cursor_line}')
         finally:
             mux('kill-server')
     print('PASS tmux: copy-mode search and chat/panel suspend, bg, fg', flush=True)
@@ -913,6 +931,7 @@ def check_panic():
             term.until(at, [b'test panel panic'])
             before = bytes(term.raw[at:]).split(b'test panel panic')[0]
             assert before.index(b'Transcript') < before.index(b'\x1b[?1002;1003;1004;1006;1016l') < before.index(b'\x1b[?1049l')
+            assert BP_RESET + b'\x1b[?1049l\x1b[?25h' in before
             assert cooked(term.fd)
             assert term.screen.primary is None and 'PRIMARY-SENTINEL' in '\n'.join(term.screen.history())
             wait(lambda: term.pump(.05) or term.closed, 'panic diagnostics and exit')
@@ -1115,12 +1134,12 @@ def check_suspend():
             except ProcessLookupError: pass
 
 
-def check_hangup():
+def check_hangup(sentinel=None):
     """A real hangup, the PTY master closing, and SIGHUP while the terminal's output queue is
     full: Hanu exits through its handler with status 0 and never blocks on a write."""
     def reply(b,i,c): return [complete(str(i), answer('quiet'))],False
     with Lab('hangup', reply):
-        term = Terminal('hangup-close')
+        term = Terminal('hangup-close', sentinel=sentinel)
         try:
             os.close(term.fd)
             term.fd = os.open('/dev/null', os.O_RDWR)  # for _close
@@ -1130,7 +1149,7 @@ def check_hangup():
         finally:
             term._close()
         print('hangup: the master closed, status 0', flush=True)
-        term = Terminal('hangup-full')
+        term = Terminal('hangup-full', sentinel=sentinel)
         extra = None
         try:
             # Fill the queue through a second descriptor on the same terminal, then stop reading.
