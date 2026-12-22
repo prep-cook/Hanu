@@ -72,7 +72,7 @@ Cancel, `/rewind`, `/branch`, `/clear` and `/segment` advance the runtime Epoch 
 
 When interactive cancellation wins during a model request, wait for the provider task to finish. Unless Hanu is exiting, keep nonblank text from a cancelled stream or a completion that raced with cancellation. Charge the attempt once as usual. Never start its calls. Do not recover text from other failures or an earlier retry.
 
-Commit the staged messages and `interrupted` answer against the original Guard snapshot, ignoring the draft. Reset the WebSocket prefix and discard previews before reporting publication. Reconcile to the new head without settling the Guard again. Leave auto-wake disarmed and `auto_used` unchanged. Without text, reconcile to the old head.
+Commit the staged messages and `interrupted` answer against the original Guard snapshot, ignoring the draft. Discard previews before reporting publication. Reconcile to the new head, which resets the WebSocket prefix, without settling the Guard again. Leave auto-wake disarmed and `auto_used` unchanged. Without text, reconcile to the old head.
 
 To reconcile the head:
 

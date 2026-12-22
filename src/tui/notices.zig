@@ -12,7 +12,7 @@ pub fn interrupted(s: *const View, event: m.Interruption) !Text {
     const viewer = &i18n.of(s.lang).viewer;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(s.a);
-    if (event.answer == null) try out.print(s.a, "{s} (/{t})", .{ w.interrupted, event.action });
+    try out.print(s.a, "{s} (/{t})", .{ w.interrupted, event.action });
     for (event.calls) |call| {
         const label = switch (call.state) {
             .cancelled => w.cancel_warning,
@@ -29,8 +29,7 @@ pub fn interrupted(s: *const View, event: m.Interruption) !Text {
             .handed_to_background => w.call_bg,
             .queued, .running, .unknown => unreachable,
         };
-        if (out.items.len != 0) try out.append(s.a, '\n');
-        try out.print(s.a, "  {s}：Bash {f} · {s}", .{ label, std.json.fmt(call.call_id, .{}), state });
+        try out.print(s.a, "\n  {s}：Bash {f} · {s}", .{ label, std.json.fmt(call.call_id, .{}), state });
         if (call.state == .handed_to_background) {
             try out.print(s.a, " · {s}", .{call.task_id.?});
         } else if (call.state != .not_started) {

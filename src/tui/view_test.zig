@@ -3597,6 +3597,7 @@ test "interrupted answer replaces previews and has one localized caption live an
             } else {
                 try projection.update(&view, .{ .reasoning = "private" });
                 try projection.update(&view, .{ .text = "preview" });
+                _ = try view.block(.stop, "", false); // a local notice between previews
                 try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "never" } } });
                 try projection.update(&view, .rollback);
                 try projection.update(&view, .{ .published = @fromBackingInt(2) });
@@ -3605,16 +3606,13 @@ test "interrupted answer replaces previews and has one localized caption live an
                     .{ .call_id = "x", .command = "never", .state = .not_started },
                 } } });
                 try t.expectEqual(0, view.calls.items.len);
-                const facts = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
-                try t.expect(mem.find(u8, facts, "never") != null and mem.find(u8, facts, view.words().interrupted) == null);
-                try t.expect(mem.find(u8, facts, "Interrupted") == null);
             }
             const rows = try committedRows(a, &view, 80);
             const text = try mem.join(a, "\n", rows);
             try t.expectEqual(1, mem.count(u8, text, caption));
             try t.expectEqual(1, mem.count(u8, text, "joined"));
             try t.expectEqual(rowOf(rows, "joined").? + 1, rowOf(rows, caption).?);
-            try t.expect(mem.find(u8, text, "private") == null and mem.find(u8, text, "preview") == null);
+            for ([_][]const u8{ "private", "preview", "never" }) |gone| try t.expect(mem.find(u8, text, gone) == null);
         }
     }
 }

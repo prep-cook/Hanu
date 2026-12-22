@@ -799,14 +799,15 @@ test "interactive interruption keeps only public text and parks steering even wi
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "never", .{}));
 }
 
-test "interruption at join keeps a racing completion but not a provider failure, blank text or exit" {
+test "interruption at join keeps a racing completion but not a provider failure, blank text, exit or another command" {
     const Race = struct {
         r: *R = undefined,
         exit: bool = false,
+        command: R.Command = .cancel,
         fn cancel(ptr: *anyopaque, _: m.MeterSnapshot, _: ?R.ServedModel) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.r.exiting.store(self.exit, .release);
-            @import("controls.zig").Controls(R).command(self.r, .cancel) catch unreachable;
+            @import("controls.zig").Controls(R).command(self.r, self.command) catch unreachable;
         }
     };
     const done = complete(
@@ -819,7 +820,7 @@ test "interruption at join keeps a racing completion but not a provider failure,
         complete(
             \\{"type":"message","role":"assistant","content":[{"type":"output_text","text":"  "}]}
         ),
-        done,
+        done, done,
     }, 0..) |reply, i| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -834,7 +835,7 @@ test "interruption at join keeps a racing completion but not a provider failure,
             .key = "fixture",
             .mode = .sse,
         } };
-        var race: Race = .{ .exit = i == 3 };
+        var race: Race = .{ .exit = i == 3, .command = if (i == 4) .segment else .cancel };
         const env = std.process.Environ.Map.init(a);
         var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = &race, .charged = Race.cancel });
         defer r.deinit();

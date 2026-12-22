@@ -176,8 +176,10 @@ fn rollback(s: *View) void {
     while (i > 0) {
         i -= 1;
         const b = &s.blocks.items[i];
-        if (b.kind == .image or b.kind == .divider or b.kind == .background) continue;
-        if (!b.staged) break;
+        if (!b.staged) switch (b.kind) {
+            .user, .assistant, .thought, .bash => break,
+            else => continue, // local notices can sit between previews
+        };
         s.invalidate(i);
         if (b.kind == .bash) _ = s.calls.pop();
         var removed = s.blocks.orderedRemove(i);
@@ -253,12 +255,11 @@ pub fn update(s: *View, e: rt.Report) !void {
             if (event.answer) |answer| {
                 try finishIncomplete(s, answer, "", &.{}, .cancelled);
                 s.published_upto = s.blocks.items.len;
-                if (event.calls.len == 0) return;
+                return;
             }
             const text = try notices.interrupted(s, event);
             defer s.a.free(text);
             _ = try s.block(.interruption, text, false);
-            if (event.answer != null) return;
             const notice = try s.a.print("{s} · {s}", .{ s.words().interrupted, s.words().workspace });
             defer s.a.free(notice);
             try s.note(notice);

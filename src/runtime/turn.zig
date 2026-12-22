@@ -506,7 +506,6 @@ pub fn Turn(comptime Runtime: type) type {
                                 const committed = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
                                 nav.head = committed.head;
                                 batch.interrupted = turn.assistant_text;
-                                r.link.reset();
                                 try r.report(.rollback);
                                 try reportCommit(r, committed);
                             }
