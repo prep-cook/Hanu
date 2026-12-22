@@ -426,6 +426,13 @@ pub const Selection = struct {
         };
         if (!choice.save) return .{ .install = selected };
 
+        // A User effort binds to the model at the User layer, before overrides.
+        if (choice.model == null) {
+            const user = snap.inputs.layers.get(.user);
+            const default_model = if (user.raw == null) (schema.Settings{}).model else user.id;
+            if (!eql(u8, live.model, default_model)) return error.NotDefaultModel;
+        }
+
         // Match Config's locks on the effective settings before staging.
         var disk = snap.inputs.settings;
         _ = config.bind(&disk, snap.inputs.layers, snap.inputs.directory.get(disk.model) orelse .{}, false) catch null;

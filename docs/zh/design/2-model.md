@@ -66,7 +66,7 @@
 
 运行时在创建会话或恢复时用 `model/prompt.zig` 构建一次头。请求复用 `r.prompt`。头顺序为：`start_dir`、`os`、`shell`、指令、Skills 索引。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 保留该根和原始 `prompt_hash`。版本或 Skills 变化可能改变头。头稳定不能保证命中上游缓存。
 
-切换模型或推理强度时，运行时不重建 `r.prompt`，也不修改投影。其余输入固定时，调整推理强度只能改变 `reasoning.effort`（Responses WS 和 SSE）、`reasoning_effort`（Chat）或 `output_config.effort`（Messages）的字符串值。请求体的其他字节必须完全一致。
+`/model` 和 `/effort` 不修改 `session_init`、`r.prompt` 或投影。其余输入固定时，调整推理强度只能改变 `reasoning.effort`（Responses WS 和 SSE）、`reasoning_effort`（Chat）或 `output_config.effort`（Messages）的字符串值。请求体的其他字节必须完全一致。
 
 Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。两者的提示词都在 `bash` 指令之后始终附上一句 `Run hanu mcp ls in Bash to discover available MCP servers and tools.` 服务列表不改变前缀，也不改变工具 schema。
 

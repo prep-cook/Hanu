@@ -6,7 +6,7 @@ Frontends use `Runtime` queries instead of reading the session or mailbox. `mail
 
 ## Idle model selection
 
-Only the owner can install a choice. Refuse shutdown, an unusable or unsettled session, unknown effects, pending navigation, controls, steering or an eligible auto-wake. Never queue the choice. The owner admits no turn between validation, save and installation.
+The TTY must join the worker before confirming `/model` or `/effort`. A turn-end report alone does not return ownership. Only the owner can install a choice. Refuse shutdown, an unusable or unsettled session, unknown effects, pending navigation, controls, steering or an eligible auto-wake. Never queue the choice. The owner admits no turn between validation, save and installation.
 
 On an ID change, `install` copies the ID and replaces effort, price, window, soft budget and output limit together. `Budget.configured` retains measured counts. For the same ID, only effort changes. Confirmation sends no request and adds no journal record. It leaves the session ID, head, tasks, retry policy and past charges intact. Navigation retains the choice but still resets the link.
 

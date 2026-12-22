@@ -32,6 +32,8 @@ pub const registry = [_]Command{
     .{ .name = "/segment", .group = .session },
     .{ .name = "/cancel", .group = .session },
     .{ .name = "/ack-effects", .group = .session },
+    .{ .name = "/model", .group = .settings },
+    .{ .name = "/effort", .group = .settings },
     .{ .name = "/theme", .group = .settings, .args = .optional, .usage = "[NAME]" },
     .{ .name = "/retry", .group = .settings, .args = .optional, .usage = "[on|off|status]", .subs = &.{ "status", "on", "off" } },
     .{ .name = "/tui", .group = .settings },
@@ -286,8 +288,8 @@ test "a short popup scrolls with the selection and shows its group header" {
     screen.clear();
     p.paint(pal, .en, w, 0, 4, "/");
     try t.expectEqualStrings("M", w.readCell(0, 2).?.char.grapheme); // "Model & settings"
-    try t.expectEqualStrings("/", w.readCell(2, 3).?.char.grapheme); // "/theme"
-    try t.expectEqualStrings("t", w.readCell(3, 3).?.char.grapheme);
+    try t.expectEqualStrings("/", w.readCell(2, 3).?.char.grapheme); // "/model"
+    try t.expectEqualStrings("m", w.readCell(3, 3).?.char.grapheme);
     try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 3).?.char.grapheme);
 }
 
@@ -359,5 +361,9 @@ test "settings entries leave command prefixes unambiguous" {
     const p: Popup = .{};
     try t.expect(find("/status") != null and find("/config") != null);
     try t.expect(find("/stats") == null);
+    try t.expectEqualStrings("/model", p.selection("/m").?.name);
+    try t.expectEqualStrings("/effort", p.selection("/e").?.name);
+    try t.expectEqualStrings("/effort", p.selection("/ef").?.name);
+    try t.expectEqualStrings("/exit", p.selection("/ex").?.name);
     try t.expectEqualStrings("/compact", p.selection("/com").?.name);
 }

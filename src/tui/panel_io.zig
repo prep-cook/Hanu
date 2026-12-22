@@ -12,6 +12,9 @@ const overlays = @import("panel/overlays.zig");
 const Index = @import("panel/sessions_scan.zig");
 const Sessions = @import("panel/sessions.zig");
 const Usage = @import("panel/usage.zig");
+const Model = @import("panel/model.zig");
+const Choice = @import("model_choice.zig");
+const i18n = @import("i18n.zig");
 const Config = @import("panel/config.zig");
 const Settings = @import("panel/settings.zig");
 const Io = std.Io;
@@ -57,6 +60,80 @@ pub fn PanelIO(comptime App: type) type {
             if (s.opened.load(.monotonic) != opening) return;
             const list = sessionList(s) orelse return;
             list.index.live(list.arena.allocator(), git.git_branch, git.git_common_dir) catch {};
+        }
+
+        fn readModel(s: *App, mode: Model.Mode, draft: ?Choice.Choice) !Model {
+            var arena = std.heap.ArenaAllocator.init(s.a);
+            errdefer arena.deinit();
+            const catalog = try s.modelCatalog(arena.allocator());
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            const live = s.view.model;
+            const id = if (draft) |d| d.model orelse live else live;
+            const effort = if (draft) |d| d.effort else std.meta.stringToEnum(m.Effort, s.view.effort);
+            const form = try Model.Form.init(catalog.rows, live, id, effort, mode);
+            return .{ .arena = arena, .versions = catalog.versions, .form = form };
+        }
+
+        pub fn openModel(s: *App, mode: Model.Mode) !void {
+            const words = &i18n.of(s.view.lang).picker;
+            if (s.selection == null) return s.note(words.read);
+            const opening = s.opened.load(.monotonic);
+            var result = readModel(s, mode, null);
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            if (s.opened.load(.monotonic) != opening or s.overlay != null) {
+                if (result) |*panel| panel.deinit() else |_| {}
+                return;
+            }
+            const panel = result catch return s.view.note(words.read);
+            s.closeOverlay();
+            s.overlay = .{ .model = panel };
+        }
+
+        pub fn modelAction(s: *App, a: A, opening: u64, req: Choice.Choice) void {
+            const result = s.confirmModel(a, opening, req);
+            // A masked save changed the User layer. Reload its versions and
+            // model-bound settings so `s` can apply the draft without a write.
+            var refreshed: ?Model = null;
+            if (result) |done| {
+                if (done.project) refreshed = readModel(s, if (req.model == null) .effort else .model, req) catch null;
+            } else |_| {}
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            if (s.opened.load(.monotonic) != opening or s.overlay == null or s.overlay.? != .model) {
+                if (refreshed) |*panel| panel.deinit();
+                return;
+            }
+            const p = &s.overlay.?.model;
+            const words = &i18n.of(s.view.lang).picker;
+            const done = result catch |err| {
+                p.notice = if (err == error.NotDefaultModel) .not_default else .{ .text = switch (err) {
+                    error.Busy => words.busy,
+                    error.FileChanged => words.stale,
+                    error.RestartRequired => words.restart,
+                    error.UnsupportedEffort, error.EffortRequired => words.invalid_effort,
+                    error.InvalidConfig => words.invalid,
+                    else => if (req.save) words.failed else words.read,
+                } };
+                return;
+            };
+            if (done.env) |name| {
+                p.notice = .{ .text = std.fmt.bufPrint(&p.message, "{s} {s}", .{ name, words.locked }) catch words.failed };
+                return;
+            }
+            const text = Model.outcome(words, req.save, done);
+            if (refreshed) |panel| {
+                p.deinit();
+                p.* = panel;
+                p.notice = .{ .text = text };
+                return;
+            }
+            s.closeOverlay();
+            // confirmModel reserved this storage before the write.
+            s.view.clearFeedback();
+            s.view.hint.clearRetainingCapacity();
+            s.view.hint.appendSliceAssumeCapacity(text);
         }
 
         pub fn openSettings(s: *App, tab: Settings.Tab) !void {

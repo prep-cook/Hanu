@@ -2,6 +2,7 @@
 import json, os, pathlib, subprocess, sys, tempfile
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from settings import see
 from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, users, wait
 
 
@@ -74,12 +75,22 @@ def main():
             return [complete('active', tool('hold', 'touch running; while [ ! -f release ]; do sleep .05; done'))], False
         return [complete('r' + str(i), answer('done'))], False
 
+    catalog = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json'
+    catalog.write_text(json.dumps({'version': 1, 'models': {
+        'fixture': {'api': 'responses', 'default_effort': 'low'},
+        'variant': {'api': 'responses', 'default_effort': 'high'},
+    }}))
     with Lab('fork', reply) as lab, Terminal('fork', ('--session-id', 'live')) as term:
+        term.submit('/model', None)
+        see(term, 'Enter save default')
+        os.write(term.fd, b'\x1b[Fs')
+        see(term, 'Applied to this session only.')
         term.submit('FIRST')
         source = locate('live')
         original = lab.snapshot(source, 'before')
         first_conn, first = lab.wires[-1]
         assert first['prompt_cache_key'] == 'live'
+        assert (first['model'], first['reasoning']['effort']) == ('variant', 'high')
         start = lab.cli('--resume', 'live', '--fork', '-n', 'experiment', '--session-id', 'copy',
                         '-p', 'SEPARATE', '--json-events')[0]['start']
         assert start['resumed'] and start['forked_from'] == 'live' and start['session_id'] == 'copy', start
@@ -90,11 +101,14 @@ def main():
         fork = lab.wires[-1][1]
         assert users(fork) == ['FIRST', 'SEPARATE'] and fork['prompt_cache_key'] == 'copy'
         assert 'previous_response_id' not in fork
+        assert (start['model'], start['effort']) == ('fixture', 'low')
+        assert (fork['model'], fork['reasoning']['effort']) == ('fixture', 'low')
         assert lab.snapshot(source, 'after') == original
         assert os.waitpid(term.pid, os.WNOHANG) == (0, 0)
         term.submit('NEXT')
         conn, last = lab.wires[-1]
         assert conn == first_conn and last['previous_response_id'] == 'r1', last
+        assert (last['model'], last['reasoning']['effort']) == ('variant', 'high')
         assert users(last) == ['NEXT'] and last['prompt_cache_key'] == 'live'
         assert 'SEPARATE' not in (source / 'session.jsonl').read_text()
         assert 'NEXT' not in (copy / 'session.jsonl').read_text()

@@ -59,7 +59,7 @@ Batch-end `[context edit rejected: …]` uses the synchronous diagnostic format.
 
 The runtime builds the header once at session creation or resume with `model/prompt.zig`. Requests reuse `r.prompt`. Header order: `start_dir`, `os`, `shell`, instructions, Skills index. `start_dir` is the root `session_init.initial_shell.cwd`, not the current directory. `--resume` preserves that root and the original `prompt_hash`. Version or Skills changes can alter the header. A stable header cannot guarantee upstream cache hits.
 
-Changing model or effort neither rebuilds `r.prompt` nor edits the projection. With all other request inputs fixed, changing effort changes only the quoted value of `reasoning.effort` (Responses WS and SSE), `reasoning_effort` (Chat) or `output_config.effort` (Messages). All other request body bytes must match.
+`/model` and `/effort` leave `session_init`, `r.prompt` and the projection unchanged. With all other request inputs fixed, changing effort changes only the quoted value of `reasoning.effort` (Responses WS and SSE), `reasoning_effort` (Chat) or `output_config.effort` (Messages). All other request body bytes must match.
 
 Agent and Advisor expose only `bash(command, timeout_s?, cwd?, description?)`. Both prompts always follow the `bash` instructions with `Run hanu mcp ls in Bash to discover available MCP servers and tools.` The server list changes neither the prefix nor the tool schema.
 

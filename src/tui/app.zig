@@ -157,7 +157,14 @@ pub fn confirmModel(s: *App, a: A, opening: u64, choice: ModelChoice.Choice) !Mo
     if (s.quitting or !try Worker.joinFinished(s) or s.worker != null) return error.Busy;
     const mail = s.engine.mail();
     if (mail.work and !mail.commands) try s.engine.drainCommands();
-    if (s.opened.load(.monotonic) != opening) return error.StaleOpening;
+    // Draining can replace or dismiss the picker. No worker remains
+    // to change it between this check and the synchronous save.
+    {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        if (s.opened.load(.monotonic) != opening or s.overlay == null or s.overlay.? != .model) return error.StaleOpening;
+        try s.view.hint.ensureTotalCapacity(s.a, @import("panel/model.zig").outcome_capacity);
+    }
     try s.engine.checkSelection();
     const service = s.selection.?;
     const result = try service.confirm(service.ctx, a, s.engine.selection(), choice);
@@ -168,6 +175,8 @@ pub fn confirmModel(s: *App, a: A, opening: u64, choice: ModelChoice.Choice) !Mo
         s.view.model = s.engine.opts.model;
         s.view.effort = s.engine.opts.reasoning_effort;
         s.view.budget = s.engine.budget;
+        if (choice.model != null) s.view.selection_info.session_model = !choice.save;
+        s.view.selection_info.session_effort = !choice.save;
     }
     return result;
 }
@@ -246,6 +255,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var move: ?rt.MoveToken = null;
             var picked: ?Sessions.Action = null;
             var config_request: ?Config.Request = null;
+            var model_request: ?ModelChoice.Choice = null;
             var kept = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
@@ -290,6 +300,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 switch (act) {
                     .none, .agents, .stats => {},
                     // The overlay owns the text; keep a copy past the lock.
+                    .model => |save| model_request = try o.model.request(kept.allocator(), save),
                     .config => |action| config_request = try o.settings.config.request(kept.allocator(), action),
                     .session => |asked| picked = try asked.copy(kept.allocator()),
                     .close, .rewind => s.closeOverlay(),
@@ -304,6 +315,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             if (modal) |action| {
                 // A closed settings panel leaves no read behind; joined outside the lock they take.
                 if (action == .close) PanelIO.stopReaders(s);
+                if (model_request) |req| PanelIO.modelAction(s, kept.allocator(), opening, req);
                 if (config_request) |req| PanelIO.configAction(s, opening, req);
                 if (action == .agents) PanelIO.readAgents(s, opening);
                 if (action == .stats) PanelIO.readStats(s, opening);

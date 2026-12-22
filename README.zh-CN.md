@@ -24,7 +24,9 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 执行 `hanu status` 可查看[密钥来源](docs/zh/guide/configuration.md)，不会发送请求。环境变量中的非空密钥优先于匹配的已保存密钥。通过非回环 HTTP 发送密钥前 Hanu 会发出警告；访问远程网关请使用 HTTPS。
 
-在对话中，`/status` 显示当前会话和密钥来源。`/config` 显示各项配置的生效值和来源。按 `[` 或 `]` 选择用户或项目配置，按 `Enter` 编辑。按 `Ctrl+S` 确认更改，再按 `Enter` 保存。`/usage` 显示本次会话的用量。在用量页按 `Tab` 查看本机统计。按 `[` 或 `]` 切换概览和模型视图，按 `r` 更改统计范围，按 `Esc` 关闭面板。
+在对话中，用 `/model` 从本地目录选择模型，用 `/effort` 单独调整推理强度。按 `Enter` 保存为用户默认值，按 `s` 仅应用于当前会话。只有当前模型是用户默认模型时，才能用 `/effort` 保存推理强度。如果[项目配置](docs/zh/design/5.1-config.md#model-choices)覆盖了新默认值，保存后当前会话不变。
+
+`/status` 显示当前会话和密钥来源。`/config` 显示各项配置的生效值和来源。按 `[` 或 `]` 选择用户或项目配置，按 `Enter` 编辑。按 `Ctrl+S` 确认更改，再按 `Enter` 保存。`/usage` 显示本次会话的用量。在用量页按 `Tab` 查看本机统计。按 `[` 或 `]` 切换概览和模型视图，按 `r` 更改统计范围，按 `Esc` 关闭面板。
 
 用户和项目配置都可编辑 `skills_dirs`。要编辑 `extra_headers` 和 `mcp_servers`，请选择用户配置。在[条目列表](docs/zh/design/5.2-tui.md#editing-settings)中按 `a` 添加、`e` 编辑、`d` 删除，按 `Ctrl+G` 返回主列表。Hanu 在屏幕上隐藏请求头的值和 MCP 参数，但会将它们以明文写入 `config.json`。
 

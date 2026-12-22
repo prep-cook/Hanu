@@ -41,6 +41,11 @@ fn fixture(a: A, kind: Kind) !O {
         .transcript => .transcript,
         .progress => .{ .progress = .{} },
         .settings => .{ .settings = .{} },
+        .model => .{ .model = .{
+            .arena = .init(a),
+            .versions = @splat(null),
+            .form = try @import("model.zig").Form.init(&.{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }}, "m", "m", .low, .model),
+        } },
         .sessions => .{ .sessions = try Sessions.init(a, &.{}, .{ .current = "me", .now_ms = 0 }) },
     };
 }
@@ -119,11 +124,12 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
                 try t.expect(p.text.top <= p.text.last());
                 for (p.text.body.rows.items) |row| try t.expect(std.unicode.utf8ValidateSlice(p.text.body.text.items[row.start..row.end]));
             },
-            .progress, .sessions, .transcript, .settings => {
+            .progress, .sessions, .transcript, .settings, .model => {
                 const w = try testScreen(a, 60, @intCast(page + 4));
                 try panel.render(&ui, a, w, ui.palette());
                 switch (panel.*) {
                     .progress => |*p| try t.expect(p.list.top <= (try Progress.lines(a, &ui, ui.now())).list.len),
+                    .model => |*p| try t.expect(p.form.picker.selected == 0),
                     .sessions => |*p| try t.expect(p.index.chosen() == null and p.list.top == 0),
                     .transcript => try t.expect(ui.ui.transcript.selection.port.top <= ui.ui.transcript.selection.port.total),
                     .settings => |*p| {
@@ -660,7 +666,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (std.enums.values(Kind)) |kind| {
         // Their own layouts, tested with them; /help lays out its own rows.
-        if (kind == .transcript or kind == .progress or kind == .settings or kind == .help) continue;
+        if (kind == .transcript or kind == .progress or kind == .settings or kind == .model or kind == .help) continue;
         if (kind == .sessions) {
             // A real session picker cannot fall through to a document viewer.
             var panel: O = .{ .sessions = try Sessions.init(a, &.{ .{ .id = "one" }, .{ .id = "two" } }, .{ .current = "me", .now_ms = 0 }) };
@@ -928,7 +934,7 @@ test "/help: headings, keys and one description column inside the margins at 120
                 rows += 1;
             }
         }
-        try t.expectEqual(18, rows);
+        try t.expectEqual(20, rows);
         try t.expectEqualStrings("Ctrl+B", words.help.groups[0].rows[3].key);
         // The warning in its colour, after the glyph.
         const warn = for (2..59) |y| {
@@ -1796,4 +1802,105 @@ test "Overlay consumes Esc in a log filter before switching to a bookmarked comm
     try t.expectEqualStrings("printf", o.command.call.back.?.query.line.text());
     try t.expectEqualStrings("printf x", o.command.text.body.text.items);
     try t.expectEqual(Action.logs, try o.key(&ui, .{ .codepoint = v.Key.escape }, false));
+}
+
+test "model picker cells keep CJK notes, live choice and exact prices apart at both widths" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var rows: [8]@import("../model_choice.zig").Row = undefined;
+    const notes = try std.mem.concat(a, u8, &@as([70][]const u8, @splat("測試")));
+    for (&rows, 0..) |*row, i| row.* = .{
+        .model = try a.print("model-{d}", .{i}),
+        .notes = notes,
+        .levels = .initMany(&.{ .low, .high }),
+        .effort = .low,
+        .price = if (i == 0) null else .{ .input = 0, .output = 1 },
+        .context_window = 128000,
+        .context_budget = 0,
+        .max_tokens = null,
+    };
+    var o: O = .{ .model = .{
+        .arena = .init(a),
+        .versions = @splat(null),
+        .form = try @import("model.zig").Form.init(&rows, "model-0", "model-0", .low, .model),
+    } };
+    defer o.deinit(a);
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "model-0", .effort = "low" };
+    defer ui.deinit();
+    try o.scroll(&ui, 3);
+    try t.expect((try o.key(&ui, .{ .codepoint = v.Key.enter }, false)) == .none);
+    for (std.enums.values(i18n.Language)) |lang| for ([_]u16{ 120, 60 }) |cols| {
+        ui.lang = lang;
+        const w = try testScreen(a, cols, o.model.height());
+        try o.render(&ui, a, w, ui.palette());
+        const header = try screenRow(a, w, 1);
+        try t.expect(std.mem.endsWith(u8, header, "model-0 · low"));
+        const words = &i18n.of(lang).picker;
+        try t.expectEqualStrings(words.replay, std.mem.trim(u8, try screenRow(a, w, 12), " "));
+        for ([_]u16{ 2, 11, 14 }) |y| try t.expectEqualStrings("", try screenRow(a, w, y));
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 4), "?"));
+        const selected = try screenRow(a, w, 7);
+        try t.expect(std.mem.startsWith(u8, selected, kit.glyph.select ++ " model-3"));
+        try t.expect(std.mem.find(u8, selected, kit.glyph.ellipsis) != null);
+        try t.expect(std.mem.endsWith(u8, selected, "$0/$0.000000001"));
+        try t.expectEqual(cols - 2, theme.width(selected));
+        try t.expectEqualStrings("  " ++ kit.glyph.effort ++ "  [low]  high", try screenRow(a, w, 8));
+        try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 9), "  model-4"));
+        try t.expect(std.mem.find(u8, try screenText(a, w), "model-6") == null);
+        try t.expect((try o.key(&ui, .{ .codepoint = v.Key.enter }, false)).model);
+        for ([_]u16{ 1, 4, 10 }) |h| {
+            try o.render(&ui, a, try testScreen(a, cols, h), ui.palette());
+            try t.expect((try o.key(&ui, .{ .codepoint = 's' }, false)) == .none);
+        }
+    };
+    try o.scroll(&ui, -3);
+    const same = try testScreen(a, 60, o.model.height());
+    try o.render(&ui, a, same, ui.palette());
+    try t.expectEqualStrings("", try screenRow(a, same, 12));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, same, 4), kit.glyph.select ++ " model-0"));
+}
+
+test "effort picker omits the replay row and keeps the running effort on long IDs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id = "model-with-a-long-name-that-does-not-fit-in-the-picker-header";
+    const row: @import("../model_choice.zig").Row = .{
+        .model = id,
+        .levels = .initMany(&.{ .low, .high }),
+        .effort = .low,
+        .price = null,
+        .context_window = 0,
+        .context_budget = 0,
+        .max_tokens = null,
+        .notes = null,
+    };
+    var o: O = .{ .model = .{
+        .arena = .init(a),
+        .versions = @splat(null),
+        .form = try @import("model.zig").Form.init(&.{row}, id, id, .high, .effort),
+    } };
+    defer o.deinit(a);
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = id, .effort = "low" };
+    defer ui.deinit();
+    for (std.enums.values(i18n.Language)) |lang| {
+        ui.lang = lang;
+        const w = try testScreen(a, 60, o.model.height());
+        try o.render(&ui, a, w, ui.palette());
+        const words = &i18n.of(lang).picker;
+        try t.expect(std.mem.find(u8, try screenText(a, w), words.replay) == null);
+        try t.expectEqual(8, w.height);
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 1), kit.glyph.ellipsis ++ " · low"));
+        try t.expectEqualStrings("  " ++ kit.glyph.effort ++ "  low  [high]", try screenRow(a, w, 3));
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 5), words.cycle));
+        o.model.notice = .not_default;
+        const narrow = try testScreen(a, 60, o.model.height());
+        try o.render(&ui, a, narrow, ui.palette());
+        const notice = try screenRow(a, narrow, 5);
+        try t.expect(std.mem.find(u8, notice, " s ") != null and std.mem.find(u8, notice, "/model") != null);
+        o.model.notice = .none;
+    }
 }

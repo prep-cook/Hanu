@@ -118,6 +118,16 @@ test "headless slash grammar leaves unknown text literal and refuses TUI control
     for ([_][]const u8{ "/context", "/theme moon", "/copy bash", "/pager id", "/logs", "/help", "/image file", "/rewind" }) |s|
         try std.testing.expectError(error.TuiOnly, rt.control(s));
     try std.testing.expect((try rt.control("/contextual")) == null);
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    inline for (.{ "/model", "/effort" }) |verb| {
+        try std.testing.expectError(error.TuiOnly, rt.control(verb));
+        try std.testing.expectError(error.TuiOnly, rt.control(verb ++ " high"));
+        try std.testing.expect((try rt.control(verb ++ "s")) == null);
+        try std.testing.expectError(error.InvalidControl, input.command(ar.allocator(), "{\"control\":\"" ++ verb ++ "\"}"));
+        const literal = try input.command(ar.allocator(), "{\"user\":\"" ++ verb ++ "\"}");
+        try std.testing.expectEqualStrings(verb, literal.steer);
+    }
 }
 
 test "heartbeat requires quiet, the same turn, an empty unlocked stream and a writable pipe" {

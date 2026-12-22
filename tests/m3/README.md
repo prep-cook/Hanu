@@ -90,6 +90,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `w4_budget.py` | full edits, cache accounting, soft budgets, warning colors and PTY restores |
 | `language.py` (fast, TUI) | `HANU_LANGUAGE` and the `language` key over the locale: translated popup lines and `/help` title |
 | `settings.py` (fast, TUI) | CLI and running Status, credential sources, Config sources, Usage and lazy Stats, resize, suspend and busy Esc |
+| `model_picker.py` (fast, TUI) | Inline model and effort choices, busy refusals, config precedence, WS and SSE replay, resume, fork, costs and headless slash handling |
 | `config.py` (fast, TUI) | Scalar forms, scopes, CLI parity, review, reset, previews and stale saves |
 | `config_collections.py` (fast, TUI) | Skills order, header and MCP validation, per-key masking, suspend, paste rejection, tab re-entry, journal isolation and viewer copy |
 | `groups.py` (fast, TUI) | three Bash calls in one turn commit as one group line with the failing call's tail |

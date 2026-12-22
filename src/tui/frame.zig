@@ -64,9 +64,10 @@ pub fn Frame(comptime App: type) type {
             return .{ .screen = screen, .width = cols, .height = rows, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
         }
 
-        /// The /resume list, drawn as a bottom panel on the primary
+        /// The model picker and /resume list, drawn as a bottom panel on the primary
         /// screen; the /resume preview takes the alternate screen like the other overlays.
         pub fn panel(s: *App) ?*overlays.Overlay {
+            if (s.overlay != null and s.overlay.? == .model) return &s.overlay.?;
             const list = PanelIO.sessionList(s) orelse return null;
             return if (list.mode == .preview) null else &s.overlay.?;
         }
@@ -156,7 +157,7 @@ pub fn Frame(comptime App: type) type {
             var top: u16 = undefined;
             var cover: usize = undefined;
             if (panel(s)) |o| {
-                const keep = panelKeep(r.rows, r.cols);
+                const keep = if (o.* == .model) r.rows -| o.model.height() else panelKeep(r.rows, r.cols);
                 top = keep;
                 cover = r.tail.items.len -| keep;
                 try o.render(&s.view, a, live.child(.{ .y_off = top }), s.view.palette());
