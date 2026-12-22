@@ -189,7 +189,10 @@ pub fn Accounting(comptime Runtime: type) type {
                 .ledger_truncated = cost.truncated,
                 .usage = .{ .own = r.spend, .children_cost_microusd = cost.children, .elapsed_ms = elapsedMs(r) },
             };
-            if (info.changed(a, r)) |files| facts.changed_files = files else |err| facts.changed_files_error = @errorName(err);
+            if (info.changed(a, r)) |files| facts.changed_files = files else |err| {
+                if (err == error.Canceled) return err;
+                facts.changed_files_error = @errorName(err);
+            }
             const sv = try inventory.read(a, r.io, r.session.dir);
             const h = try inventory.handoffOf(a, r.opts.session_id, &sv, facts);
             const stem = try a.print("{s}-t{d}", .{ info.nonce, turn });

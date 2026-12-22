@@ -4,6 +4,12 @@
 
 `--json-events` reads one JSON object per stdin line: `{"user":"text"}`, `{"cancel":true}`, or `{"control":"/retry off"}`. An optional `-p PROMPT` starts the first turn. The stream opens with one schema-2 `start` record (or `start_error` if startup fails) and emits one `result` with `stop_reason` per turn; controls emit no `result`. EOF finishes the active turn and drains queued input before exit. Pipe or file JSON input is read until EOF; terminal stdin is ignored, so `-p PROMPT --json-events` exits after the first turn.
 
+SIGHUP (`129`), SIGINT (`130`), SIGQUIT (`131`) and SIGTERM (`143`) cancel the active turn. Hanu stops the foreground Bash process group before exiting. Further signals cannot interrupt this cleanup. If Hanu started with SIGHUP ignored (for example, under `nohup`), it keeps ignoring SIGHUP.
+
+After cleanup, Hanu gives the handoff and turn file capture a total of 5 seconds. If time runs out, Hanu skips the remaining work and still writes the result. Output has a separate limit: Hanu stops writing only if the stream accepts no bytes for 500 ms. A stalled reader may miss part or all of the last record.
+
+Hanu exits with the first signal’s code. If another signal arrives after cleanup, Hanu exits immediately with the new signal’s code.
+
 With `-p` or `--json-events`, set process-wide limits such as `--max-turns 10 --max-cost 0.50 --timeout 30m`. Hanu counts completed model responses, charges reported usage even on failed attempts, and includes idle time. By default the model receives a notice on the next tool receipt and can continue; `--hard-limits` blocks the next request (exit `3`) or cancels on timeout (`124`). A sent request can exceed the limit, so use a gateway budget for a strict cap. `stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`. A limit reason can also mean the turn completed after a soft notice.
 
 For `--max-cost`, set `price.input` and `price.output` in the model catalog. Kimi and Messages also require `price.cache_write`. If a required rate is missing, a soft limit warns and cost stays unknown; `--hard-limits` exits before sending a request (`CostUnenforceable`, exit `2`). If cost becomes unknown during a run, a hard cost limit blocks the next request or retry.

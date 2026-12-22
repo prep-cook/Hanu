@@ -71,7 +71,7 @@ pub fn deadlineFromNow(io: Io, timeout: ?Io.Duration) Io.Clock.Timestamp {
 }
 
 pub fn run(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: Options) ![]const u8 {
-    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = base, .stdin = if (opts.stdin) |file| .{ .file = file } else .ignore, .stdout = .pipe, .stderr = .ignore });
+    var child = try @import("child.zig").spawn(io, .{ .argv = argv, .environ_map = base, .stdin = if (opts.stdin) |file| .{ .file = file } else .ignore, .stdout = .pipe, .stderr = .ignore });
     defer {
         if (child.id) |pid| posix.kill(pid, .KILL) catch {};
         child.kill(io);

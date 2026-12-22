@@ -22,7 +22,7 @@ Inside `src/config/`:
 
 `src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync.
 
-`src/exec/git.zig` owns the launch and status probes. `src/exec/bash.zig` shares its executable lookup and non-reaping exit check. `src/exec/turn_diff.zig` uses the Git runner directly and clears inherited `GIT_*` variables for each scan.
+`src/exec/child.zig` launches Bash and Git with SIGHUP, SIGINT, SIGQUIT and SIGTERM unblocked and their default actions restored. `src/exec/git.zig` owns the launch and status probes. `src/exec/bash.zig` shares its executable lookup and non-reaping exit check. `src/exec/turn_diff.zig` uses the Git runner directly and clears inherited `GIT_*` variables for each scan.
 
 In `src/store/`:
 
@@ -44,7 +44,7 @@ Inside `src/headless/`:
 - `root.zig` owns launch and shutdown. It creates the host before the runtime and releases it after runtime shutdown. Only test builds load `headless_test.zig`.
 - `input.zig` reads bounded JSONL commands. `controller.zig` reserves turns, queues input and handles cancellation, deadlines and handoffs.
 - `host.zig` renders plain text, JSONL and terminal status. `heartbeat.zig` tracks quiet periods and checks the active turn before trying the output stream. The turn and stream locks never nest.
-- `signals.zig` handles SIGINT and worker completion with `signalfd` on Linux and `kqueue` on macOS.
+- `signals.zig` handles termination signals and worker completion with `signalfd` on Linux and `kqueue` on macOS.
 
 Inside `src/tui/`:
 

@@ -109,10 +109,26 @@ pub fn Job(comptime Runtime: type) type {
             j.r.queue.output(j.r.io, j.r.gpa, j.token.key, j.call.call_id, parts, total);
         }
 
+        fn execute(j: *Self) !m.ToolExec {
+            const r = j.r;
+            {
+                r.queue.mutex.lockUncancelable(r.io);
+                defer r.queue.mutex.unlock(r.io);
+                if (r.exiting.load(.acquire)) return error.Canceled;
+                r.command_count += 1;
+            }
+            defer {
+                r.queue.mutex.lockUncancelable(r.io);
+                r.command_count -= 1;
+                r.queue.mutex.unlock(r.io);
+            }
+            return exec.run(j.mem.allocator(), r.io, r.base, j.shell, j.call.args, j.opts);
+        }
+
         pub fn run(j: *Self) void {
             const r = j.r;
             j.authorized.wait(r.io) catch return;
-            j.out = exec.run(j.mem.allocator(), r.io, r.base, j.shell, j.call.args, j.opts);
+            j.out = j.execute();
             if (j.slot) |s| {
                 j.private.?.close();
                 s.finish(j.file, j.out);

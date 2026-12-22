@@ -3,6 +3,7 @@ const t = std.testing;
 const Io = std.Io;
 const posix = std.posix;
 const m = @import("hanu_model");
+const threadMask = @import("child.zig").threadMask;
 const bash = @import("bash.zig");
 const Sink = bash.Sink;
 const mem = std.mem;
@@ -404,6 +405,32 @@ test "env lacking -0 fails explicitly before eval, without forwarding probe outp
     }
 }
 
+test "Git children receive HUP, INT, QUIT and TERM even on a blocked worker" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const git = @import("git.zig");
+    var mask = posix.sigemptyset();
+    const signals = [_]posix.SIG{ .HUP, .INT, .QUIT, .TERM };
+    for (signals) |sig| posix.sigaddset(&mask, sig);
+    const old = threadMask(posix.SIG.BLOCK, &mask);
+    defer _ = threadMask(posix.SIG.SETMASK, &old);
+    for (signals) |sig| {
+        var prior: posix.Sigaction = undefined;
+        posix.sigaction(sig, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, &prior);
+        defer posix.sigaction(sig, &prior, null);
+        const script = try a.print("trap 'printf caught; exit' {0t}; kill -s {0t} $$; :", .{sig});
+        const out = try git.run(a, t.io, &env, &.{ "/bin/sh", "-c", script }, .{});
+        try t.expectEqualStrings("caught", out);
+        var current: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &current);
+        try t.expectEqual(posix.SIG.IGN, current.handler.handler);
+        const now = threadMask(posix.SIG.BLOCK, &posix.sigemptyset());
+        try t.expect(posix.sigismember(&now, sig));
+    }
+}
+
 test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and error" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -417,8 +444,8 @@ test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and
     const opts = options(tmp.dir, &w, &stop);
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
-    const old = bash.threadMask(posix.SIG.BLOCK, &mask);
-    defer _ = bash.threadMask(posix.SIG.SETMASK, &old);
+    const old = threadMask(posix.SIG.BLOCK, &mask);
+    defer _ = threadMask(posix.SIG.SETMASK, &old);
     // Bash cannot trap INT if it was ignored on entry, even when unblocked.
     var previous: posix.Sigaction = undefined;
     posix.sigaction(.INT, &.{
@@ -451,11 +478,11 @@ test "spawn from a thread with SIGINT blocked leaves other threads' masks alone"
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
     // Headless waits for INT on this thread while a pool thread, created with INT blocked, runs Bash.
-    const old = bash.threadMask(posix.SIG.UNBLOCK, &mask);
-    defer _ = bash.threadMask(posix.SIG.SETMASK, &old);
+    const old = threadMask(posix.SIG.UNBLOCK, &mask);
+    defer _ = threadMask(posix.SIG.SETMASK, &old);
     const Pool = struct {
         fn run(ar_: std.mem.Allocator, env_: *const std.process.Environ.Map, shell_: m.ShellSnapshot, opts: bash.Options, mask_: *const posix.sigset_t, out: *anyerror!m.ToolExec) void {
-            _ = bash.threadMask(posix.SIG.BLOCK, mask_);
+            _ = threadMask(posix.SIG.BLOCK, mask_);
             out.* = bash.run(ar_, t.io, env_, shell_, .{ .command = "true" }, opts);
         }
     };
@@ -463,7 +490,7 @@ test "spawn from a thread with SIGINT blocked leaves other threads' masks alone"
     const thread = try std.Thread.spawn(.{}, Pool.run, .{ a, &env, shell, options(tmp.dir, &w, &stop), &mask, &result });
     thread.join();
     try t.expectEqual(@as(?u8, 0), (try result).exit_code);
-    const current = bash.threadMask(posix.SIG.BLOCK, &posix.sigemptyset());
+    const current = threadMask(posix.SIG.BLOCK, &posix.sigemptyset());
     try t.expect(!posix.sigismember(&current, .INT));
 }
 
