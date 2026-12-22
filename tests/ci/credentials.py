@@ -88,6 +88,30 @@ class Credentials(unittest.TestCase):
         self.assertIn(b'Key: ' + label.encode(), result.stdout)
         return result.stderr
 
+    def test_bad_skills(self):
+        skills = self.project / 'skills'
+        self.env['HANU_API_KEY'] = live
+
+        def starts(path):
+            with self.subTest(path=path):
+                result = self.invoke('--json-events')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.count(str(path.relative_to(self.root)).encode()), 1, result.stderr)
+
+        skills.touch()
+        starts(skills)
+        skills.unlink()
+        skills.mkdir()
+        if os.geteuid():
+            skills.chmod(0)
+            starts(skills)
+            skills.chmod(0o755)
+        (skills / 'loop').symlink_to('loop')
+        starts(skills / 'loop')
+        (skills / 'good').mkdir()
+        (skills / 'good/SKILL.md').write_text('---\nname: good\ndescription: Still here\n---\n')
+        self.assertIn(b'good', self.invoke('skill', 'list').stdout)
+
     def test_running(self):
         self.env['HANU_API_KEY'] = live
         self.assertEqual(self.invoke('--session-id', 'held', '--json-events').returncode, 0)

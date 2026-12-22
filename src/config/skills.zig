@@ -134,33 +134,54 @@ fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
     var buf: [8192]u8 = undefined;
     for (dirs) |dir_name| {
         const path = if (mem.cutPrefix(u8, dir_name, "~/")) |rel| if (home.len > 0) try Io.Dir.path.join(arena, &.{ home, rel }) else continue else dir_name;
-        var dir = if (trusted) fs.directory(io, project, .{ .root = home, .relative = path }, false, null) catch continue else project.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
+        const dir = (if (trusted) fs.directory(io, project, .{ .root = home, .relative = path }, false, null) else project.openDir(io, path, .{ .iterate = true })) catch |err| {
+            try skipped(err, path, "", "");
+            continue;
         };
         defer dir.close(io);
-        if (trusted) fs.checkDir(io, dir, .user, null) catch continue;
+        if (trusted) fs.checkDir(io, dir, .user, null) catch |err| {
+            try skipped(err, path, "", "");
+            continue;
+        };
         var entries = dir.iterate();
-        while (try entries.next(io)) |entry| {
+        while (entries.next(io) catch |err| {
+            try skipped(err, path, "", "");
+            break;
+        }) |entry| {
             if (entry.kind != .directory and entry.kind != .sym_link) continue;
-            var child = dir.openDir(io, entry.name, .{ .follow_symlinks = !trusted }) catch |err| if (trusted) continue else switch (err) {
-                error.FileNotFound, error.NotDir => continue,
-                else => return err,
+            const child = dir.openDir(io, entry.name, .{ .follow_symlinks = !trusted }) catch |err| {
+                if (err != error.NotDir) try skipped(err, path, entry.name, "");
+                continue;
             };
             defer child.close(io);
-            const prefix = if (trusted) blk: {
-                fs.checkDir(io, child, .user, null) catch continue;
-                const file = fs.regular(io, child, "SKILL.md", .user, .RDONLY, null) catch continue;
-                defer file.close(io);
-                break :blk buf[0 .. file.readPositionalAll(io, &buf, 0) catch continue];
-            } else child.readFile(io, "SKILL.md", &buf) catch |err| switch (err) {
-                error.FileNotFound, error.IsDir => continue,
-                else => return err,
+            const prefix = readPrefix(io, child, trusted, &buf) catch |err| {
+                if (err != error.IsDir) try skipped(err, path, entry.name, "/SKILL.md");
+                continue;
             };
-            if (parse(prefix)) |s| if (idx.insert(s)) |entry_ptr| {
-                entry_ptr.path = try child.realPathFileAlloc(io, "SKILL.md", arena);
+            const skill = parse(prefix) orelse continue;
+            var resolved: [Io.Dir.max_path_bytes]u8 = undefined;
+            const n = child.realPathFile(io, "SKILL.md", &resolved) catch |err| {
+                try skipped(err, path, entry.name, "/SKILL.md");
+                continue;
             };
+            if (idx.insert(skill)) |slot| slot.path = try arena.dupe(u8, resolved[0..n]);
         }
     }
     return idx;
+}
+
+fn readPrefix(io: Io, child: Io.Dir, trusted: bool, buf: []u8) ![]const u8 {
+    if (!trusted) return child.readFile(io, "SKILL.md", buf);
+    try fs.checkDir(io, child, .user, null);
+    const file = try fs.regular(io, child, "SKILL.md", .user, .RDONLY, null);
+    defer file.close(io);
+    return buf[0..try file.readPositionalAll(io, buf, 0)];
+}
+
+fn skipped(err: anyerror, path: []const u8, name: []const u8, suffix: []const u8) !void {
+    switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        error.FileNotFound => {},
+        else => std.log.warn("skipping skill path {f}{s}{f}{s}: {t}", .{ std.zig.fmtString(path), if (name.len == 0) "" else "/", std.zig.fmtString(name), suffix, err }),
+    }
 }
