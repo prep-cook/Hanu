@@ -8,7 +8,7 @@
 
 | `NodeKind` | 持久化内容 |
 |---|---|
-| `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、模型名和系统提示词哈希 |
+| `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、排除的密钥变量名（仅新会话）、模型名和系统提示词哈希 |
 | `user_message` | 文本及来源 `prompt` 或 `steer` |
 | `model_turn` | `model`（用于计费的请求模型）、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
 | `bash_handover` | 不进入投影的闭合回执：调用 ID、任务 ID（含 epoch 和调用序号）、槽号、分支、命令哈希、超时、字节数、交接时的输出和 `handed_to_background` |
