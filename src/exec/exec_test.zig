@@ -883,6 +883,38 @@ test "turn diff ignores stale stats and reverted edits but detects branch, mode 
     try t.expectEqual(0, mode[0].deleted);
 }
 
+test "turn diff does not delete untracked files when they become ignored" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\touch .gitignore; git add .; git commit -qm initial
+        \\printf 'one\ntwo\n' > notes.local; ln -s notes.local link.local
+    );
+    const files = (try r.change("echo '*.local' >> .gitignore")).files;
+    try t.expectEqual(1, files.len);
+    try t.expectEqualStrings(".gitignore", files[0].path);
+    try t.expectEqual(1, files[0].added);
+}
+
+test "turn diff compares edits and deletions even when Git stops listing the files" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\echo tracked > tracked.local; git add .; git commit -qm initial
+        \\echo before > edited.local; echo gone > removed.local
+    );
+    const files = (try r.change(
+        \\echo '*.local' > .git/info/exclude; git rm -q --cached tracked.local
+        \\echo after > edited.local; rm "$PWD/removed.local"
+    )).files;
+    try t.expectEqual(2, files.len);
+    try expectTextEdit(files[0], "edited.local");
+    try t.expectEqualStrings("removed.local", files[1].path);
+    try t.expectEqual(.D, files[1].status);
+}
+
 test "turn diff randomized read-only Git turns leave dirty worktrees unchanged" {
     var failures: usize = 0;
     for (0..20) |i| {

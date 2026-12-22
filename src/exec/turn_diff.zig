@@ -16,8 +16,6 @@ const LargeFile = struct {
     unchanged: bool = false,
 };
 const Sample = struct {
-    cached_side: Str,
-    tracked: bool,
     crlf: bool = false,
     ident: bool = false,
     nul: bool = false,
@@ -52,6 +50,7 @@ parent: Io.Dir,
 dir: Io.Dir,
 tree: Str = "",
 oversized: std.StringArrayHashMapUnmanaged(LargeFile) = .empty,
+baseline: std.StringArrayHashMapUnmanaged(void) = .empty,
 samples: std.StringArrayHashMapUnmanaged(Sample) = .empty,
 autocrlf: bool = false,
 
@@ -357,13 +356,19 @@ const Scan = struct {
             (st.permissions.toMode() & 0o100 != 0) == before.executable;
     }
 
-    fn stage(s: *Scan, d: *Diff, root: Io.Dir, path: Str, name: Str, total: *u64, sample: *Sample) !?Str {
+    fn stage(s: *Scan, d: *Diff, root: Io.Dir, path: Str, name: Str, total: *u64, sample: ?*Sample) !?Str {
         const io = s.io;
-        const parent = try openParent(io, root, path);
+        const parent = openParent(io, root, path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => return error.PathAbsent,
+            else => return err,
+        };
         defer if (parent.handle != root.handle) parent.close(io);
         const leaf = Io.Dir.path.basename(path);
-        const st = try parent.statFile(io, leaf, .{ .follow_symlinks = false });
-        if (st.kind == .directory) return null;
+        const st = parent.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return error.PathAbsent,
+            else => return err,
+        };
+        if (st.kind == .directory) return error.PathAbsent;
         if (st.kind != .sym_link and st.kind != .file) return error.UnsafeFile;
         if (st.size > max_file) {
             try d.oversized.put(s.a, path, .{ .size = st.size, .mtime = st.mtime, .executable = st.permissions.toMode() & 0o100 != 0 });
@@ -388,19 +393,23 @@ const Scan = struct {
     }
 
     fn snapshot(s: *Scan, d: *Diff, name: Str) !Str {
-        if (eq(u8, name, "start")) d.autocrlf = s.autocrlf;
+        const start_scan = eq(u8, name, "start");
+        if (start_scan) d.autocrlf = s.autocrlf;
         const rows = try s.status(d);
         if (rows.len != 0 and rows[rows.len - 1] != 0) return error.InvalidGitOutput;
         try s.env.put("GIT_INDEX_FILE", try s.a.print("{s}/{s}", .{ d.path, name }));
         _ = try s.run(d.path, &.{ "read-tree", s.head orelse "--empty" }, .{});
-        var dirty: std.StringArrayHashMapUnmanaged(Str) = .empty;
+        var dirty: std.StringArrayHashMapUnmanaged(enum { present, probe }) = .empty;
         var it = std.mem.tokenizeScalar(u8, rows, 0);
         while (it.next()) |row| {
             if (row.len < 4 or row[2] != ' ') return error.InvalidGitOutput;
             const path = row[3..];
             if (path[path.len - 1] == '/') continue; // nested untracked repository
             const slot = try dirty.getOrPut(s.a, path);
-            if (!slot.found_existing or eq(u8, row[0..2], "??")) slot.value_ptr.* = row[0..2];
+            // A staged deletion may leave an ignored file on disk.
+            if (!slot.found_existing or eq(u8, row[0..2], "??")) {
+                slot.value_ptr.* = if (row[1] == 'D' or eq(u8, row[0..2], "D ")) .probe else .present;
+            }
             if (dirty.count() > max_dirty) return error.TooManyPaths;
         }
         const root = try Io.Dir.openDirAbsolute(s.io, s.root, .{ .follow_symlinks = false });
@@ -412,32 +421,30 @@ const Scan = struct {
                 else => return err,
             };
         }
-        // A real index refresh can hide a clean-filter or CRLF checkout from
-        // status. Compare its bytes again, not the converted blob in HEAD.
-        for (d.samples.keys(), d.samples.values()) |path, sample| {
-            if (sample.tracked and !dirty.contains(path)) try dirty.put(s.a, path, "  ");
+        // An index refresh or a new ignore rule can hide a baseline path
+        // from status. Compare its bytes and mode even without a status row.
+        for (d.baseline.keys()) |path| {
+            if (!dirty.contains(path)) try dirty.put(s.a, path, .probe);
         }
         var updates: Io.Writer.Allocating = .init(s.a);
         const zeroes: [64]u8 = @splat('0');
         var entries: std.ArrayList(Entry) = .empty;
         var total: u64 = 0;
-        for (dirty.keys(), dirty.values()) |path, xy| {
+        for (dirty.keys(), dirty.values()) |path, status_hint| {
             try s.check();
-            if (xy[1] == 'D' or eq(u8, xy, "D ")) {
-                try updates.writer.print("0 {s}\t{s}\x00", .{ zeroes[0..s.oidLen()], path });
-                continue;
-            }
             if (d.oversized.contains(path)) continue;
             const number = try s.a.print("{d}", .{entries.items.len});
-            var sample: Sample = .{ .cached_side = if (eq(u8, name, "start")) "end" else "start", .tracked = !eq(u8, xy, "??") };
-            const mode = (s.stage(d, root, path, number, &total, &sample) catch |err| switch (err) {
-                // A checkout or commit can also remove the path entirely.
-                error.FileNotFound, error.NotDir, error.SymLinkLoop => if (eq(u8, xy, "  ")) continue else return err,
-                else => return err,
+            // Check conversions only when the baseline came from Git.
+            const check_conversion = !start_scan and !d.baseline.contains(path);
+            var sample: Sample = .{};
+            const mode = (s.stage(d, root, path, number, &total, if (check_conversion) &sample else null) catch |err| {
+                if (err != error.PathAbsent or status_hint == .present) return err;
+                try updates.writer.print("0 {s}\t{s}\x00", .{ zeroes[0..s.oidLen()], path });
+                continue;
             }) orelse continue;
             if (entries.items.len == max_dirty) return error.TooManyPaths;
-            // Only paths sampled on exactly one side need a conversion check.
-            if (!eq(u8, mode, "120000") and !d.samples.swapRemove(path)) try d.samples.put(s.a, path, sample);
+            if (start_scan) try d.baseline.put(s.a, path, {});
+            if (check_conversion and !eq(u8, mode, "120000")) try d.samples.put(s.a, path, sample);
             try entries.append(s.a, .{ .path = path, .mode = mode });
         }
         var offset: usize = 0;
@@ -557,7 +564,7 @@ const Scan = struct {
         // private index that supplied the cached blob, not today's worktree.
         var cached = s.*;
         cached.env = try s.env.clone(s.a);
-        try cached.env.put("GIT_INDEX_FILE", try s.a.print("{s}/{s}", .{ d.path, sample.cached_side }));
+        try cached.env.put("GIT_INDEX_FILE", try s.a.print("{s}/start", .{d.path}));
         const attrs = cached.run(d.path, &.{ "check-attr", "--cached", "-z", "filter", "text", "eol", "working-tree-encoding", "ident", "--", path }, .{}) catch |err| switch (err) {
             error.GitOutputTooLong, error.InvalidGitOutput => return true,
             else => return err,
@@ -579,8 +586,7 @@ const Scan = struct {
         if (!sample.crlf or eq(u8, text, "unset")) return false;
         if (eq(u8, text, "set")) return true;
         if (eq(u8, text, "auto")) return !sample.nul;
-        const autocrlf = if (eq(u8, sample.cached_side, "start")) d.autocrlf else s.autocrlf;
-        return eol or (autocrlf and !sample.nul);
+        return eol or (d.autocrlf and !sample.nul);
     }
 
     fn content(s: *Scan, d: *Diff, tree: Str, f: *Files.File, budget: *usize) !void {
