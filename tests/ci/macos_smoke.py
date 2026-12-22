@@ -153,6 +153,9 @@ def main():
                     'XDG_RUNTIME_DIR', 'TMPDIR'):
             (root / key).mkdir(mode=0o700)
             os.environ[key] = str(root / key)
+        user = root / 'XDG_CONFIG_HOME/hanu'
+        user.mkdir()
+        (user / 'config.json').write_text('{}')  # Without one, a plain start opens setup.
         # Use the shared Gateway/Lab and Terminal only, never weaken Linux setup().
         fx.project, fx.records = root / 'project', root / 'records'
         (fx.project / '.hanu').mkdir(parents=True)
