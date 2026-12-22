@@ -77,8 +77,10 @@ pub fn Frame(comptime App: type) type {
             return s.overlay != null and panel(s) == null;
         }
 
-        /// Leave the committed header and gap visible only if the full picker fits.
-        fn panelKeep(rows: u16, cols: u16) u16 {
+        /// Rows of chat left above a bottom panel. The /resume list leaves the
+        /// header and gap visible only if the full list fits.
+        fn panelKeep(o: *const overlays.Overlay, rows: u16, cols: u16) u16 {
+            if (o.* == .model) return rows -| o.model.height();
             const keep = cells.headerRows(cols -| 1) + 1;
             return if (rows >= keep + Sessions.full_rows) keep else 0;
         }
@@ -140,7 +142,7 @@ pub fn Frame(comptime App: type) type {
                     try o.render(&s.view, a, vx.window(), s.view.palette());
                 } else {
                     try chrome.render(&s.view, a, vx.window(), &s.editor);
-                    if (panel(s)) |o| try o.render(&s.view, a, vx.window().child(.{ .y_off = panelKeep(rows, cols) }), s.view.palette());
+                    if (panel(s)) |o| try o.render(&s.view, a, vx.window().child(.{ .y_off = panelKeep(o, rows, cols) }), s.view.palette());
                 }
                 _ = syncPointer(s);
                 return vx.render(w);
@@ -174,7 +176,7 @@ pub fn Frame(comptime App: type) type {
             var top: u16 = undefined;
             var cover: usize = undefined;
             if (panel(s)) |o| {
-                const keep = if (o.* == .model) r.rows -| o.model.height() else panelKeep(r.rows, r.cols);
+                const keep = panelKeep(o, r.rows, r.cols);
                 top = keep;
                 cover = r.tail.items.len -| keep;
                 try o.render(&s.view, a, live.child(.{ .y_off = top }), s.view.palette());

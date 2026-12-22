@@ -4837,6 +4837,43 @@ fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool, full:
     return vp;
 }
 
+test "the model picker keeps its own height at the bottom in fullscreen" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tty = try v.Tty.init(t.io, &.{});
+    defer tty.deinit();
+    const w = tty.writer();
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, w);
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.region.deinit();
+    defer s.closeOverlay();
+    s.tty = &tty;
+    s.terminal = &vx;
+    s.held = true;
+    s.view.ui.fullscreen = true;
+    try projection.update(&s.view, .{ .text = "answer above the panel\n" });
+    const rows = [_]@import("model_choice.zig").Row{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }};
+    s.overlay = .{ .model = .{
+        .arena = .init(s.a),
+        .versions = @splat(null),
+        .form = try @import("panel/model.zig").Form.init(&rows, "m", "m", .low, .model),
+    } };
+    const top = 40 - s.overlay.?.model.height();
+    try Frame.paint(&s, a, w, 40, 80, null);
+    const title = i18n.of(.en).picker.switch_model;
+    for (0..40) |y| {
+        const found = std.mem.indexOf(u8, try screenRow(a, vx.window(), @intCast(y)), title) != null;
+        try t.expectEqual(y == top + 1, found);
+    }
+    try t.expect(std.mem.indexOf(u8, try screenRow(a, vx.window(), 1), "answer above") != null or
+        std.mem.indexOf(u8, try screenRow(a, vx.window(), 0), "answer above") != null);
+}
+
 test "transcript scroll matches a paint between the change and the key" {
     for (std.enums.values(ScrollChange)) |change| {
         for ([_][]const u8{ page_up, page_down, "\x1b[H", "\x1b[F", wheel_up }) |key| {
