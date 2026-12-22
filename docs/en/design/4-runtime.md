@@ -30,7 +30,7 @@ Capture requires `Options.record_files` or `Observer.files`:
 
 L1 `exec/turn_diff` pins Git HEAD separately at each endpoint and rechecks it before returning. A private repository reads source objects via `alternates`. Git status uses an index copy with the original mtime. A fresh index starts at HEAD and overlays only dirty worktree bytes, including nonignored untracked files and symlink text. Include concurrent edits and commits. Count a rename as deletion plus addition. Exclude submodules and nested repositories.
 
-Use launch `PATH`, ignore inherited `GIT_*` variables and disable hooks, fsmonitor, paging and automatic maintenance. The private repository runs no user filters, external diff or textconv. If Git conversion could change a blob on checkout, mark only that path `unknown` with reason `Git conversion`. Ordinary LF edits retain counts under `text=auto` or `text eol=lf`. Keep directories under `/tmp/hanu-diff-<uid>` owner-only, lock them during use and remove them after capture.
+Use launch `PATH`, ignore inherited `GIT_*` variables and disable hooks, fsmonitor, paging and automatic maintenance. The private repository runs no user filters, external diff or textconv. If a tracked file drops out of status after an index refresh, compare its worktree bytes and mode again. Mark a path `unknown` with reason `Git conversion` only when the comparison still depends on a cached blob that Git may convert on checkout. Ordinary LF edits retain counts under `text=auto` or `text eol=lf`. Keep directories under `/tmp/hanu-diff-<uid>` owner-only, lock them during use and remove them after capture.
 
 ## Moving a running Bash call
 

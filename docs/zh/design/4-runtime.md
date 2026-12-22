@@ -35,7 +35,7 @@ Worker 投递文件回执，释放邮箱锁后调用 `notifyIdle`。宿主持轮
 
 L1 `exec/turn_diff` 在每个端点分别固定 Git HEAD，并在返回前重新检查。私有仓库通过 `alternates` 读取源对象。Git status 使用一份保留原 mtime 的索引副本。以 HEAD 初始化新索引，只用工作树中的变更内容覆盖索引，包括未被忽略的未跟踪文件和符号链接的目标文本。包括并发编辑和提交。重命名按一次删除加一次新增计算。排除子模块和嵌套仓库。
 
-使用启动时的 `PATH`，忽略继承的 `GIT_*` 变量，并禁用 hooks、fsmonitor、分页和自动维护。私有仓库不运行用户 filter、外部 diff 或 textconv。若 Git 转换可能在检出时改变 blob，只将该路径标为 `unknown`，原因写 `Git conversion`。普通的 LF 编辑在 `text=auto` 或 `text eol=lf` 下保留计数。将 `/tmp/hanu-diff-<uid>` 下的目录保持为仅 owner 可访问，使用期间加锁，采集后删除。
+使用启动时的 `PATH`，忽略继承的 `GIT_*` 变量，并禁用 hooks、fsmonitor、分页和自动维护。私有仓库不运行用户 filter、外部 diff 或 textconv。刷新索引后，若 `git status` 不再列出某个已跟踪文件，仍要重新读取工作树中的文件，比较内容和模式。只有在比较时仍需使用缓存的 blob，且 Git 在检出时可能转换其内容，才将该路径标为 `unknown`，原因写 `Git conversion`。普通的 LF 编辑在 `text=auto` 或 `text eol=lf` 下保留计数。将 `/tmp/hanu-diff-<uid>` 下的目录保持为仅 owner 可访问，使用期间加锁，采集后删除。
 
 <a id="moving-a-running-bash-call"></a>
 ## 将运行中的 Bash 转入后台

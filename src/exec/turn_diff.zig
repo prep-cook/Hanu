@@ -17,6 +17,7 @@ const LargeFile = struct {
 };
 const Sample = struct {
     cached_side: Str,
+    tracked: bool,
     crlf: bool = false,
     ident: bool = false,
     nul: bool = false,
@@ -411,6 +412,11 @@ const Scan = struct {
                 else => return err,
             };
         }
+        // A real index refresh can hide a clean-filter or CRLF checkout from
+        // status. Compare its bytes again, not the converted blob in HEAD.
+        for (d.samples.keys(), d.samples.values()) |path, sample| {
+            if (sample.tracked and !dirty.contains(path)) try dirty.put(s.a, path, "  ");
+        }
         var updates: Io.Writer.Allocating = .init(s.a);
         const zeroes: [64]u8 = @splat('0');
         var entries: std.ArrayList(Entry) = .empty;
@@ -423,8 +429,13 @@ const Scan = struct {
             }
             if (d.oversized.contains(path)) continue;
             const number = try s.a.print("{d}", .{entries.items.len});
-            var sample: Sample = .{ .cached_side = if (eq(u8, name, "start")) "end" else "start" };
-            const mode = try s.stage(d, root, path, number, &total, &sample) orelse continue;
+            var sample: Sample = .{ .cached_side = if (eq(u8, name, "start")) "end" else "start", .tracked = !eq(u8, xy, "??") };
+            const mode = (s.stage(d, root, path, number, &total, &sample) catch |err| switch (err) {
+                // A checkout or commit can also remove the path entirely.
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => if (eq(u8, xy, "  ")) continue else return err,
+                else => return err,
+            }) orelse continue;
+            if (entries.items.len == max_dirty) return error.TooManyPaths;
             // Only paths sampled on exactly one side need a conversion check.
             if (!eq(u8, mode, "120000") and !d.samples.swapRemove(path)) try d.samples.put(s.a, path, sample);
             try entries.append(s.a, .{ .path = path, .mode = mode });
