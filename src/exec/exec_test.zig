@@ -818,6 +818,140 @@ fn editWithAttributes(attrs: []const u8, filtered: bool) !void {
     try expectTextEdit(result.files[1], "other");
 }
 
+fn expectCleanTurn(r: *Repo, script: []const u8) !void {
+    const result = try r.change(script);
+    try t.expectEqual(.ok, result.state);
+    try t.expect(!result.truncated);
+    try t.expectEqual(0, result.files.len);
+}
+
+test "turn diff ignores an index refresh with a clean filter in info/attributes" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\git config filter.strip.clean 'sed /output/d'
+        \\echo '*.nb filter=strip' > .git/info/attributes
+        \\printf 'cell\noutput1\noutput2\n' > a.nb
+        \\touch -t 200001010000 a.nb; git add .; git commit -qm initial
+        \\test "$(git show :a.nb)" = cell
+        \\touch -t 200101010000 a.nb
+    );
+    try expectCleanTurn(&r, "git status");
+    try r.run("touch -t 200201010000 a.nb");
+    try expectCleanTurn(&r, "echo changed > a.nb; printf 'cell\\noutput1\\noutput2\\n' > a.nb; git status");
+}
+
+test "turn diff ignores an index refresh with autocrlf" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\git config core.autocrlf true
+        \\printf 'line\r\n' > a.txt
+        \\touch -t 200001010000 a.txt; git add .; git commit -qm initial
+        \\test "$(git show :a.txt)" = line
+        \\touch -t 200101010000 a.txt
+    );
+    try expectCleanTurn(&r, "git status");
+}
+
+test "turn diff ignores stale stats and reverted edits but detects branch, mode and same-stat replacements" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\echo main > branch; echo base > f; git add .; git commit -qm initial
+        \\git switch -qc other; echo other > branch; git commit -qam other; git switch -q main
+        \\touch -t 200001010000 f
+    );
+    try expectCleanTurn(&r, "git status");
+    try expectCleanTurn(&r, "echo temp > f; echo base > f");
+    const switched = (try r.change("git switch -q other")).files;
+    try t.expectEqual(1, switched.len);
+    try expectTextEdit(switched[0], "branch");
+    try r.run("echo dirt > f; touch -t 200101010000 f");
+    const replaced = (try r.change("echo next > replacement; touch -r f replacement; mv \"$PWD/replacement\" \"$PWD/f\"; git commit -qam replace")).files;
+    try t.expectEqual(1, replaced.len);
+    try expectTextEdit(replaced[0], "f");
+    try t.expect(mem.find(u8, replaced[0].hunks, "-dirt\n+next") != null);
+    try r.run("echo more > f");
+    const mode = (try r.change("chmod +x f; git commit -qam mode")).files;
+    try t.expectEqual(1, mode.len);
+    try t.expectEqual(.M, mode[0].status);
+    try t.expectEqual(0, mode[0].added);
+    try t.expectEqual(0, mode[0].deleted);
+}
+
+test "turn diff does not delete untracked files when they become ignored" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\touch .gitignore; git add .; git commit -qm initial
+        \\printf 'one\ntwo\n' > notes.local; ln -s notes.local link.local
+    );
+    const files = (try r.change("echo '*.local' >> .gitignore")).files;
+    try t.expectEqual(1, files.len);
+    try t.expectEqualStrings(".gitignore", files[0].path);
+    try t.expectEqual(1, files[0].added);
+}
+
+test "turn diff compares edits and deletions even when Git stops listing the files" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\echo tracked > tracked.local; git add .; git commit -qm initial
+        \\echo before > edited.local; echo gone > removed.local
+    );
+    const files = (try r.change(
+        \\echo '*.local' > .git/info/exclude; git rm -q --cached tracked.local
+        \\echo after > edited.local; rm "$PWD/removed.local"
+    )).files;
+    try t.expectEqual(2, files.len);
+    try expectTextEdit(files[0], "edited.local");
+    try t.expectEqualStrings("removed.local", files[1].path);
+    try t.expectEqual(.D, files[1].status);
+}
+
+test "turn diff randomized read-only Git turns leave dirty worktrees unchanged" {
+    var failures: usize = 0;
+    for (0..20) |i| {
+        var r: Repo = undefined;
+        try r.init();
+        defer r.deinit();
+        try r.env.put("SEED", try r.arena.allocator().print("{d}", .{9173 + i}));
+        try r.run(
+            \\RANDOM=$SEED
+            \\git config core.autocrlf true
+            \\git config filter.strip.clean 'sed /output/d'
+            \\echo '*.nb filter=strip' > .git/info/attributes
+            \\echo '*.local' > .gitignore
+            \\for ((i=0, n=2+RANDOM%6; i<n; i++)); do
+            \\  printf '%s\noutput\n' "$RANDOM" > "$i.nb"
+            \\  printf '%s\r\n' "$RANDOM" > "$i.txt"
+            \\done
+            \\touch -t 200001010000 *.nb *.txt; git add .; git commit -qm initial
+            \\touch -t 200101010000 0.nb 0.txt
+            \\for f in *.nb *.txt; do
+            \\  case $((RANDOM%5)) in
+            \\    0) echo "$RANDOM" >> "$f";;
+            \\    1) touch -t 200201010000 "$f";;
+            \\    2) echo "$RANDOM" >> "$f"; git add "$f";;
+            \\  esac
+            \\  echo "$RANDOM" > "$RANDOM.local"; echo "$RANDOM" > "$RANDOM.new"
+            \\done
+        );
+        const result = try r.change("git diff --stat; git status --porcelain; git ls-files");
+        if (result.state != .ok or result.truncated or result.files.len != 0) {
+            std.debug.print("seed {s}: {t}, {d} files\n", .{ r.env.get("SEED").?, result.state, result.files.len });
+            failures += 1;
+        }
+    }
+    try t.expectEqual(0, failures);
+}
+
 test "turn diff counts ordinary edits with text=auto" {
     try editWithAttributes("* text=auto\n", false);
 }
@@ -893,6 +1027,60 @@ test "turn diff bounds dirty paths, status and aggregate dirty bytes" {
     try r.expectFailure("too many dirty paths");
     try r.run("git clean -qfd; for i in {1..17}; do head -c 1048576 /dev/zero > $i; done");
     try r.expectFailure("dirty data over 16 MiB");
+}
+
+test "turn diff gives newly dirty paths their own limit after a commit" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("mkdir old; touch old/{1..1000}");
+    const result = try r.change("git add old; git commit -qm old; touch new{1..30}");
+    try t.expectEqual(30, result.files.len);
+    for (result.files) |file| try t.expectEqual(.A, file.status);
+}
+
+test "turn diff gives newly dirty bytes their own limit after a commit" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("for i in {1..11}; do head -c 1048576 /dev/zero > old$i; done");
+    const result = try r.change("git add .; git commit -qm old; for i in {1..7}; do head -c 1048576 /dev/zero > new$i; done");
+    try t.expectEqual(7, result.files.len);
+    for (result.files) |file| try t.expectEqual(.A, file.status);
+}
+
+test "turn diff keeps changed paths even when committed files outgrow the recheck budget" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("touch f{1..17}");
+    const result = try r.change(
+        \\for i in {1..17}; do head -c 1048576 /dev/zero > f$i; done
+        \\git add .; git commit -qm grown
+    );
+    try t.expectEqual(17, result.files.len);
+    var limited: usize = 0;
+    for (result.files) |file| {
+        if (file.status == .unknown) {
+            try t.expectEqualStrings("size limit", file.reason.?);
+            limited += 1;
+        } else try t.expectEqual(.M, file.status);
+    }
+    try t.expectEqual(1, limited);
+}
+
+test "turn diff rechecks changed stats outside the newly dirty path limit" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("touch z{1..1023}; echo before > f; touch -t 200001010000 f");
+    const result = try r.change(
+        \\echo edited > f; touch -t 200001010000 f; git add .; git commit -qm changed
+        \\touch z*; echo added > new
+    );
+    try t.expectEqual(2, result.files.len);
+    try expectTextEdit(result.files[0], "f");
+    try t.expectEqualStrings("new", result.files[1].path);
 }
 
 test "turn diff keeps counts beyond per-patch and total limits" {

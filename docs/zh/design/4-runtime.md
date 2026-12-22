@@ -27,15 +27,16 @@ Worker 投递文件回执，释放邮箱锁后调用 `notifyIdle`。宿主持轮
 采集需要 `Options.record_files` 或 `Observer.files`：
 
 - 首个获准的 Guard 在启动路径开始异步基线扫描。重试、Steering 和工具批次共用这份基线。结束扫描在交互式 `run` 返回或无界面控制器确定结果时开始。结果和交接都不等待它。
+- 首次调用工具前，最多等 200 毫秒让基线扫描完成。清理已结束轮次的采集任务前，最多等 200 毫秒让结束扫描提交结果。等待超时就取消扫描，在原 `head` 上记录 `scan incomplete`。开始新一轮采集时，若已取消的工作线程还没退出，最多再等 200 毫秒。三处等待收到 `error.Canceled` 时都将错误返回给调用方。
 - 只有 owner 交付文件，且只针对当前谱系上最后发布的前台 head，即使轮次未完成。控制命令、后台结算和未发布的工作都没有文件结果。
 - `Options.record_files` 为真时由 L2 直接调用 `Session.appendTurnFiles`（[§3.1](3-dataplanes.md#turn-file-records)）。TUI 通过初始化时的观察者指针接收借用的文件数据。采集不增加模型输入或 JSON 事件。启动时移除已放弃且未加锁的扫描目录。
 
 <a id="worktree-snapshots"></a>
 ### 工作树快照
 
-L1 `exec/turn_diff` 在每个端点分别固定 Git HEAD，并在返回前重新检查。私有仓库通过 `alternates` 读取源对象。Git status 使用一份保留原 mtime 的索引副本。以 HEAD 初始化新索引，只用工作树中的变更内容覆盖索引，包括未被忽略的未跟踪文件和符号链接的目标文本。包括并发编辑和提交。重命名按一次删除加一次新增计算。排除子模块和嵌套仓库。
+L1 `exec/turn_diff` 在每个端点分别固定 Git HEAD，并在返回前重新检查。私有仓库通过 `alternates` 读取源对象。Git status 使用一份保留原 mtime 的索引副本。以 HEAD 初始化新索引，再用工作树中的变更内容覆盖索引，包括未被忽略的未跟踪文件和符号链接的目标文本。即使刷新索引或新增忽略规则后 `git status` 不再列出某个文件，结束扫描仍会检查初次扫描时采样的文件。如果 inode、文件类型、权限、大小、mtime 和 ctime 都没变，就复用基线中的 blob 和文件模式。否则，即使文件已经提交，也要重新比较工作树中的内容。只有磁盘上的文件确实已删除，才把暂存的删除操作计入列表。包括并发编辑和提交。重命名按一次删除加一次新增计算。排除子模块和嵌套仓库。
 
-使用启动时的 `PATH`，忽略继承的 `GIT_*` 变量，并禁用 hooks、fsmonitor、分页和自动维护。私有仓库不运行用户 filter、外部 diff 或 textconv。若 Git 转换可能在检出时改变 blob，只将该路径标为 `unknown`，原因写 `Git conversion`。普通的 LF 编辑在 `text=auto` 或 `text eol=lf` 下保留计数。将 `/tmp/hanu-diff-<uid>` 下的目录保持为仅 owner 可访问，使用期间加锁，采集后删除。
+使用启动时的 `PATH`，忽略继承的 `GIT_*` 变量，并禁用 hooks、fsmonitor、分页和自动维护。私有仓库不运行用户 filter、外部 diff 或 textconv。只有在比较时仍需使用缓存的 blob，且 Git 在检出时可能转换其内容，才将该路径标为 `unknown`，原因写 `Git conversion`。普通的 LF 编辑在 `text=auto` 或 `text eol=lf` 下保留计数。将 `/tmp/hanu-diff-<uid>` 下的目录保持为仅 owner 可访问，使用期间加锁，采集后删除。
 
 <a id="moving-a-running-bash-call"></a>
 ## 将运行中的 Bash 转入后台

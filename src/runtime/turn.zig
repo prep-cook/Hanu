@@ -170,7 +170,7 @@ pub fn Turn(comptime Runtime: type) type {
         }
 
         pub fn dispatch(r: *Runtime, a: A, b: *Batch, key: Mail.Key, usage: m.MeterSnapshot) anyerror!void {
-            if (b.planned.len != 0) Files.checkBaseline(r);
+            if (b.planned.len != 0) try Files.checkBaseline(r);
             // A completed response has measured this input. Never promote the staged
             // measurement over the committed head on cancellation or observer failure.
             const prior = r.budget;
@@ -416,7 +416,6 @@ pub fn Turn(comptime Runtime: type) type {
                 }
                 try Accounting.beforeSend(r);
                 var g = try r.session.begin(a, current);
-                Files.startFiles(r);
                 r.pending_wake = null; // This snapshot includes all settled results, regardless of origin.
                 defer r.session.releaseGuard(g);
                 // Restore an abandoned draft only when no effect needs evidence.
@@ -425,6 +424,7 @@ pub fn Turn(comptime Runtime: type) type {
                         r.session.usable = false;
                     };
                 };
+                try Files.startFiles(r);
                 if (r.session.meta.status != .working) try r.set(.{ .working = .{} });
                 g.soft_budget = r.opts.context_budget;
                 const snap = g.snapshot;
@@ -595,7 +595,7 @@ pub fn Turn(comptime Runtime: type) type {
 
         pub fn run(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8) !void {
             std.debug.assert(origin == .human or prompt == null);
-            if (!r.capture.active) Files.retireFiles(r);
+            if (!r.capture.active) try Files.retireFiles(r);
             defer if (r.opts.interactive) r.closeFiles();
             r.provider_error = null;
             r.stop.store(false, .release);
