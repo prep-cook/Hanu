@@ -27,3 +27,5 @@ The same rules apply to SSE and WebSocket requests:
 3. After 30 minutes without text, reasoning, refusal or tool data, Hanu stops without retrying. The provider has billed the generation. Keep-alives and status events reset only the idle timer.
 
 Retries never repeat earlier tool calls. If a disconnect leaves a response incomplete after tools ran earlier in the same turn, `result` and the handoff report `stream_dropped_after_tool`.
+
+With `retry.respect_retry_after` enabled, Hanu accepts `Retry-After` as whole seconds or an IMF-fixdate. The wait cannot exceed `retry.max_delay_ms`.

@@ -28,3 +28,5 @@ SSE 和 WebSocket 都遵守以下规则：
 3. 发完请求后，若连续 30 分钟未收到文本、推理、拒答或工具数据，Hanu 就停止等待，不再重试。服务商已为本次生成计费。保活信号和状态事件只能重置空闲计时。
 
 重试不会重复执行此前的工具调用。如果本轮已执行过工具，后续响应因断连最终未能完成，`result` 和交接记录中的 `stop_reason` 均为 `stream_dropped_after_tool`。
+
+启用 `retry.respect_retry_after` 后，Hanu 只接受用整数秒或 IMF-fixdate 格式的日期表示的 `Retry-After`。等待时间不超过 `retry.max_delay_ms`。
