@@ -265,6 +265,7 @@ fn stalledExchange(wire: Wire, stall: Stall) !void {
         .url = url,
         .key = "test",
         .mode = if (wire == .ws) .ws else .sse,
+        .silence_timeout_ms = if (stall == .partial) 500 else 800,
         .idle_timeout_ms = if (stall == .cancel) 300_000 else 400,
     });
     defer s.deinit();
@@ -321,7 +322,7 @@ fn stalledExchange(wire: Wire, stall: Stall) !void {
     while (try std.posix.poll(&fds, 75) == 0) {
         try t.expect(start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 1500);
         if (stall == .keepalive) {
-            try w.writeAll(if (wire == .ws) "\x8a\x00" else ": ping\n\ndata: {\"type\":\"keepalive\"}\n\n");
+            try w.writeAll(if (wire == .ws) "\x8a\x00" else ": ping\n\ndata: {\"type\":\"response.in_progress\"}\n\n");
             try w.flush();
         }
     }
@@ -345,6 +346,11 @@ fn stalledExchange(wire: Wire, stall: Stall) !void {
         try t.expect(failure.why.handshake);
         try t.expect(!sent.load(.acquire) and try failure.usage == null);
         try t.expect(elapsed < 1500);
+        return;
+    }
+    if (stall == .keepalive and wire == .sse) {
+        try t.expect(elapsed >= 700 and decision == .incomplete);
+        try t.expect(sent.load(.acquire) and try failure.usage == null and failure.why.partial);
         return;
     }
     try t.expectEqual(.drop, failure.why.kind);
@@ -371,7 +377,7 @@ test "Responses: early SSE [DONE] is a drop before and after partial output" {
     try stalledExchange(.sse, .partial_done);
 }
 
-test "active exchange deadline: silence after SSE 200, comments and WS Pongs are not progress" {
+test "active exchange deadline: silence and WS Pongs expire; comments have a hard cap" {
     for ([_]Wire{ .sse, .ws }) |wire| {
         try stalledExchange(wire, .silent);
         try stalledExchange(wire, .keepalive);
@@ -575,7 +581,7 @@ test "WS live exchange: numeric 503 error retries with Retry-After, idle frame r
     }
 }
 
-const Timing = enum { headers, post_upload, ws_upload };
+const Timing = enum { headers, post_upload, ws_upload, comments, messages, ping };
 
 fn timedRequest(scenario: Timing) anyerror!void {
     errdefer std.debug.print("scenario={s}\n", .{@tagName(scenario)});
@@ -586,14 +592,15 @@ fn timedRequest(scenario: Timing) anyerror!void {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const websocket = scenario == .ws_upload;
+    const websocket = scenario == .ws_upload or scenario == .ping;
     const upload = scenario == .post_upload or scenario == .ws_upload;
     var s = try tr.Session.init(t.allocator, io, .{
         .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
         .key = "test",
+        .api = if (scenario == .messages) .messages else .responses,
         .mode = if (websocket) .ws else .sse,
         .open_timeout_ms = 250,
-        .idle_timeout_ms = 900,
+        .idle_timeout_ms = if (upload or scenario == .headers) 900 else 350,
     });
     defer s.deinit();
     var fence: tr.Fence = .{};
@@ -636,12 +643,25 @@ fn timedRequest(scenario: Timing) anyerror!void {
     ;
     if (scenario == .headers) try io.sleep(.fromMilliseconds(400), .awake);
     if (!websocket) try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
-    if (websocket) try socket.writeMessage(complete, .text) else try w.writeAll("data: " ++ complete ++ "\n\n");
+    if (scenario == .comments) try w.writeAll("event: response.completed\ndata: " ++ complete ++ "\n");
+    try w.flush();
+    if (scenario == .comments or scenario == .messages or scenario == .ping) for (0..4) |_| {
+        try io.sleep(.fromMilliseconds(120), .awake);
+        if (websocket) try socket.writeMessage("", .ping) else try w.writeAll(if (scenario == .comments) ": keep-alive\n" else "event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        try w.flush();
+    };
+    if (websocket) try socket.writeMessage(complete, .text) else try w.writeAll(switch (scenario) {
+        .comments => "\n",
+        .messages => "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"cache_creation_input_tokens\":0}}}\n\n" ++
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+            "data: {\"type\":\"message_stop\"}\n\n",
+        else => "data: " ++ complete ++ "\n\n",
+    });
     try w.flush();
     try t.expect((try job.await(io)) == .complete);
 }
 
-test "provider deadlines allow slow uploads and delayed headers" {
+test "provider deadlines allow slow uploads, delayed headers and keep-alives" {
     const cases = std.enums.values(Timing);
     var jobs: [cases.len]Io.Future(anyerror!void) = undefined;
     var started: usize = 0;

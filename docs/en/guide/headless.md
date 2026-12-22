@@ -24,5 +24,6 @@ The same rules apply to SSE and WebSocket requests:
 
 1. DNS, connection setup, TLS and the WebSocket upgrade share 20 seconds. After that, Hanu disconnects after 300 seconds without upload progress, response headers or stream activity. Upload progress counts when a write returns.
 2. Once Hanu hands the entire request to the connection, a disconnect before a terminal event means the provider may have billed the attempt, even if the server received only part of the request. Hanu reports unknown cost. Retries are on by default. Set `retry.retry_on_midstream_drop` to `false` to prevent these retries.
+3. After 30 minutes without text, reasoning, refusal or tool data, Hanu stops without retrying. The provider has billed the generation. Keep-alives and status events reset only the idle timer.
 
 Retries never repeat earlier tool calls. If a disconnect leaves a response incomplete after tools ran earlier in the same turn, `result` and the handoff report `stream_dropped_after_tool`.

@@ -570,7 +570,7 @@ test "turn files span all Bash batches and follow the last published head includ
 }
 
 const DeadlinePeer = struct {
-    const Case = enum { no_headers, silent, close, pings, partial, hard, soft };
+    const Case = enum { no_headers, silent, close, pings, partial, cap, hard, soft };
     requests: usize = 0,
 
     fn charged(ptr: *anyopaque, meter: m.MeterSnapshot, _: ?R.ServedModel) void {
@@ -621,7 +621,7 @@ const DeadlinePeer = struct {
                 try w.flush();
                 continue;
             }
-            if (scenario == .pings) for (0..3) |_| {
+            if (scenario == .pings or scenario == .cap) for (0..3) |_| {
                 try io.sleep(.fromMilliseconds(90), .awake);
                 try w.writeAll(if (ws) "\x89\x00" else ": ping\n\n");
                 try w.flush();
@@ -648,6 +648,7 @@ const DeadlinePeer = struct {
             .mode = if (ws) .ws else .sse,
             .open_timeout_ms = 500,
             .idle_timeout_ms = 600,
+            .silence_timeout_ms = if (scenario == .cap) 450 else 2000,
             .policy = .{ .max_attempts = 2, .retry_on_midstream_drop = retry, .initial_delay_ms = 0 },
         }, .price = .{ .input = m.Price.scale, .output = m.Price.scale }, .limits = .{ .max_cost_microusd = if (limited) 100 else null, .hard = scenario == .hard } };
         var trace: Trace = .{ .a = a };
@@ -660,7 +661,7 @@ const DeadlinePeer = struct {
         const result = r.run(.human, "go");
         peer.cancel(t.io) catch |err| if (err != error.Canceled) return err;
         const upgrade = ws and scenario == .no_headers;
-        const success = upgrade or (retry and scenario != .hard);
+        const success = upgrade or (retry and scenario != .hard and scenario != .cap);
         const expected: []const ?u64 = if (upgrade) &.{3} else if (success) &.{ null, 3 } else &.{null};
         try t.expectEqual(expected.len, server.requests);
         try t.expectEqualSlices(?u64, expected, trace.charges.items);
@@ -673,7 +674,7 @@ const DeadlinePeer = struct {
             .retrying, .turn_incomplete => {
                 const reason = if (event == .retrying) event.retrying.reason else event.turn_incomplete.reason;
                 try t.expectEqual(success or scenario == .hard, event == .retrying);
-                try t.expect(std.mem.find(u8, reason, if (upgrade) "drop" else "may have been billed") != null);
+                try t.expect(std.mem.find(u8, reason, if (upgrade) "drop" else if (scenario == .cap) "has been billed" else "may have been billed") != null);
                 notices += 1;
             },
             .limit => |l| {

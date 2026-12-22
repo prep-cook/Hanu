@@ -33,6 +33,7 @@ pub fn protocolFailure(stage: []const u8, err: anyerror, event_type: ?[]const u8
 
 pub fn classify(err: anyerror, handshake: bool) Failure {
     const kind: Failure.Kind = switch (err) {
+        error.Silence => return .{ .kind = .incomplete, .excerpt = .fromText("30 minutes without content; the generation was running and has been billed; cost unknown; not retrying", .{}) },
         error.Canceled => .canceled,
         error.TlsInitializationFailed, error.CertificateBundleLoadFailure => .tls,
         error.EndOfStream,
@@ -96,6 +97,7 @@ pub const Decision = union(enum) { stop, incomplete, canceled, retry: u32 };
 pub const default_soft_s = 2700;
 pub const default_idle_s = 480;
 pub const default_open_timeout_ms = 20_000;
+pub const default_silence_timeout_ms = 30 * 60 * 1000;
 pub const default_idle_timeout_ms = 300_000; // active request, independent of connection rollover
 
 pub const Link = struct {

@@ -462,6 +462,7 @@ pub const Stream = struct {
         }
         // A queued preview may outlive the next resize of the text buffer.
         if (s.visible != start) return .{ .notice = .{ .text = try s.arena.dupe(u8, s.text.items[start..s.visible]) } };
+        if (tools.len != 0 or (reasoning != null and reasoning.?.len != 0) or (content != null and content.?.len != 0)) return .content;
         return .none;
     }
 };

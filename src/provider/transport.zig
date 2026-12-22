@@ -38,6 +38,7 @@ pub const Options = struct {
     idle_s: u32 = seg.default_idle_s,
     open_timeout_ms: u32 = seg.default_open_timeout_ms,
     idle_timeout_ms: u32 = seg.default_idle_timeout_ms,
+    silence_timeout_ms: u32 = seg.default_silence_timeout_ms,
 
     fn secrets(o: Options) Secrets {
         return .{ .key = o.key, .headers = o.headers };
@@ -251,7 +252,7 @@ pub const Session = struct {
         var x: Exchange = .{
             .stream = request.stream,
             .obs = obs,
-            .deadline = .{ .io = io, .idle_ms = s.opts.idle_timeout_ms },
+            .deadline = .{ .io = io, .idle_ms = s.opts.idle_timeout_ms, .silence_ms = s.opts.silence_timeout_ms },
         };
         if (wire == .sse or s.link == null) {
             const res: OpenResult = s.open(wire, request.body, t, &x) catch |err| .{ .failed = seg.classify(err, wire == .ws) };

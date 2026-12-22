@@ -235,10 +235,16 @@ pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready:
 // Invalid usage affects accounting, not the provider's failure or retry decision.
 pub const FailedUsage = error{InvalidUsage}!?Usage;
 
-pub const Update = union(enum) { ignored, none, notice: Notice, completed: Complete, failed: struct { code: FailureCode, status: u16, incomplete: bool, retry_after: ?[]const u8 = null, excerpt: Excerpt = .{} } };
+pub const Update = union(enum) {
+    ignored,
+    none, // Liveness only, including usage and Messages pings.
+    content, // Private reasoning or tool data without a public preview.
+    notice: Notice,
+    completed: Complete,
+    failed: struct { code: FailureCode, status: u16, incomplete: bool, retry_after: ?[]const u8 = null, excerpt: Excerpt = .{} },
+};
 
-// Chat and Messages can see multiple reports. An invalid one without a
-// valid predecessor means unknown on a drop, but InvalidUsage at the terminal.
+// Only a terminal event can make an interim usage report final.
 pub fn markFinished(stream: anytype) void {
     stream.finished = true;
     if (stream.invalid_usage and (stream.latest_usage catch null) == null) stream.latest_usage = error.InvalidUsage;

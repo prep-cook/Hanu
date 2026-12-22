@@ -395,3 +395,20 @@ test "transient socket errors classify as drop while protocol failures carry red
     const redacted = seg.protocolFailure("responses", error.UnexpectedToken, Exchange.peekType("{\"type\":\"my-secret-key\"}"), .{ .key = "my-secret-key" });
     try t.expectEqualStrings("protocol: responses UnexpectedToken (type=[redacted])", try redacted.describe(&buf, false));
 }
+
+test "private, refusal and custom tool deltas reset the silence deadline without previews" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    for ([_][]const u8{ "reasoning_text", "refusal", "custom_tool_call_input" }) |kind| {
+        x.deadline.silence_until_ms.store(1, .release);
+        try x.feedResponses(try a.print("{{\"type\":\"response.{s}.delta\",\"delta\":\"\"}}", .{kind}));
+        try t.expectEqual(1, x.deadline.silence_until_ms.load(.acquire));
+        try x.feedResponses(try a.print("{{\"type\":\"response.{s}.delta\",\"delta\":\"private\"}}", .{kind}));
+        try t.expect(x.deadline.silence_until_ms.load(.acquire) > 1);
+    }
+    try t.expectEqual(0, x.stream.responses.partial().assistant_text.len);
+    try t.expectEqual(0, x.stream.responses.partial().reasoning_summary.len);
+}

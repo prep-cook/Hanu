@@ -10,6 +10,7 @@ pub const Frames = struct {
     line: std.ArrayList(u8) = .empty,
     event: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
+    heartbeat: ?*@import("deadline.zig") = null,
     first: bool = true,
     after_cr: bool = false,
 
@@ -50,6 +51,10 @@ pub const Frames = struct {
                     .data = s.data.items,
                 };
                 s.event.clearRetainingCapacity();
+                continue;
+            }
+            if (line[0] == ':') {
+                if (s.heartbeat) |h| h.beat();
                 continue;
             }
             var parts = std.mem.splitScalar(u8, line, ':');

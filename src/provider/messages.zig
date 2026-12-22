@@ -197,7 +197,7 @@ pub fn httpError(a: A, body: Text) common.FailureCode {
     return Fault.classify(parsed.@"error".type).code;
 }
 
-const Event = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error" };
+const Event = enum { ping, message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error" };
 const Stop = enum { end_turn, stop_sequence, tool_use, max_tokens, model_context_window_exceeded, refusal, pause_turn };
 const Kind = enum { text, thinking, redacted_thinking, tool_use };
 
@@ -292,12 +292,13 @@ pub const Stream = struct {
             .tool_use => _ = try object(fields, "input"),
         }
         s.seen = true;
-        return .none;
+        return .content;
     }
 
     fn delta(s: *Stream, d: Object) !common.Update {
         const b = if (s.open) |*v| v else return error.InvalidBlock;
         const kind = try string(d, "type");
+        const before = b.data.items.len + b.signature.items.len;
         switch (b.kind) {
             .text => {
                 if (!eq(u8, kind, "text_delta")) return error.InvalidBlock;
@@ -318,7 +319,7 @@ pub const Stream = struct {
             },
             .redacted_thinking => return error.InvalidBlock,
         }
-        return .none;
+        return if (b.data.items.len + b.signature.items.len > before) .content else .none;
     }
 
     fn seal(s: *Stream) !common.Update {
@@ -383,6 +384,7 @@ pub const Stream = struct {
         if (frame.event) |event| if (!eq(u8, event, name)) return error.EventMismatch;
         const event = std.meta.stringToEnum(Event, name) orelse return .ignored;
         switch (event) {
+            .ping => return .none,
             .@"error" => {
                 const detail = p.get("error") orelse .null;
                 const kind = if (detail == .object) (if (detail.object.get("type")) |v| (if (v == .string) v.string else "") else "") else "";

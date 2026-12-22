@@ -176,9 +176,16 @@ pub const Link = struct {
             };
             switch (f) {
                 .pong => {},
-                .ping => |p| l.control(10, p) catch |err| {
-                    l.broken(seg.classify(err, false));
-                    return;
+                .ping => |p| {
+                    l.lock.lockUncancelable(l.io);
+                    if (l.active) |x| {
+                        if (x.result == null and x.phase == .sent) x.deadline.beat();
+                    }
+                    l.lock.unlock(l.io);
+                    l.control(10, p) catch |err| {
+                        l.broken(seg.classify(err, false));
+                        return;
+                    };
                 },
                 .close => |p| {
                     l.control(8, p) catch {};

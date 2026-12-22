@@ -460,7 +460,7 @@ pub const Stream = struct {
                 }
                 return s.seal(v, args);
             }
-            return .none;
+            return .content;
         }
         const args_done = eq(u8, p.type, "response.function_call_arguments.done");
         if (args_done or eq(u8, p.type, "response.function_call_arguments.delta")) {
@@ -469,7 +469,16 @@ pub const Stream = struct {
             if (v.done or v.sealed_args != null or !eq(u8, v.item.type, "function_call")) return error.ItemMismatch;
             if (p.item_id) |id| if (!eq(u8, v.item.id orelse "", id)) return error.ItemMismatch;
             if (args_done) return s.seal(v, p.arguments orelse return error.InvalidArguments);
-            try v.args.appendSlice(s.arena, p.delta orelse return error.MissingDelta);
+            const delta = p.delta orelse return error.MissingDelta;
+            try v.args.appendSlice(s.arena, delta);
+            if (delta.len != 0) return .content;
+        }
+        if (eq(u8, p.type, "response.reasoning_text.delta") or eq(u8, p.type, "response.refusal.delta") or eq(u8, p.type, "response.custom_tool_call_input.delta")) {
+            const delta = p.delta orelse return error.MissingDelta;
+            if (delta.len != 0) {
+                s.seen = true;
+                return .content;
+            }
         }
         return .none; // created/in_progress and forward-compatible informational events
     }

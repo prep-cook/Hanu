@@ -85,7 +85,7 @@ pub fn uploading(x: *Exchange) void {
 pub fn sent(x: *Exchange, t: Ticket) void {
     x.phase = .sent;
     if (t.sent) |flag| flag.store(true, .release);
-    x.deadline.beat();
+    x.deadline.advance();
 }
 
 pub fn feedResponses(x: *Exchange, raw: []const u8) !void {
@@ -126,8 +126,15 @@ pub fn peekType(raw: []const u8) ?[]const u8 {
 fn apply(x: *Exchange, update: common.Update) void {
     switch (update) {
         .ignored => return,
-        .none => {},
-        .notice => |n| x.obs.emit(n),
+        .none => return x.deadline.beat(),
+        .content => {},
+        .notice => |n| {
+            x.obs.emit(n);
+            switch (n) {
+                .text, .reasoning => |bytes| if (bytes.len == 0) return x.deadline.beat(),
+                .ready => {},
+            }
+        },
         .completed => |v| x.result = .{ .complete = v },
         .failed => |c| {
             const retry_after = if (c.retry_after) |raw|
@@ -137,7 +144,7 @@ fn apply(x: *Exchange, update: common.Update) void {
             x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status, .retry_after = retry_after, .excerpt = c.excerpt });
         },
     }
-    x.deadline.beat();
+    x.deadline.advance();
 }
 
 pub fn receiveSse(x: *Exchange, a: std.mem.Allocator, opened: *http.Opened) void {
@@ -145,7 +152,7 @@ pub fn receiveSse(x: *Exchange, a: std.mem.Allocator, opened: *http.Opened) void
     var resp: std.http.Client.Response = .{ .request = &opened.req, .head = opened.head };
     var buf: [8192]u8 = undefined;
     const r = resp.reader(&buf);
-    var frames: sse.Frames = .{};
+    var frames: sse.Frames = .{ .heartbeat = &x.deadline };
     defer frames.deinit(a);
     while (x.result == null) {
         const frame = frames.next(a, r) catch |err| return x.fail(seg.classify(err, false));
