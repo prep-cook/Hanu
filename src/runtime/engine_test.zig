@@ -2527,6 +2527,49 @@ test "a fork retains lineage usage but starts with a fresh cache key and run lim
     try t.expect(limits.announce.count() == 0);
 }
 
+test "turn files keep each head across immediate tool dispatch and a back-to-back turn" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const setup = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ "git", "init", "-q", "repo" } });
+    try t.expect(setup.term.success());
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var opts = ledgerOpts;
+    opts.record_files = true;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, cwd, opts, false, .{});
+    defer r.deinit();
+    const paths = [_][]const u8{ "first", "second" };
+    var heads: [paths.len]m.NodeId = undefined;
+    for (&heads, paths, 0..) |*head, path, i| {
+        if (i != 0) try r.run(.human, null);
+        const g = try r.session.begin(a, .human);
+        defer r.session.releaseGuard(g);
+        Files.startFiles(&r);
+        var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .planned = &.{.{
+            .call_id = path,
+            .args = .{ .command = try a.print("echo test > {s}", .{path}) },
+        }} };
+        try Turn.dispatch(&r, a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{});
+        const committed = try r.session.commit(g, &.{ .{ .model_turn = .{ .tool_calls = batch.planned } }, .{ .tool_exec = batch.results.items[0] } }, 0);
+        try Turn.reportCommit(&r, committed);
+        head.* = committed.head;
+        r.closeFiles();
+    }
+    r.shutdownFiles();
+    for (heads, paths) |head, path| {
+        const files = (try r.journalFiles(a, head)).?;
+        try t.expectEqual(.ok, files.state);
+        try t.expectEqual(1, files.files.len);
+        try t.expectEqualStrings(path, files.files[0].path);
+        try t.expectEqual(.A, files.files[0].status);
+    }
+}
+
 test "turn files reject a late baseline and retire unfinished work on its original head" {
     const t = std.testing;
     const Trace = struct {

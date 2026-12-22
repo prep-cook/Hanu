@@ -31,9 +31,13 @@ pub fn Files(comptime Runtime: type) type {
             };
         }
 
+        // A fast response can beat a normal scan. Never wait for the Git
+        // deadline on the owner thread or delay turn output at close.
+        const scan_grace: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } };
+
         pub const TurnCapture = struct {
-            // Only the owner touches these fields. A rejected turn can overlap the
-            // previous worker's cleanup, but never uses its result or events.
+            // Only the owner touches these fields. Do not reuse the events
+            // until the previous worker has posted its result and joined.
             active: bool = false,
             rejected: bool = false,
             head: ?m.NodeId = null,
@@ -41,6 +45,7 @@ pub fn Files(comptime Runtime: type) type {
 
             ready: Io.Event = .unset,
             close: Io.Event = .unset,
+            posted: Io.Event = .unset,
             stop: Io.Event = .unset,
 
             fn endpoints(r: *Runtime, a: A) !m.TurnFiles {
@@ -59,6 +64,7 @@ pub fn Files(comptime Runtime: type) type {
                 r.capture.ready.set(r.io);
                 r.capture.close.waitUncancelable(r.io);
                 r.queue.postFiles(r.io, .{ .arena = arena, .value = files });
+                r.capture.posted.set(r.io);
                 if (r.observer.notifyIdle) |notify| notify(r.observer.ptr.?);
             }
         };
@@ -67,6 +73,11 @@ pub fn Files(comptime Runtime: type) type {
             if (!r.opts.record_files and r.observer.files == null) return;
             const c = &r.capture;
             if (c.active) return;
+            if (c.worker != null) {
+                // A canceled scan may still be releasing the single worker slot.
+                c.posted.waitTimeout(r.io, scan_grace) catch {};
+                r.drainFiles();
+            }
             c.active = true;
             if (c.worker != null) {
                 c.rejected = true;
@@ -82,8 +93,10 @@ pub fn Files(comptime Runtime: type) type {
         pub fn checkBaseline(r: *Runtime) void {
             const c = &r.capture;
             if (!c.active or c.rejected or c.ready.isSet()) return;
-            c.rejected = true;
-            c.stop.set(r.io);
+            c.ready.waitTimeout(r.io, scan_grace) catch {
+                c.rejected = true;
+                c.stop.set(r.io);
+            };
         }
 
         fn deliverFiles(r: *Runtime, value: m.TurnFiles) void {
@@ -103,9 +116,9 @@ pub fn Files(comptime Runtime: type) type {
         pub fn closeFiles(r: *Runtime) void {
             const c = &r.capture;
             if (!c.active) return;
-            checkBaseline(r);
+            if (!c.rejected and !c.ready.isSet()) c.rejected = true;
             c.active = false;
-            if (c.head == null) c.stop.set(r.io);
+            if (c.rejected or c.head == null) c.stop.set(r.io);
             c.close.set(r.io);
             if (c.rejected) deliverFiles(r, exec.TurnDiff.failure(error.Canceled));
         }
@@ -126,8 +139,11 @@ pub fn Files(comptime Runtime: type) type {
         }
 
         pub fn retireFiles(r: *Runtime) void {
-            r.drainFiles();
             const c = &r.capture;
+            if (!c.active and c.worker != null and c.head != null) {
+                c.posted.waitTimeout(r.io, scan_grace) catch {};
+            }
+            r.drainFiles();
             c.active = false;
             c.stop.set(r.io);
             c.close.set(r.io);

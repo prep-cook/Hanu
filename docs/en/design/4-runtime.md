@@ -23,6 +23,7 @@ One JSON controller owns `Runtime.run`, `drainCommands`, meter resets and turn n
 Capture requires `Options.record_files` or `Observer.files`:
 
 - The first admitted Guard starts an asynchronous baseline scan at the launch path. Retries, steering and tool batches share it. The end scan starts when interactive `run` returns or the headless controller fixes the outcome. Neither result nor handoff waits for it.
+- Before the first tool call, allow up to 200 ms for the baseline to finish. Before retiring a closed turn, allow up to 200 ms for its end scan to post. If either scan still runs, cancel it and report `scan incomplete` on the original head. A new capture can wait up to 200 ms for the canceled worker to release its slot.
 - Only the owner delivers files, and only for the last published foreground head on the current lineage, even for incomplete turns. Controls, background settlement and unpublished work have no file result.
 - When `Options.record_files` is true, L2 calls `Session.appendTurnFiles` directly ([§3.1](3-dataplanes.md#turn-file-records)). The TUI receives borrowed files via the original observer pointer. Capture adds no model input or JSON event. Startup removes abandoned, unlocked scan directories.
 
