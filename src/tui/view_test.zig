@@ -180,7 +180,7 @@ fn checkViewerAnchor(kind: Kind) !void {
             .{ .path = "first", .status = .M, .added = 1, .deleted = 0, .hunks = "@@\n+" ++ wrap },
             .{ .path = "second", .status = .M, .added = 2, .deleted = 0, .hunks = "@@\n+" ++ wrap ++ "\n+TARGET" },
         } }),
-        .assistant => try projection.final(&view, .assistant, wrap ++ "\nTARGET", .cancelled),
+        .assistant => try projection.final(&view, .assistant, wrap ++ "\nTARGET", .@"error"),
         else => unreachable,
     }
     _ = try view.block(.effects, "tail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\ntail\n", false);
@@ -3578,5 +3578,41 @@ test "Chinese /bg receipts use the answer kind and keep task data" {
         const text = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
         for ([_][]const u8{ "running: main", "archive/ready", "background.max_tasks=4", "bg-12-3-1", "bg-2-1-4", "7/7 B" }) |data| try t.expect(mem.find(u8, text, data) != null);
         for ([_][]const u8{ " tasks", "slot ", "origin #", "saved ", "cancelled", "memory:" }) |english| try t.expect(mem.find(u8, text, english) == null);
+    }
+}
+
+test "interrupted answer replaces previews and has one localized caption live and restored" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][]const u8{ "interrupted", "已中斷", "已中断" }) |lang, caption| {
+        for ([_]bool{ false, true }) |restored| {
+            var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+            defer view.deinit();
+            try projection.update(&view, .{ .user = "ask" });
+            if (restored) {
+                try projection.restoreNode(&view, a, .{ .model_turn = .{ .status = .interrupted, .assistant_text = "joined" } });
+                try projection.update(&view, .{ .published = @fromBackingInt(2) });
+            } else {
+                try projection.update(&view, .{ .reasoning = "private" });
+                try projection.update(&view, .{ .text = "preview" });
+                _ = try view.block(.stop, "", false); // a local notice between previews
+                try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "never" } } });
+                try projection.update(&view, .rollback);
+                try projection.update(&view, .{ .published = @fromBackingInt(2) });
+                projection.dropUnpublished(&view);
+                try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .answer = "joined", .calls = &.{
+                    .{ .call_id = "x", .command = "never", .state = .not_started },
+                } } });
+                try t.expectEqual(0, view.calls.items.len);
+            }
+            const rows = try committedRows(a, &view, 80);
+            const text = try mem.join(a, "\n", rows);
+            try t.expectEqual(1, mem.count(u8, text, caption));
+            try t.expectEqual(1, mem.count(u8, text, "joined"));
+            try t.expectEqual(rowOf(rows, "joined").? + 1, rowOf(rows, caption).?);
+            for ([_][]const u8{ "private", "preview", "never" }) |gone| try t.expect(mem.find(u8, text, gone) == null);
+        }
     }
 }

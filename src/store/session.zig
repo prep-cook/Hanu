@@ -556,13 +556,18 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     const storage = try a.alloc(m.EventNode, turn.len + 1);
     var edited: ?c.FileStats = null;
     var diagnosis: ?c.Rejection = null;
-    const edit = s.readEdit(a, g) catch |err| switch (err) {
-        error.FileNotFound, error.NotRegular, error.NotLink, error.InvalidDraftLink, error.FileChanged => r: {
-            diagnosis = .{ .err = err, .at = .read };
-            break :r fs.Read{ .bytes = "", .oversize = false };
-        },
-        else => return err,
-    };
+    // Cancellation closes the staged messages against the Guard, never the live draft.
+    const last = turn[turn.len - 1];
+    const edit = if (last == .model_turn and last.model_turn.status == .interrupted)
+        fs.Read{ .bytes = g.snapshot.bytes, .oversize = false }
+    else
+        s.readEdit(a, g) catch |err| switch (err) {
+            error.FileNotFound, error.NotRegular, error.NotLink, error.InvalidDraftLink, error.FileChanged => r: {
+                diagnosis = .{ .err = err, .at = .read };
+                break :r fs.Read{ .bytes = "", .oversize = false };
+            },
+            else => return err,
+        };
     if (edit.oversize) diagnosis = .{ .err = error.ContextTooLarge, .at = .draft };
     if (diagnosis == null and !m.BlobHash.of(edit.bytes).eql(g.pre_hash)) {
         var pos: c.Position = undefined;

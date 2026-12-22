@@ -176,8 +176,10 @@ fn rollback(s: *View) void {
     while (i > 0) {
         i -= 1;
         const b = &s.blocks.items[i];
-        if (b.kind == .image or b.kind == .divider or b.kind == .background) continue;
-        if (!b.staged) break;
+        if (!b.staged) switch (b.kind) {
+            .user, .assistant, .thought, .bash => break,
+            else => continue, // local notices can sit between previews
+        };
         s.invalidate(i);
         if (b.kind == .bash) _ = s.calls.pop();
         var removed = s.blocks.orderedRemove(i);
@@ -250,6 +252,11 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.published_upto = s.blocks.items.len; // reported after its batch's commit
         },
         .interrupted => |event| {
+            if (event.answer) |answer| {
+                try finishIncomplete(s, answer, "", &.{}, .cancelled);
+                s.published_upto = s.blocks.items.len;
+                return;
+            }
             const text = try notices.interrupted(s, event);
             defer s.a.free(text);
             _ = try s.block(.interruption, text, false);
@@ -682,6 +689,7 @@ pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         .user_message => |u| try update(s, .{ .user = u.text }),
         .context_edit => unreachable,
         .model_turn => |turn| {
+            if (turn.status == .interrupted) return finishIncomplete(s, turn.assistant_text, "", &.{}, .cancelled);
             if (turn.status == .incomplete) return finishIncomplete(s, turn.assistant_text, turn.reasoning_summary, turn.tool_calls, .@"error");
             if (turn.reasoning_summary.len != 0) try final(s, .thought, turn.reasoning_summary, null);
             if (turn.assistant_text.len != 0) try final(s, .assistant, turn.assistant_text, null);

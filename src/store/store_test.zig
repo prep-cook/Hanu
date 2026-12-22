@@ -3205,3 +3205,79 @@ test "resume uses the published lineage and rejects a changed head before recove
     try t.expectEqualStrings("one", last.provider.?);
     try t.expectEqual(.low, last.effort);
 }
+
+test "interrupted answer spends its Guard, ignores drafts and survives fork, resume and export" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+    defer dst.close(t.io);
+    var expected: m.Budget = undefined;
+    const batch = [_]m.NodeKind{
+        turn[0],
+        .{ .user_message = .{ .source = .steer, .text = "more" } },
+        .{ .model_turn = .{ .status = .interrupted, .assistant_text = "part" } },
+    };
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        const edit = try s.begin(a, .human);
+        try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, edit), .data = note });
+        expected = (try s.commit(edit, &.{.{ .model_turn = .{ .usage = .{ .input = 90, .cached = 10, .output = 3, .cost_microusd = 12 } } }}, 1)).budget;
+        try t.expect(expected.last_stale);
+        for ([_][]const u8{ "", "bad" }) |draft| {
+            const g = try s.begin(a, .human);
+            try s.working.writeFile(t.io, .{ .sub_path = try s.draftPath(a, g), .data = draft });
+            const result = try s.commit(g, &batch, 2);
+            try t.expect(result.diagnostic == null and result.edit == null and !result.reset_auto);
+            try t.expectError(error.StaleTurn, s.commit(g, &batch, 3));
+            try t.expectError(error.StaleTurn, s.selectHead(s.meta.branch, result.head, .{ .guard = g, .results = &.{} }));
+            expected.lineage_users += 2;
+            try t.expectEqual(expected.lineage_users, result.budget.file.users);
+            try t.expect(result.budget.file.bytes > expected.file.bytes);
+            expected.file = result.budget.file;
+            try t.expectEqualDeep(expected, result.budget);
+        }
+        var failure: S.ForkFailure = .{};
+        try S.fork(t.allocator, t.io, tmp.dir, "live", dst, &failure);
+    }
+    for ([_]std.Io.Dir{ tmp.dir, dst }) |dir| {
+        var r = try S.recover(t.allocator, t.io, dir, .{}, init().base_env_hash, .{});
+        defer r.close();
+        const snap = try r.snapshot(a);
+        try t.expectEqualDeep(expected, snap.budget);
+        try t.expect(std.mem.startsWith(u8, snap.bytes, note));
+        try t.expectEqualStrings("part", (try r.tree().get(r.meta.head)).kind.model_turn.assistant_text);
+        const sv = try S.inventory.read(a, t.io, dir);
+        const e = try S.inventory.exportOf(a, "live", &sv);
+        try t.expect(e.complete);
+        try t.expectEqualStrings("part\n\n[The user interrupted this response here.]", e.last_answer.?);
+    }
+}
+
+test "interrupted journal entries reject blank text, calls, private blobs and reasoning" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]m.ModelTurn{
+        .{ .assistant_text = " \t\n" },
+        .{ .assistant_text = "part", .tool_calls = &.{.{ .call_id = "x", .args = .{ .command = "true" } }} },
+        .{ .assistant_text = "part", .opaque_blobs = &.{m.BlobHash.of("blob")} },
+        .{ .assistant_text = "part", .reasoning_summary = "thinking" },
+    }) |bad| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        s.close();
+        var answer = bad;
+        answer.status = .interrupted;
+        const a = ar.allocator();
+        const root = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+        const nodes = [_]m.EventNode{.{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .model_turn = answer } }};
+        const bytes = try std.json.Stringify.valueAlloc(a, nodes, .{});
+        const line = try a.print("{s}{{\"hash\":\"{s}\",\"nodes\":{s}}}\n", .{ root, &m.BlobHash.of(bytes).hex(), bytes });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = line });
+        try t.expectError(error.InvalidBatch, S.verify(t.allocator, t.io, tmp.dir));
+    }
+}

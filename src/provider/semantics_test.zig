@@ -589,3 +589,37 @@ test "environment notice has identical bytes on send and replay across codecs" {
         try t.expectEqualStrings(sent, restored);
     }
 }
+
+test "interrupted history sends exact next request messages on all three APIs" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const nodes = [_]m.EventNode{
+        .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .model = "m", .base_env_hash = m.BlobHash.of(""), .prompt_hash = m.BlobHash.of("") } } },
+        .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .user_message = .{ .text = "ask" } } },
+        .{ .id = @fromBackingInt(2), .parent_id = @fromBackingInt(1), .kind = .{ .model_turn = .{ .assistant_text = "part", .status = .interrupted } } },
+    };
+    const snap = try m.context.materialize(a, .{ .nodes = &nodes }, nodes[2].id, &.{});
+    const in: common.Input = .{ .model = "m", .history = try c.rows(a, snap.bytes, null), .messages = &.{"continue"} };
+    const plain =
+        \\[{"role":"user","content":"ask"},{"role":"assistant","content":"part\n\n[The user interrupted this response here.]"},{"role":"user","content":"continue"}]
+    ;
+    const blocks =
+        \\[{"role":"user","content":[{"type":"text","text":"ask"}]},{"role":"assistant","content":[{"type":"text","text":"part\n\n[The user interrupted this response here.]"}]},{"role":"user","content":[{"type":"text","text":"continue"}]}]
+    ;
+    const Requests = struct {
+        fn bodies(arena: std.mem.Allocator, input: common.Input) ![3][]const u8 {
+            return .{
+                try c.encode(arena, .sse, input, null),
+                (try @import("chat.zig").encode(arena, .deepseek, "https://a/chat/completions", input)).body,
+                (try @import("messages.zig").encode(arena, "https://a/messages", input)).body,
+            };
+        }
+    };
+    // Keep each codec's normal envelope and replace only the empty message list.
+    for (try Requests.bodies(a, .{ .model = "m" }), try Requests.bodies(a, in), 0..) |empty, body, i| {
+        const key: []const u8 = if (i == 0) "\"input\":" else "\"messages\":";
+        const expected = try std.mem.replaceOwned(u8, a, empty, try a.print("{s}[]", .{key}), try a.print("{s}{s}", .{ key, if (i == 2) blocks else plain }));
+        try t.expectEqualStrings(expected, body);
+    }
+}

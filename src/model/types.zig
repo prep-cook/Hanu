@@ -590,7 +590,17 @@ pub const CallFact = struct {
     }
 };
 
-pub const Interruption = struct { action: Action, calls: []const CallFact };
+pub const Interruption = struct {
+    action: Action,
+    calls: []const CallFact,
+    answer: ?[]const u8 = null,
+
+    // The interactive answer is absent from headless JSONL.
+    pub fn jsonStringify(event: Interruption, j: *std.json.Stringify) !void {
+        if (event.answer) |text| return j.write(.{ .action = event.action, .calls = event.calls, .answer = text });
+        try j.write(.{ .action = event.action, .calls = event.calls });
+    }
+};
 
 pub const TurnSummary = struct {
     total: usize = 0,
@@ -649,7 +659,13 @@ pub const ModelTurn = struct {
     tool_calls: []const Call = &.{},
     opaque_blobs: []const BlobHash = &.{},
     usage: MeterSnapshot = .{},
-    status: enum { completed, incomplete } = .completed,
+    status: enum { completed, incomplete, interrupted } = .completed,
+
+    pub fn projectedText(turn: ModelTurn, a: std.mem.Allocator) ![]const u8 {
+        const suffix = "\n\n[The user interrupted this response here.]";
+        if (turn.status == .interrupted) return a.print("{s}" ++ suffix, .{turn.assistant_text});
+        return turn.assistant_text;
+    }
 
     // Do not add null fields to the bytes covered by old journal hashes.
     pub fn jsonStringify(turn: ModelTurn, j: *std.json.Stringify) !void {

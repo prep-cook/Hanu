@@ -70,6 +70,10 @@ Auto-wake requires `Options.canTask()`. Arm it only after publishing real, non-b
 
 Cancel, `/rewind`, `/branch`, `/clear` and `/segment` advance the runtime Epoch and invalidate older send credentials. Retries advance only the Ticket generation within that Epoch. Previews, completions and wakes carry matching keys. Recheck the Ticket before send. The store's transactional epoch fences on-disk drafts separately.
 
+When interactive cancellation wins during a model request, wait for the provider task to finish. Unless Hanu is exiting, keep nonblank text from a cancelled stream or a completion that raced with cancellation. Charge the attempt once as usual. Never start its calls. Do not recover text from other failures or an earlier retry.
+
+Commit the staged messages and `interrupted` answer against the original Guard snapshot, ignoring the draft. Discard previews before reporting publication. Reconcile to the new head, which resets the WebSocket prefix, without settling the Guard again. Leave auto-wake disarmed and `auto_used` unchanged. Without text, reconcile to the old head.
+
 To reconcile the head:
 
 1. Stop model and backoff tasks and reap started Bash process groups. Accept only published batch boundaries. Clear intents only with all returned results for that epoch.

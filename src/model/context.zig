@@ -329,7 +329,7 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
                     closed = true;
                     continue;
                 }
-                staged_usage = turn.usage;
+                if (turn.status == .completed) staged_usage = turn.usage;
                 try allowed.appendSlice(tmp, turn.opaque_blobs);
                 if (i > start) {
                     const refs = try tmp.alloc([]const u8, turn.opaque_blobs.len);
@@ -338,7 +338,7 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
                     }
                     try appendRow(a, &out, .{
                         .kind = .assistant,
-                        .text = turn.assistant_text,
+                        .text = try turn.projectedText(tmp),
                         .tool_calls = if (turn.tool_calls.len == 0) null else turn.tool_calls,
                         .opaque_ref = if (refs.len == 1) refs[0] else null,
                         .opaque_refs = if (refs.len > 1) refs else null,
@@ -363,12 +363,10 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
         }
         if (closed) {
             committed = out.items.len;
-            if (staged_usage) |usage| {
-                budget = budget.measured(usage);
-                budget.lineage_users += staged_users;
-                staged_users = 0;
-                staged_usage = null;
-            }
+            if (staged_usage) |usage| budget = budget.measured(usage);
+            budget.lineage_users += staged_users;
+            staged_users = 0;
+            staged_usage = null;
         }
     }
     out.shrinkRetainingCapacity(committed);

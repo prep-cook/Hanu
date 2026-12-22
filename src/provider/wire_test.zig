@@ -708,3 +708,18 @@ fn tlsGateway(stall: bool) !void {
     try t.expect(std.mem.find(u8, detail, base) != null and std.mem.find(u8, detail, "TLS") != null);
     try t.expect((std.mem.find(u8, detail, "timed out") != null) == stall);
 }
+
+test "interrupted SSE leaves a split UTF-8 code point or surrogate pair out of the answer" {
+    const delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"";
+    inline for (.{ "\xf0\x9f", "\\ud83d" }) |cut| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var reader = Io.Reader.fixed(delta ++ "hi\"}\n\n" ++ delta ++ cut);
+        var frames: sse.Frames = .{};
+        var stream: c.Stream = .{ .arena = a };
+        _ = try stream.feed((try frames.next(a, &reader)).data);
+        try t.expectError(error.EndOfStream, frames.next(a, &reader));
+        try t.expectEqualStrings("hi", stream.partial().assistant_text);
+    }
+}

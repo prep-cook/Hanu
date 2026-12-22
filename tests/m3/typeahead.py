@@ -109,6 +109,83 @@ def pastes():
     print('PASS typeahead: a split paste opener, a paste over the limit', flush=True)
 
 
+def interruption():
+    def stream(body, i, conn):
+        msg = users(body)[-1]
+        if msg == 'continue':
+            return [complete(str(i), answer('SECOND HALF'))], False
+        if msg == 'BEFORE':
+            return [{'type': 'response.reasoning_summary_text.delta', 'delta': 'STILL THINKING'}], False
+        return [{'type': 'response.output_text.delta', 'delta': 'FIRST HALF'}], False
+
+    def cells(t):
+        shows(t, 'SECOND HALF')
+        lines = t.screen.history()
+        start, = [i for i, line in enumerate(lines) if 'TELL ME' in line]
+        end, = [i for i, line in enumerate(lines) if 'SECOND HALF' in line]
+        return lines[start:end+1]
+
+    with Lab('interrupt', stream) as lab:
+        with Terminal('interrupt', ['--session-id', 'kept-part']) as t:
+            at = t.submit('TELL ME', 'working')
+            shows(t, 'FIRST HALF')
+            os.write(t.fd, b'\x1b')
+            t.until(at, [t.osc('idle')])
+            shows(t, 'interrupted')
+            assert not any('NOT reverted' in line for line in t.screen.lines()), t.screen.lines()
+            t.submit('continue')
+            first, second = lab.wires
+            assert second[0] != first[0]
+            assert second[1] == {**first[1], 'input': [
+                {'role': 'user', 'content': 'TELL ME'},
+                {'role': 'assistant', 'content': 'FIRST HALF\n\n[The user interrupted this response here.]'},
+                {'role': 'user', 'content': 'continue'},
+            ]}, second[1]['input']
+            live = cells(t)
+            assert [line.strip() for line in live if line.strip()] == [
+                '❯ TELL ME', '◆ FIRST HALF', 'interrupted', '❯ continue', '◆ SECOND HALF'], live
+        with Terminal('interrupt-resume', ['--resume', 'kept-part']) as t:
+            assert cells(t) == live, t.screen.lines()
+            os.write(t.fd, b'\x0f')
+            shows(t, 'Transcript')
+            shows(t, 'interrupted')
+            os.write(t.fd, b'q')
+            shows(t, 'Message Hanu')
+            t.submit('/rewind', None)
+            shows(t, 'interrupted  TELL ME')
+            os.write(t.fd, b'q')
+            shows(t, 'Message Hanu')
+
+        # CSI-u encodes Escape unambiguously even when more keys follow in one write.
+        for name, keys in [('twice', b'\x1b[27u'), ('clear', b'/clear\r'),
+                           ('exit', b'/exit\r'), ('before', b'')]:
+            session = 'stop-' + name
+            with Terminal(session, ['--session-id', session]) as t:
+                at = t.submit('BEFORE' if name == 'before' else 'ASK', 'working')
+                if name == 'before':
+                    wait(lambda: users(lab.wires[-1][1])[-1] == 'BEFORE', 'request before any text')
+                else:
+                    shows(t, 'FIRST HALF')
+                os.write(t.fd, b'\x1b[27u' + keys)
+                if name == 'exit':
+                    left(t)
+                else:
+                    t.until(at, [t.osc('idle')])
+                    if name == 'clear':
+                        wait(lambda: json.loads((locate(session) / 'meta.json').read_text())['head'] == 'root', 'clear')
+            meta, context, history = lab.snapshot(locate(session), name)
+            # The worker can join before the TTY processes /exit, or observe shutdown first.
+            if name == 'twice' or (name == 'exit' and len(history) != 1):
+                assert len(history) == 3 and history[-1]['kind']['model_turn']['status'] == 'interrupted', history
+                assert [json.loads(line)['text'] for line in context.splitlines()] == [
+                    'ASK', 'FIRST HALF\n\n[The user interrupted this response here.]']
+            elif name == 'clear':
+                assert meta['head'] == 'root' and meta['record_tip'] == 2 and not context, meta
+            else:
+                assert len(history) == 1 and not context, history
+    print('PASS typeahead: interrupted answer, continue, resume, double Esc, clear, exit and no text', flush=True)
+
+
 def quits():
     """Nothing after the key that quits is carried out."""
     with Lab('quit', reply) as lab:
@@ -125,6 +202,6 @@ def quits():
 
 if __name__ == '__main__':
     setup()
-    cases = dict(forks=forks, prompts=prompts, pastes=pastes, quits=quits, reopens=reopens)
+    cases = dict(interruption=interruption, forks=forks, prompts=prompts, pastes=pastes, quits=quits, reopens=reopens)
     for name in sys.argv[1:] or cases:
         cases[name]()
