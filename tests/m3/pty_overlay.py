@@ -113,7 +113,8 @@ def check_bounded():
                     user=term.raw[at:term.raw.index(b'BIG',at)]
                     assert b'\x1b[48;2;212;228;244m' in user and b'\x1b[38;2;30;75;107m' in user
                     at=len(term.raw);os.write(term.fd,b'q');term.until(at,[b'\x1b[?1049l']);term.until(term.raw.index(b'\x1b[?1049l',at),[tick])
-            for name in (b'dawn',b'mist',b'main',b'moon'):switch(b'/theme',name)
+            colors[b'auto']=colors[b'main']  # this terminal does not report its background
+            for name in (b'dawn',b'mist',b'auto',b'main',b'moon'):switch(b'/theme',name)
             switch(b'/theme da\t',b'dawn');switch(b'/theme mi\t',b'mist')
             themes=pathlib.Path(os.environ['XDG_CONFIG_HOME'])/'hanu/themes';themes.mkdir(parents=True)
             (themes/'sky.json').write_text('{"base":"mist","colors":{"tool_bg":"#123456","text":"#456789"}}')
@@ -1003,7 +1004,8 @@ def check_signals():
                 finally:
                     term._close()
                 print(f'{name} {state}: cooked once, modes off, status 0', flush=True)
-            # The startup caret wait: no reply to CSI 6n; the signal ends the wait early.
+            # The startup caret wait: no reply to CSI 6n. Hanu draws nothing more and hands the
+            # terminal back within the 500 ms it allows a reply, so none reaches the shell.
             pid, fd = pty.fork()
             if pid == 0:
                 try:
@@ -1029,7 +1031,7 @@ def check_signals():
                 os.kill(pid, sig)
                 began = time.monotonic()
                 code = reaped(pid, 3)
-                assert time.monotonic() - began < .4, 'the caret wait ran out first'
+                assert time.monotonic() - began < 1, 'the hand-back waited past the reply deadline'
                 while read(b'\xff', 2): pass
                 after = bytes(raw[asked:])
                 assert code == 0 and cooked(fd) and b'Message Hanu' not in raw, (code, after)
