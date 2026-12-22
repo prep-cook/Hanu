@@ -338,7 +338,7 @@ test "pager End and Home seek a single validated 512 KiB window across a UTF-8 b
         try f.writePositionalAll(t.io, "界TAIL\n", size - Archive.limit - 1);
         try f.writePositionalAll(t.io, "\n" ++ marker, size - marker.len - 1);
     }
-    var o = try pager(a, &engine, path, &.{});
+    var o = try pager(a, &engine, .en, path, &.{});
     defer o.deinit(a);
     try tmp.dir.deleteFile(t.io, path); // navigation must not reopen an untrusted path
     var ar = std.heap.ArenaAllocator.init(a);
@@ -520,7 +520,13 @@ test "archive scan pauses at 16 MiB and resumes with decoder and overlap intact"
     try lookup(&o, &ui, "failed");
     try t.expectEqual(.limited, viewer(&o).find.status);
     try t.expectEqual(boundary, viewer(&o).find.scan.?.pos);
-    try t.expect(std.mem.find(u8, (try viewer(&o).find.hint(a, &i18n.of(.en).viewer)).?, "n/N continue") != null);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const frame = arena.allocator();
+    const screen = try testScreen(frame, 120, 12);
+    try o.render(&ui, frame, screen, ui.palette());
+    const status = try screenRow(frame, screen, 11);
+    for ([_][]const u8{ "16 MiB limit", "n continue", "N continue back", "Esc/q close" }) |part| try t.expect(std.mem.find(u8, status, part) != null);
     try t.expectEqual(0, o.pager.archive.?.offset);
     _ = try o.key(&ui, .{ .codepoint = 'n' }, false);
     try t.expectEqual(.found, viewer(&o).find.status);
@@ -978,7 +984,7 @@ test "full-window panels start their text at column 2 and keep the scrollbar in 
     try t.expectEqualStrings(kit.glyph.scrollbar, w.readCell(39, 2).?.char.grapheme);
     try t.expectEqualStrings(" ", w.readCell(38, 2).?.char.grapheme);
     // The footer starts in the same column.
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 9), "  c command · y copy"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 9), "  y copy · / find"));
 }
 
 test "a drag, a double click and a triple click select the text right of the margin" {
@@ -1076,7 +1082,7 @@ test "/help keeps the PgUp hit when widening reveals an earlier empty draft" {
     try t.expect(viewer(&o).find.hit == null and viewer(&o).find.status == .idle);
 }
 
-test "/help shows its footer and find line in its language; the pager keeps English" {
+test "/help shows its footer and find line in its language; so does the pager" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -1096,7 +1102,7 @@ test "/help shows its footer and find line in its language; the pager keeps Engl
         _ = try o.key(&ui, .{ .codepoint = '/' }, false);
         try o.render(&ui, a, w, ui.palette());
         rows[2] = try screenRow(a, w, 11);
-        const localized = kind == .help and lang != .en;
+        const localized = lang != .en;
         for (rows, 0..) |row, i| {
             const found = for (english) |word| {
                 if (std.mem.find(u8, row, word) != null) break true;
@@ -1127,7 +1133,7 @@ test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the ro
     try o.render(&ui, a, win, pal);
     try t.expectEqualStrings(" Transcript", try screenRow(a, win, 0));
     try t.expectEqual(pal.overlay_bg, win.readCell(39, 0).?.style.bg);
-    try t.expectEqualStrings(" ctrl+t thinking · y copy · Esc/q close", try screenRow(a, win, 11));
+    try t.expectEqualStrings("  Ctrl+T thinking · ↑/↓    Esc/q close", try screenRow(a, win, 11));
     // At the end: the answer is the last body row, nothing below it.
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "◆ LAST-LINE"));
     try t.expect(std.mem.find(u8, try screenRow(a, win, 11), "End ↓") == null);
@@ -1135,7 +1141,7 @@ test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the ro
     try o.render(&ui, a, win, pal);
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 2), "❯ run it"));
     const bottom = try screenRow(a, win, 11);
-    try t.expect(std.mem.endsWith(u8, bottom, "L · End ↓"));
+    try t.expect(std.mem.find(u8, bottom, "L · End ↓") != null);
     // Every line of the call shows; nothing folds.
     const tall = try testScreen(a, 40, 30);
     try o.render(&ui, a, tall, pal);
@@ -1155,7 +1161,8 @@ test "Ctrl+O viewer opens at the end with every cell expanded; Home shows the ro
     _ = try o.key(&ui, .{ .codepoint = v.Key.end }, false);
     const wide = try testScreen(a, 60, 12);
     try o.render(&ui, a, wide, pal);
-    try t.expectEqualStrings(" ctrl+t thinking · y copy · Esc/q close · ctrl+p logs", try screenRow(a, wide, 11));
+    const keys = try screenRow(a, wide, 11);
+    try t.expect(std.mem.startsWith(u8, keys, "  Ctrl+T thinking · y copy · Ctrl+P logs") and std.mem.endsWith(u8, keys, "Esc/q close"));
 }
 
 test "viewer drag copies the rendered graphemes and y copies the selection again" {
@@ -1288,8 +1295,8 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
     // Every other number on one dim line; key hints below, esc flush right.
     try t.expect(std.mem.startsWith(u8, rows[14], "  turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edited 1x · 0 blobs"));
     try t.expectEqual(pal.muted, w.readCell(2, 14).?.style.fg);
-    try t.expect(std.mem.startsWith(u8, rows[15], "  enter open · r file order · i raw · y copy") and std.mem.endsWith(u8, rows[15], " esc"));
-    try t.expectEqualStrings("c", w.readCell(97, 15).?.char.grapheme);
+    try t.expect(std.mem.startsWith(u8, rows[15], "  Enter open · r file order · i raw · y copy") and std.mem.endsWith(u8, rows[15], " Esc/q close"));
+    try t.expectEqualStrings("e", w.readCell(97, 15).?.char.grapheme);
     // Wider, the line ends with the cwd and the environment delta; the rest is behind `i`.
     const wide = try testScreen(a, 140, 16);
     try o.render(&ui, a, wide, pal);
@@ -1522,7 +1529,7 @@ test "a background pager reads a sparse archive past 4 GiB by positional windows
         try f.writePositionalAll(t.io, "SECRET\n", saved);
     }
     const facts: m.task.Progress = .{ .observed_bytes = saved + 4096, .saved_bytes = saved, .cut = .archive_max, .cut_offset = saved, .log_incomplete = true };
-    var o = try backgroundPager(a, &engine, path, facts, null);
+    var o = try backgroundPager(a, &engine, .en, path, facts, null);
     defer o.deinit(a);
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
@@ -1573,7 +1580,7 @@ test "a background pager without a readable file keeps the task's archive facts"
     const path = try m.task.archivePath(&buf, "bg-7-1-2");
     const open_failed: m.task.Progress = .{ .observed_bytes = 4, .archive_error = .open, .log_incomplete = true };
     for ([_]?[]const u8{ path, null }, [_][]const u8{ "FileNotFound", "no verified archive" }) |file, why| {
-        var o = try backgroundPager(a, &engine, file, open_failed, null);
+        var o = try backgroundPager(a, &engine, .en, file, open_failed, null);
         defer o.deinit(a);
         try t.expect(o.pager.archive == null and o.pager.source == .background);
         const want = try std.fmt.allocPrint(a, "{s}\nsaved 0/4 B · archive I/O failure: open (incomplete)", .{why});
@@ -1581,7 +1588,7 @@ test "a background pager without a readable file keeps the task's archive facts"
         try t.expectEqualStrings(want, viewer(&o).info.text.items);
     }
     // A live task's file appears later: its facts still change, never into another task's file.
-    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 0 }, m.task.Id.parse("bg-7-1-2") catch unreachable);
+    var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 0 }, m.task.Id.parse("bg-7-1-2") catch unreachable);
     defer o.deinit(a);
     try o.pager.backgroundFacts(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, true);
     try t.expectEqualStrings("FileNotFound\nsaved 9/9 B", viewer(&o).info.text.items);
@@ -1608,7 +1615,7 @@ test "a live background pager grows with the saved prefix, follows its end and k
     for (0..40) |i| try log.print(a, "line {d}\n", .{i});
     try f.writePositionalAll(t.io, log.items, 0);
     const id = try m.task.Id.parse("bg-7-1-3");
-    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = log.items.len, .saved_bytes = log.items.len }, id);
+    var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = log.items.len, .saved_bytes = log.items.len }, id);
     defer o.deinit(a);
     viewer(&o).height = 10;
     try viewer(&o).layout(a, 60);
@@ -1646,7 +1653,7 @@ test "settlement reconciles a background pager with the verified file: one that 
     const path = try m.task.archivePath(&buf, "bg-7-1-4");
     const id = try m.task.Id.parse("bg-7-1-4");
     // Opened before the file existed, the pager shows the file it settles with.
-    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 0 }, id);
+    var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 0 }, id);
     defer o.deinit(a);
     viewer(&o).height = 10;
     try viewer(&o).layout(a, 60);
@@ -1657,7 +1664,7 @@ test "settlement reconciles a background pager with the verified file: one that 
     try t.expect(std.mem.find(u8, viewer(&o).body.text.items, "verified") != null);
     // Open while the task ran, the file then fails its identity check: the
     // body goes, nothing is left to select, the facts stay.
-    var p = try backgroundPager(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
+    var p = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
     defer p.deinit(a);
     p.pager.text.height = 10;
     try p.pager.text.layout(a, 60);
@@ -1681,7 +1688,7 @@ test "settlement drops a descriptor on a file the verified path no longer names 
     const id = try m.task.Id.parse("bg-7-1-5");
     try tmp.dir.createDirPath(t.io, "artifacts/bg");
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "replaced\n" });
-    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
+    var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
     defer o.deinit(a);
     viewer(&o).height = 10;
     try viewer(&o).layout(a, 60);
@@ -1902,5 +1909,193 @@ test "effort picker omits the replay row and keeps the running effort on long ID
         const notice = try screenRow(a, narrow, 5);
         try t.expect(std.mem.find(u8, notice, " s ") != null and std.mem.find(u8, notice, "/model") != null);
         o.model.notice = .none;
+    }
+}
+
+const ClickCase = struct {
+    panel: Kind,
+    setup: []const u21 = &.{},
+    keys: []const u21,
+};
+
+// Use fresh, identical state on each side. Compare the request handed to
+// App (including rewind's node), clipboard, task window and resulting screen.
+fn exerciseFooter(a: A, case: ClickCase, lang: i18n.Language, index: usize, click: bool) ![]const u8 {
+    const t = std.testing;
+    const Hit = @import("../hit.zig");
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low", .lang = lang };
+    var o = try fixture(a, case.panel);
+    for ([_][]const u8{ "first", "second" }) |id| {
+        try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+        try projection.update(&ui, .{ .tool_summary = .{ .id = id, .output = "one\ntwo\n", .bytes = 8, .code = 0, .failed = false, .ms = 1 } });
+    }
+    switch (o) {
+        .tree => |*p| for (1..12) |i| try p.entries.append(a, .{ .id = @fromBackingInt(i), .label = try a.print("node {d}", .{i}) }),
+        .context => {
+            const bytes = try contextFixture(a);
+            o = try contextView(a, bytes, contextFacts(bytes));
+        },
+        .command, .pager => {
+            if (o == .pager) o.pager.source.call.back = .{};
+            try viewer(&o).body.replace(a, "one\ntwo\none\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+        },
+        .progress => {
+            ui.status = .working;
+            try ui.todo.update(a, "- [ ] task\n", 0);
+            var tasks: [8]rt.TaskView = undefined;
+            for (&tasks, 1..) |*task, i| task.* = .{ .id = .{ .epoch = 3, .call = 1, .op = @intCast(i) }, .state = .staged, .timeout_s = 30 };
+            try task_view.setTasks(&ui, .{ .rows = &tasks, .total = tasks.len });
+        },
+        .transcript => for (0..14) |_| try projection.update(&ui, .{ .user = "a line" }),
+        else => {},
+    }
+    const w = try testScreen(a, 200, 10);
+    try o.render(&ui, a, w, ui.palette());
+    for (case.setup) |cp| _ = try o.key(&ui, .{ .codepoint = cp }, false);
+    var hits: Hit = .{};
+    // For each list also reach the second item directly and by Down.
+    if (case.panel != .progress and case.setup.len == 0 and case.keys[index] == v.Key.enter) {
+        if (click) {
+            ui.ui.hits = hits.begin(w, 0);
+            try o.render(&ui, a, w, ui.palette());
+            hits.publish();
+            const second = hits.current().entries[1];
+            try t.expect(second.cp == 0 and !try o.resolve(&ui, second));
+        } else _ = try o.key(&ui, .{ .codepoint = v.Key.down }, false);
+    }
+    const map = hits.begin(w, 0);
+    ui.ui.hits = map;
+    try o.render(&ui, a, w, ui.palette());
+    ui.ui.hits = null;
+    hits.publish();
+    var buttons: std.ArrayList(Hit.Entry) = .empty;
+    for (map.entries[0..map.len]) |e| if (e.row == w.height - 1) {
+        try buttons.append(a, e);
+    };
+    errdefer std.debug.print("{t} {s}\n", .{ lang, screenRow(a, w, w.height - 1) catch "" });
+    try t.expectEqual(case.keys.len, buttons.items.len);
+    const cp = case.keys[index];
+    var key: v.Key = .{ .codepoint = cp, .mods = .{ .ctrl = cp == 't' or cp == 'p' } };
+    if (click) {
+        const e = buttons.items[index];
+        if (case.setup.len == 0 and cp == v.Key.enter) {
+            const row = map.entries[@intFromBool(case.panel != .progress)];
+            try t.expectEqual(v.Key.enter, row.cp);
+            try t.expectEqual(e.target, row.target);
+        }
+        var mouse: @import("../decoder.zig").Mouse = .{ .kind = .press, .button = .left, .col = e.right - 1, .row = e.row };
+        try t.expect(hits.mouse(mouse) == .consume);
+        mouse.kind = .release;
+        const button = hits.mouse(mouse).click;
+        try t.expect(try o.resolve(&ui, button));
+        try t.expectEqualDeep(key, button.key());
+        key = button.key();
+    }
+    const action = try o.key(&ui, key, false);
+    try o.render(&ui, a, w, ui.palette());
+    return a.print("{s} {d} {d}\n{s}\n{s}", .{ @tagName(action), if (action == .rewind) @backingInt(action.rewind) else 0, ui.task_cursor, ui.pending.items, try screenText(a, w) });
+}
+
+test "every painted footer button equals its key, including find, follow and hidden transcript rows" {
+    const t = std.testing;
+    const k = v.Key;
+    const nav = [_]u21{ k.up, k.down, k.page_up, k.page_down, k.home, k.end };
+    const edit = &[_]u21{ k.escape, k.enter, k.backspace };
+    const cases = [_]ClickCase{
+        .{ .panel = .help, .keys = &([_]u21{ 'q', 'y', '/' } ++ nav) },
+        .{ .panel = .help, .setup = &.{ '/', 'x' }, .keys = edit },
+        .{ .panel = .pager, .setup = &.{ '/', 'o', k.enter }, .keys = &([_]u21{ 'q', 'n', 'N', 'b', 'c', k.escape, 'y', '/' } ++ nav) },
+        .{ .panel = .command, .keys = &([_]u21{ 'q', 'b', 'y', '/' } ++ nav) },
+        .{ .panel = .tree, .keys = &([_]u21{ 'q', k.enter } ++ nav) },
+        .{ .panel = .logs, .keys = &([_]u21{ 'q', k.enter, 'c', '/', 'f' } ++ nav) },
+        .{ .panel = .logs, .setup = &.{ '/', 's' }, .keys = edit },
+        .{ .panel = .context, .keys = &([_]u21{ 'q', k.enter, 'r', 'i', 'y' } ++ nav) },
+        .{ .panel = .context, .setup = &.{'i'}, .keys = &([_]u21{ 'q', k.escape, 'y', '/' } ++ nav) },
+        .{ .panel = .progress, .keys = &.{ 'q', k.enter, 'o', k.page_up, k.page_down, k.up, k.down, '1', '2', '3', '4', '5', '6', '7', '8', '9' } },
+        .{ .panel = .progress, .setup = &.{'o'}, .keys = &.{ 'q', k.escape, '[', ']' } },
+        .{ .panel = .transcript, .keys = &([_]u21{ 'q', 't', 'y', 'p' } ++ nav) },
+        .{ .panel = .transcript, .setup = &.{k.home}, .keys = &.{ 'q', k.end, k.end, 't', 'y', 'p', k.up, k.down, k.page_up, k.page_down, k.home } },
+    };
+    for (std.enums.values(i18n.Language)) |lang| for (cases) |case| for (0..case.keys.len) |i| {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        try t.expectEqualStrings(try exerciseFooter(ar.allocator(), case, lang, i, false), try exerciseFooter(ar.allocator(), case, lang, i, true));
+    };
+}
+
+test "stale row and footer clicks cannot open another log or rewind to another node" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    for ([_][]const u8{ "first", "second" }) |id| {
+        try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    }
+    for ([_]Kind{ .logs, .tree }) |kind| {
+        var o = try fixture(a, kind);
+        if (kind == .tree) for (1..3) |i| try o.tree.entries.append(a, .{ .id = @fromBackingInt(i), .label = "same label" });
+        const w = try testScreen(a, 100, 10);
+        var hits: @import("../hit.zig") = .{};
+        const map = hits.begin(w, 0);
+        ui.ui.hits = map;
+        try o.render(&ui, a, w, ui.palette());
+        ui.ui.hits = null;
+        // Change the selected identity without republishing the painted targets.
+        _ = try o.key(&ui, .{ .codepoint = v.Key.down }, false);
+        try t.expectEqual(1, pick(&o).?.selected);
+        var checked: usize = 0;
+        for (map.entries[0..map.len]) |e| {
+            if (e.cp != v.Key.enter and e.cp != 'c') continue;
+            try t.expect(!try o.resolve(&ui, e));
+            checked += 1;
+        }
+        try t.expectEqual(@as(usize, if (kind == .tree) 2 else 3), checked);
+    }
+}
+
+test "a missing call disables b and Backspace and removes the calls button" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    for ([_][]const u8{ "first", "second" }) |id| try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    for ([_]Kind{ .pager, .command }) |kind| {
+        var o = try fixture(a, kind);
+        try t.expectEqual(Action.logs, try o.key(&ui, .{ .codepoint = 'b' }, false));
+        o.followCall(&ui, 999);
+        for ([_]u21{ 'b', v.Key.backspace }) |cp| try t.expectEqual(Action.none, try o.key(&ui, .{ .codepoint = cp }, false));
+        const w = try testScreen(a, 100, 10);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 9), "b calls") == null);
+    }
+}
+
+test "Chinese Bash viewers localize titles, inline source and copy count" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var engine: rt = undefined;
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| {
+        var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low", .lang = lang };
+        const words = &i18n.of(lang).viewer;
+        const w = try testScreen(a, 60, 10);
+        try projection.update(&ui, .{ .tool_call = .{ .call_id = "1", .args = .{ .command = "echo 中文" } } });
+        var o = try fixture(a, .logs);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 0), words.calls_title) != null);
+        var body: Doc = .{};
+        try body.replace(a, "中文");
+        o = try pager(a, &engine, lang, null, &body);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 0), words.log_title) != null);
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 2), words.inline_output) != null);
+        _ = try o.key(&ui, .{ .codepoint = 'y' }, false);
+        try t.expectEqualStrings(if (lang == .@"zh-TW") "已複製 2 個字元" else "已复制 2 个字符", ui.feedback.items);
+        _ = try o.key(&ui, .{ .codepoint = 'c' }, false);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 0), words.command_title) != null);
     }
 }

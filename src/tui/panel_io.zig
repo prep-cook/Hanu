@@ -215,7 +215,7 @@ pub fn PanelIO(comptime App: type) type {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 break :blk switch (kind) {
-                    .tree => overlays.Overlay{ .tree = try Picker.Tree.init(s.a, s.engine) },
+                    .tree => overlays.Overlay{ .tree = try Picker.Tree.init(s.a, s.engine, s.view.lang) },
                     .context => try overlays.context(s.a, s.engine, &s.view),
                 };
             };

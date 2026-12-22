@@ -3220,14 +3220,14 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     try t.expectEqual(pal.selection_bg, popup.readCell(cols - 20, 1).?.style.bg);
     try t.expectEqual(pal.selection_bg, picker.readCell(cols - 20, picked).?.style.bg);
 
-    // The Ctrl+O viewer: the same header as the picker, its position hint flush right.
+    // The Ctrl+O viewer: the same header as the picker, position on the left, close at the right margin.
     for (0..12) |_| try projection.update(&ui, .{ .user = "line" });
     const viewer = try testWindow(a, cols, 12);
     ui.ui.transcript.home();
     try transcript.viewer(&ui, &ui.ui.transcript, a, viewer);
-    try t.expect(std.mem.endsWith(u8, try rowText(a, viewer, 11), "End ↓"));
-    try t.expectEqual(popup_hint.fg, viewer.readCell(cols - 1, 11).?.style.fg);
-    try t.expect(!std.mem.eql(u8, " ", viewer.readCell(cols - 1, 11).?.char.grapheme));
+    try t.expect(std.mem.find(u8, try rowText(a, viewer, 11), "L · End ↓") != null);
+    try t.expectEqual(popup_hint.fg, viewer.readCell(cols - kit.margin - 1, 11).?.style.fg);
+    try t.expect(!std.mem.eql(u8, " ", viewer.readCell(cols - kit.margin - 1, 11).?.char.grapheme));
     try t.expectEqualDeep(picker.readCell(margin, 0).?.style, viewer.readCell(1, 0).?.style);
     try t.expectEqualDeep(picker.readCell(cols / 2, 0).?.style.bg, viewer.readCell(cols / 2, 0).?.style.bg);
     try t.expectEqual(pal.accent, viewer.readCell(1, 0).?.style.fg);

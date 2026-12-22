@@ -50,7 +50,7 @@ fn kept(word: []const u8) bool {
     if (word.len == 0 or std.mem.eql(u8, word, "a") or std.mem.eql(u8, word, "A")) return false;
     if (word.len == 1) return true;
     // A hyphen in prose is not a shortcut or a flag.
-    if (std.mem.eql(u8, word, "re-reads")) return false;
+    if (std.mem.eql(u8, word, "re-reads") or std.mem.eql(u8, word, "read-only")) return false;
     // Accented cooking verbs are words, not literal symbols.
     var parts = std.mem.splitSequence(u8, word, "é");
     while (parts.next()) |part| {

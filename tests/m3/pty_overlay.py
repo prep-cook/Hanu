@@ -71,12 +71,14 @@ def check_bounded():
             assert b'\x1b]52;' not in key(b'/copy bash\r', b'OSC 52 limit is 1 MiB')
             # Ctrl+O: the transcript viewer, every cell expanded, on the alternate screen.
             viewer=key(b'\x0f',b'UNIQUE-REAL-EOF');assert b'\x1b[?1049h' in viewer and b'1006h' in viewer and b'mTranscript' in viewer
-            key(b'\x1b[H','L · End ↓'.encode());closed=key(b'q',b'\x1b[?1049l');term.until(len(term.raw)-len(closed),[b'Message Hanu'])
+            key(b'\x1b[H',tick)
+            assert 'L · End ↓' in term.screen.lines()[-1], term.screen.lines()[-1]
+            closed=key(b'q',b'\x1b[?1049l');term.until(len(term.raw)-len(closed),[b'Message Hanu'])
             # The warning fits only after the resize. Finish the old frame before
             # looking for Large paste, which appears in both frames.
             help_at=len(term.raw);key(b'/help\r', b'Send & queue')
             term.until(term.raw.index(b'Send & queue',help_at),[tick])
-            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(34,112));term.until(help_at,[b'Large paste'])
+            help_at=len(term.raw);termios.tcsetwinsize(term.fd,(40,112));term.until(help_at,[b'Large paste'])
             term.until(term.raw.index(b'Large paste',help_at),[tick])
             assert b'never revert workspace files or Git.' in term.raw[help_at:]
             key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'i raw');key(b'q',b'Hanu');assert len(lab.wires)==2
@@ -191,15 +193,17 @@ sys.exit(int(pathlib.Path('{release}').read_text() or 0))
                         at=len(term.raw);termios.tcsetwinsize(term.fd,(rows,111))
                         term.until(at,[b'\x1b]22;'+shape+b'\x1b\\'])
                 if case in ('local','failed','superseded','limit','shutdown'):
-                    # A cell diff may skip the space between "opening" and the URL.
-                    at=send(click,b'opening');term.until(at,[url])
+                    # A cell diff can skip any letters shared with the footer.
+                    at=send(click,tick)
+                    assert 'opening '+url.decode() in term.screen.lines()[-1], term.screen.lines()[-1]
                     wait(lambda:receipt.exists() and receipt.stat().st_size,'opener argv')
                     pid,argv=json.loads(receipt.read_text());proc=pathlib.Path('/proc')/str(pid)
                     assert argv==[url.decode()] and proc.exists() and b'opened ' not in term.raw[at:]
                     # Even a blocking desktop opener cannot block input or terminal updates.
                     send(b'\x1b[<35;1;1M',b'\x1b]22;default\x1b\\')
                     if case=='limit':
-                        send(click*4,b'Link opener busy')
+                        send(click*4,tick)
+                        assert 'Link opener busy' in term.screen.lines()[-1]
                         wait(lambda:receipt.read_text().count('\n')==4,'four openers')
                     if case=='superseded': close();send(b'/copy\r',b'copied ')
                     at=len(term.raw)
@@ -227,7 +231,8 @@ sys.exit(int(pathlib.Path('{release}').read_text() or 0))
                 else:
                     start=send(click,clip)
                     reason=b'opener unavailable' if case in ('missing','broken') else b'remote/no display'
-                    term.until(start,[b'copied link ('+reason+b')'])
+                    term.until(term.raw.index(clip,start),[tick])
+                    assert f'copied link ({reason.decode()})' in term.screen.lines()[-1], term.screen.lines()[-1]
                     assert not receipt.exists() and term.raw.count(clip)==1
                     if case=='broken':
                         # Every failed spawn must release its slot.
@@ -284,7 +289,8 @@ def check_selection():
         # lines; no glyphs, badges, padding or soft-wrap newline.
         assert not clips(send(f'\x1b[<0;1;{user}M\x1b[<32;110;{last}M'.encode()))
         expected=prompt+'\n'+command+'\n'+output.replace('\t','    ').rstrip('\n')
-        frame=send(f'\x1b[<0;110;{last}m'.encode(),f'copied {len(expected)} chars'.encode())
+        frame=send(f'\x1b[<0;110;{last}m'.encode())
+        assert f'copied {len(expected)} chars' in term.screen.lines()[-1], term.screen.lines()[-1]
         assert clips(frame)==[expected],clips(frame)
         click=f'\x1b[<0;5;{user}M\x1b[<0;5;{user}m'.encode()
         assert not clips(send(click))
@@ -521,7 +527,7 @@ def check_hierarchy():
         assert all(any(row.removesuffix('▕').strip() == x for row in lines) for x in ('omitted', '2', '3', '4', '5', 'LIVE-64')), lines
         send(b'\x1b[H')
         top = t.screen.lines()
-        assert top[-1].endswith('L · End ↓') and once('❯ hc:t86  Verify the workspace gate and report.', top), top
+        assert 'L · End ↓' in top[-1] and once('❯ hc:t86  Verify the workspace gate and report.', top), top
         at = len(t.raw)
         (project / 'pulse').touch()
         settle(lambda: b'EXTRA-64' in (project / 'pulse').read_bytes() or t.screen.lines()[-1] != top[-1])
@@ -543,7 +549,7 @@ def check_hierarchy():
         copied(b'y', commands[41])
         send(b'\x1b', '❯'.encode())  # wait for the picker, not a pending diff or the Esc deadline
         restored = full()[0]
-        assert '1/1' in restored[0] and '#41 exit=1' in restored[2] and 'f issues' in restored[-1] and '/missing41' in restored[-1]
+        assert '1/1' in restored[0] and '#41 exit=1' in restored[2] and 'f all' in restored[-1] and '/missing41' in restored[-1]
         send(b'f/\x1b[200~cbfqynN/\x1b[201~')
         empty = full()[0]
         assert '0/0' in empty[0] and 'cbfqynN/' in empty[-1] and not any(' $' in row for row in empty)

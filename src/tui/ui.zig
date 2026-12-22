@@ -261,6 +261,114 @@ pub fn footer(pal: *const Palette, w: v.Window, y: u16, items: []const []const u
     _ = hintsRight(pal, room, y, last, end + 2, .default);
 }
 
+const Hit = @import("hit.zig");
+
+/// Reserve the exit first. Callers add the remaining labels in priority order.
+pub const Footer = struct {
+    pal: *const Palette,
+    room: v.Window,
+    y: u16,
+    x: u16,
+    end: u16,
+    hits: ?*Hit.Map,
+    started: bool = false,
+    target: Hit.Target = .{},
+
+    pub fn init(pal: *const Palette, w: v.Window, y: u16, hits: ?*Hit.Map, cp: u21, label: []const u8) Footer {
+        const room = panel(w);
+        var f: Footer = .{ .pal = pal, .room = room, .y = y, .x = lead(w.width), .end = room.width, .hits = hits };
+        const text = if (theme.width(label) <= room.width) label else if (cp == 'q') "q" else "Esc";
+        if (theme.width(text) <= room.width) {
+            const left = room.width - theme.width(text);
+            f.write(left, text, .{ .codepoint = cp });
+            f.end = left -| 2;
+        }
+        return f;
+    }
+
+    fn write(f: *Footer, x: u16, text: []const u8, binding: ?v.Key) void {
+        const right = f.pal.write(f.room, f.y, x, text, .{ .fg = f.pal.subtle });
+        if (binding) |k| if (f.hits) |hits| hits.add(f.room, f.y, x, right, k, f.target);
+    }
+
+    pub fn add(f: *Footer, binding: ?v.Key, text: []const u8) void {
+        const sep = f.started;
+        const start = f.x +| if (sep) theme.width(glyph.sep) else 0;
+        const width = theme.width(text);
+        if (width == 0 or width > f.end -| start) return;
+        if (sep) f.write(f.x, glyph.sep, null);
+        f.write(start, text, binding);
+        f.x = start + width;
+        f.started = true;
+    }
+
+    pub fn key(f: *Footer, cp: u21, text: []const u8) void {
+        f.add(.{ .codepoint = cp }, text);
+    }
+
+    /// Fit the label with the first digit. Only the digits are targets.
+    pub fn jump(f: *Footer, label: []const u8, targets: []const Hit.Target) void {
+        if (targets.len == 0) return;
+        const gap = if (f.started) theme.width(glyph.sep) else 0;
+        if (gap + theme.width(label) + 2 > f.end -| f.x) return;
+        f.add(null, label);
+        for (targets, 0..) |target, i| {
+            if (f.end -| f.x < 2) break;
+            f.target = target;
+            const digit = "123456789"[i..][0..1];
+            f.write(f.x + 1, digit, .{ .codepoint = digit[0] });
+            f.x += 2;
+        }
+    }
+
+    /// Opposite directions fit as a pair but the slash is not a target.
+    fn pair(f: *Footer, first: u21, a: []const u8, second: u21, b: []const u8) void {
+        const n = theme.width(a) + 1 + theme.width(b);
+        if (n + (if (f.started) theme.width(glyph.sep) else 0) > f.end -| f.x) return;
+        f.key(first, a);
+        f.write(f.x, "/", null);
+        f.x += 1;
+        f.write(f.x, b, .{ .codepoint = second });
+        f.x += theme.width(b);
+    }
+
+    pub fn arrows(f: *Footer) void {
+        f.pair(v.Key.up, "↑", v.Key.down, "↓");
+    }
+
+    pub fn pages(f: *Footer) void {
+        f.pair(v.Key.page_up, "PgUp", v.Key.page_down, "PgDn");
+    }
+
+    pub fn navigation(f: *Footer) void {
+        f.arrows();
+        f.pages();
+        f.pair(v.Key.home, "Home", v.Key.end, "End");
+    }
+};
+
+test "a clipped action has no cells, a whole CJK label includes its second cell" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var h: Hit = .{};
+    const w = try testWindow(ar.allocator(), 32, 3);
+    for (1..33) |cols| {
+        const win = w.child(.{ .width = @intCast(cols) });
+        const map = h.begin(win, 1);
+        const pal = theme.palette(.main);
+        pal.canvas(win);
+        var footer_line = Footer.init(pal, win, 2, map, 'q', "q 關閉");
+        footer_line.key('y', "y 複製");
+        const text = try rowText(ar.allocator(), win, 2);
+        const visible = std.mem.find(u8, text, "y 複製") != null;
+        try t.expectEqual(visible, std.mem.find(u8, text, "y") != null);
+        try t.expectEqual(@as(usize, if (visible) 2 else 1), map.len);
+        try t.expectEqual('q', map.entries[0].cp);
+        if (visible) try t.expectEqual(6, map.entries[1].right - map.entries[1].left);
+    }
+}
+
 /// The one selected-row style: a selection_bg bar and the marker.
 pub fn highlight(pal: *const Palette, w: v.Window, y: u16) void {
     pal.bar(w, y, pal.selection_bg);

@@ -258,6 +258,7 @@ pub fn Terminal(comptime App: type) type {
             vx.screen.mouse_shape = .default;
             vx.screen_last.mouse_shape = .default;
             s.pointer = null;
+            if (s.hits) |hits| hits.invalidate();
             const unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
             // A failed fullscreen startup before entry enabled no modes.
             // resetState outside alternate would erase primary rows.

@@ -198,6 +198,7 @@ else
     m3 "$tui" resume_picker.py
     m3 "$tui" fork.py
     m3 "$tui" progress.py
+    m3 "$tui" click.py
     m3 "$tui" language.py
     m3 "$tui" settings.py
     m3 "$tui" model_picker.py

@@ -395,7 +395,8 @@ pub fn viewer(s: *View, vp: *Viewport, a: A, win: v.Window) !void {
     defer theme.wrapLinks(win);
     win.hideCursor();
     if (win.height < 4 or win.width == 0) return s.forgetLayout();
-    kit.header(pal, win, 0, "Transcript", &.{});
+    const words = &@import("i18n.zig").of(s.lang).viewer;
+    kit.header(pal, win, 0, words.transcript_title, &.{});
     kit.rule(pal, win, 1, pal.border, &.{});
     // Expanded until the viewer closes: selection and scrolling between frames
     // must see the rows painted here.
@@ -406,16 +407,20 @@ pub fn viewer(s: *View, vp: *Viewport, a: A, win: v.Window) !void {
     const y = win.height - 1;
     const p = vp.selection.port;
     const hidden = p.total -| p.top -| p.height;
-    const where = if (hidden == 0) null else kit.hintsRight(pal, win, y, &.{ try a.print("↑ {d}L", .{hidden}), "End ↓" }, 2, .default);
-    const keys = theme.strip(win, 0, if (where) |right| right - 2 else win.width);
-    if (s.feedback.items.len != 0)
-        _ = pal.write(keys, y, 0, try @import("render_text.zig").single(a, s.feedback.items), .{ .fg = pal.subtle })
-    else {
-        const all = [_][]const u8{ "ctrl+t thinking", "y copy", "Esc/q close", "ctrl+p logs" };
-        // A narrow footer drops the last hint whole rather than cut it.
-        const fit = if (1 + kit.hintWidth(&all) <= keys.width) all.len else all.len - 1;
-        _ = kit.hints(pal, keys, y, 1, all[0..fit], .default);
+    var f = kit.Footer.init(pal, win, y, s.ui.hits, 'q', words.close);
+    if (s.feedback.items.len != 0) return @import("panel/text_viewer.zig").message(a, &f, s.feedback.items);
+    if (hidden != 0) {
+        const count = try a.print("↑ {d}L", .{hidden});
+        if (kit.hintWidth(&.{ count, "End ↓" }) <= f.end -| f.x) f.key(v.Key.end, count);
+        f.key(v.Key.end, "End ↓");
     }
+    f.add(.{ .codepoint = 't', .mods = .{ .ctrl = true } }, words.thinking);
+    f.key('y', words.copy);
+    f.add(.{ .codepoint = 'p', .mods = .{ .ctrl = true } }, words.logs);
+    if (hidden == 0) return f.navigation();
+    f.arrows();
+    f.pages();
+    f.key(v.Key.home, "Home");
 }
 
 /// Lay out the /resume preview for a window `width` wide before it is shown,

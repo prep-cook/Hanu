@@ -105,6 +105,15 @@ test "malformed, oversized and incomplete SGR mouse frames never become editor t
     try t.expectEqualStrings("ok", h.e.bytes.items);
 }
 
+test "bracketed paste never emits mouse events for SGR clicks" {
+    var h: Capture = .{ .a = std.testing.allocator };
+    defer h.e.deinit(h.a);
+    var d: Decoder = .{};
+    for ("\x1b[200~\x1b[<0;78;12M\x1b[<0;78;12m\x1b[201~") |b| try d.feed(&h, &.{b});
+    try std.testing.expect(h.mouse == null);
+    try std.testing.expect(std.mem.find(u8, h.e.bytes.items, "[<0;78;12M") != null);
+}
+
 test "fragmented paste and CRLF produce one multiline submit only after Enter" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

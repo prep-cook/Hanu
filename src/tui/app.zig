@@ -12,6 +12,7 @@ pub const ModelChoice = @import("model_choice.zig");
 pub const Config = @import("panel/config.zig");
 const View = @import("view.zig");
 const overlays = @import("panel/overlays.zig");
+const Hit = @import("hit.zig");
 const framing = @import("decoder.zig");
 const Editor = @import("editor.zig").Editor;
 const Io = std.Io;
@@ -84,6 +85,7 @@ agents_load: Io.Group = .init,
 /// it replaces the panel. Taken before view.mutex, never under it.
 readers: Io.Mutex = .init,
 opening: u8 = 0, // protected by view.mutex, like the corresponding feedback
+hits: ?*Hit = null,
 pointer: ?framing.Mouse = null,
 finished: std.atomic.Value(bool) = .init(false),
 turn_ended: std.atomic.Value(bool) = .init(false), // the worker is only cleaning up before join
@@ -204,7 +206,27 @@ pub fn event(s: *App, e: framing.Event) !void {
     // Input read together with the Enter that switched sessions belongs to
     // neither: this session has ended, and the next one has not started.
     if (s.next != null) return;
-    if (e == .mouse) return Opener.mouseEvent(s, e.mouse);
+    var click: ?Hit.Entry = null;
+    if (e == .mouse) {
+        if (s.hits) |hits| {
+            const map = hits.current();
+            if (s.held and map.len != 0 and (e.mouse.kind == .press or e.mouse.kind == .release)) {
+                const size = try term.size(s.tty);
+                if (map.width != size.cols or map.height != size.rows) hits.invalidate();
+            }
+            switch (hits.mouse(e.mouse)) {
+                .pass => {},
+                .consume => {
+                    s.pointer = e.mouse;
+                    return;
+                },
+                .click => |entry| click = entry,
+            }
+        }
+        if (click == null) return Opener.mouseEvent(s, e.mouse);
+    } else if (e == .key or e == .paste_start) {
+        if (s.hits) |hits| hits.invalidate();
+    }
     if (e == .unbound) return s.editor.interrupt();
     s.repaint = true;
     switch (e) {
@@ -245,8 +267,9 @@ pub fn event(s: *App, e: framing.Event) !void {
                 try s.terminal.enableDetectedFeatures(s.tty.writer());
             }
         },
-        .mouse, .unbound => unreachable,
-        .key => |k| {
+        .unbound => unreachable,
+        .mouse, .key => {
+            const k: @FieldType(framing.Event, "key") = if (click) |entry| .{ .k = entry.key(), .pasted = false } else e.key;
             // A key that never reaches the editor still ends its edit chains.
             var pressed = false;
             defer if (!pressed) s.editor.interrupt();
@@ -265,6 +288,12 @@ pub fn event(s: *App, e: framing.Event) !void {
                 // Outside Settings, backtab is unbound and only interrupts edit chains.
                 if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or s.overlay.? != .settings)) return;
                 try s.view.syncUi();
+                if (click) |entry| {
+                    const hits = s.hits.?;
+                    hits.invalidate(); // no second activation before a new paint
+                    if (s.overlay == null or hits.current().opening != s.opened.load(.monotonic)) return;
+                    if (!try s.overlay.?.resolve(&s.view, entry)) return;
+                }
                 Worker.receiveEdit(s);
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
                 s.loan = null; // claim won, or this key revokes it before touching the editor
@@ -662,7 +691,11 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     const Turn = @import("turn_status.zig");
     var zone = Turn.zone(gpa, io, base.get("TZ")) catch null;
     defer if (zone) |*z| z.deinit();
+    const hits = try gpa.create(Hit);
+    defer gpa.destroy(hits);
+    hits.* = .{};
     var app: App = .{
+        .hits = hits,
         .a = gpa,
         .io = io,
         .engine = undefined,
