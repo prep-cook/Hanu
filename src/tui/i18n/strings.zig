@@ -15,6 +15,8 @@ activity: Activity,
 settings: Settings,
 turn: Turn,
 config: Config,
+/// The display mode, `/tui` and why it cannot switch now.
+tui: Tui,
 picker: Picker,
 chat: Chat,
 sessions: Sessions,
@@ -347,8 +349,14 @@ pub const Help = struct {
     /// "Type ", "/", " for commands": the middle piece is drawn bold.
     intro: [3][]const u8,
     groups: [3]Group,
+    /// The second group's rows in fullscreen chat, whose keys differ.
+    fullscreen: []const Row,
     panels: struct { title: []const u8, text: []const u8 },
     warning: []const u8,
+
+    pub fn rows(h: *const Help, group: usize, full: bool) []const Row {
+        return if (full and group == 1) h.fullscreen else h.groups[group].rows;
+    }
 };
 
 pub const Group = struct { title: []const u8, rows: []const Row };
@@ -527,6 +535,19 @@ pub const Settings = struct {
     days: [3][]const u8,
 };
 
+pub const Tui = struct {
+    active: []const u8,
+    modes: struct { default: []const u8, fullscreen: []const u8 },
+    /// Around the saved mode and what set it.
+    set: [3][]const u8,
+    usage: []const u8,
+    turn: []const u8,
+    queued: []const u8,
+    tasks: []const u8,
+    env: []const u8,
+    stale: []const u8,
+};
+
 pub const Config = struct {
     sources: struct { default: []const u8, user: []const u8, project: []const u8, env: []const u8, saved: []const u8, flag: []const u8, locale: []const u8 },
     saved_provider: [2][]const u8,
@@ -634,7 +655,4 @@ pub const Config = struct {
     cycle: []const u8,
     toggle: []const u8,
     move: []const u8,
-    requested: []const u8,
-    active: []const u8,
-    fallback: []const u8,
 };

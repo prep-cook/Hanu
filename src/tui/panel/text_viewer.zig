@@ -178,7 +178,7 @@ fn reflow(o: *TextViewer, ui: *View, marks: ?*Marks, width: u16) !void {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(a);
         const source = if (o.find.hit) |at| Help.sourceOffset(h.items.items, at) else null;
-        try Help.build(a, &i18n.of(ui.lang).help, width, &text, &h.items);
+        try Help.build(a, &i18n.of(ui.lang).help, ui.ui.fullscreen, width, &text, &h.items);
         if (source) |at| o.find.remap(text.items, Help.displayOffset(h.items.items, at));
         try o.body.replace(a, text.items);
         h.width = width;

@@ -111,12 +111,12 @@ region: Region,
 saved: @FieldType(@FieldType(v.Vaxis, "state"), "cursor") = .{},
 caret: ?[2]u16 = null,
 page_break: bool = false,
-/// The session /resume switches to once this one has ended.
-next: ?[]u8 = null,
-/// Its launch directory, when it belongs to another project.
-next_dir: ?[]u8 = null,
-/// Its project directory, which the new process checks it still reaches.
-next_project: ?[]u8 = null,
+/// The session to continue in a new process once this one has ended.
+next: ?relaunch.Next = null,
+/// Chosen here with /model or /effort, or before /tui reopened the session.
+chosen: relaunch.Chosen = .{},
+/// A signal asked Hanu to exit, which also stops a relaunch under way.
+stopped: bool = false,
 
 pub fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -186,8 +186,25 @@ pub fn confirmModel(s: *App, a: A, opening: u64, choice: ModelChoice.Choice) !Mo
         s.view.budget = s.engine.budget;
         if (choice.model != null) s.view.selection_info.session_model = !choice.save;
         s.view.selection_info.session_effort = !choice.save;
+        s.chosen = .{ .model = s.chosen.model or choice.model != null, .effort = true };
     }
     return result;
+}
+
+/// This session again, in the project directory it has now. The caller owns it.
+pub fn same(s: *App) !relaunch.Next {
+    const path = try s.engine.sessionDir().realPathFileAlloc(s.io, "..", s.a);
+    defer s.a.free(path);
+    const id = try s.a.dupe(u8, s.engine.opts.session_id);
+    errdefer s.a.free(id);
+    return .{ .id = id, .project = try s.a.dupe(u8, Io.Dir.path.basename(path)) };
+}
+
+/// End this process and continue `next` in a new one. Under view.mutex.
+pub fn reopen(s: *App, next: relaunch.Next) void {
+    s.next = next;
+    s.closeOverlay();
+    s.quitting = true;
 }
 
 pub fn busy(s: *const App) bool {
@@ -395,9 +412,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     .model => |save| model_request = try o.model.request(kept.allocator(), save),
                     .config => |action| if (action == .restart) {
                         if (!s.busy()) {
-                            s.next = try s.a.dupe(u8, s.engine.opts.session_id);
-                            s.closeOverlay();
-                            s.quitting = true;
+                            s.reopen(try s.same());
                             break :blk .close;
                         }
                     } else {
@@ -668,6 +683,8 @@ pub const Preferences = struct {
     home: []const u8,
     /// `hanu --resume` without an id: open /resume under the header.
     pick: bool = false,
+    /// What the relaunch that reopened this session carried in.
+    chosen: relaunch.Chosen = .{},
     /// The log lines held so far, which leave the store; holding goes on.
     take_log: *const fn (A) error{OutOfMemory}![]const Notice = nothing,
     /// Writes log lines held during the run to stderr before a /resume relaunch replaces this process.
@@ -680,38 +697,33 @@ fn nothing(_: A) error{OutOfMemory}![]const Notice {
 
 fn noop() void {}
 
-/// What /resume continues with once this session has ended.
-pub const Next = struct {
-    id: ?[]u8 = null,
-    dir: ?[]u8 = null,
-    project: ?[]u8 = null,
-
-    fn free(n: Next, gpa: A) void {
-        for ([_]?[]u8{ n.id, n.dir, n.project }) |b| if (b) |bytes| gpa.free(bytes);
-    }
-};
-
 /// The exit status: 1 when a /resume relaunch failed, which stderr has said.
 pub fn run(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, carry: relaunch.Carry) !u8 {
-    var next: Next = .{};
-    defer next.free(gpa);
+    var next: ?relaunch.Next = null;
+    defer if (next) |n| n.free(gpa);
     try serve(gpa, io, dir, base, cwd, opts, resuming, initial, prefs, out, &next);
-    if (next.id == null) return 0;
+    const then = next orelse return 0;
     prefs.flush_log();
     var buffer: [256]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(io, &buffer);
-    return relaunchOrSay(gpa, io, cwd, carry, next, &stderr.interface);
+    return relaunchOrSay(gpa, io, cwd, carry, then, &stderr.interface);
 }
 
-/// Replace this process with the session /resume picked. Every failure is
+/// Replace this process with the next session. Every failure is
 /// reported here, once, with the command that resumes that session by hand.
-pub fn relaunchOrSay(gpa: A, io: Io, cwd: []const u8, carry: relaunch.Carry, next: Next, stderr: *Io.Writer) u8 {
-    const id = next.id.?;
-    relaunch.exec(gpa, io, cwd, carry, id, next.dir, next.project) catch |err| {
-        stderr.print("could not relaunch: {t} · hanu --resume {s}\n", .{ err, id }) catch {};
+pub fn relaunchOrSay(gpa: A, io: Io, cwd: []const u8, carry: relaunch.Carry, next: relaunch.Next, stderr: *Io.Writer) u8 {
+    relaunch.exec(gpa, io, cwd, carry, next) catch |err| {
+        // Typed for the session, it would run in the shell.
+        term.dropInput();
+        stderr.print("could not relaunch: {t} · hanu --resume {s}\n", .{ err, next.id }) catch {};
         stderr.flush() catch {};
     };
     return 1;
+}
+
+fn drop(gpa: A, next: *?relaunch.Next) void {
+    if (next.*) |n| n.free(gpa);
+    next.* = null;
 }
 
 const Tokens = struct { input: u64, output: u64 };
@@ -723,7 +735,7 @@ pub fn writeExitLine(out: *Io.Writer, id: []const u8, tokens: ?Tokens) void {
     out.flush() catch {};
 }
 
-fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *Next) !void {
+fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *?relaunch.Next) !void {
     var started = false;
     // Log lines taken for the screen that no frame showed still reach stderr.
     var logs = std.heap.ArenaAllocator.init(gpa);
@@ -747,7 +759,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     defer launch_dir.close(io);
     defer std.process.setCurrentDir(io, launch_dir) catch {};
     var ttybuf: [16384]u8 = undefined;
-    const fullscreen = false;
+    const fullscreen = std.mem.eql(u8, prefs.display.requested, "fullscreen");
     var tty = try term.open(io, &ttybuf, fullscreen);
     // Whether Hanu still owned the terminal once shutdown had joined everything.
     var owned = false;
@@ -755,7 +767,11 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     var discarded = false;
     defer {
         term.close(io, &tty);
-        if (started and owned) {
+        // From here a signal kills Hanu, so none can be missed before exec.
+        signals.disarm();
+        if (term.Signals.exit.load(.acquire)) drop(gpa, next);
+        const again = if (next.*) |n| n.reopens(opts.session_id) else false;
+        if (started and owned and !again) {
             if (discarded) {
                 out.writeAll("Hanu session not saved: no messages.\n") catch {};
                 out.flush() catch {};
@@ -804,6 +820,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         .tty = &tty,
         .held = true, // raw since term.open
         .region = .{ .a = gpa },
+        .chosen = prefs.chosen,
     };
     defer app.view.deinit();
     defer shown = app.drawn;
@@ -817,8 +834,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     };
     defer {
         if (prefs.scratch_root) |root| {
-            // Restart now reopens this same session. A picker switch opens another.
-            if (next.id == null or !std.mem.eql(u8, next.id.?, opts.session_id))
+            // Restart now and /tui reopen this same session. A picker switch opens another.
+            if (next.* == null or !next.*.?.reopens(opts.session_id))
                 discarded = engine.session.discardUntouched(root, opts.session_id) catch false;
         }
         owned = Terminal.stopEngine(&app, &engine, owned);
@@ -826,12 +843,9 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             const usage = app.view.budget.usage;
             tokens = .{ .input = usage.input, .output = usage.output };
         }
-        // No /resume relaunch starts a TUI without the terminal.
-        if (!owned) {
-            term.disown(io);
-            next.free(gpa);
-            next.* = .{};
-        }
+        // No relaunch starts a TUI without the terminal, or after a signal.
+        if (!owned) term.disown(io);
+        if (!owned or app.stopped) drop(gpa, next);
     }
     app.engine = &engine;
     app.launch_dir = cwd;
@@ -875,7 +889,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     const late = try prefs.take_log(logs.allocator());
     try taken.appendSlice(logs.allocator(), late);
     for (late) |n| try app.view.logLine(n);
-    defer next.* = .{ .id = app.next, .dir = app.next_dir, .project = app.next_project };
+    defer next.* = app.next;
     if (prefs.pick) try PanelIO.openSessions(&app);
     try app.loop(initial);
 }

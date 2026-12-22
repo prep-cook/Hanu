@@ -458,6 +458,12 @@ pub const Preview = struct {
     raw: ?[]const u8 = null,
 };
 
+/// What the person chose with /model or /effort before a relaunch.
+pub const Choice = struct {
+    model: ?[]const u8 = null,
+    effort: ?[]const u8 = null,
+};
+
 pub const ResolveOptions = struct {
     last: ?@import("hanu_model").ModelTurn.Selection = null,
     interactive: bool = false,

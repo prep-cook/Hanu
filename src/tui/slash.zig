@@ -36,7 +36,7 @@ pub const registry = [_]Command{
     .{ .name = "/effort", .group = .settings },
     .{ .name = "/theme", .group = .settings, .args = .optional, .usage = "[NAME]" },
     .{ .name = "/retry", .group = .settings, .args = .optional, .usage = "[on|off|status]", .subs = &.{ "status", "on", "off" } },
-    .{ .name = "/tui", .group = .settings },
+    .{ .name = "/tui", .group = .settings, .args = .optional, .usage = "[fullscreen|default]", .subs = &.{ "fullscreen", "default" } },
     .{ .name = "/context", .group = .view },
     // After /context: `/co` Enter must open the free view, not send a model turn.
     .{ .name = "/compact", .group = .view, .args = .optional, .usage = "[FOCUS]" },

@@ -228,6 +228,19 @@ test "only the /resume relaunch names the project it checked" {
     const a = ar.allocator();
     try t.expectEqualStrings("aaaa", (try testParse(a, &.{ "hanu", "--resume", "sid", "--resume-project", "aaaa" }, true)).resume_project.?);
     try t.expectEqual(null, (try testParse(a, &.{ "hanu", "--resume", "sid" }, true)).resume_project);
+    // The choice stands where the launch had typed its own, and another relaunch carries the launch's.
+    const launch = [_]Text{ "hanu", "--theme", "main", "--reasoning-effort", "low", "--model", "a", "--store", "--resume", "sid", "--resume-choice" };
+    const kept: []const Text = &.{ "--theme", "main", "--reasoning-effort", "low", "--model", "a", "--store" };
+    for ([_]struct { Text, []const Text }{
+        .{ "{\"model\":\"b\",\"effort\":\"high\"}", &.{ "--theme", "main", "--store", "--model", "b", "--effort", "high" } },
+        .{ "{\"model\":null,\"effort\":\"high\"}", &.{ "--theme", "main", "--model", "a", "--store", "--effort", "high" } },
+    }) |case| {
+        const reopened = try testParse(a, &(launch ++ .{case[0]}), true);
+        try t.expectEqualDeep(case[1], reopened.flags);
+        try t.expectEqualDeep(kept, reopened.carry);
+    }
+    try t.expectError(error.InvalidOptionValue, testParse(a, &.{ "hanu", "--resume", "sid", "--resume-choice", "b" }, true));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "--resume-choice", "{\"model\":\"b\"}" }, true));
     try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--resume", "sid", "--resume-project" }, true));
     try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "--resume-project", "a", "--resume-project", "b" }, true));
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "session", "list", "--resume-project", "a" }, false));
@@ -294,6 +307,7 @@ test "parser carries every config flag spelling and keeps repeated options in ar
             .handoff_note,
             .no_handoff_note,
             .resume_project,
+            .resume_choice,
             .task_value,
             .cont,
             .column,

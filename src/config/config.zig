@@ -25,6 +25,7 @@ pub const Edit = @import("edit.zig").Edit(@This());
 pub const mcp = @import("mcp.zig");
 pub const skills = @import("skills.zig");
 pub const Limits = @import("hanu_model").Limits;
+pub const Choice = schema.Choice;
 
 pub fn maxTurns(text: []const u8) !u32 {
     if (!SoftBudget.digits(text)) return error.InvalidConfig;
@@ -252,11 +253,10 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
             layers.set(.session, .{ .id = last.model, .effort = @tagName(last.effort) });
         }
     }
-    const from_project = s.sources[comptime keyIndex("model")] == .project;
+    // Never let a project model override choose which saved credential to load.
+    const trusted_id = if (s.sources[comptime keyIndex("model")] == .project) user_model else s.model;
     cli.id = s.model;
     const staged = if (options.preview) |p| p.options else ExplainOptions{};
-    // Never let a project model override choose which saved credential to load.
-    const trusted_id = if (from_project) user_model else s.model;
     const selected = options.catalog_id orelse s.model;
     const flat_detail = options.catalog_id != null and s.providerOf(selected) == null and s.providerName() == null;
     var trusted: models.Selection = .{

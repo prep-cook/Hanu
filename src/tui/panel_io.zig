@@ -500,11 +500,7 @@ pub fn PanelIO(comptime App: type) type {
                 errdefer s.a.free(project);
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
-                s.closeOverlay();
-                s.next = id;
-                s.next_dir = dir;
-                s.next_project = project;
-                s.quitting = true;
+                s.reopen(.{ .id = id, .dir = dir, .project = project });
                 return;
             };
             const every = blk: {

@@ -217,7 +217,8 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
     }
     if (failure) |e| return e;
     if (task) try checkTask(a, args.flags, diag) else {
-        args.flags = state.flags.items;
+        args.carry = state.flags.items;
+        args.flags = try state.chosen();
         args.columns = state.columns.items;
         if (args.command) |c| try state.checkObject(c) else try state.checkRun();
     }
@@ -276,6 +277,7 @@ const State = struct {
             .no_handoff => args.handoff = false,
             .handoff_note, .no_handoff_note, .boolean => try st.flags.append(st.arena, arg),
             .resume_project => args.resume_project = v,
+            .resume_choice => args.resume_choice = std.json.parseFromSliceLeaky(config.Choice, st.arena, v, .{}) catch return error.InvalidOptionValue,
             .max_turns => args.limits.max_turns = try config.maxTurns(v),
             .max_cost => args.limits.max_cost_microusd = try config.maxCost(v),
             .timeout, .heartbeat => {
@@ -326,6 +328,22 @@ const State = struct {
         }
     }
 
+    /// The options with the choice of a relaunch typed in place of the launch's own.
+    fn chosen(st: *State) ![]const Text {
+        const choice = st.args.resume_choice;
+        var out: std.ArrayList(Text) = .empty;
+        try out.appendSlice(st.arena, st.flags.items);
+        for ([_]struct { Option, Text, ?Text }{ .{ .model, "--model", choice.model }, .{ .effort, "--effort", choice.effort } }) |c| {
+            const value = c[2] orelse continue;
+            if (st.spelled.get(c[0])) |typed| for (out.items, 0..) |arg, i| if (arg.ptr == typed.ptr) {
+                out.replaceRangeAssumeCapacity(i, 2, &.{});
+                break;
+            };
+            try out.appendSlice(st.arena, &.{ c[1], value });
+        }
+        return out.items;
+    }
+
     fn checkRun(st: *State) Usage!void {
         const args = &st.args;
         const diag = st.diag;
@@ -344,11 +362,11 @@ const State = struct {
             return error.ConflictingOptions;
         };
         if (args.pick and (args.prompt != null or args.json)) return error.ResumeNeedsId;
-        // Only the relaunch passes it, always with --resume: anywhere else it is unknown.
-        if (args.resume_project != null and args.session == null) {
-            diag.arg = cli.resume_project;
+        // Only a relaunch passes them, always with --resume: anywhere else they are unknown.
+        for ([_]Option{ .resume_project, .resume_choice }) |opt| if (st.spelled.get(opt) != null and args.session == null) {
+            diag.arg = st.spelled.get(opt).?;
             return error.UnknownOption;
-        }
+        };
         if (args.action == .run and args.session == null and !args.cont and args.prompt == null and !st.tty and !args.json) return error.MissingPrompt;
     }
 

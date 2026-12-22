@@ -84,20 +84,27 @@ tbuild() {
     ZIG_LOCAL_CACHE_DIR=$T_OUT/local ZIG_GLOBAL_CACHE_DIR=$T_OUT/global \
         zig build "$@" --system "$PKG_DIR"
 }
-# Only this disposable source tree starts fullscreen. Exercise the real panic
-# hook after a hidden-cursor frame and both paths for held diagnostics.
+# Only in this disposable source tree: panic after a hidden-cursor fullscreen
+# frame, take both paths for held diagnostics and hold a relaunch at one step.
 fullscreen_build() {
     mkdir "$work/full"
     cp -R "$PWD/src" "$PWD/build.zig" "$PWD/build.zig.zon" "$work/full/"
     sed -i '
-        s/const fullscreen = false;/const fullscreen = true;/
         /try app.loop(initial);/i\
     if (base.get("TEST_EARLY_EXIT") != null) return;
         /app.shutdown();/i\
-        if (resuming or next.id != null) {\
+        if (resuming or next.* != null) {\
             std.log.warn("held during fullscreen", .{});\
             std.log.err("background shutdown", .{});\
         }
+        /app.shutdown();/a\
+    if (base.get("TEST_HOLD")) |at| while (std.mem.eql(u8, at, "joins")) {\
+        if (Io.Dir.cwd().access(io, "/tmp/go", .{})) break else |_| io.sleep(.fromMilliseconds(5), .awake) catch {};\
+    };
+        /prefs.flush_log();/i\
+    if (base.get("TEST_HOLD")) |at| while (std.mem.eql(u8, at, "exec")) {\
+        if (Io.Dir.cwd().access(io, "/tmp/go", .{})) break else |_| io.sleep(.fromMilliseconds(5), .awake) catch {};\
+    };
         /try Frame.paint(s, frame.allocator(), w,/a\
     if (!s.drawn) std.log.info("routine notice", .{});\
     if (std.mem.eql(u8, s.editor.bytes.items, if (s.overlay == null) "panic-chat" else "panic-panel")) {\
@@ -136,8 +143,7 @@ m3() {
 if [[ $profile == hc-ui ]]; then
     tbuild -p "$T_OUT"
     m3 "$tui" ui.py
-    fullscreen_build
-    m3 "$work/full-out/bin/hanu" ui.py fullscreen
+    m3 "$tui" ui.py fullscreen
     exit 0
 fi
 # The real 482-second wait has its own timeout in GitHub Actions.
