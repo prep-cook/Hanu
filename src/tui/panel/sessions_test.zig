@@ -391,6 +391,9 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     try testing.expectEqualStrings(kit.glyph.rule, w.readCell(0, 17).?.char.grapheme);
     try testing.expectEqualStrings("  5h ago · 4 messages", try rowText(a, w, 18));
     try testing.expectEqualStrings("  ↑/↓ scroll · Enter resume · Esc back", try rowText(a, w, 19));
+    // A refusal takes the hint row.
+    try s.render(a, w, pal, "refused", null);
+    try testing.expectEqualStrings("  refused", try rowText(a, w, 19));
     try s.render(a, try testWindow(a, 80, 6), pal, "", null);
     try testing.expect(tv.ui.transcript.selection.port.top > 0);
     _ = try press(&s, v.Key.home);

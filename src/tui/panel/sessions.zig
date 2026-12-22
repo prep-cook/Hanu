@@ -551,7 +551,7 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
-    if (s.mode == .preview) if (s.index.chosen()) |e| return s.paintPreview(a, win, pal, e, hits);
+    if (s.mode == .preview) if (s.index.chosen()) |e| return s.paintPreview(a, win, pal, e, feedback, hits);
     kit.panelEdge(pal, win, 0, pal.border);
     if (win.height < 2) return;
     const room = kit.bottomPanel(win);
@@ -732,7 +732,7 @@ fn tail(a: A, text: []const u8, cols: u16) ![]const u8 {
 
 /// The preview: the selected session's transcript in the cells of the main
 /// view, then a rule, its facts and the key hints.
-fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e: *const Index.Entry, hits: ?*Hit.Map) !void {
+fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e: *const Index.Entry, feedback: []const u8, hits: ?*Hit.Map) !void {
     const room = kit.bottomPanel(win);
     const rows = win.height;
     if (rows < 4) {
@@ -742,7 +742,10 @@ fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e:
     kit.rule(pal, win, rows - 3, pal.border, &.{});
     _ = kit.dim(pal, room, rows - 2, kit.item_x, if (s.shown_facts.len != 0) s.shown_facts else e.when);
     // One line: what does not fit is clipped, and a clipped hint has no target.
-    s.paintHints(pal, room, rows - 1, std.math.maxInt(u16), hits);
+    if (feedback.len != 0)
+        _ = kit.dim(pal, room, rows - 1, kit.item_x, feedback)
+    else
+        s.paintHints(pal, room, rows - 1, std.math.maxInt(u16), hits);
     const body = win.child(.{ .height = history.bodyHeight(rows) });
     if (s.shown) |tv| {
         if (body.width == s.shown_width) return history.previewInto(tv, &tv.ui.transcript, a, body);

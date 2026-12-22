@@ -1471,6 +1471,9 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     try s.decoder.feed(&s, "q");
     try Commands.submit(&s, "/pager\t ");
     try t.expect(s.overlay.? == .pager and s.overlay.?.pager.source == .call);
+    try s.decoder.feed(&s, "q");
+    try Commands.submit(&s, "/image\ta.png");
+    try t.expectEqual(.image, s.view.blocks.getLast().kind);
 }
 
 test "endTurn prioritizes steering over wake and never steals a live editor draft" {
