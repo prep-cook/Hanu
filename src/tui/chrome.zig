@@ -255,24 +255,12 @@ fn inputRows(s: *View, a: A, w: v.Window, dock: Dock) !void {
     }
 }
 
-/// Prefer the description. Otherwise show the short command only if it
-/// differs from the one the group is showing (possibly an earlier call).
 fn runningLabel(s: *const View, a: A, b: *const cells.Block) !?[]const u8 {
     if (b.description.len != 0) return try Doc.single(a, b.description);
+    if (s.ui.command_visible) return null;
     const line = try command.literal(a, b.cmd);
     const cut = if (mem.find(u8, line, " -")) |i| line[0..i] else line;
-    const label = try command.preview(a, cut, b.base, s.home_dir, 40);
-    const head = &s.blocks.items[b.group.start];
-    if (head.group.hint) |index| {
-        const port = s.ui.chat.selection.port;
-        const row = head.first_row + 1;
-        const visible = if (s.ui.fullscreen) row >= port.top and row < port.top + port.height else s.ui.live_rows != 0;
-        if (visible) {
-            const shown = try cells.Bash.hintCommand(a, &s.blocks.items[index], s.home_dir, b.width);
-            if (mem.eql(u8, label, shown)) return null;
-        }
-    }
-    return label;
+    return try command.preview(a, cut, b.base, s.home_dir, 40);
 }
 
 fn busyKeys(s: *const View, a: A, tick: i64, available: u16) ![]const u8 {
@@ -419,6 +407,7 @@ pub fn ensureChat(s: *View, a: A, cols: u16, rows: u16, editor: *const Editor) !
 pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     s.ui.live_top = win.height;
     s.ui.live_rows = 0;
+    s.ui.command_visible = false;
     s.ui.popup_rows = 0;
     if (win.height == 0 or win.width == 0) return;
     const pal = s.palette();

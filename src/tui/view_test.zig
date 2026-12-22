@@ -966,8 +966,13 @@ test "status row: busy shows the running command or cooking verb, idle with no f
     try projection.update(&view, .{ .tool_started = "x" });
     try chrome.render(&view, a, w, &editor);
     const row = try rowText(a, w, 4);
-    try t.expect(mem.find(u8, row, " zig build test (↓ ") != null and mem.endsWith(u8, row, " · esc to interrupt"));
+    try t.expect(mem.endsWith(u8, row, "… (↓ 0 tokens) · esc to interrupt"));
     for ([_][]const u8{ "^O", "^P", "/context", "↑", "End" }) |bad| try t.expect(mem.find(u8, row, bad) == null);
+    // A short inline window has room only for the lines-above marker.
+    const short = try testWindow(a, 80, 7);
+    try chrome.render(&view, a, short, &editor);
+    try t.expect(mem.find(u8, try rowText(a, short, 0), "lines above") != null);
+    try t.expect(mem.find(u8, try rowText(a, short, 2), " zig build test (↓ ") != null);
     try projection.update(&view, .{ .status = .{ .done = .{} } });
     try projection.update(&view, .{ .status = .idle });
     try chrome.render(&view, a, w, &editor);
@@ -975,6 +980,32 @@ test "status row: busy shows the running command or cooking verb, idle with no f
     try view.showFeedback("copied 3 chars");
     try chrome.render(&view, a, w, &editor);
     try t.expect(mem.find(u8, try rowText(a, w, 4), "copied 3 chars") != null);
+}
+
+test "status keeps the verb while the group shows a command, even during the hold" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 100, 10);
+    for ([_]bool{ false, true }) |fullscreen| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .reduced_motion = true };
+        view.ui.fullscreen = fullscreen;
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try chrome.render(&view, a, w, &.{});
+        const verb = try rowText(a, w, 5);
+        for ([_][]const u8{ "cargo test -p foo", "ls -la", "echo this command is longer than forty columns", "pwd" }, 0..) |cmd, i| {
+            try projection.update(&view, .{ .tool_call = .{ .call_id = cmd, .args = .{ .command = cmd } } });
+            try projection.update(&view, .{ .tool_started = cmd });
+            // Keep the previous command for the last frame only.
+            view.ui.hint_call.at = if (i == 3) view.now() else view.now() - transcript.hint_ms;
+            try chrome.render(&view, a, w, &.{});
+            const shown = if (i == 3) view.callAt(i - 1).cmd else cmd;
+            try t.expectEqualStrings(try a.print("  ⎿  $ {s}", .{shown}), try rowText(a, w, 1));
+            try t.expectEqualStrings(verb, try rowText(a, w, 5));
+            try projection.update(&view, .{ .tool_summary = .{ .id = cmd, .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
+        }
+    }
 }
 
 test "status row: a plan adds todo n/m and the current item while busy; errors, retries and effects win" {
@@ -1280,11 +1311,11 @@ test "tail edge drag copies identical cells across intermediate frames, hard and
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const win = try testWindow(a, 40, 3);
     for ([_]bool{ false, true }) |hard| for ([_]bool{ false, true }) |paint| {
         var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
-        if (!hard) view.ui.chat.fold = .expanded;
-        const text = "1\n2\n3\n4\n5\n6\n7\n8";
+        const vp = if (hard) &view.ui.chat else &view.ui.transcript;
+        const win = try testWindow(a, 40, if (hard) 3 else 6);
+        const text = if (hard) "1\n2\n3\n4\n5\n6\n7\n8" else "6\n7\n8";
         try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "cmd" } } });
         try projection.update(&view, .{ .tool_started = "x" });
         if (hard) try projection.update(&view, .{ .tool_summary = .{
@@ -1300,13 +1331,16 @@ test "tail edge drag copies identical cells across intermediate frames, hard and
             .text = text,
             .total = text.len,
         } });
-        try transcript.paint(&view, &view.ui.chat, a, win, 0);
-        _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = 1, .col = 5, .kind = .press, .button = .left });
-        _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = 0, .col = 5, .kind = .drag, .button = .left });
-        if (paint) try transcript.paint(&view, &view.ui.chat, a, win, 1000);
-        _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = 0, .col = 5, .kind = .release, .button = .left });
-        // The drag at the top edge scrolls back one row first.
-        try t.expectEqualStrings(try proto.clipboard(a, "5\n6\n7"), view.pending.items);
+        if (hard) try transcript.paint(&view, vp, a, win, 0) else try transcript.viewer(&view, vp, a, win);
+        const top = vp.selection.port.y;
+        _ = try transcript.mouse(&view, vp, .{ .row = top + 1, .col = 5, .kind = .press, .button = .left });
+        _ = try transcript.mouse(&view, vp, .{ .row = top, .col = 5, .kind = .drag, .button = .left });
+        if (paint) {
+            if (hard) try transcript.paint(&view, vp, a, win, 1000) else try transcript.viewer(&view, vp, a, win);
+        }
+        _ = try transcript.mouse(&view, vp, .{ .row = top, .col = 5, .kind = .release, .button = .left });
+        // The top edge scrolls back one row, revealing the header in the viewer.
+        try t.expectEqualStrings(try proto.clipboard(a, if (hard) "5\n6\n7" else "cmd\n6\n7"), view.pending.items);
     };
 }
 

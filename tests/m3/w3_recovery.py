@@ -137,6 +137,19 @@ def crash(lab):
 
 
 def cancel(lab):
+    for name, hint in [('single', 'esc to interrupt'), ('movable', 'ctrl+b to run in background')]:
+        with Terminal(name, ['advisor']) as t:
+            t.submit('SINGLE', 'working')
+            wait(lambda: (project / 'started').exists(), 'single Bash running')
+            wait(lambda: t.pump(.05) or any(hint in line for line in t.screen.lines()), hint)
+            at = len(t.raw)
+            os.write(t.fd, b'\x1b')
+            t.until(at, [t.osc('idle')])
+            ui = frame(t)
+            assert 'partial side effects possible: Bash "live" · cancelled' in ui, ui
+            (project / 'started').unlink()
+        print('Esc cancelled Bash:', name, flush=True)
+
     marker = project / 'progress'
 
     def running():
@@ -265,6 +278,7 @@ def main():
             'CRASH': [tool('uncertain', 'printf x >> once; echo $$ > pid; exec sleep 60')],
             'CONTINUE': [answer('continued')],
             'DROP-AFTER-TOOL': [tool('ran', 'true')],
+            'SINGLE': [tool('live', 'touch started; exec sleep 60')],
             'BATCH': [tool('first', 'printf 1 >> progress'), tool('live', 'printf 2 >> progress; exec sleep 60'),
                       tool('last', 'printf 3 >> progress')],
             'FAIL': [tool('bad', 'printf x >> kept; exit 7')],

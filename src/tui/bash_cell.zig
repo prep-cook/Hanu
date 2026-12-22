@@ -315,11 +315,6 @@ pub fn Bash(comptime C: type) type {
                 _ = kit.dim(pal, out, y, theme.width(b.cmd_doc.text.items[row.start..row.end]), kit.glyph.ellipsis);
         }
 
-        /// The same one-row command for the group and the status comparison.
-        pub fn hintCommand(a: A, b: *const Block, home: []const u8, width: u16) ![]const u8 {
-            return command.preview(a, b.cmd, "", home, width -| cmd_x);
-        }
-
         /// The group line, open hint and retained output of this step.
         fn paintGroup(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
             const pal = c.pal;
@@ -331,7 +326,7 @@ pub fn Bash(comptime C: type) type {
             if (b.group.hint) |index| {
                 if (k == 0) {
                     _ = kit.dim(pal, w, y, C.elbow_x, kit.glyph.elbow);
-                    const cmd = try hintCommand(c.a, &c.blocks[index], c.home, w.width);
+                    const cmd = try command.preview(c.a, c.blocks[index].cmd, "", c.home, w.width -| cmd_x);
                     _ = kit.dim(pal, w, y, C.body_x, try c.a.print("$ {s}", .{cmd}));
                     return;
                 }

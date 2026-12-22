@@ -155,6 +155,7 @@ ui: struct {
     /// Archive tails for the dock and the Progress follow view.
     tails: [4]struct { id: ?m.task.Id = null, line: [160]u8 = @splat(0), at: i64 = 0 } = @splat(.{}),
     followed: struct { id: ?m.task.Id = null, raw: std.ArrayList(u8) = .empty, at: i64 = 0 } = .{},
+    command_visible: bool = false, // chat painted the open group's $ cmd row
     /// The call an open group's hint shows, and since when.
     hint_call: struct { serial: usize = 0, at: i64 = 0 } = .{},
 } = .{},

@@ -502,7 +502,7 @@ def check_hierarchy():
         assert elapsed < 5
         c = composer(live)
         assert live[c].startswith('❯ Queue another message…') and live[c-1] == live[c+1] == '─'*len(live[c-1])
-        assert re.fullmatch(r'[·∘○◎◉●◈] g\(\)\{ git \(↓ 6 tokens\) · esc to interrupt', live[c-2]), live[c-2]
+        assert re.fullmatch(r'[·∘○◎◉●◈] \w+… \(↓ 6 tokens\) · esc to interrupt', live[c-2]), live[c-2]
         assert live[-1] == '◆ Hanu  fixture · medium · /tmp/project (main) · ctx ~22% · 209k/922k', live[-1]
         # The dim command stays above the failure. Live output is in Ctrl+O.
         assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed (ctrl+o to expand)'], live

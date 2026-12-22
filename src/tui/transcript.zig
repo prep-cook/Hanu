@@ -119,6 +119,7 @@ pub fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
         for (if (bi == 0) @min(s.ui.commit.row, n) else 0..n) |j| {
             defer r += 1;
             if (r < above) continue;
+            if (j == 1 and b.group.hint != null) s.ui.command_visible = true;
             try cells.paint(b, c, w, y, j);
             y += 1;
         }
@@ -376,6 +377,7 @@ fn visible(s: *View, vp: *Viewport, a: A, win: v.Window, tick: i64) !void {
         if (index >= first + w.height) break;
         const start = first -| index;
         const stop = @min(count, first + w.height - index);
+        if (vp.surface == .chat and b.group.hint != null and start <= 1 and stop > 1) s.ui.command_visible = true;
         for (start..stop) |j| try cells.paint(b, c, w, @intCast(index + j - first), j);
     }
 }
