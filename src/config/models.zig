@@ -334,28 +334,33 @@ const project_file = project_dir ++ "/" ++ filename;
 pub const file_limit = 256 * 1024;
 
 fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
-    var reason: ?Text = null;
-    if (d.source == .user) return (files.readUser(d.a, io, project, path, .@"models.json", file_limit, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
+    var refusal: ?files.Refusal = null;
+    const hint = d.hint orelse &refusal;
+    if (d.source == .user) return (files.readUser(d.a, io, project, path, .@"models.json", file_limit, hint) catch |err| return d.readFailure(err, hint.*, switch (err) {
         error.AccessDenied => "permission denied reading file",
         error.UnsafeFile => "not a regular file",
         error.FileTooLarge => "file exceeds 256 KiB",
         else => null,
     })) orelse error.FileNotFound;
-    const dir = files.directory(io, project, path, false, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
+    const dir = files.directory(io, project, path, false, hint) catch |err| return d.readFailure(err, hint.*, switch (err) {
         error.AccessDenied => "permission denied opening catalog directory",
         error.SymLinkLoop => "catalog directory must not be a symbolic link",
         error.NotDir => "a catalog path component is not a directory or is a symbolic link",
         else => null,
     });
     defer dir.close(io);
-    const raw = files.read(d.a, io, dir, filename, .project, file_limit, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
+    var reason: ?Text = null;
+    const raw = files.read(d.a, io, dir, filename, .project, file_limit, &reason) catch |err| return d.readFailure(err, null, reason orelse switch (err) {
         error.AccessDenied => "permission denied reading file",
         error.SymLinkLoop => "file must not be a symbolic link",
         error.FileTooLarge => "file exceeds 256 KiB",
         error.FileChanged => "file changed while being read",
         else => null,
     });
-    files.checkDir(io, dir, .project, &reason) catch |err| return d.readFailure(err, reason);
+    files.checkDir(io, dir, .project) catch |err| return d.readFailure(err, null, switch (err) {
+        error.UnsafeDirectory => "directory is writable by other users",
+        else => null,
+    });
     return raw;
 }
 
@@ -407,6 +412,7 @@ const Diagnostic = struct {
     user: ?files.Path,
     home: Text,
     out: ?*?CatalogDiagnostic,
+    hint: files.Hint = null,
     source: Source = .project,
     related: ?Source = null,
     model: ?Text = null,
@@ -444,11 +450,11 @@ const Diagnostic = struct {
         return at.invalid(fmt, args);
     }
 
-    fn readFailure(d: Diagnostic, err: anyerror, reason: ?Text) error{ FileNotFound, OutOfMemory, InvalidModelsCatalog } {
+    fn readFailure(d: Diagnostic, err: anyerror, refusal: ?files.Refusal, reason: ?Text) error{ FileNotFound, OutOfMemory, InvalidModelsCatalog } {
         return switch (err) {
             error.FileNotFound => error.FileNotFound,
             error.OutOfMemory => error.OutOfMemory,
-            else => if (reason) |msg| d.invalid("{s}", .{msg}) else d.invalid("cannot read catalog ({t})", .{err}),
+            else => if (refusal) |r| d.invalid("{f}", .{r}) else if (reason) |msg| d.invalid("{s}", .{msg}) else d.invalid("cannot read catalog ({t})", .{err}),
         };
     }
 };
@@ -493,8 +499,8 @@ pub const Selection = struct {
     }
 };
 
-pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic, staged: ?Staged, trusted: ?*Selection) !Directory {
-    var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic };
+pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic, hint: files.Hint, staged: ?Staged, trusted: ?*Selection) !Directory {
+    var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic, .hint = hint };
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
         if (source == .project) if (trusted) |selection| {

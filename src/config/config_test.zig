@@ -860,7 +860,7 @@ fn expectMaxTokensError(entry: []const u8, reason: []const u8) !void {
     const raw = try a.print("{{\"version\":1,\"models\":{{\"m\":{s}}}}}", .{entry});
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = raw });
     var diag: ?config.models.CatalogDiagnostic = null;
-    try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", &diag, null, null));
+    try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, null, "", &diag, null, null, null));
     try t.expect(mem.endsWith(u8, diag.?.raw, reason));
 }
 
@@ -981,7 +981,7 @@ test "user pricing parses and displays exact decimals" {
         \\{"version":1,"models":{"a":{"price":{"input":4,"cached_input":1,"cache_write":5,"output":8}},"b":{"price":{"input":0,"cache_write":18446744073.7095516150,"output":0}},"c":{"price":{"input":4,"cache_write":0.00000000100,"output":8}}}}
     });
     const path = "user/models.json";
-    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null);
+    const dir = try config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null, null);
     for ([_][]const u8{
         \\{"input":4,"cached_input":1,"cache_write":5,"output":8}
         ,
@@ -996,7 +996,7 @@ test "user pricing parses and displays exact decimals" {
     for ([_][]const u8{ "-1", "1e2", "1.2E-3", "0.0000000001", "18446744073.709551616", "18446744074", "null", "\"5\"" }) |bad| {
         const raw = try mem.concat(a, u8, &.{ "{\"version\":1,\"models\":{\"a\":{\"price\":{\"input\":4,\"output\":8,\"cache_write\":", bad, "}}}}" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
-        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null));
+        try t.expectError(error.InvalidModelsCatalog, config.models.loadDirectory(a, t.io, tmp.dir, .{ .relative = "user" }, "", null, null, null, null));
     }
 }
 

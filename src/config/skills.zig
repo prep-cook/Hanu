@@ -140,7 +140,7 @@ fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
             continue;
         };
         defer dir.close(io);
-        if (trusted) fs.checkDir(io, dir, .user, null) catch |err| {
+        if (trusted) fs.checkDir(io, dir, .user) catch |err| {
             try skipped(err, path, "", "");
             continue;
         };
@@ -172,7 +172,7 @@ fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
 }
 
 fn readPrefix(io: Io, child: Io.Dir, trusted: bool, buf: []u8) ![]const u8 {
-    if (trusted) try fs.checkDir(io, child, .user, null);
+    if (trusted) try fs.checkDir(io, child, .user);
     const file = try if (trusted) fs.regular(io, child, "SKILL.md", .user, .RDONLY, null) else fs.follow(io, child, "SKILL.md");
     defer file.close(io);
     return buf[0..try file.readPositionalAll(io, buf, 0)];

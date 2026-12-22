@@ -23,7 +23,7 @@ versions: [4]?[32]u8,
 form: Form,
 unlisted: ?Text = null,
 busy: bool = false,
-notice: union(enum) { none, text: Text, apply: Text, not_default } = .none,
+notice: union(enum) { none, text: Text, apply: Text, refused: m.Refusal, not_default } = .none,
 message: [128]u8 = undefined,
 
 pub const outcome_capacity = blk: {
@@ -304,6 +304,7 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings
     const notice = switch (p.notice) {
         .none => f.warning(words),
         .text, .apply => |text| text,
+        .refused => |r| try r.text(a, &strings.config.refusal),
         .not_default => blk: {
             const room = w.width - kit.item_x - 1;
             const suffix = if (theme.width(words.not_default) + @min(theme.width(name), 8) <= room)

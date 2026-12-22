@@ -542,9 +542,9 @@ fn encoded(a: A, value: anytype) !Cell {
 fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     if (c == .config_set) {
-        var hint: ?Text = null;
+        var hint: ?config.files.Refusal = null;
         const edit = config.Edit.prepare(a, cx.io, cx.project, cx.env, if (args.project) .project else .user, &.{.{ .name = args.targets[0], .text = args.targets[1] }}, &hint) catch |err| {
-            try cx.err.print("hanu: {s}\n", .{hint orelse return err});
+            try cx.err.print("hanu: {f}\n", .{hint orelse return err});
             return 1;
         };
         try edit.publish(a, cx.io, cx.project);

@@ -174,6 +174,22 @@ test "every placeholder takes its value in every language" {
     try t.expectEqualStrings("无法和 h 建立加密连接", try substitute(a, of(.@"zh-CN").setup.trouble.tls, "h"));
 }
 
+test "every refusal keeps its path and command in every language" {
+    const t = std.testing;
+    const a = t.allocator;
+    for (std.enums.values(Language)) |lang| for (std.enums.values(m.Refusal.Cause)) |cause| {
+        const refusal: m.Refusal = .{ .cause = cause, .path = "~/.config/hanu/x" };
+        const en = try refusal.text(a, &of(.en).config.refusal);
+        defer a.free(en);
+        const text = try refusal.text(a, &of(lang).config.refusal);
+        defer a.free(text);
+        try t.expectEqual(lang == .en, std.mem.eql(u8, en, text));
+        try t.expect(std.mem.findAny(u8, text, "{}") == null);
+        try t.expectEqual(count(en, "x"), count(text, "x"));
+        if (std.mem.find(u8, en, "chmod")) |at| try t.expect(std.mem.endsWith(u8, text, en[at..]));
+    };
+}
+
 test "/help shows the paste label as the composer draws it" {
     const t = std.testing;
     const a = t.allocator;

@@ -35,8 +35,8 @@ pub const Choice = struct {
     model: ?Text = null, // null pins the running model and edits only effort
     effort: m.Effort,
     save: bool,
-    /// Static repair advice on a refused file.
-    hint: ?*?Text = null,
+    /// Receives why a file was refused.
+    hint: ?*?m.Refusal = null,
 };
 
 pub const Result = struct {
@@ -54,7 +54,7 @@ pub const Result = struct {
 
 pub const Service = struct {
     ctx: *const anyopaque,
-    /// The last argument is a typed model ID to list too.
-    load: *const fn (*const anyopaque, A, rt.Selection, ?Text) anyerror!Catalog,
+    /// `typed` is a model ID to list too.
+    load: *const fn (*const anyopaque, A, rt.Selection, typed: ?Text, hint: ?*?m.Refusal) anyerror!Catalog,
     confirm: *const fn (*const anyopaque, A, rt.Selection, Choice) anyerror!Result,
 };

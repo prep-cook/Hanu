@@ -42,7 +42,7 @@ const Fixture = struct {
     }
     fn load(f: *Fixture) !Model.Catalog {
         const svc = f.selection.service();
-        return svc.load(svc.ctx, f.a(), live, null);
+        return svc.load(svc.ctx, f.a(), live, null, null);
     }
     fn choose(f: *Fixture, model: ?Text, effort: config.models.Effort, save: bool) !Model.Result {
         const svc = f.selection.service();
@@ -161,10 +161,10 @@ test "selection session: read-only User, no writes, current effort keeps live te
     // A file the interactive writer cannot even stage still permits a session change.
     try file.setPermissions(t.io, .fromMode(0o600));
     try f.tmp.dir.hardLink(user, f.tmp.dir, "second", t.io, .{});
-    var hint: ?Text = null;
+    var hint: ?config.files.Refusal = null;
     const svc = f.selection.service();
     try t.expectError(error.UnsafeFile, svc.confirm(svc.ctx, f.a(), live, .{ .versions = (try f.load()).versions, .effort = .high, .save = true, .hint = &hint }));
-    try t.expectEqualStrings("config.json: Hanu does not replace a file with several hard links; edit it directly", hint.?);
+    try t.expectEqualDeep(config.files.Refusal{ .cause = .hard_links, .path = "~/.config/hanu/config.json" }, hint.?);
     _ = try f.choose(null, .high, false);
 }
 
@@ -389,14 +389,14 @@ test "selection unlisted launch: restore A after saving B" {
     try f.start();
     const b = (try f.choose("B", .high, true)).install.?;
     const svc = f.selection.service();
-    const list = try svc.load(svc.ctx, f.a(), b, null);
+    const list = try svc.load(svc.ctx, f.a(), b, null, null);
     try t.expectEqual(2, list.rows.len);
     try t.expectEqualStrings("A", list.rows[0].model);
     try t.expectEqual(.low, list.rows[0].effort.?);
     const back = try svc.confirm(svc.ctx, f.a(), b, .{ .versions = list.versions, .model = "A", .effort = .low, .save = false });
     try t.expectEqualDeep(live, back.install.?);
     try f.tmp.dir.deleteFile(t.io, catalog);
-    try t.expectEqual(2, (try svc.load(svc.ctx, f.a(), b, null)).rows.len);
+    try t.expectEqual(2, (try svc.load(svc.ctx, f.a(), b, null, null)).rows.len);
 }
 
 const Override = enum { flag, environment, project, none };
@@ -473,18 +473,18 @@ test "selection launch trust: return to Project-only Messages over the original 
     f.selection.saved_key = true;
     const b = (try f.choose("B", .high, false)).install.?;
     const svc = f.selection.service();
-    var req: Model.Choice = .{ .versions = (try svc.load(svc.ctx, f.a(), b, null)).versions, .model = "C", .effort = .low, .save = false };
+    var req: Model.Choice = .{ .versions = (try svc.load(svc.ctx, f.a(), b, null, null)).versions, .model = "C", .effort = .low, .save = false };
     try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
     req.model = "A";
     const back = try svc.confirm(svc.ctx, f.a(), b, req);
     try t.expectEqualStrings("A", back.install.?.model);
     const messages = try f.bytes(overlay);
     try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"api\":\"responses\"}}}");
-    req.versions = (try svc.load(svc.ctx, f.a(), b, null)).versions;
+    req.versions = (try svc.load(svc.ctx, f.a(), b, null, null)).versions;
     try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
     try f.write(overlay, messages);
     try f.write(user, "{\"model\":\"B\",\"base_url\":\"https://other.invalid\"}");
-    req.versions = (try svc.load(svc.ctx, f.a(), b, null)).versions;
+    req.versions = (try svc.load(svc.ctx, f.a(), b, null, null)).versions;
     try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
 }
 
@@ -591,7 +591,7 @@ test "a model of another provider asks for a restart, even at identical bases, a
     try f.start();
     const svc = f.selection.service();
     const current: rt.Selection = .{ .model = "one/A", .effort = .low };
-    const list = try svc.load(svc.ctx, f.a(), current, null);
+    const list = try svc.load(svc.ctx, f.a(), current, null, null);
     try t.expectEqual(4, list.rows.len);
     try t.expectEqualStrings("bare", list.unlisted.?);
     for (list.rows, [_]?Text{ "", null, null, "two" }) |r, gateway| {
@@ -609,7 +609,7 @@ test "a model of another provider asks for a restart, even at identical bases, a
     try t.expect(std.mem.find(u8, try f.bytes(user), "\"model\": \"two/A\"") != null);
     // Without the provider on disk its prefix is part of a flat ID, as with --model.
     try f.write(user, "{}");
-    const changed = try svc.load(svc.ctx, f.a(), current, null);
+    const changed = try svc.load(svc.ctx, f.a(), current, null, null);
     for (changed.rows) |r| try t.expectEqualStrings("", r.gateway.?);
 }
 
@@ -627,16 +627,16 @@ test "a typed model needs no catalog entry; an ID --model would refuse is refuse
     const svc = f.selection.service();
     const current: rt.Selection = .{ .model = "one/A", .effort = .low };
     for ([_]struct { Text, ?Text, u64 }{ .{ "bare/A", "bare", 700 }, .{ "bare/v/x", "bare", 0 }, .{ "one/new", null, 0 }, .{ "v/x", "", 0 } }) |c| {
-        const list = try svc.load(svc.ctx, f.a(), current, c[0]);
+        const list = try svc.load(svc.ctx, f.a(), current, c[0], null);
         const row = for (list.rows) |r| {
             if (std.mem.eql(u8, r.model, c[0])) break r;
         } else return error.MissingRow;
         try t.expectEqualDeep(c[1], row.gateway);
         try t.expectEqual(c[2], row.context_window);
     }
-    const picked = try svc.confirm(svc.ctx, f.a(), current, .{ .versions = (try svc.load(svc.ctx, f.a(), current, null)).versions, .model = "bare/v/x", .effort = .high, .save = false });
+    const picked = try svc.confirm(svc.ctx, f.a(), current, .{ .versions = (try svc.load(svc.ctx, f.a(), current, null, null)).versions, .model = "bare/v/x", .effort = .high, .save = false });
     try t.expectEqualStrings("bare/v/x", picked.install.?.model);
-    for ([_]Text{ "bare/", "a b", "" }) |bad| try t.expectError(error.UnknownModel, svc.load(svc.ctx, f.a(), current, bad));
+    for ([_]Text{ "bare/", "a b", "" }) |bad| try t.expectError(error.UnknownModel, svc.load(svc.ctx, f.a(), current, bad, null));
 }
 
 test "another gateway passes the launch rules: base override, project prefix and saved key" {
@@ -650,7 +650,7 @@ test "another gateway passes the launch rules: base override, project prefix and
     const current: rt.Selection = .{ .model = "one/A", .effort = .low };
     const pick = struct {
         fn go(service: Model.Service, a: std.mem.Allocator, from: rt.Selection, id: Text) !Model.Result {
-            return service.confirm(service.ctx, a, from, .{ .versions = (try service.load(service.ctx, a, from, null)).versions, .model = id, .effort = .high, .save = true });
+            return service.confirm(service.ctx, a, from, .{ .versions = (try service.load(service.ctx, a, from, null, null)).versions, .model = id, .effort = .high, .save = true });
         }
     }.go;
     // The saved key works at the base it was saved for, and nowhere else.
@@ -721,7 +721,7 @@ test "the running model restarts once its prefix names another gateway" {
         const svc = f.selection.service();
         const running: rt.Selection = .{ .model = "d/x", .effort = .low };
         try f.write(user, c[1]);
-        const list = try svc.load(svc.ctx, f.a(), running, null);
+        const list = try svc.load(svc.ctx, f.a(), running, null, null);
         const row = for (list.rows) |r| {
             if (std.mem.eql(u8, r.model, "d/x")) break r;
         } else return error.MissingRow;
@@ -737,5 +737,27 @@ test "the running model restarts once its prefix names another gateway" {
         for (list.rows) |r| if (std.mem.eql(u8, r.model, "y")) {
             try t.expect(r.disabled == null and (r.gateway == null) == std.mem.eql(u8, c[3], "y"));
         };
+    }
+}
+
+test "a user file others can change is named when the model list or settings load" {
+    for ([_]Text{ user, catalog }) |path| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.write(path, if (path.ptr == user.ptr) "{}" else "{\"version\":1,\"models\":{}}");
+        try f.start();
+        const file = try f.tmp.dir.openFile(t.io, path, .{ .mode = .read_write });
+        defer file.close(t.io);
+        try file.setPermissions(t.io, .fromMode(0o666));
+        const want: config.files.Refusal = .{ .cause = .file_writable, .path = if (path.ptr == user.ptr) "~/.config/hanu/config.json" else "~/.config/hanu/models.json" };
+        const svc = f.selection.service();
+        const settings = f.adapter.service();
+        var hint: ?config.files.Refusal = null;
+        try t.expect(std.meta.isError(svc.load(svc.ctx, f.a(), live, null, &hint)));
+        try t.expectEqualDeep(want, hint.?);
+        hint = null;
+        try t.expect(std.meta.isError(settings.apply(settings.ctx, f.a(), .{ .hint = &hint })));
+        try t.expectEqualDeep(want, hint.?);
     }
 }

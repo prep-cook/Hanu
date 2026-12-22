@@ -327,6 +327,7 @@ pub const strings: Strings = .{
         .sources = "at launch",
     },
     .config = .{
+        .refusal = @import("hanu_model").Refusal.english,
         .sources = .{ .default = "default", .user = "user", .project = "project", .env = "env", .saved = "saved", .flag = "flag", .locale = "locale" },
         .saved_provider = .{ "saved (", ")" },
         .need_key = "Type a key or choose Keep.",

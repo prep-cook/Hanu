@@ -165,9 +165,11 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     const user = schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
     if (user != null) {
-        var hint: ?[]const u8 = null;
-        s.read(arena, io, project, user, layers.getPtr(.user), options, &hint) catch |err| {
-            if (hint) |text| if (options.diagnostic) |out| {
+        var found: ?files.Refusal = null;
+        const hint = options.hint orelse &found;
+        s.read(arena, io, project, user, layers.getPtr(.user), options, hint) catch |err| {
+            if (hint.*) |refusal| if (options.diagnostic) |out| {
+                const text = try arena.print("{f}", .{refusal});
                 out.* = .{ .raw = text, .escaped = text };
             };
             return err;
@@ -279,7 +281,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
         .user = if (capture_user) .empty else null,
         .project = options.project,
     };
-    const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic, if (staged.models_json) |bytes| .{
+    const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic, options.hint, if (staged.models_json) |bytes| .{
         .target = staged.target,
         .bytes = bytes,
     } else null, &trusted);
@@ -393,7 +395,7 @@ pub const Item = struct {
 /// Read target and effective values from one resolution, including staged files.
 pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, options: ExplainOptions) ![]const Item {
     var preview: schema.Preview = .{ .options = options };
-    const cfg = try resolve(arena, io, project, env, options.flags, .{ .purpose = .run, .diagnostic = options.diagnostic, .preview = &preview });
+    const cfg = try resolve(arena, io, project, env, options.flags, .{ .purpose = .run, .diagnostic = options.diagnostic, .hint = options.hint, .preview = &preview });
     if (options.target_bytes) |out| out.* = preview.raw;
     return describe(arena, cfg.settings, preview.raw);
 }

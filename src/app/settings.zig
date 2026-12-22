@@ -167,7 +167,7 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     const tmp = scratch.allocator();
     const target: config.files.Target = if (req.scope == .user) .user else .project;
     var raw: ?Text = null;
-    var options: config.ExplainOptions = .{ .target = target, .flags = self.flags, .target_bytes = &raw };
+    var options: config.ExplainOptions = .{ .target = target, .flags = self.flags, .target_bytes = &raw, .hint = req.hint };
     var edit: ?config.Edit = null;
     var changed: [config.keys.len]bool = @splat(false);
     var old_variable: ?Text = null;
@@ -369,9 +369,9 @@ pub const Selection = struct {
         return true;
     }
 
-    fn read(self: *const Selection, a: A) !Snapshot {
+    fn read(self: *const Selection, a: A, hint: config.files.Hint) !Snapshot {
         const ctx = self.settings;
-        const inputs = try config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .run, true);
+        const inputs = try config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .{ .purpose = .run, .hint = hint }, true);
         var disk = inputs.settings;
         const fixed = self.launch.settings;
         // Compare the running gateway, not a new default from disk or a prefix it has since gained.
@@ -462,11 +462,11 @@ pub const Selection = struct {
     }
 
     /// `typed` is listed even when no catalog has it, as `--model` accepts it.
-    fn load(ctx: *const anyopaque, a: A, live: rt.Selection, typed: ?Text) !Model.Catalog {
+    fn load(ctx: *const anyopaque, a: A, live: rt.Selection, typed: ?Text, hint: config.files.Hint) !Model.Catalog {
         const self: *const Selection = @ptrCast(@alignCast(ctx));
         var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&self.settings.gpa));
         defer scratch.deinit();
-        const snap = try self.read(scratch.allocator());
+        const snap = try self.read(scratch.allocator(), hint);
         const dir = snap.inputs.directory;
         const initial = self.launch.settings.model;
         var extra: [3]Text = undefined;
@@ -515,7 +515,7 @@ pub const Selection = struct {
         var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&adapter.gpa));
         defer scratch.deinit();
         const tmp = scratch.allocator();
-        const snap = try self.read(tmp);
+        const snap = try self.read(tmp, choice.hint);
         if (!std.meta.eql(choice.versions, snap.inputs.versions())) return error.FileChanged;
         const id = choice.model orelse live.model;
         if (!validId(&snap.inputs.settings, id)) return error.UnknownModel;

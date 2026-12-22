@@ -52,7 +52,7 @@ fn message(c: *const Config, a: A, w: *const Words) !Text {
     if (c.busy) return w.busy;
     switch (c.notice) {
         .none => {},
-        .repair => return c.repair,
+        .repair => return c.repair.text(a, &w.refusal),
         inline else => |note| return @field(w, @tagName(note)),
     }
     if (c.rows.len == 0) return w.read_failed;

@@ -309,6 +309,19 @@ test "a changed paste is refused whole" {
     try f.see("too long");
 }
 
+test "setup words a refused file in the interface language" {
+    const refusal: @import("hanu_model").Refusal = .{ .cause = .group, .path = "~/.config/hanu" };
+    for ([_]Setup.Trouble{ .{ .why = .failed, .refusal = refusal }, .{ .why = .unusable, .refusal = refusal } }, [_]Text{ "設定失敗：", @import("ui.zig").glyph.warn ++ " " }) |trouble, before| {
+        var f: Fake = undefined;
+        try f.init(.openai);
+        defer f.deinit();
+        f.s.opts.language = .@"zh-TW";
+        f.s.words = &@import("i18n.zig").of(.@"zh-TW").setup;
+        f.s.trouble = trouble;
+        try f.see(try f.ar.allocator().print("{s}所屬群組可以寫入 ~/.config/hanu，請執行 chmod g-w ~/.config/hanu", .{before}));
+    }
+}
+
 test "a failure stays on the key screen; Ctrl+S goes on with a typed model" {
     var f: Fake = undefined;
     try f.init(.openai);

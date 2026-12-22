@@ -58,7 +58,7 @@ L3 resolves and saves choices for `/model` and `/effort`. Both commands stay in 
 
 Keep API fields (`response_id`, `segment_id`, `previous_response_id`, `prompt_cache_key`, `encrypted_content`, `reasoning_content`), HTTP/WS details, `libvaxis` types and terminal escapes out of L0 and L2. `tui` and `headless` share the runtime and `term_proto`. The core has no `if (is_tui)` branches.
 
-L0 defines Unicode space separators and single-line controls. Callers decide which characters to reject. `hanu_ownership` shares descriptor ownership checks, private permissions and directory sync without a peer import between data planes.
+L0 defines Unicode space separators and single-line controls. Callers decide which characters to reject. `hanu_ownership` shares descriptor ownership checks, private permissions and directory sync without a peer import between data planes. `Refusal` records why a user file was refused: a cause and the path to display. `config` fills it in. The CLI prints it in English, and the TUI words it from its language table.
 
 During a Bash handover L1 `exec` retains the pipe and the only right to reap. L2 arbitrates controls, asks L1 `store` to publish the transfer and gives the existing future to a task slot. Frontends receive values, never process handles.
 

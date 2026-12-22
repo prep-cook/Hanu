@@ -25,7 +25,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
     if (bottom < 2) return;
     const note = if (c.busy) (if (c.mode == .restart) w.restart_busy else w.busy) else switch (c.notice) {
         .none, .saved => "",
-        .repair => c.repair,
+        .repair => try c.repair.text(a, &w.refusal),
         inline else => |notice| @field(w, @tagName(notice)),
     };
     if (bottom < 6 or body.width < 24 or ((c.mode == .summary or c.mode == .http or c.mode == .restart) and bottom < 9)) {
