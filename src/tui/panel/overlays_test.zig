@@ -1941,6 +1941,8 @@ fn exerciseFooter(a: A, case: ClickCase, lang: i18n.Language, index: usize, clic
         },
         .progress => {
             ui.status = .working;
+            // Elapsed time stays 0 however long the two renders take.
+            ui.began = ui.now() + std.time.ms_per_min;
             try ui.todo.update(a, "- [ ] task\n", 0);
             var tasks: [8]rt.TaskView = undefined;
             for (&tasks, 1..) |*task, i| task.* = .{ .id = .{ .epoch = 3, .call = 1, .op = @intCast(i) }, .state = .staged, .timeout_s = 30 };
