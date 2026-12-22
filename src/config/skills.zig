@@ -4,6 +4,7 @@ const std = @import("std");
 const mem = std.mem;
 const Io = std.Io;
 const fs = @import("files.zig");
+const safe = @import("escape.zig").safe;
 
 const Skill = struct {
     bytes: [160 * 4]u8 = undefined,
@@ -150,12 +151,12 @@ fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
         }) |entry| {
             if (entry.kind != .directory and entry.kind != .sym_link) continue;
             const child = dir.openDir(io, entry.name, .{ .follow_symlinks = !trusted }) catch |err| {
-                if (err != error.NotDir) try skipped(err, path, entry.name, "");
+                if (err != error.NotDir) try skipped(broken(io, dir, entry.name, err), path, entry.name, "");
                 continue;
             };
             defer child.close(io);
             const prefix = readPrefix(io, child, trusted, &buf) catch |err| {
-                if (err != error.IsDir) try skipped(err, path, entry.name, "/SKILL.md");
+                try skipped(broken(io, child, "SKILL.md", err), path, entry.name, "/SKILL.md");
                 continue;
             };
             const skill = parse(prefix) orelse continue;
@@ -171,17 +172,23 @@ fn scanDirs(arena: mem.Allocator, io: Io, project: Io.Dir, dirs: []const []const
 }
 
 fn readPrefix(io: Io, child: Io.Dir, trusted: bool, buf: []u8) ![]const u8 {
-    if (!trusted) return child.readFile(io, "SKILL.md", buf);
-    try fs.checkDir(io, child, .user, null);
-    const file = try fs.regular(io, child, "SKILL.md", .user, .RDONLY, null);
+    if (trusted) try fs.checkDir(io, child, .user, null);
+    const file = try if (trusted) fs.regular(io, child, "SKILL.md", .user, .RDONLY, null) else fs.follow(io, child, "SKILL.md");
     defer file.close(io);
     return buf[0..try file.readPositionalAll(io, buf, 0)];
+}
+
+/// Tell a link to nothing from a missing entry, which is no fault.
+fn broken(io: Io, dir: Io.Dir, name: []const u8, err: anyerror) anyerror {
+    if (err != error.FileNotFound) return err;
+    _ = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return err;
+    return error.BrokenLink;
 }
 
 fn skipped(err: anyerror, path: []const u8, name: []const u8, suffix: []const u8) !void {
     switch (err) {
         error.OutOfMemory, error.Canceled => return err,
         error.FileNotFound => {},
-        else => std.log.warn("skipping skill path {f}{s}{f}{s}: {t}", .{ std.zig.fmtString(path), if (name.len == 0) "" else "/", std.zig.fmtString(name), suffix, err }),
+        else => std.log.warn("skipping skill path {f}{s}{f}{s}: {t}", .{ safe(path), if (name.len == 0) "" else "/", safe(name), suffix, err }),
     }
 }

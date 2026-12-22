@@ -7,6 +7,7 @@ const Env = std.process.Environ.Map;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
 pub const files = @import("files.zig");
+pub const escape = @import("escape.zig");
 
 pub const credentials = @import("credentials.zig");
 pub const auth = @import("auth.zig");

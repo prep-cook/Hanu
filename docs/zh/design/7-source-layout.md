@@ -19,7 +19,7 @@
 
 `src/config/` 内部按职责拆分：
 
-- `settings.zig` 定义配置键并读取单层配置。`config.zig` 合并各层并解释值的来源。`edit.zig` 暂存修改，交互式保存前校验合并预览。`files.zig` 检查并读取用户文件，加锁后批量发布。
+- `settings.zig` 定义配置键并读取单层配置。`config.zig` 合并各层并解释值的来源。`edit.zig` 暂存修改，交互式保存前校验合并预览。`files.zig` 检查并读取用户文件，加锁后批量发布。`escape.zig` 转义要在终端显示的不可信文本。
 - `models.zig` 读取本地模型能力，在应用项目覆盖前记录可信 API。只有 `catalog.zig` 会合并远端观测和基准数据。所有网关请求均由 `config.gateway` 选择服务商，再由 `auth.zig` 检查环境变量，再通过 `credentials.zig` 直接读取保存的密钥。
 
 `config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。
