@@ -106,7 +106,7 @@ fn accept(a: *Archive, w: *Io.Writer, bytes: []const u8) void {
     }
 }
 
-/// The writer is paused at N. A spilled file already contains the entire prefix;
+/// The writer is paused at N. A spill already holds the prefix up to archive_max;
 /// otherwise only the bounded raw sink spans need writing. Never replay the preview.
 pub fn seed(a: *Archive, io: Io, sink: *const @import("sink.zig"), file: Io.File, w: *Io.Writer) void {
     const n = sink.total;
@@ -115,7 +115,7 @@ pub fn seed(a: *Archive, io: Io, sink: *const @import("sink.zig"), file: Io.File
     defer a.refund(keep - a.progress.saved_bytes);
     defer a.progress.observed_bytes = n;
     if (sink.spilled) {
-        if (keep < n) file.setLength(io, keep) catch return a.fail(.write);
+        if (keep < sink.saved) file.setLength(io, keep) catch return a.fail(.write);
         a.progress.saved_bytes = keep;
     } else {
         for (sink.rawPrefix()) |part| {
@@ -206,7 +206,10 @@ test "handover prefix cut charges saved bytes once; write failure refunds the re
     for ([_]bool{ false, true }) |spilled| {
         var ok: Archive = .{ .shared = &total, .policy = .{ .archive_max = 3, .archive_total = 10 } };
         sink.spilled = spilled;
-        if (spilled) try file.writePositionalAll(t.io, "hello", 0);
+        if (spilled) {
+            try file.writePositionalAll(t.io, "hello", 0);
+            sink.saved = 5;
+        }
         var writer = file.writerStreaming(t.io, &.{});
         ok.seed(t.io, &sink, file, &writer.interface);
         try t.expectEqual(.archive_max, ok.progress.cut.?);

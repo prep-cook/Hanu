@@ -14,6 +14,7 @@ len: usize = 0,
 active: bool = false,
 starting: bool = false,
 finishing: bool = false,
+finish_timeout: Io.Event = .unset,
 cancel_posted: bool = false,
 eof: bool = false,
 interrupted: bool = false,
@@ -200,19 +201,57 @@ pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
     for (std.enums.values(m.LimitKind)) |kind| if (r.limit_state.get(kind).crossed) crossed.appendAssumeCapacity(kind);
     var ar = std.heap.ArenaAllocator.init(r.gpa);
     defer ar.deinit();
-    const note = r.turnNote(ar.allocator(), note_since);
-    if (note != null) outcome.note_file = r.note_file;
-    if (outcome.reason != .done) {
-        outcome.handoff_error = c.handoff_error;
-        if (c.handoff) |run_info| {
-            if (r.writeHandoff(ar.allocator(), run_info, frozen.turn_id, outcome.status, outcome.reason, outcome.unknown(), crossed.items, note)) |paths| {
-                outcome.handoff = paths;
-            } else |err| outcome.handoff_error = @errorName(err);
-        }
-        if (outcome.handoff_error) |err| std.log.warn("handoff: {s}", .{err});
+    const export_needed = outcome.reason != .done and c.handoff != null;
+    if (outcome.reason != .done) outcome.handoff_error = c.handoff_error;
+    if (r.note_file != null or export_needed) {
+        c.optional(exportTurn, .{ c, ar.allocator(), note_since, frozen.turn_id, crossed.items, &outcome }) catch |err| {
+            outcome.handoff = null;
+            if (export_needed) outcome.handoff_error = @errorName(err);
+        };
     }
+    if (outcome.handoff_error) |err| std.log.warn("handoff: {s}", .{err});
     try v.finish(outcome, @intCast(elapsed), frozen.turn_id, r, crossed.items);
     return outcome.code;
+}
+
+// A signal can arrive in the middle of a probe. Cancel and join only the
+// optional work, never the owner that still has to write the result.
+fn optional(c: *Controller, comptime work: anytype, args: std.meta.ArgsTuple(@TypeOf(work))) !void {
+    if (c.finish_timeout.isSet()) return error.Timeout;
+    const Race = union(enum) { done: void, timeout: Io.Cancelable!void };
+    var slots: [2]Race = undefined;
+    var race = Io.Select(Race).init(c.r.io, &slots);
+    defer race.cancelDiscard();
+    try race.concurrent(.timeout, Io.Event.wait, .{ &c.finish_timeout, c.r.io });
+    try race.concurrent(.done, work, args);
+    switch (try race.await()) {
+        .done => {},
+        .timeout => return error.Timeout,
+    }
+}
+
+pub fn shutdownFiles(c: *Controller) void {
+    if (c.r.capture.worker == null) return;
+    c.optional(rt.shutdownFiles, .{c.r}) catch {
+        c.r.capture.stop.set(c.r.io);
+        c.r.shutdownFiles();
+    };
+}
+
+fn exportTurn(c: *Controller, a: std.mem.Allocator, note_since: i96, turn_id: u64, crossed: []const m.LimitKind, outcome: *HeadlessHost.Outcome) void {
+    const r = c.r;
+    const note = r.turnNote(a, note_since);
+    if (note != null) outcome.note_file = r.note_file;
+    if (outcome.reason == .done) return;
+    const info = c.handoff orelse return;
+    if (c.finish_timeout.isSet()) {
+        outcome.handoff_error = @errorName(error.Timeout);
+        return;
+    }
+    outcome.handoff = r.writeHandoff(a, info, turn_id, outcome.status, outcome.reason, outcome.unknown(), crossed, note) catch |err| {
+        outcome.handoff_error = @errorName(err);
+        return;
+    };
 }
 
 const Work = union(enum) { steering, line: Pending };

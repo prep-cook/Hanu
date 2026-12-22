@@ -1,6 +1,7 @@
 //! Foreground only. One merged pipe feeds the preview and head/tail rings.
 
 const std = @import("std");
+const m = @import("hanu_model");
 const Writer = std.Io.Writer;
 const Sink = @This();
 
@@ -39,12 +40,22 @@ preview: Ring(preview_cap) = .{},
 total: u64 = 0,
 newlines: u64 = 0,
 spilled: bool = false,
-incomplete: bool = false,
+archive_max: u64 = (m.task.Policy{}).archive_max,
+saved: u64 = 0,
+write_failed: bool = false,
+
+pub fn cut(s: *const Sink) bool {
+    return s.spilled and s.saved == s.archive_max and s.total > s.saved;
+}
 
 fn write(s: *Sink, w: *Writer, b: []const u8) void {
-    if (!s.incomplete) w.writeAll(b) catch {
-        s.incomplete = true;
+    if (s.write_failed or s.saved == s.archive_max) return;
+    const n = @min(b.len, s.archive_max - s.saved);
+    w.writeAll(b[0..n]) catch {
+        s.write_failed = true;
+        return;
     };
+    s.saved += n;
 }
 
 pub fn rawPrefix(s: *const Sink) [3][]const u8 {
@@ -82,7 +93,7 @@ pub fn advance(s: *Sink, w: *Writer, count: usize) void {
 
 pub fn finish(s: *Sink, w: *Writer) void {
     if (s.spilled) w.flush() catch {
-        s.incomplete = true;
+        s.write_failed = true;
     };
 }
 
@@ -98,7 +109,17 @@ pub fn headTail(s: *const Sink, a: std.mem.Allocator) ![]const u8 {
     const p = s.tail.parts();
     var buf: [48]u8 = undefined;
     const seam = if (s.total > head_cap + tail_cap) try std.fmt.bufPrint(&buf, "\n[... {d} bytes omitted ...]\n", .{s.total - head_cap - tail_cap}) else "";
-    return text(a, &.{ s.head[0..s.head_len], seam, p[0], p[1] });
+    const spans = .{ s.head[0..s.head_len], seam, p[0], p[1] };
+    if (!s.cut()) return text(a, &spans);
+    const status = try m.feedback.archiveStatus(a, .{
+        .saved_bytes = s.saved,
+        .observed_bytes = s.total,
+        .cut = .archive_max,
+        .cut_offset = s.saved,
+        .log_incomplete = true,
+    });
+    defer a.free(status);
+    return text(a, &(spans ++ .{ "\n[archive: ", status, "]" }));
 }
 
 pub fn previewParts(s: *const Sink) [2][]const u8 {

@@ -68,6 +68,7 @@ pub fn Job(comptime Runtime: type) type {
                     .host_env = try entries(a, env),
                     .private_env = r.opts.private_env,
                     .worker_env = r.opts.worker_env,
+                    .archive_max = r.opts.background.archive_max,
                     .spill = &j.writer.interface,
                     .spill_path = try a.dupe(u8, dest),
                     .call_id = id,
@@ -109,10 +110,26 @@ pub fn Job(comptime Runtime: type) type {
             j.r.queue.output(j.r.io, j.r.gpa, j.token.key, j.call.call_id, parts, total);
         }
 
+        fn execute(j: *Self) !m.ToolExec {
+            const r = j.r;
+            {
+                r.queue.mutex.lockUncancelable(r.io);
+                defer r.queue.mutex.unlock(r.io);
+                if (r.exiting.load(.acquire)) return error.Canceled;
+                r.command_count += 1;
+            }
+            defer {
+                r.queue.mutex.lockUncancelable(r.io);
+                r.command_count -= 1;
+                r.queue.mutex.unlock(r.io);
+            }
+            return exec.run(j.mem.allocator(), r.io, r.base, j.shell, j.call.args, j.opts);
+        }
+
         pub fn run(j: *Self) void {
             const r = j.r;
             j.authorized.wait(r.io) catch return;
-            j.out = exec.run(j.mem.allocator(), r.io, r.base, j.shell, j.call.args, j.opts);
+            j.out = j.execute();
             if (j.slot) |s| {
                 j.private.?.close();
                 s.finish(j.file, j.out);
@@ -222,11 +239,11 @@ pub fn Job(comptime Runtime: type) type {
             defer a.publish(s.io);
             a.begin();
             sink.finish(&j.writer.interface);
-            if (sink.incomplete) {
+            if (sink.write_failed) {
                 a.progress.observed_bytes = sink.total;
                 return a.fail(.write);
             }
-            Store.adoptArchive(s.io, s.scratch, j.file, j.opts.spill_path, s.id, if (sink.spilled) sink.total else 0) catch {
+            Store.adoptArchive(s.io, s.scratch, j.file, j.opts.spill_path, s.id, sink.saved) catch {
                 a.progress.observed_bytes = sink.total;
                 return a.fail(.identity);
             };

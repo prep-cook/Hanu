@@ -45,7 +45,7 @@ In the project directory, run `hanu config set background.max_tasks 3`, then `ha
 |---|---|---|
 | `background.max_tasks` | `0` | Limit occupied slots. `0` adds no user limit. Positive integers may not exceed 65,536. |
 | `background.auto_limit` | `0` | Limit automatic requests (including tool follow-ups) per human turn. `0` adds no limit. |
-| `background.archive_max` | `5 GiB` | Archive limit per task. |
+| `background.archive_max` | `5 GiB` | Size limit for each foreground or background Bash archive. |
 | `background.archive_total` | `20 GiB` | Archive budget across live tasks, excluding historical archives. |
 
 Use positive integer byte counts or strings such as `"512 MiB"` with a positive integer and `KiB`, `MiB` or `GiB`. The total may be smaller than the per-task limit.

@@ -1,7 +1,7 @@
 """Run only via namespace.sh BOX BINARY python3 -IB /tmp/matrix.py CASE."""
 import base64, hashlib, json, os, pathlib, re, shlex, signal, socket, subprocess, sys, time, urllib.parse
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, P, Terminal, answer, complete, dump, exe, locate, outputs, project, setup, tool, users, wait
+from fixture import headless_signals, Lab, P, Terminal, answer, complete, dump, exe, locate, outputs, project, setup, tool, users, wait
 
 
 UNATTENDED = 'This run is unattended: no one will reply until it ends. Do the task now; do not stop to ask for approval.'
@@ -488,7 +488,7 @@ def jsonl_stdin_modes():
 
 if __name__=='__main__':
     setup()
-    cases = {'private':private_history, 'live':live, 'prefix':prefix, 'compact':compact, 'segment':segmentation, 'hard':hard, 'drops':drops,
+    cases = {'signals':headless_signals, 'private':private_history, 'live':live, 'prefix':prefix, 'compact':compact, 'segment':segmentation, 'hard':hard, 'drops':drops,
              'cwd':stable_start_dir_across_cd, 'diagnosis':diagnosis_survives_commit, 'effects':no_effect_replay,
              'jsonl_multi_turn':jsonl_multi_turn, 'jsonl_stdin_modes':jsonl_stdin_modes}
     cases[sys.argv[1]]()

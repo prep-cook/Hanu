@@ -770,3 +770,139 @@ if __name__ == '__main__':
     if sys.argv[1:] != ['selftest']:
         raise SystemExit('usage: fixture.py selftest')
     selftest()
+
+
+def headless_signals():
+    # Resist TERM so a second signal arrives during the escalation window.
+    cmd = "trap 'echo TERM > stopping' TERM; echo $$ > ready; while :; do :; done"
+    def reply(body, i, conn):
+        return [complete('busy', tool('live', cmd))], False
+
+    with Lab('headless-signals', reply):
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            ready, stopping = project / 'ready', project / 'stopping'
+            ready.unlink(missing_ok=True)
+            stopping.unlink(missing_ok=True)
+            pgid = None
+            p = subprocess.Popen([exe, '-p', 'WAIT', '--json-events'], cwd=project,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                leader = int(wait(lambda: ready.exists() and ready.read_text(), 'Bash PID'))
+                assert leader > 1 and os.getpgid(leader) == leader
+                pgid = leader
+                p.send_signal(sig)
+                wait(lambda: stopping.exists() or p.poll() is not None, 'TERM trap')
+                assert stopping.exists(), (sig, p.returncode)
+                p.send_signal(signal.SIGQUIT)
+                out, err = p.communicate(timeout=8)
+                assert p.returncode == 128 + sig, (sig, p.returncode, out, err)
+                result, = [e['result'] for e in map(json.loads, out.splitlines()) if 'result' in e]
+                assert result['stop_reason'] == 'cancelled', result
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    pgid = None
+                else:
+                    raise AssertionError('Bash group survived cancellation')
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                if pgid is not None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    # Keep the read end open but never drain the final answer.
+    def large(body, i, conn):
+        return [complete('large', answer('x' * (256 << 10)))], False
+
+    with Lab('stalled-output', large):
+        for second in (None, signal.SIGHUP):
+            p = subprocess.Popen([exe, '-p', 'LARGE'], cwd=project, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                assert select.select([p.stdout], [], [], 8)[0] and p.poll() is None
+                p.send_signal(signal.SIGTERM)
+                if second:
+                    time.sleep(.05)
+                    p.send_signal(second)
+                assert p.wait(timeout=3) == 128 + (second or signal.SIGTERM), p.returncode
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+    final_output_after_signal()
+
+
+def final_output_after_signal():
+    from concurrent.futures import ThreadPoolExecutor
+
+    git = records / 'git'
+    git.write_text('''#!/bin/sh
+case " $* " in
+  *" status "*|*" --verify "*) exec sleep "$DELAY" ;;
+esac
+''')
+    git.chmod(0o700)
+    requested = {name: threading.Event() for name in ('handoff', 'timeout')}
+    text = 'x' * 900000
+
+    def reply(body, i, conn):
+        prompt = users(body)[-1]
+        if prompt == 'large':
+            return [complete(prompt, answer(text))], False
+        requested[prompt].set()
+        time.sleep(.3)  # Cancel during the model request, before the baseline Git probe finishes.
+        return [complete(prompt, answer('late'))], False
+
+    def handoff(prompt, delay, sig):
+        env = dict(os.environ, PATH=f"{records}:{os.environ['PATH']}", DELAY=delay)
+        with subprocess.Popen([exe, '-p', prompt, '--json-events'], cwd=project, env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                assert requested[prompt].wait(3)
+                p.send_signal(sig)
+                start = time.monotonic()
+                out, err = p.communicate(timeout=6)
+                elapsed = time.monotonic() - start
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        assert p.returncode == 128 + sig and out.endswith(b"\n"), (p.returncode, err)
+        results = [e['result'] for e in map(json.loads, out.splitlines()) if 'result' in e]
+        assert len(results) == 1 and results[0]['stop_reason'] == 'cancelled', (prompt, results, err)
+        result, = results
+        if prompt == 'timeout':
+            assert elapsed >= 4.9 and result['handoff'] is None and result['handoff_error'] == 'Timeout', result
+        else:
+            assert elapsed > .5 and result['handoff'] and not result['handoff_error'], result
+            assert P(result['handoff']['json']).is_file() and P(result['handoff']['md']).is_file()
+
+    def slow_reader():
+        with subprocess.Popen([exe, '-p', 'large'], cwd=project, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                assert select.select([p.stdout], [], [], 4)[0] and p.poll() is None
+                p.send_signal(signal.SIGTERM)
+                data = bytearray()
+                deadline = time.monotonic() + 20  # Sleeps overshoot on busy CI hosts.
+                while (remaining := deadline - time.monotonic()) > 0 and select.select([p.stdout], [], [], remaining)[0]:
+                    part = os.read(p.stdout.fileno(), 8192)
+                    if not part:
+                        break
+                    data.extend(part)
+                    time.sleep(len(part) / 1000000)
+                assert p.wait(timeout=1) == 143
+                assert data == (text + '\n').encode(), len(data)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+    with Lab('signal-result', reply), ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [pool.submit(handoff, 'handoff', '0.3', signal.SIGINT),
+                pool.submit(handoff, 'timeout', '1.6', signal.SIGTERM), pool.submit(slow_reader)]
+        failures = [err for job in jobs if (err := job.exception())]
+        assert not failures, failures

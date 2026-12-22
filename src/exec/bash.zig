@@ -79,6 +79,7 @@ pub const Options = struct {
     scratch: Io.Dir,
     host_env: []const m.EnvEntry = &.{},
     worker_env: []const m.EnvEntry = &.{},
+    archive_max: u64 = (m.task.Policy{}).archive_max,
     spill: *Io.Writer,
     spill_path: []const u8,
     call_id: []const u8,
@@ -90,6 +91,8 @@ pub const Options = struct {
     }
 };
 
+// With an EXIT trap, Bash 3.2 can report zero on a fatal expansion error.
+// Read BASH_COMMAND before capture. A completed eval takes the builtin exit path.
 const wrapper =
     \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
     \\shift 3
@@ -100,8 +103,15 @@ const wrapper =
     \\  }
     \\) >/dev/null 2>&1 || { builtin printf 'NoExecutable: env -0 required\n' >&2; builtin exit 126; }
     \\builtin trap '
-    \\  __h_rc=$?
+    \\  builtin declare +i __h_rc="$?" __h_last="$BASH_COMMAND"
     \\  builtin trap - EXIT
+    \\  if [[ $__h_rc == 0 && $- == *e* ]] && (( BASH_VERSINFO[0] < 4 )); then
+    \\    case $__h_last in
+    \\      exit|exit\ *|\\exit|\\exit\ *|"builtin exit"*|"command exit"*) ;;
+    \\      *) __h_rc=1 ;;
+    \\    esac
+    \\  fi
+    \\  builtin export -n __h_rc __h_last
     \\  { builtin pwd -P && builtin printf "\0" && "$__h_env" -0 && builtin printf "\0HANU_END\0"; } 2>/dev/null >&"$__h_fd" || :
     \\  builtin exit "$__h_rc"
     \\' EXIT
@@ -117,15 +127,6 @@ fn captureFile(io: Io, dir: Io.Dir) !Io.File {
     errdefer f.close(io);
     try dir.deleteFile(io, &name);
     return f;
-}
-
-/// Changes the calling thread's mask only. Darwin's sigprocmask changes every thread's.
-pub fn threadMask(comptime how: comptime_int, set: *const posix.sigset_t) posix.sigset_t {
-    var old: posix.sigset_t = undefined;
-    if (builtin.os.tag == .macos) {
-        if (std.c.pthread_sigmask(how, set, &old) != 0) unreachable;
-    } else posix.sigprocmask(how, set, &old);
-    return old;
 }
 
 fn signalGroup(pid: posix.pid_t, sig: posix.SIG, leader_exited: bool) !void {
@@ -263,10 +264,19 @@ const Pending = struct {
     tool: m.ToolExec,
     candidate: ?m.ShellSnapshot,
 
-    fn commit(p: Pending, cancel: *const Cancellation) m.ToolExec {
+    fn commit(p: Pending, arena: A, cancel: *const Cancellation) !m.ToolExec {
         var result = p.tool;
         result.cancelled = result.cancelled or cancel.load(.acquire);
-        if (!result.cancelled and !result.timed_out) result.next_shell = p.candidate;
+        if (result.cancelled or result.timed_out or result.exit_code == null) return result;
+        result.next_shell = p.candidate;
+        if (p.candidate == null) {
+            const text = result.head_tail_output;
+            // Only the wrapper's preflight failure predates eval. A command
+            // can also exit 126 after replacing the trap.
+            if (result.exit_code == 126 and std.mem.eql(u8, text, "NoExecutable: env -0 required\n")) return result;
+            const newline = if (text.len == 0 or text[text.len - 1] == '\n') "" else "\n";
+            result.head_tail_output = try arena.print("{s}{s}[host: shell capture missing; working directory and environment changes were not saved]", .{ text, newline });
+        }
         return result;
     }
 };
@@ -292,7 +302,7 @@ else
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     const pending = try capture(arena, io, base, shell, spec, opts);
     // A cancellation racing an already exited background child cannot rewrite its status.
-    return if (opts.task() != null) pending.tool else pending.commit(opts.cancel);
+    return if (opts.task() != null) pending.tool else pending.commit(arena, opts.cancel);
 }
 
 fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !Pending {
@@ -337,21 +347,14 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         break :blk null;
     } else blk: {
         const fg = try tmp.create(Sink);
-        fg.* = .{};
+        fg.* = .{ .archive_max = opts.archive_max };
         break :blk fg;
     };
     const start = now(io);
-    // A pooled execution thread may have inherited a blocked SIGINT.
-    var child = blk: {
-        var mask = posix.sigemptyset();
-        posix.sigaddset(&mask, .INT);
-        const old = threadMask(posix.SIG.UNBLOCK, &mask);
-        defer _ = threadMask(posix.SIG.SETMASK, &old);
-        if (builtin.is_test) if (opts.transfer) |move| {
-            if (move.spawning) |probe| try probe(move.ptr);
-        };
-        break :blk try std.process.spawn(io, spawn);
+    if (builtin.is_test) if (opts.transfer) |move| {
+        if (move.spawning) |probe| try probe(move.ptr);
     };
+    var child = try @import("child.zig").spawn(io, spawn);
     Io.Threaded.closeFd(pipe[1]);
     write_open = false;
     if (opts.transfer) |move| move.spawned(move.ptr, now(io));
@@ -407,7 +410,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
             .head_tail_output = if (task != null) "" else try sink.?.headTail(arena),
             .total_bytes = if (task) |bg| bg.archive.progress.observed_bytes else sink.?.total,
             .spill_path = if (task != null or sink.?.spilled) opts.spill_path else null,
-            .log_incomplete = flags.cut_short or if (task) |bg| bg.archive.progress.log_incomplete else sink.?.incomplete,
+            .log_incomplete = flags.cut_short or if (task) |bg| bg.archive.progress.log_incomplete else sink.?.write_failed or sink.?.cut(),
             .duration_ms = @intCast(now(io) - start),
         },
         .candidate = next,
@@ -438,7 +441,7 @@ test "cancel after real capture: next real shell must observe old cwd and env" {
     const staged = try capture(a, t.io, &env, old, .{ .command = "cd changed; export VALUE=dirty" }, opts);
     try t.expect(staged.candidate != null);
     stop.store(true, .release);
-    const cancelled = staged.commit(&stop);
+    const cancelled = try staged.commit(a, &stop);
     try t.expect(cancelled.cancelled);
     var fresh = Cancellation.init(false);
     const next = try run(a, t.io, &env, cancelled.next_shell orelse old, .{ .command = "printf '%s:%s' \"$PWD\" \"$VALUE\"" }, fixture.options(tmp.dir, &w, &fresh));

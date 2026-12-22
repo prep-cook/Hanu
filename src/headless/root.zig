@@ -44,11 +44,20 @@ pub fn writeStartMessage(out: *Io.Writer, err: anyerror, message: []const u8) !v
     try HeadlessHost.writeJson(out, .{ .start_error = .{ .schema = HeadlessHost.schema, .code = @errorName(err), .message = message } });
 }
 
-fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posix.sigset_t, done: posix.fd_t) !u8 {
+fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posix.sigset_t, done: posix.fd_t, arena: std.mem.Allocator, started: *bool) !u8 {
     defer Io.Threaded.closeFd(done); // pollable completion, including errors
     const old = try Signals.changeMask(posix.SIG.UNBLOCK, mask);
     defer Signals.restoreMask(&old);
     const r = c.r;
+    defer c.shutdownFiles();
+    defer if (c.handoff) |info| info.cancel(r.io);
+    try c.v.start(r, launch.version, launch.resumed, launch.forked_from, c.handoff);
+    started.* = true;
+    if (r.opts.limits.max_turns == 0 or r.opts.limits.max_cost_microusd == 0 or r.opts.limits.timeout_ms == 0) try r.observeLimits(!c.active);
+    try HeadlessHost.emit(c.v, .{ .cwd = r.position().cwd });
+    try HeadlessHost.emit(c.v, .{ .status = .idle });
+    if (!launch.json and launch.prompt == null) return 0;
+    if (c.handoff) |info| info.probe(arena, r);
     var timer = if (r.opts.limits.timeout_ms) |ms| try r.io.concurrent(Controller.deadline, .{ c, ms }) else null;
     defer if (timer) |*f| f.cancel(r.io);
     var initial_code: u8 = 0;
@@ -115,12 +124,17 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
         f.close(io);
     };
     const uts = posix.uname();
+    var progress: Signals.Progress = .{};
+    var out_buf: [4096]u8 = undefined;
+    var err_buf: [1024]u8 = undefined;
+    var out = Signals.Output.init(io, launch.out, &progress, &out_buf);
+    var err_out = Signals.Output.init(io, launch.err, &progress, &err_buf);
     // The engine borrows this observer through shutdown.
     var view: HeadlessHost = .{
         .a = gpa,
         .io = io,
-        .out = launch.out,
-        .err = launch.err,
+        .out = &out.writer,
+        .err = &err_out.writer,
         .tty = if (tty != null) &tw.interface else null,
         .host = proto.host(std.mem.sliceTo(&uts.nodename, 0)),
         .json = launch.json,
@@ -156,25 +170,35 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
             };
         } else |err| c.handoff_error = @errorName(err);
     }
-    try view.start(&engine, launch.version, launch.resumed, launch.forked_from, c.handoff);
-    started.* = true;
-    if (opts.limits.max_turns == 0 or opts.limits.max_cost_microusd == 0 or opts.limits.timeout_ms == 0) try engine.observeLimits(!c.active);
-    try HeadlessHost.emit(&view, .{ .cwd = engine.position().cwd });
-    try HeadlessHost.emit(&view, .{ .status = .idle });
-    if (!launch.json and launch.prompt == null) return 0;
-    if (c.handoff) |info| info.probe(run_arena.allocator(), &engine);
-    defer if (c.handoff) |info| info.cancel(io);
     const ends = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return error.NoWakeDescriptor;
     defer Io.Threaded.closeFd(ends[0]);
     var worker = blk: {
         errdefer Io.Threaded.closeFd(ends[1]);
         try signals.source.watch(ends[0], &signals.mask);
-        break :blk try io.concurrent(drive, .{ &c, launch, control, &signals.mask, ends[1] });
+        break :blk try io.concurrent(drive, .{ &c, launch, control, &signals.mask, ends[1], run_arena.allocator(), started });
     };
     defer _ = worker.cancel(io) catch {};
-    while (try signals.source.interrupted()) try c.interrupt();
-    const code = worker.await(io);
-    return if (c.interrupted) 130 else code;
+    const first = try signals.source.interrupted(-1) orelse return worker.await(io);
+    try c.interrupt();
+    var shutdown: Signals.Shutdown = .{ .first = first };
+    var next: ?posix.SIG = null;
+    while (true) {
+        const now = Io.Clock.awake.now(io).toMilliseconds();
+        // A blocked write cannot be joined. Only bypass the worker after
+        // closing admission and observing the supervisor's final reap.
+        if (shutdown.exitCode(now, engine.stopCommands(), next, &progress)) |status| std.process.exit(status);
+        if (shutdown.expired(now)) c.finish_timeout.set(io);
+        next = signals.source.interrupted(shutdown.wait_ms) catch |err| switch (err) {
+            error.Timeout => {
+                next = null;
+                continue;
+            },
+            else => return err,
+        };
+        if (next == null) break;
+    }
+    _ = worker.await(io) catch {};
+    return Signals.code(first);
 }
 
 test {

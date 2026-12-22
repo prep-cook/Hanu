@@ -45,7 +45,7 @@ Hanu 不自动修复凭据文件。环境变量中的有效密钥仍可使用。
 |---|---|---|
 | `background.max_tasks` | `0` | 限制同时占用的槽数。`0` 不另设上限，正整数最大为 65,536。 |
 | `background.auto_limit` | `0` | 限制每个人类轮次的自动请求数（含工具跟进）。`0` 不设上限。 |
-| `background.archive_max` | `5 GiB` | 单个任务的归档上限。 |
+| `background.archive_max` | `5 GiB` | 每个前台或后台 Bash 命令的归档上限。 |
 | `background.archive_total` | `20 GiB` | 所有未结算任务的归档总预算，不含历史归档。 |
 
 归档大小可写成正整数字节数，也可写成带 `KiB`、`MiB` 或 `GiB` 的正整数字符串。总预算可低于单个任务的上限。

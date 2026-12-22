@@ -53,6 +53,8 @@ Only `Options.canTask()` enables `Observer.movable`: interactive Advisor with Re
 
 Before changing the head or exiting, stop foreground work and drop unpublished plans. Cancel and settle background tasks on the old branch. If settlement fails, leave `head` unchanged. `/segment` and foreground cancellation leave background tasks running.
 
+In headless mode, SIGHUP, SIGINT, SIGQUIT and SIGTERM follow the same shutdown sequence. Send SIGTERM to the foreground Bash process group, allow up to two seconds, then send SIGKILL if needed and reap Bash before reporting the cancelled turn. If output blocks, the signal handler loop stops new commands and requests cancellation directly from the supervisor. After reaping Bash, give handoff export and turn file capture a shared 5-second deadline. Cancel unfinished work at the deadline without cancelling the result writer. Flush output in chunks of at most 4 KiB. Each successful write restarts the 500 ms stall timer. Another signal after reaping ends the process immediately.
+
 Auto-wake requires `Options.canTask()`. Arm it only after publishing real, non-blank human input, including the first message, a `/skill` expansion or steering. Start disarmed even on `--resume`. Cancel, `/segment`, navigation, exit and terminal provider errors clear hints and disarm. Never infer authorization from history, turn count or idle state.
 
 - Only a newly settled batch with at least one non-cancelled result can create a wake hint. Record the control epoch, published `head` and last item ID. Combine hints in the same epoch without queueing them. Any request covering the batch consumes the hint.

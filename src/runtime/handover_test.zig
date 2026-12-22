@@ -8,7 +8,7 @@ const Runtime = @import("engine.zig");
 const Turn = @import("turn.zig").Turn(Runtime);
 const Controls = @import("controls.zig").Controls(Runtime);
 const Tasks = @import("tasks.zig").Tasks(Runtime);
-const Scenario = enum { during_spawn, stale, before, after, silent, noisy, cancel_first, cancel_before, cancel_after, rollback, timeout, spill, cut, fault, siblings, cancel_sibling, stop };
+const Scenario = enum { during_spawn, stale, before, after, silent, noisy, cancel_first, cancel_before, cancel_after, rollback, timeout, spill, cut, max_cut, fault, siblings, cancel_sibling, stop };
 const Trace = struct {
     r: *Runtime,
     scenario: Scenario,
@@ -30,7 +30,7 @@ const Trace = struct {
         self.token = info.token;
         self.announced += 1;
         switch (self.scenario) {
-            .during_spawn, .spill, .cut, .fault, .noisy, .siblings => return,
+            .during_spawn, .spill, .cut, .max_cut, .fault, .noisy, .siblings => return,
             .stale => {
                 var token = info.token;
                 token.ordinal += 1;
@@ -61,7 +61,7 @@ const Trace = struct {
         }
         if (event != .tool_preview or !std.mem.eql(u8, event.tool_preview.id, "move")) return;
         const min: usize = switch (self.scenario) {
-            .cut, .spill, .fault, .noisy => 65536,
+            .cut, .max_cut, .spill, .fault, .noisy => 65536,
             .siblings => 3,
             else => return,
         };
@@ -92,10 +92,12 @@ const Trace = struct {
                 try self.r.post(.cancel);
                 if (self.scenario == .rollback) return error.TestRollback;
             },
-            .cut, .fault, .spill => {
+            .cut, .max_cut, .fault, .spill => {
                 var buf: [128]u8 = undefined;
                 const name = try std.fmt.bufPrint(&buf, "artifacts/{d}-{s}.log", .{ @backingInt(self.r.session.meta.epoch), m.BlobHash.of("move").hex() });
-                self.inode = (try dir.statFile(t.io, name, .{})).inode;
+                const stat = try dir.statFile(t.io, name, .{});
+                self.inode = stat.inode;
+                if (self.scenario == .max_cut) try t.expectEqual(12345, stat.size);
                 if (self.scenario == .fault) try dir.deleteFile(t.io, name);
             },
             else => {},
@@ -113,7 +115,7 @@ fn run(which: Scenario) !void {
     try env.put("PATH", t.environ.getPosix("PATH").?);
     var r: Runtime = undefined;
     var trace: Trace = .{ .r = &r, .scenario = which };
-    r = try Runtime.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "fixture", .session_id = "local", .identity = .{ .role = .advisor }, .interactive = true, .background = .{ .max_tasks = 1, .archive_total = if (which == .cut) 12345 else 1 << 30 } }, false, .{ .ptr = &trace, .movable = Trace.spawned, .receive = Trace.report });
+    r = try Runtime.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{ .link = .{ .url = "http://fixture.invalid", .key = "" }, .model = "fixture", .session_id = "local", .identity = .{ .role = .advisor }, .interactive = true, .background = .{ .max_tasks = 1, .archive_max = if (which == .max_cut) 12345 else 1 << 30, .archive_total = if (which == .cut) 12345 else 1 << 30 } }, false, .{ .ptr = &trace, .movable = Trace.spawned, .receive = Trace.report });
     defer r.deinit();
     r.move_probe = Trace.barrier;
     const wait = "while [[ ! -e go ]]; do sleep .01; done; ";
@@ -122,7 +124,7 @@ fn run(which: Scenario) !void {
         .noisy => "while [[ ! -e go ]]; do printf '%1024s' x; done; printf end",
         .timeout, .cancel_before, .cancel_first, .rollback, .stop => "sleep 20",
         .silent => "exec >&- 2>&-; " ++ wait ++ "exit 7",
-        .cut, .spill, .fault => "printf '%65536s' x; " ++ wait ++ "printf tail",
+        .cut, .max_cut, .spill, .fault => "printf '%65536s' x; " ++ wait ++ "printf tail",
         .siblings => "printf bad >\"$HANU_CONTEXT_FILE\"; printf bad >\"$HANU_TODO_FILE\"; printf pre; " ++ wait ++ "printf late >\"$HANU_CONTEXT_FILE\"; printf late >\"$HANU_TODO_FILE\"; export BAD=1; printf post",
         else => wait ++ "exit 7",
     };
@@ -203,15 +205,15 @@ fn run(which: Scenario) !void {
             .stop => try t.expectEqual(.cancelled, result.status),
             .after, .silent, .cancel_after, .cancel_sibling => try t.expectEqual(7, result.exit_code.?),
             .fault => try t.expect(result.log_incomplete and result.archive_error != null and result.archive == null and result.observed_bytes == 65540),
-            .cut, .spill => {
+            .cut, .max_cut, .spill => {
                 const path = result.archive.?;
                 try t.expectEqual(trace.inode.?, (try tmp.dir.statFile(t.io, path, .{})).inode);
                 try t.expectEqual(65540, result.observed_bytes);
                 const bytes = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
-                if (which == .cut) {
+                if (which != .spill) {
                     try t.expectEqual(12345, bytes.len);
                     try t.expectEqual(12345, result.cut_offset.?);
-                    try t.expectEqual(.archive_total, result.cut.?);
+                    try t.expectEqual(if (which == .cut) m.task.Cut.archive_total else .archive_max, result.cut.?);
                 } else {
                     try t.expectEqual(65540, bytes.len);
                     try t.expectEqualStrings("xtail", bytes[65535..]);
@@ -256,6 +258,7 @@ test "handover: silent EOF, sustained output, group cancellation and timeout" {
 test "handover: pinned spill, budget cut and failed identity still drain" {
     try run(.spill);
     try run(.cut);
+    try run(.max_cut);
     try run(.fault);
 }
 test "handover: private drafts, immediate next sibling and already admitted watch" {

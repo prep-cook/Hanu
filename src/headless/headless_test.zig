@@ -28,7 +28,7 @@ test "completion wins over a simultaneous SIGINT and leaves no pending record" {
     Io.Threaded.closeFd(ends[1]);
     try source.watch(ends[0], &mask);
     try posix.raise(.INT);
-    try std.testing.expect(!try source.interrupted());
+    try std.testing.expect(try source.interrupted(-1) == null);
     var info: linux.signalfd_siginfo = undefined;
     try std.testing.expectError(error.WouldBlock, posix.read(source.fds[0].fd, std.mem.asBytes(&info)));
 }
@@ -84,11 +84,12 @@ test "idle, startup error and local command restore the prior SIGINT action and 
 test "Git probe is not scheduled until start has flushed" {
     const t = std.testing;
     const Trap = struct {
-        var scheduled = false;
+        var scheduled: usize = 0;
 
-        fn concurrent(_: ?*anyopaque, _: usize, _: std.mem.Alignment, _: []const u8, _: std.mem.Alignment, _: *const fn (*const anyopaque, *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
-            scheduled = true;
-            return error.ConcurrencyUnavailable;
+        fn concurrent(ctx: ?*anyopaque, len: usize, alignment: std.mem.Alignment, args: []const u8, args_align: std.mem.Alignment, runFn: *const fn (*const anyopaque, *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
+            scheduled += 1;
+            if (scheduled > 1) return error.ConcurrencyUnavailable;
+            return t.io.vtable.concurrent(ctx, len, alignment, args, args_align, runFn);
         }
     };
     var tmp = t.tmpDir(.{});
@@ -108,7 +109,7 @@ test "Git probe is not scheduled until start has flushed" {
         .err = &out,
     }));
     try t.expect(std.mem.startsWith(u8, out.buffered(), "{\"start\":") and std.mem.endsWith(u8, out.buffered(), "\n"));
-    try t.expect(!Trap.scheduled);
+    try t.expectEqual(1, Trap.scheduled); // only the driver, not the probe
 }
 
 test "headless slash grammar leaves unknown text literal and refuses TUI controls" {
@@ -1658,7 +1659,7 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
 test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdout/stderr" {
     const t = std.testing;
     const SlowPeer = struct {
-        fn reply(listener: *Io.net.Server, delay_ms: i64, response: TestPeer.Reply) !void {
+        fn reply(listener: *Io.net.Server, heartbeat: posix.fd_t, response: TestPeer.Reply) !void {
             var fds = [_]posix.pollfd{.{ .fd = listener.socket.handle, .events = posix.POLL.IN }};
             if (try posix.poll(&fds, 5000) == 0) return error.Timeout;
             const stream = try listener.accept(t.io);
@@ -1670,7 +1671,9 @@ test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdo
             var server = std.http.Server.init(&reader.interface, &writer.interface);
             var request = try server.receiveHead();
             _ = try request.readerExpectNone(&.{}).discardRemaining();
-            try Io.sleep(t.io, .fromMilliseconds(delay_ms), .awake);
+            // Hold the response until a heartbeat arrives, however slow the host is.
+            var beat = [_]posix.pollfd{.{ .fd = heartbeat, .events = posix.POLL.IN }};
+            if (try posix.poll(&beat, 5000) == 0) return error.NoHeartbeat;
             try request.respond(response.body, .{
                 .status = response.status,
                 .keep_alive = false,
@@ -1692,7 +1695,7 @@ test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdo
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try addr.listen(t.io, .{});
         defer listener.deinit(t.io);
-        var peer = try t.io.concurrent(SlowPeer.reply, .{ &listener, 120, TestPeer.complete("") });
+        var peer = try t.io.concurrent(SlowPeer.reply, .{ &listener, hb[0], TestPeer.complete("") });
         defer peer.cancel(t.io) catch {};
         var env = std.process.Environ.Map.init(a);
         const out_file = try tmp.dir.createFile(t.io, "out.log", .{});
@@ -1770,4 +1773,46 @@ test "HeadlessHost notifyIdle closes the postFiles to changed.wait gap 1000 time
         r.drainFiles();
         try t.expect(!r.mail().files and r.capture.worker == null);
     }
+}
+
+test "headless watches termination signals but preserves ignored SIGHUP" {
+    var prior: posix.Sigaction = undefined;
+    posix.sigaction(.HUP, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, &prior);
+    defer posix.sigaction(.HUP, &prior, null);
+    var signals = try Signals.init();
+    defer signals.deinit();
+    for ([_]posix.SIG{ .TERM, .QUIT, .INT }) |sig| try std.testing.expect(posix.sigismember(&signals.mask, sig));
+    try std.testing.expect(!posix.sigismember(&signals.mask, .HUP));
+    var current: posix.Sigaction = undefined;
+    posix.sigaction(.HUP, null, &current);
+    try std.testing.expectEqual(posix.SIG.IGN, current.handler.handler);
+}
+
+test "second signal cannot bypass command cleanup but cuts short a stalled result" {
+    const t = std.testing;
+    var shutdown: Signals.Shutdown = .{ .first = .TERM };
+    var progress: Signals.Progress = .{};
+    progress.writing_since.store(100, .release);
+    try t.expectEqual(null, shutdown.exitCode(0, false, .QUIT, &progress));
+    try t.expectEqual(null, shutdown.exitCode(5000, false, .HUP, &progress));
+    try t.expectEqual(null, shutdown.exitCode(5100, true, null, &progress));
+    try t.expectEqual(129, shutdown.exitCode(5101, true, .HUP, &progress));
+    try t.expectEqual(null, shutdown.exitCode(5599, true, null, &progress));
+    try t.expectEqual(143, shutdown.exitCode(5600, true, null, &progress));
+}
+
+test "finishing expires independently of output progress" {
+    const t = std.testing;
+    var shutdown: Signals.Shutdown = .{ .first = .INT };
+    var progress: Signals.Progress = .{};
+    try t.expectEqual(null, shutdown.exitCode(100, true, null, &progress));
+    try t.expect(!shutdown.expired(5099));
+    try t.expect(shutdown.expired(5100));
+    try t.expectEqual(null, shutdown.exitCode(5100, true, null, &progress));
+    try t.expectEqual(null, shutdown.exitCode(5599, true, null, &progress));
+    progress.flushed.store(5500, .release);
+    try t.expectEqual(null, shutdown.exitCode(5700, true, null, &progress));
+    progress.writing_since.store(5800, .release);
+    try t.expectEqual(null, shutdown.exitCode(6000, true, null, &progress));
+    try t.expectEqual(130, shutdown.exitCode(6300, true, null, &progress));
 }

@@ -163,6 +163,7 @@ def main():
         os.environ['HANU_API_KEY'] = 'fixture-only'
         positive()
         interrupt()
+        fx.headless_signals()
 
 
 if __name__ == '__main__':

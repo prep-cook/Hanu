@@ -23,7 +23,7 @@
 
 `config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。
 
-`src/exec/git.zig` 负责启动时的 Git 探测和工作区状态查询。`src/exec/bash.zig` 复用该模块查找可执行文件，检查子进程是否退出但不提前回收。`src/exec/turn_diff.zig` 直接调用该模块执行 Git 命令，每次扫描前清除继承的 `GIT_*` 变量。
+`src/exec/child.zig` 启动 Bash 和 Git 时，解除子进程对 SIGHUP、SIGINT、SIGQUIT 和 SIGTERM 的屏蔽，并恢复这些信号的默认处理方式。`src/exec/git.zig` 负责启动时的 Git 探测和工作区状态查询。`src/exec/bash.zig` 复用该模块查找可执行文件，检查子进程是否退出但不提前回收。`src/exec/turn_diff.zig` 直接调用该模块执行 Git 命令，每次扫描前清除继承的 `GIT_*` 变量。
 
 `src/store/` 内的职责：
 
@@ -45,7 +45,7 @@
 - `root.zig` 管理启动和关闭。宿主在运行时初始化前创建，在运行时关闭后释放。只有测试构建加载 `headless_test.zig`。
 - `input.zig` 按大小限制读取 JSONL 命令。`controller.zig` 预留轮次、管理输入队列，处理取消、超时和交接。
 - `host.zig` 输出纯文本、JSONL 和终端状态。`heartbeat.zig` 跟踪静默时长，先核对活跃轮次，再尝试写入输出流。轮次锁和输出流锁从不嵌套。
-- `signals.zig` 在 Linux 上用 `signalfd`、在 macOS 上用 `kqueue` 处理 SIGINT 和工作线程完成通知。
+- `signals.zig` 在 Linux 上用 `signalfd`、在 macOS 上用 `kqueue` 处理终止信号和工作线程完成通知。
 
 `src/tui/` 内的职责：
 

@@ -279,6 +279,7 @@ slot_generation: u64 = 0,
 epoch: m.Epoch = .initial,
 fence: tr.Fence = .{},
 stop: exec.Cancellation = .init(false),
+command_count: usize = 0, // guarded by queue.mutex through the last reap
 spend: m.Spend = .{},
 run_id: [32]u8,
 launch_path: []const u8,
@@ -527,6 +528,16 @@ pub fn committed(r: *const Runtime, a: A) !m.context.WorkingSnapshot {
     var snap = try r.session.snapshot(a);
     snap.budget = snap.budget.configured(r.budget.capacity, r.budget.soft_budget);
     return snap;
+}
+
+/// Close foreground admission even if the owner is blocked in an observer.
+/// A noninteractive caller has no background tasks to shut down separately.
+pub fn stopCommands(r: *Runtime) bool {
+    r.queue.mutex.lockUncancelable(r.io);
+    defer r.queue.mutex.unlock(r.io);
+    r.exiting.store(true, .release);
+    r.stop.store(true, .release);
+    return r.command_count == 0;
 }
 
 /// One mailbox observation; never consumes mail or joins a worker.

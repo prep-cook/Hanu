@@ -3,6 +3,7 @@ const t = std.testing;
 const Io = std.Io;
 const posix = std.posix;
 const m = @import("hanu_model");
+const threadMask = @import("child.zig").threadMask;
 const bash = @import("bash.zig");
 const Sink = bash.Sink;
 const mem = std.mem;
@@ -111,7 +112,7 @@ test "spill prefix SHA-256: first threshold, crossing chunk and rest exactly onc
     const actual = try tmp.dir.readFileAlloc(t.io, "spill", g, .unlimited);
     try t.expectEqual(m.BlobHash.of(&input), m.BlobHash.of(actual));
     try t.expectEqualSlices(u8, &input, actual);
-    try t.expect(s.spilled and !s.incomplete);
+    try t.expect(s.spilled and !s.write_failed);
     try t.expectEqual(@as(usize, 48 * 1024), Sink.payload_capacity);
     const model = try s.headTail(g);
     try t.expectEqualSlices(u8, input[0..4096], model[0..4096]);
@@ -132,7 +133,7 @@ test "line threshold with unterminated last line; write failure still drains" {
     try t.expect(!s.spilled);
     feed(&s, &writer, "x");
     s.finish(&writer);
-    try t.expect(s.spilled and !s.incomplete);
+    try t.expect(s.spilled and !s.write_failed);
     try t.expectEqualStrings(&lines, writer.buffered()[0..200]);
     const shown = try s.headTail(t.allocator);
     defer t.allocator.free(shown);
@@ -141,7 +142,7 @@ test "line threshold with unterminated last line; write failure still drains" {
     var failed: Sink = .{};
     for (0..400) |_| feed(&failed, &fw, &lines);
     failed.finish(&fw);
-    try t.expect(failed.incomplete);
+    try t.expect(failed.write_failed);
     try t.expectEqual(@as(u64, 80000), failed.total);
 }
 
@@ -337,6 +338,8 @@ test "history cannot restore a worker key, its source or the parent; trusted hos
     for (result.next_shell.?.env_delta) |entry| try t.expect(!std.mem.eql(u8, entry.key, "SOURCE") and !std.mem.eql(u8, entry.key, "PARENT"));
 }
 
+const missing_capture = "[host: shell capture missing; working directory and environment changes were not saved]";
+
 test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal exit" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -370,7 +373,13 @@ test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal 
     for ([_][]const u8{ "export DIRTY=1; exec true", "trap ':' EXIT; export DIRTY=1; exit 9", "trap ':' EXIT; export DIRTY=1" }) |cmd| {
         const r = try bash.run(a, t.io, &env, shell, .{ .command = cmd }, opts);
         try t.expect(r.next_shell == null);
+        try t.expectEqualStrings(missing_capture, r.head_tail_output);
     }
+    const own = try bash.run(a, t.io, &env, shell, .{ .command = "trap 'printf cleanup' EXIT; cd /usr; export HX=1" }, opts);
+    try t.expectEqual(@as(?u8, 0), own.exit_code);
+    try t.expect(own.next_shell == null);
+    try t.expectEqualStrings("cleanup\n" ++ missing_capture, own.head_tail_output);
+    try t.expectEqual(7, own.total_bytes);
     const errexit = try bash.run(a, t.io, &env, shell, .{ .command = "set -e; export SAVED=yes; false; echo never" }, opts);
     try t.expectEqual(@as(?u8, 1), errexit.exit_code);
     try t.expect(errexit.next_shell != null);
@@ -404,6 +413,32 @@ test "env lacking -0 fails explicitly before eval, without forwarding probe outp
     }
 }
 
+test "Git children receive HUP, INT, QUIT and TERM even on a blocked worker" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const git = @import("git.zig");
+    var mask = posix.sigemptyset();
+    const signals = [_]posix.SIG{ .HUP, .INT, .QUIT, .TERM };
+    for (signals) |sig| posix.sigaddset(&mask, sig);
+    const old = threadMask(posix.SIG.BLOCK, &mask);
+    defer _ = threadMask(posix.SIG.SETMASK, &old);
+    for (signals) |sig| {
+        var prior: posix.Sigaction = undefined;
+        posix.sigaction(sig, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, &prior);
+        defer posix.sigaction(sig, &prior, null);
+        const script = try a.print("trap 'printf caught; exit' {0t}; kill -s {0t} $$; :", .{sig});
+        const out = try git.run(a, t.io, &env, &.{ "/bin/sh", "-c", script }, .{});
+        try t.expectEqualStrings("caught", out);
+        var current: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &current);
+        try t.expectEqual(posix.SIG.IGN, current.handler.handler);
+        const now = threadMask(posix.SIG.BLOCK, &posix.sigemptyset());
+        try t.expect(posix.sigismember(&now, sig));
+    }
+}
+
 test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and error" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -417,8 +452,8 @@ test "spawn unblocks SIGINT in Bash and restores a blocked caller on success and
     const opts = options(tmp.dir, &w, &stop);
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
-    const old = bash.threadMask(posix.SIG.BLOCK, &mask);
-    defer _ = bash.threadMask(posix.SIG.SETMASK, &old);
+    const old = threadMask(posix.SIG.BLOCK, &mask);
+    defer _ = threadMask(posix.SIG.SETMASK, &old);
     // Bash cannot trap INT if it was ignored on entry, even when unblocked.
     var previous: posix.Sigaction = undefined;
     posix.sigaction(.INT, &.{
@@ -451,11 +486,11 @@ test "spawn from a thread with SIGINT blocked leaves other threads' masks alone"
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .INT);
     // Headless waits for INT on this thread while a pool thread, created with INT blocked, runs Bash.
-    const old = bash.threadMask(posix.SIG.UNBLOCK, &mask);
-    defer _ = bash.threadMask(posix.SIG.SETMASK, &old);
+    const old = threadMask(posix.SIG.UNBLOCK, &mask);
+    defer _ = threadMask(posix.SIG.SETMASK, &old);
     const Pool = struct {
         fn run(ar_: std.mem.Allocator, env_: *const std.process.Environ.Map, shell_: m.ShellSnapshot, opts: bash.Options, mask_: *const posix.sigset_t, out: *anyerror!m.ToolExec) void {
-            _ = bash.threadMask(posix.SIG.BLOCK, mask_);
+            _ = threadMask(posix.SIG.BLOCK, mask_);
             out.* = bash.run(ar_, t.io, env_, shell_, .{ .command = "true" }, opts);
         }
     };
@@ -463,7 +498,7 @@ test "spawn from a thread with SIGINT blocked leaves other threads' masks alone"
     const thread = try std.Thread.spawn(.{}, Pool.run, .{ a, &env, shell, options(tmp.dir, &w, &stop), &mask, &result });
     thread.join();
     try t.expectEqual(@as(?u8, 0), (try result).exit_code);
-    const current = bash.threadMask(posix.SIG.BLOCK, &posix.sigemptyset());
+    const current = threadMask(posix.SIG.BLOCK, &posix.sigemptyset());
     try t.expect(!posix.sigismember(&current, .INT));
 }
 
@@ -483,6 +518,8 @@ test "EXIT alone captures normal failure with set -au; trap removal and closed F
     try t.expectEqualStrings("", explicit.head_tail_output);
     const check = try bash.run(a, t.io, &env, explicit.next_shell.?, .{ .command = "printf %s \"$USER_EXIT\"" }, opts);
     try t.expectEqualStrings("yes", check.head_tail_output);
+    const overridden = try bash.run(a, t.io, &env, shell, .{ .command = "trap - EXIT; exit 126" }, opts);
+    try t.expectEqualStrings(missing_capture, overridden.head_tail_output);
     const first = try bash.run(a, t.io, &env, shell, .{ .command = "set -au; KEEP=$'a=1\\nb'; false" }, opts);
     try t.expectEqual(@as(?u8, 1), first.exit_code);
     try t.expectEqualStrings("", first.head_tail_output);
@@ -492,7 +529,7 @@ test "EXIT alone captures normal failure with set -au; trap removal and closed F
         const result = try bash.run(a, t.io, &env, shell, .{ .command = cmd }, opts);
         try t.expect(result.next_shell == null);
         try t.expectEqual(@as(?u8, 1), result.exit_code);
-        try t.expectEqualStrings("", result.head_tail_output);
+        try t.expectEqualStrings(missing_capture, result.head_tail_output);
     }
 }
 
@@ -581,6 +618,33 @@ test "inherited output descriptors cannot keep a finished shell waiting for EOF"
     const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "sleep 1 & printf ended" }, options(tmp.dir, &w, &stop));
     try t.expect(r.log_incomplete and !r.timed_out and r.duration_ms < 900);
     try t.expectEqualStrings("ended", r.head_tail_output);
+}
+
+test "foreground archive_max keeps the prefix, drains to exit and reports only discarded bytes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    var stop = bash.Cancellation.init(false);
+    for ([_]u64{ 3, 200003 }) |limit| {
+        var writer = Io.Writer.Allocating.init(a);
+        var opts = options(tmp.dir, &writer.writer, &stop);
+        opts.archive_max = limit;
+        const r = try bash.run(a, t.io, &env, shell, .{ .command = "printf 'abc%0199997d' 0; printf end >&2; exit 7" }, opts);
+        try t.expectEqual(@as(?u8, 7), r.exit_code);
+        try t.expectEqual(200003, r.total_bytes);
+        try t.expectEqual(limit, writer.written().len);
+        try t.expectEqualStrings("abc", writer.written()[0..3]);
+        try t.expectEqual(limit == 3, r.log_incomplete);
+        if (limit == 3) {
+            try t.expect(mem.endsWith(u8, r.head_tail_output, "end\n[archive: saved 3/200003 B · cut archive_max at byte 3 (incomplete)]"));
+        } else {
+            try t.expect(mem.endsWith(u8, r.head_tail_output, "end"));
+        }
+    }
 }
 
 test "real stdout and stderr continue draining after archive write failure" {
@@ -1429,4 +1493,98 @@ test "handover keeps foreground capture when the archive reader cannot start" {
     const result = try bash.run(a, limited.io(), &env, .{ .cwd = "/" }, .{ .command = "printf foreground" }, opts);
     try t.expect(transfer.paused.isSet() and transfer.boundary == null);
     try t.expectEqualStrings("foreground", result.head_tail_output);
+}
+
+test "Bash wrapper preserves exit status with the default Bash" {
+    try wrapperStatuses(null);
+}
+
+test "real Bash 3.2: fatal expansions, errexit, explicit exits and allexport (/bin/bash on macOS or HANU_BASH32)" {
+    const path = if (@import("builtin").os.tag == .macos) "/bin/bash" else t.environ.getPosix("HANU_BASH32") orelse return error.SkipZigTest;
+    try wrapperStatuses(path);
+}
+
+fn wrapperStatuses(path: ?[]const u8) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    if (path) |exe| {
+        try tmp.dir.symLink(t.io, exe, "bash", .{});
+        try env.put("PATH", try a.print("{s}:{s}", .{ shell.cwd, env.get("PATH").? }));
+    }
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const opts = options(tmp.dir, &w, &stop);
+    const version = try bash.run(a, t.io, &env, shell, .{ .command = "printf %s $BASH_VERSION" }, opts);
+    const legacy = mem.startsWith(u8, version.head_tail_output, "3.2.");
+    if (path != null) try t.expect(legacy);
+    for ([_]struct { u8, []const u8 }{
+        .{ 1, "set -euo pipefail; : \"$nope\"; echo after" },
+        .{ 1, "set -e; : ${nope:?gone}" },
+        .{ 1, "set -euo pipefail; f() { echo $nope; }; f" },
+        .{ 1, "set -eu; x=$(echo $nope); echo after" },
+        .{ 1, "set -eu; x=$nope; echo after" },
+        .{ 1, "set -eu; for i in $nope; do :; done; echo after" },
+        .{ 1, "set -eu; [ \"$nope\" = 1 ] && echo; echo after" },
+        .{ 1, "set -eu; if [[ $nope ]]; then :; fi; echo after" },
+        .{ 0, "exit 0" },
+        .{ 0, "true; exit" },
+        .{ 1, "false; exit" },
+        .{ 7, "exit 7" },
+        .{ 0, "f() { exit; }; true; f" },
+        .{ 0, "set -e; exit 0" },
+        .{ 0, "set -e; \\exit 0" },
+        .{ 0, "set -e; true; \\exit" },
+        .{ 1, "set -e; false" },
+        .{ 0, "true" },
+        .{ 1, "false" },
+        .{ 5, "(exit 5)" },
+        .{ 0, "(exit 0)" },
+        .{ 0, "set -eu; (exit 0); echo ok" },
+        .{ 0, "exec true" },
+        .{ 1, "exec false" },
+        .{ 0, "if true; then exit 0; fi" },
+        .{ 3, "set -e; x=$(exit 3); echo no" },
+        .{ 0, "trap \"echo mine\" EXIT; exit 0" },
+        .{ 0, "set -e; cd /; export A=1" },
+        .{ 1, "exit -- 1" },
+        .{ 1, "false; exit --" },
+        .{ 0, "builtin exit 0" },
+        .{ 0, "command exit 0" },
+        .{ 0, "set -e; builtin exit 0" },
+        .{ 0, "set -e; command exit 0" },
+        .{ 0, "set -o posix; exit 0" },
+        .{ 0, "set -e; set -o posix; exit 0" },
+        .{ 0, "unset -f exit; exit 0" },
+        .{ 0, "exit() { builtin exit 0; }; exit 3" },
+        .{ 0, "set -e; exit() { builtin exit 0; }; exit 3" },
+        .{ 0, "set -e; f() { exit 0; }; f" },
+        .{ 0, "set -e; { exit 0; }" },
+        .{ 0, "set -e; true && exit 0" },
+        .{ 0, "set -eu; echo a | cat" },
+        .{ 0, "set -e; eval \"exit 0\"" },
+        .{ 0, "set -e; . /dev/stdin <<< \"exit 0\"" },
+        .{ 0, "set -e; exit $((1-1))" },
+        .{ if (legacy) 1 else 0, "set -e; X=1 exit 0" },
+        .{ 1, "set -e; ! true; exit" },
+        .{ 0, "set -E; set -e; trap \":\" ERR; exit 0" },
+        .{ 0, "set -e; case a in a) exit 0;; esac" },
+        .{ 0, "set -e; echo hi; exit 0 >/dev/null" },
+    }) |case| {
+        const r = try bash.run(a, t.io, &env, shell, .{ .command = case[1] }, opts);
+        errdefer std.debug.print("{s}: {s}\n", .{ case[1], r.head_tail_output });
+        try t.expectEqual(@as(?u8, case[0]), r.exit_code);
+    }
+    const integer = try bash.run(a, t.io, &env, shell, .{ .command = "declare -i __h_last; true" }, opts);
+    try t.expectEqual(@as(?u8, 0), integer.exit_code);
+    try t.expect(integer.next_shell != null);
+    const r = try bash.run(a, t.io, &env, shell, .{ .command = "set -a; declare -F exit; type -t exit; exit" }, opts);
+    try t.expectEqualStrings("builtin\n", r.head_tail_output);
+    for (r.next_shell.?.env_delta) |entry| {
+        try t.expect(!mem.eql(u8, entry.key, "r") and !mem.eql(u8, entry.key, "c"));
+    }
 }
