@@ -484,7 +484,7 @@ test "missing credential identifies the provider, variable and gateway setup" {
     var p = try Project.init(ar.allocator(), tmp.dir);
     _ = p.env.swapRemove("HANU_API_KEY");
     const first = try p.run(&.{ "-p", "hello" }, 77);
-    for ([_]Text{ "Responses", "HANU_API_KEY", "config set base_url" }) |part| try t.expect(std.mem.find(u8, first.stderr, part) != null);
+    for ([_]Text{ "Responses", "HANU_API_KEY", "run hanu setup" }) |part| try t.expect(std.mem.find(u8, first.stderr, part) != null);
     try p.env.put("HANU_API_KEY_ENV", "TEST_KEY");
     try p.failure(&fork, 77, "MissingCredential", "export TEST_KEY");
 }

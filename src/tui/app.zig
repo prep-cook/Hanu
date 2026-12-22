@@ -10,6 +10,7 @@ const m = @import("hanu_model");
 pub const theme = @import("theme.zig");
 pub const ModelChoice = @import("model_choice.zig");
 pub const Config = @import("panel/config.zig");
+pub const Setup = @import("setup.zig");
 const View = @import("view.zig");
 const overlays = @import("panel/overlays.zig");
 const Hit = @import("hit.zig");
@@ -598,10 +599,10 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
 /// How long a reply to the background query may take, and how much of that the
 /// first frame waits.
 pub const answer_ms = 500;
-const hold_ms = 100;
+pub const hold_ms = 100;
 
 /// What is left of `ms` since the background query, 0 once answered.
-pub fn unanswered(s: *App, ms: i64) i32 {
+pub fn unanswered(s: anytype, ms: i64) i32 {
     const at = s.asked orelse return 0;
     return @intCast(std.math.clamp(at + ms - Io.Clock.awake.now(s.io).toMilliseconds(), 0, ms));
 }
@@ -998,4 +999,5 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
 
 test {
     _ = @import("app_test.zig");
+    _ = @import("setup_test.zig");
 }

@@ -159,7 +159,7 @@ pub fn style(pal: *const theme.Palette, w: v.Window, y: u16, mark: Mark) void {
 /// Greedy lines of at most `cols` columns. A line breaks at its last space,
 /// or next to a wide character, as between two CJK characters; a word
 /// longer than a line breaks anywhere.
-const Lines = struct {
+pub const Lines = struct {
     text: []const u8,
     cols: u16,
     at: usize = 0,
@@ -169,7 +169,7 @@ const Lines = struct {
     /// Closing punctuation never starts a line.
     const closing = [_][]const u8{ "，", "。", "、", "：", "；", "）", "」", ")", ",", "." };
 
-    fn next(it: *Lines) ?[]const u8 {
+    pub fn next(it: *Lines) ?[]const u8 {
         if (it.at >= it.text.len) return null;
         const rest = it.text[it.at..];
         const cols = @max(it.cols, 1);

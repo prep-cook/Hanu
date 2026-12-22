@@ -166,7 +166,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), layers.getPtr(.user), .user, options);
     const user_key_env = s.api_key_env;
     const user_model = s.model;
-    try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), .project, options);
+    if (options.project) try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), .project, options);
     if (purpose == .skills or purpose == .mcp) return .{
         .settings = s,
         .home = home,
@@ -268,6 +268,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
         .providers = s.providers,
         .selected = selected,
         .user = if (capture_user) .empty else null,
+        .project = options.project,
     };
     const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic, if (staged.models_json) |bytes| .{
         .target = staged.target,
@@ -283,6 +284,24 @@ pub fn resolveModel(arena: Allocator, s: *schema.Settings, layers: Layers, entry
         s.reasoning_effort = try entry.selectEffort(effort, purpose == .probe);
     }
     return s.connection(arena, purpose, entry.transportApi());
+}
+
+/// The config file, or the two together, that make every launch here fail with `err`.
+pub fn faultyFile(a: Allocator, io: Io, project: Io.Dir, env: *const Env, err: anyerror) ?[]const u8 {
+    const path = schema.location(env, "XDG_CONFIG_HOME", schema.absolute(env, "HOME") orelse "", ".config/hanu") orelse return null;
+    const user = Io.Dir.path.join(a, &.{ path.root, path.relative, "config.json" }) catch return null;
+    const shared = ".hanu/config.json";
+    var files_env: Env = .init(a);
+    for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME" }) |name| if (env.get(name)) |v| files_env.put(name, v) catch return null;
+    for ([_]bool{ false, true }) |both| {
+        var in = inputs(a, io, project, &files_env, &.{}, .{ .purpose = .run, .project = both }, false) catch |e| return if (e != err) null else if (both) shared else user;
+        _ = resolveModel(a, &in.settings, in.layers, in.directory.get(in.settings.model) orelse .{}, .run) catch |e| {
+            if (e != err) return null;
+            if (!both) return user;
+            return if (in.layers.get(.user).raw == null) shared else a.print("{s} with {s}", .{ user, shared }) catch null;
+        };
+    }
+    return null;
 }
 
 pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions) !Config {

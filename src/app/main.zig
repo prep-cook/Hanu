@@ -57,6 +57,13 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const project = std.Io.Dir.cwd().openDir(init.io, ".", .{}) catch |err| return agent.startFailure(parsed.json, out, err);
     defer project.close(init.io);
+    if (has_tui and command == .run and agent.runsTui(parsed, tty)) {
+        const first = @import("setup.zig");
+        if (first.opens(arena, init.io, project, init.environ_map, parsed)) {
+            const quit = first.run(init.gpa, init.io, project, init.environ_map, parsed.flags, true, out) catch |err| return agent.startFailure(false, out, err);
+            if (quit) |code| return code;
+        }
+    }
     var config_diagnostic: ?config.models.CatalogDiagnostic = null;
     var launch: agent.Launch = .{};
     const json = command == .run and parsed.json;
@@ -72,6 +79,7 @@ pub fn main(init: std.process.Init) !u8 {
             .config_diagnostic = &config_diagnostic,
             .width = if (try std.Io.File.stdout().isTty(init.io)) columns(init.io, std.Io.File.stdout()) else null,
         }, parsed),
+        .setup => setup(init, project, parsed.flags, tty, out),
         .run => agent.runAgent(init, project, parsed, tty, out, err_writer, &launch, &config_diagnostic),
         .status => status(init, project, parsed.flags, out, &config_diagnostic),
         .probe => probe(init, project, parsed.flags, out, &config_diagnostic),
@@ -88,6 +96,8 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         }
         if (config_diagnostic) |diagnostic| return agent.reportCatalogFailure(json, out, err_writer, err, diagnostic);
+        if (!parsed.project) if (config.faultyFile(arena, init.io, project, init.environ_map, err)) |file|
+            return agent.reportFailure(json, out, err, try arena.print("{s} does not work: {t}; correct it{s}", .{ file, err, if (std.fs.path.isAbsolute(file)) " or run hanu setup" else "" }));
         if (command == .object) {
             std.log.err("{t}", .{err});
             return 1;
@@ -106,6 +116,16 @@ pub fn main(init: std.process.Init) !u8 {
         try err_writer.flush();
     }
     return code;
+}
+
+fn setup(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, tty: bool, out: *std.Io.Writer) !u8 {
+    if (config.auth.nested(init.environ_map)) {
+        std.log.err("hanu setup is for the user, not for an agent's Bash tool", .{});
+        return 2;
+    }
+    if (@import("features").tui and tty) return (try @import("setup.zig").run(init.gpa, init.io, project, init.environ_map, flags, false, out)).?;
+    std.log.err("hanu setup needs a terminal; in scripts, export HANU_BASE_URL and HANU_API_KEY", .{});
+    return 2;
 }
 
 fn status(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, diagnostic: *?config.models.CatalogDiagnostic) !u8 {

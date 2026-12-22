@@ -736,6 +736,15 @@ test "config set writes the user or project file and refuses user-only keys in t
     try t.expectEqualStrings("project", item(items, "skills_dirs").source);
     try t.expectEqualStrings("[\"skills\"]", item(items, "skills_dirs").value);
     try t.expectEqualStrings("user", item(items, "theme").source);
+
+    // A missing XDG root is made private. HOME is never made.
+    try env.put("XDG_CONFIG_HOME", try g.print("{s}/new/config", .{env.get("HOME").?}));
+    try config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = "theme", .text = "dawn" }});
+    for ([_][]const u8{ "new", "new/config", "new/config/hanu" }) |path|
+        try t.expectEqual(0o700, (try tmp.dir.statFile(t.io, path, .{})).permissions.toMode() & 0o777);
+    _ = env.swapRemove("XDG_CONFIG_HOME");
+    try env.put("HOME", try g.print("{s}/nobody", .{env.get("HOME").?}));
+    try t.expectError(error.FileNotFound, config.set(g, t.io, tmp.dir, &env, .user, &.{.{ .name = "theme", .text = "dawn" }}));
 }
 
 test "Chat catalog overlays select SSE, endpoint and effort for both run and probe" {

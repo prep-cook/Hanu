@@ -13,6 +13,7 @@
 
 - `settings.zig` 用启动目录、环境变量和命令行参数处理配置页和模型选择请求。它不向 TUI 传递已保存的敏感值，离线校验列表和映射的修改，与 CLI 共用配置写入逻辑。
 - `connection.zig` 核对配置页的模型目录和凭据绑定，准备写入，并报告已替换的文件。
+- `setup.zig` 判断启动时是否打开设置向导，填入初始选项，请求模型列表，核对下次启动的配置，并通过 `settings.zig` 保存。
 - `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。
 - `main.zig` 分派命令。`launch.zig` 检查启动目录、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
 
@@ -49,6 +50,7 @@
 
 `src/tui/` 内的职责：
 
+- `setup.zig` 包含设置向导的界面、事件循环和绘制。
 - `app.zig` 把 TTY 主循环接入运行时。`model_choice.zig` 定义公开的模型行数据和选择回调。`worker.zig` 协调轮次、控制命令和观察者回调，在视图锁内复制可转到后台的 Bash 调用令牌和启动时间。`term.zig` 管理信号与终端模式。`frame.zig` 绘制主屏区域（`region.zig`）和备用屏幕。全屏聊天和面板共用备用屏幕。`hit.zig` 根据 `ui.zig` 和各列表绘制的点击区域匹配按下和松开事件。`opener.zig` 处理其他鼠标事件并打开链接。`symbols.zig` 在输出每帧时替换终端无法显示的符号。
 - `decoder.zig` 解析输入帧。`editor.zig` 管理草稿、历史、撤销、剪切环与粘贴令牌。`slash.zig` 定义弹窗与命令表，`commands.zig` 负责补全和提交。
 - `view.zig` 分离共享状态与 TTY 独占的 `View.ui`。`viewport.zig` 保存每个视口的位置和选区。`view.zig` 统一处理各视口的失效通知。`projection.zig` 根据报告和日志回放构建单元。`transcript.zig` 负责提交、布局、选区与滚动。`chrome.zig` 绘制输入框和状态栏。`turn_status.zig` 统计流式输出和思考耗时，设置轮次的时间格式。`tasks_view.zig` 管理任务窗口、停靠栏与归档尾读。

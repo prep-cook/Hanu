@@ -12,10 +12,10 @@ const eq = std.mem.eql;
 pub const Format = output.Format;
 
 /// Bare verbs. Everything else that manages state is an object with actions.
-pub const Verb = enum { agent, advisor, task, probe, status, help };
+pub const Verb = enum { agent, advisor, task, setup, probe, status, help };
 pub const Object = enum { session, model, skill, mcp, config, usage };
 pub const Command = std.meta.FieldEnum(@TypeOf(commands));
-pub const Action = enum { run, task, probe, status, object, help, version };
+pub const Action = enum { run, task, setup, probe, status, object, help, version };
 
 pub const session_columns = [_]Text{ "id", "name", "last_activity", "role", "model", "first_message", "status", "launch_path", "head", "branch", "git_branch", "turns", "complete" };
 const session_show_columns = session_columns ++ [_]Text{ "git_worktree", "git_common_dir", "forked_from", "running" };

@@ -21,7 +21,9 @@ def setup():
     assert not any(p.is_socket() for p in P('/tmp').rglob('*'))
     assert sorted(os.listdir('/sys/class/net')) == ['lo'], 'expected only loopback'
     assert (int(P('/sys/class/net/lo/flags').read_text(), 16) & 1) == 1, 'loopback down'
-    (P(os.environ['XDG_CONFIG_HOME']) / 'hanu').mkdir(parents=True, exist_ok=True)
+    user = P(os.environ['XDG_CONFIG_HOME']) / 'hanu'
+    user.mkdir(parents=True, exist_ok=True)
+    (user / 'config.json').write_text('{}')  # Without one, a plain start opens setup.
     records.mkdir(); (project / '.hanu').mkdir(); os.environ['HANU_API_KEY'] = 'fixture-only'
     print('PID 1; /root masked; /tmp mounted, sockets initially empty; only lo UP', flush=True)
 
@@ -141,7 +143,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         conn=None
         try:
             self.guard();env.gets+=1;conn=env.gets
-            if self.path == '/v1/models': return self.http(200, env.catalog)
+            if self.path.split('?')[0] == '/v1/models': return self.http(200, env.catalog)
             if self.path.startswith('/v1/models/'):
                 model, = [m for m in env.catalog['data'] if self.path == '/v1/models/' + m['id']]
                 return self.http(200, model)

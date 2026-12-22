@@ -120,6 +120,8 @@ pub const Result = struct {
     language: ?i18n.Language = null,
     display: Display = .{},
     dir_sync_failed: bool = false,
+    /// config.json as a staged request would leave it.
+    config: ?Text = null,
     state: Connection.State = .{},
     restart: bool = false,
     partial: Text = "",

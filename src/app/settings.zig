@@ -13,6 +13,8 @@ const Text = []const u8;
 gpa: A,
 io: std.Io,
 project: std.Io.Dir,
+/// False: requests see the user files alone.
+in_project: bool = true,
 env: *const std.process.Environ.Map,
 flags: []const Text,
 config_dir: ?Text,
@@ -238,6 +240,7 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
         .rows = rows,
         .version = if (edit != null and !saving) req.version else version(raw),
         .state = state,
+        .config = if (saving) null else if (edit) |e| try a.dupe(u8, e.write.bytes) else null,
     };
     const local = batch.inputs.directory.get(result.state.model) orelse config.models.Entry{};
     const named = result.state.name.len != 0;
@@ -881,6 +884,7 @@ test "adapter wipes the raw config and all parsed secret copies in scratch" {
 
 test {
     _ = @import("selection_test.zig");
+    _ = @import("setup_test.zig");
 }
 
 test "connection binds the paste after overrides, refuses reflections and wipes scratch even on error" {

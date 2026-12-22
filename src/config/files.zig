@@ -14,7 +14,12 @@ pub const owned = owner.owned;
 pub const Path = struct { root: []const u8 = ".", relative: []const u8 };
 
 pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: ?*?[]const u8) !Io.Dir {
-    var dir = try base.openDir(io, path.root, .{ .iterate = true });
+    var dir = base.openDir(io, path.root, .{ .iterate = true }) catch |err| missing: {
+        // The XDG root may not exist yet. Never create HOME itself.
+        if (err != error.FileNotFound or !create or !std.mem.eql(u8, path.relative, "hanu")) return err;
+        _ = try base.createDirPathStatus(io, path.root, owner.private_dir);
+        break :missing try base.openDir(io, path.root, .{ .iterate = true });
+    };
     errdefer dir.close(io);
     var it = std.mem.tokenizeScalar(u8, path.relative, '/');
     while (it.next()) |part| {

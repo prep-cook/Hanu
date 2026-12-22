@@ -1,5 +1,7 @@
 # Commands and keys
 
+Run `hanu setup` to choose the [look, provider, key and model](configuration.md#set-up-a-provider).
+
 Run `hanu status` in the project directory to preview the model, provider, reasoning effort and key source for the next launch. Hanu reads the current files, environment and flags without opening a session or contacting the provider. It never shows the key.
 
 `hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill`, `mcp` and `config`; `hanu help mcp [ACTION]` lists the MCP commands or explains one action; `hanu help task` covers background tasks. Every `list` and `show` prints a table; `-f json` suits scripts, and repeatable `-c COLUMN` chooses columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.

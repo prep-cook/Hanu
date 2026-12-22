@@ -429,13 +429,6 @@ pub const Config = struct {
     /// Caller closes the private Hanu directory. Return null if it is unavailable.
     pub fn openCacheDir(cfg: *const Config, io: Io) Io.Cancelable!?Io.Dir {
         const path = cfg.cache_dir orelse return null;
-        // The XDG root may not exist yet. Never create HOME itself.
-        if (mem.eql(u8, path.relative, "hanu")) {
-            _ = Io.Dir.cwd().createDirPathStatus(io, path.root, .fromMode(0o700)) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => return null,
-            };
-        }
         return @import("cache.zig").open(io, path, true) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => null,
@@ -475,6 +468,8 @@ pub const ResolveOptions = struct {
     catalog_id: ?[]const u8 = null,
     /// On InvalidModelsCatalog, receives raw and escaped text owned by the resolve arena.
     diagnostic: ?*?local.CatalogDiagnostic = null,
+    /// Without it, the launch is one outside any project.
+    project: bool = true,
 
     pub const run: ResolveOptions = .{ .purpose = .run };
     pub const probe: ResolveOptions = .{ .purpose = .probe };

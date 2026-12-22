@@ -27,11 +27,7 @@ const withheld = "HANU_AGENT_WORKER_KEY_WITHHELD";
 
 pub fn missingCredential(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map) ![]const u8 {
     if (config.auth.nested(env) and env.contains(withheld)) return a.print("{s}: no gateway request sent; {f} is unset or empty; worker keys are for the flat gateway only", .{ providerName(cfg), output.safe(cfg.settings.api_key_env) });
-    const setup = if (cfg.settings.sources[comptime config.schema.keyIndex("base_url")] == .default)
-        "configure your gateway with \"hanu config set base_url URL\", then "
-    else
-        "";
-    return a.print("{s}: no gateway request sent; {s}export {f} with your API key and restart Hanu", .{ providerName(cfg), setup, output.safe(cfg.settings.api_key_env) });
+    return a.print("{s}: no gateway request sent; run hanu setup, or export {f} with your API key and restart Hanu", .{ providerName(cfg), output.safe(cfg.settings.api_key_env) });
 }
 
 /// Format the resolved selection for display without taking the key value.
@@ -337,14 +333,14 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
 }
 
 /// Whether this run starts the TUI; `tty` already folds in a build without it.
-fn runsTui(parsed: cli.Args, tty: bool) bool {
+pub fn runsTui(parsed: cli.Args, tty: bool) bool {
     return tty and !parsed.print_once and !parsed.json;
 }
 
 /// Whether this launch holds its log lines for the TUI: only when stderr is
 /// a terminal too, so `hanu 2>hanu.log` still logs as it goes.
 pub fn holdsLog(parsed: cli.Args, tty: bool, stderr_tty: bool) bool {
-    return stderr_tty and parsed.action == .run and runsTui(parsed, tty);
+    return stderr_tty and (parsed.action == .run or parsed.action == .setup) and runsTui(parsed, tty);
 }
 
 /// Whether this launch resolves to `want`, the project /resume checked
@@ -369,7 +365,7 @@ pub fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out:
     return reportFailure(json, out, err, msg);
 }
 
-fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8) !u8 {
+pub fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8) !u8 {
     std.log.err("{s}", .{msg});
     if (json) try headless.writeStartMessage(out, err, msg);
     return headless.startCode(err);
