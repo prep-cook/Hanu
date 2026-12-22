@@ -11,6 +11,7 @@ import threading
 import unittest
 
 exe = Path(sys.argv.pop(1)).resolve()
+os.umask(0o022)  # each test sets the modes it is about
 saved, live, header = 'saved-fixture-291', 'live-fixture-837', 'proxy-fixture-417'
 repair = b'chmod 600 "$HOME/.config/hanu/credentials"'
 uid = os.geteuid()
