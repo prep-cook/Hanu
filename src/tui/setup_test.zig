@@ -1,0 +1,391 @@
+//! Setup is driven by terminal input and read back from its cells.
+const std = @import("std");
+const v = @import("vaxis");
+const theme = @import("theme.zig");
+const symbols = @import("symbols.zig");
+const Setup = @import("setup.zig");
+const Hidden = @import("panel/hidden.zig");
+const t = std.testing;
+const Text = []const u8;
+
+const Fake = struct {
+    ar: std.heap.ArenaAllocator,
+    s: Setup,
+    requests: usize = 0,
+    saves: usize = 0,
+    key: enum { none, environment, saved, typed } = .none,
+    confirmed: bool = false,
+    model: Text = "",
+    theme: ?Text = null,
+    reply: Setup.Hooks.Reply = .{ .found = .{ .host = "relay.example", .models = &.{ .{ .id = "atlas-2" }, .{ .id = "atlas-1" }, .{ .id = "borealis" } } } },
+    saving: ?Setup.Trouble = null,
+
+    const secret = "offline-fixture-key";
+
+    fn init(f: *Fake, service: Setup.Service) !void {
+        f.* = .{ .ar = .init(t.allocator), .s = undefined };
+        const offers = std.EnumArray(Setup.Service, Setup.Offer).init(.{
+            .openai = .{ .url = "https://one.example/v1", .variable = "OPENAI_API_KEY" },
+            .anthropic = .{ .url = "https://two.example", .variable = "ANTHROPIC_API_KEY", .live = true },
+            .deepseek = .{ .url = "https://three.example", .variable = "DEEPSEEK_API_KEY", .record = "https://three.example" },
+            .glm = .{ .url = "https://four.example", .variable = "ZAI_API_KEY" },
+            .kimi = .{ .url = "https://five.example", .variable = "MOONSHOT_API_KEY" },
+            .compatible = .{ .url = "", .variable = "HANU_API_KEY" },
+        });
+        f.s = try Setup.init(t.allocator, Hidden.wiping(&t.allocator), t.io, .{
+            .language = .en,
+            .version = "0",
+            .config_dir = null,
+            .theme = "auto",
+            .symbols = .auto,
+            .service = service,
+            .offers = offers,
+            .first = true,
+        }, .{ .ctx = f, .destination = destination, .connect = connect, .review = review, .save = save }, .unicode);
+    }
+
+    fn deinit(f: *Fake) void {
+        f.s.deinit();
+        f.ar.deinit();
+    }
+
+    fn destination(_: *anyopaque, _: std.mem.Allocator, _: Setup.Service, url: Text) ?Setup.Destination {
+        if (!std.mem.startsWith(u8, url, "http")) return null;
+        return .{ .url = std.mem.trimEnd(u8, url, "/"), .insecure = std.mem.startsWith(u8, url, "http://") };
+    }
+
+    fn note(f: *Fake, d: *const Setup.Draft) void {
+        f.confirmed = d.confirmed;
+        f.theme = d.theme;
+        f.key = switch (d.key) {
+            .typed => |key| if (std.mem.eql(u8, key, secret)) .typed else .none,
+            inline else => |_, tag| @field(@FieldType(Fake, "key"), @tagName(tag)),
+        };
+    }
+
+    fn connect(ctx: *anyopaque, _: std.mem.Allocator, d: *const Setup.Draft) Setup.Hooks.Reply {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        f.requests += 1;
+        f.note(d);
+        return f.reply;
+    }
+
+    fn review(_: *anyopaque, a: std.mem.Allocator, d: *const Setup.Draft) Setup.Review {
+        return .{ .drops = a.print("before {s}", .{d.model}) catch unreachable };
+    }
+
+    fn save(ctx: *anyopaque, _: std.mem.Allocator, d: *const Setup.Draft) ?Setup.Trouble {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        f.saves += 1;
+        f.note(d);
+        f.model = f.ar.allocator().dupe(u8, d.model) catch unreachable;
+        return f.saving;
+    }
+
+    /// Feed one read, then take the reply it led to, if any.
+    fn send(f: *Fake, bytes: Text) !void {
+        try f.s.decoder.feed(&f.s, bytes);
+        if (std.mem.eql(u8, bytes, "\x1b")) try f.s.decoder.expire(&f.s);
+        if (f.s.work != null) f.s.finish();
+    }
+
+    fn screenAt(f: *Fake, cols: u16, rows: u16) !Text {
+        const a = f.ar.allocator();
+        var screen = try v.Screen.init(a, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+        try f.s.draw(a, .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = cols, .height = rows, .screen = &screen });
+        var out: std.ArrayList(u8) = .empty;
+        for (0..rows) |y| {
+            var x: u16 = 0;
+            while (x < cols) {
+                const cell = screen.readCell(x, @intCast(y)).?;
+                try out.appendSlice(a, if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
+                x += @max(1, cell.char.width);
+            }
+            try out.append(a, '\n');
+        }
+        try t.expect(std.mem.find(u8, out.items, secret) == null);
+        return out.items;
+    }
+
+    fn see(f: *Fake, text: Text) !void {
+        const screen = try f.screenAt(100, 30);
+        errdefer std.debug.print("missing {s} in\n{s}\n", .{ text, screen });
+        try t.expect(std.mem.find(u8, screen, text) != null);
+    }
+
+    fn paste(f: *Fake, text: Text) !void {
+        try f.send("\x1b[200~");
+        try f.send(text);
+        try f.send("\x1b[201~");
+    }
+};
+
+test "four screens in order; Esc goes back and leaves from the first; only the last Enter saves" {
+    var f: Fake = undefined;
+    try f.init(.openai);
+    defer f.deinit();
+    try f.see("● Look");
+    try f.send("\x1b[B");
+    try f.send("\r");
+    try f.see("● Provider");
+    try f.send("\r");
+    try f.see("● Key");
+    try f.see("Sent only to https://one.example/v1");
+    try f.send("\r");
+    try f.see("Paste a key");
+    try f.paste(Fake.secret);
+    try f.send("\r");
+    try t.expectEqual(1, f.requests);
+    try t.expectEqual(.typed, f.key);
+    try f.see("Connected to relay.example · 3 models");
+    try f.send("\x1b");
+    try f.see("● Key");
+    try f.send("\r");
+    try t.expectEqual(0, f.saves);
+    try f.send("bor");
+    try f.see("⌕ bor · 1 model");
+    // What follows the last Enter in the same read reaches nothing.
+    try f.send("\r\r");
+    try t.expectEqual(1, f.saves);
+    try t.expectEqualStrings("borealis", f.model);
+    try t.expectEqualStrings("main", f.theme.?);
+    try t.expect(f.s.outcome.? == .saved);
+
+    var g: Fake = undefined;
+    try g.init(.openai);
+    defer g.deinit();
+    try g.send("\r");
+    try g.send("\x1b");
+    try g.see("● Look");
+    try g.send("\x1b");
+    try t.expectEqual(130, g.s.outcome.?.quit);
+}
+
+test "an existing variable and a matching saved key need no typing; an unchanged look is not saved" {
+    inline for (.{ .{ .anthropic, .environment, "Uses the key in ANTHROPIC_API_KEY" }, .{ .deepseek, .saved, "Uses the saved key" } }) |c| {
+        var f: Fake = undefined;
+        try f.init(c[0]);
+        defer f.deinit();
+        try f.send("\r");
+        try f.send("\r");
+        try f.see(c[2]);
+        try f.see(try f.ar.allocator().print("Sent only to {s}", .{f.s.opts.offers.get(c[0]).url}));
+        try f.send("\r");
+        try t.expectEqual(c[1], f.key);
+        try f.send("\r");
+        try t.expectEqual(c[1], f.key);
+        try t.expectEqual(null, f.theme);
+        try t.expectEqualStrings("atlas-2", f.model);
+    }
+}
+
+test "plain HTTP and a replaced key each need a second Enter after their question was shown" {
+    var f: Fake = undefined;
+    try f.init(.compatible);
+    defer f.deinit();
+    try f.send("\r");
+    try f.send("\r");
+    try f.paste("http://relay.example/v1/");
+    try f.send("\t");
+    try f.paste(Fake.secret);
+    // Both Enters were typed before any warning.
+    try f.send("\r\r");
+    try t.expectEqual(0, f.requests);
+    try f.see("not encrypted");
+    try f.send("\r");
+    try t.expectEqual(1, f.requests);
+    try t.expect(f.confirmed);
+
+    // Another URL takes the key and the consent with it.
+    try f.send("\x1b");
+    try f.send("\t");
+    try f.send("\x7f");
+    try t.expectEqual(0, f.s.key.line.len);
+    try f.send("2\t");
+    try f.paste(Fake.secret);
+    try f.send("\r");
+    try t.expectEqual(1, f.requests);
+    try f.see("not encrypted");
+
+    var g: Fake = undefined;
+    try g.init(.deepseek);
+    defer g.deinit();
+    try g.send("\r");
+    try g.send("\r");
+    try g.paste(Fake.secret);
+    try g.send("\r");
+    try t.expectEqual(0, g.requests);
+    try g.see("replaces the key saved for https://three.example");
+    try g.send("\r");
+    try t.expectEqual(1, g.requests);
+}
+
+test "another service starts without the key, and its URL never holds the key" {
+    var f: Fake = undefined;
+    try f.init(.kimi);
+    defer f.deinit();
+    try f.send("\r");
+    try f.send("\r");
+    try f.paste(Fake.secret);
+    try f.send("\x1b");
+    try f.send("\x1b[A");
+    try f.send("\r");
+    try f.see("https://four.example");
+    try t.expect(std.mem.allEqual(u8, &f.s.key.line.buf, 0));
+    try f.send("\t");
+    try f.paste("/" ++ Fake.secret[0..3]);
+    try f.send("\t");
+    try f.send(Fake.secret[0..3]);
+    try f.send("\r");
+    try f.see("contains the key");
+    try t.expectEqual(0, f.requests);
+}
+
+test "a theme that is missing gives way to Auto, and that is saved" {
+    var f: Fake = undefined;
+    try f.init(.anthropic);
+    defer f.deinit();
+    var opts = f.s.opts;
+    opts.theme = "missing";
+    const hooks = f.s.hooks;
+    f.s.deinit();
+    f.s = try Setup.init(t.allocator, Hidden.wiping(&t.allocator), t.io, opts, hooks, .unicode);
+    try f.see("❯ Auto");
+    for (0..4) |_| try f.send("\r");
+    try t.expectEqualStrings("auto", f.theme.?);
+}
+
+test "typing a filter selects its first match" {
+    var f: Fake = undefined;
+    try f.init(.anthropic);
+    defer f.deinit();
+    for (0..3) |_| try f.send("\r");
+    try f.send("\x1b[B");
+    try f.send("atlas\r");
+    try t.expectEqualStrings("atlas-2", f.model);
+}
+
+test "the selected row and the field with the cursor stay in the smallest windows" {
+    var f: Fake = undefined;
+    try f.init(.compatible);
+    defer f.deinit();
+    for ([_]Text{ "❯ Auto", "❯ OpenAI comp", ".example/v1", "••••", "❯ atlas-2" }, 0..) |wanted, i| {
+        if (i == 2) try f.paste("https://relay.example/v1");
+        for ([_]u16{ 3, 5, 9 }) |rows| {
+            const screen = try f.screenAt(20, rows);
+            errdefer std.debug.print("{d} rows\n{s}\n", .{ rows, screen });
+            try t.expect(std.mem.find(u8, screen, wanted) != null);
+        }
+        if (i == 2) {
+            try f.send("\t");
+            try f.paste(Fake.secret);
+        } else try f.send("\r");
+    }
+    // A question that does not fit was not asked.
+    var g: Fake = undefined;
+    try g.init(.compatible);
+    defer g.deinit();
+    for (0..2) |_| try g.send("\r");
+    try g.paste("http://relay.example/v1");
+    try g.send("\t");
+    try g.paste(Fake.secret);
+    try g.send("\r");
+    _ = try g.screenAt(20, 3);
+    try g.send("\r");
+    try t.expectEqual(0, g.requests);
+}
+
+test "a changed paste is refused whole" {
+    var f: Fake = undefined;
+    try f.init(.openai);
+    defer f.deinit();
+    try f.send("\r");
+    try f.send("\r");
+    try f.paste(Fake.secret ++ "\n");
+    try t.expectEqual(0, f.s.key.line.len);
+    try f.see("Paste the key again");
+    try f.paste(&@as([8193]u8, @splat('x')));
+    try t.expectEqual(0, f.s.key.line.len);
+    try f.see("too long");
+}
+
+test "a failure stays on the key screen; Ctrl+S goes on with a typed model" {
+    var f: Fake = undefined;
+    try f.init(.openai);
+    defer f.deinit();
+    f.reply = .{ .trouble = .{ .why = .status, .detail = "500" } };
+    try f.send("\r");
+    try f.send("\r");
+    try f.send("\x13");
+    try f.see("● Key");
+    try f.paste(Fake.secret);
+    try f.send("\r");
+    try f.see("HTTP status 500");
+    try f.see("Ctrl+S save anyway");
+    try f.send("\x13");
+    try f.see("Model ID");
+    try f.send("my-model");
+    try f.see("Saving removes settings this choice cannot use: before my-model");
+    try f.send("\r");
+    try t.expectEqualStrings("my-model", f.model);
+    try t.expectEqual(.typed, f.key);
+}
+
+test "a paste during the request changes nothing" {
+    var f: Fake = undefined;
+    try f.init(.compatible);
+    defer f.deinit();
+    try f.send("\r");
+    try f.send("\r");
+    try f.paste("https://relay.example/v1");
+    try f.send("\t");
+    try f.paste(Fake.secret);
+    // One read: the Enter that starts the request, then two pastes.
+    try f.send("\r\x1b[200~x\n\x1b[201~\t\x1b[200~y\x1b[201~");
+    try t.expectEqual(.typed, f.key);
+    try t.expectEqualStrings(Fake.secret, f.s.key.line.text());
+    try t.expectEqualStrings("https://relay.example/v1", f.s.url.text());
+    try f.see("Connected to");
+}
+
+test "after a changed or partly written file setup only leaves, with exit 1" {
+    var f: Fake = undefined;
+    try f.init(.anthropic);
+    defer f.deinit();
+    f.saving = .{ .why = .partial, .detail = "models.json" };
+    for (0..4) |_| try f.send("\r");
+    try f.see("Only these files were written: models.json");
+    try f.send("\x1b");
+    try t.expectEqual(1, f.saves);
+    try t.expectEqual(1, f.s.outcome.?.quit);
+}
+
+test "every screen fits 60 columns and a short window keeps its fields and hints" {
+    for ([_]@import("hanu_model").Language{ .en, .@"zh-TW", .@"zh-CN" }) |lang| {
+        var f: Fake = undefined;
+        try f.init(.compatible);
+        defer f.deinit();
+        f.s.opts.language = lang;
+        f.s.words = &@import("i18n.zig").of(lang).setup;
+        const keys = &f.s.words.keys;
+        try t.expect(std.mem.find(u8, try f.screenAt(60, 25), f.s.words.preview) != null);
+        const steps = [_][]const Text{
+            &.{ keys.symbols, keys.quit },          &.{ f.s.words.about[5], keys.back }, &.{ f.s.words.url, f.s.words.key, keys.back },
+            &.{ "atlas-2", keys.start, keys.back },
+        };
+        for (steps, 0..) |wanted, i| {
+            for ([_]u16{ 12, 24 }) |rows| {
+                const screen = try f.screenAt(60, rows);
+                errdefer std.debug.print("{s}\n", .{screen});
+                try t.expect(std.mem.find(u8, screen, "…") == null);
+                for (wanted) |text| try t.expect(std.mem.find(u8, screen, text) != null);
+            }
+            if (i == 2) {
+                try f.paste("https://relay.example/v1");
+                try f.send("\t");
+                try f.paste(Fake.secret);
+            }
+            try f.send("\r");
+        }
+    }
+}

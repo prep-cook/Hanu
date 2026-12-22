@@ -50,10 +50,12 @@ pub const Handback = struct {
 pub const Signals = struct {
     pub var exit: std.atomic.Value(bool) = .init(false);
     pub var hangup: std.atomic.Value(bool) = .init(false);
+    /// The last signal that asked Hanu to exit.
+    pub var last: std.atomic.Value(u8) = .init(0);
     pub var wake_fd: std.atomic.Value(posix.fd_t) = .init(-1);
     /// Handlers that may hold `wake_fd`; `disarm` waits until there are none.
     pub var writing: std.atomic.Value(u32) = .init(0);
-    const caught = [_]posix.SIG{ .TERM, .HUP, .WINCH };
+    const caught = [_]posix.SIG{ .TERM, .HUP, .INT, .WINCH };
 
     saved: [caught.len]posix.Sigaction = undefined,
 
@@ -64,7 +66,10 @@ pub const Signals = struct {
             std.c._errno().* = errno_was;
         };
         if (sig == .HUP) hangup.store(true, .release);
-        if (sig != .WINCH) exit.store(true, .release);
+        if (sig != .WINCH) {
+            last.store(@intCast(@backingInt(sig)), .release);
+            exit.store(true, .release);
+        }
         _ = writing.fetchAdd(1, .seq_cst);
         defer _ = writing.fetchSub(1, .release);
         const fd = wake_fd.load(.seq_cst);
@@ -236,7 +241,7 @@ pub fn Terminal(comptime App: type) type {
 
         /// A reply still on its way is Hanu's, not that of whoever reads the
         /// terminal next. Keys read with it go, as in the flush after it.
-        fn takeReply(s: *App) void {
+        pub fn takeReply(s: *App) void {
             if (comptime !@hasField(v.Tty, "termios")) return;
             const Replies = struct {
                 pub fn event(_: *@This(), e: decoder.Event) !void {
@@ -261,18 +266,32 @@ pub fn Terminal(comptime App: type) type {
             s.decoder.cpr_pending = 0;
         }
 
-        /// Idempotent until acquire. Finish committed rows, reset vaxis and hc,
-        /// then restore the line discipline. After SIGHUP never wait for output.
+        /// Idempotent until acquire. The TTY reaches this point on suspend and all
+        /// shutdown paths, before output or worker joins can block. Signal
+        /// handlers never touch App.
         pub fn release(s: *App) void {
             if (!s.held) return;
             takeReply(s);
-            s.held = false;
             // At exit the worker may still publish until shutdown joins it.
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
-            // The TTY reaches this point on suspend and all shutdown paths,
-            // before output or worker joins can block. Signal handlers never touch App.
             if (s.overlay) |*o| if (o.* == .settings) o.settings.config.suspendSecrets();
+            handBack(s, finishRows);
+        }
+
+        fn finishRows(s: *App, w: *Io.Writer) bool {
+            Frame.resetMouse(s, w) catch {};
+            if (!s.view.ui.fullscreen) Frame.finishScreen(s);
+            // A failed fullscreen startup before entry enabled no modes.
+            // resetState outside alternate would erase primary rows.
+            return !s.view.ui.fullscreen or s.terminal.state.alt_screen;
+        }
+
+        /// Forget unread input, write the `last` rows, reset hc and, if `last` says
+        /// so, vaxis, then restore the line discipline. After SIGHUP never wait for output.
+        pub fn handBack(s: *App, comptime last: fn (*App, *Io.Writer) bool) void {
+            if (!s.held) return;
+            s.held = false;
             std.crypto.secureZero(u8, &s.read_buf);
             std.crypto.secureZero(u8, &s.decoder.buf);
             s.decoder.len = 0;
@@ -290,12 +309,9 @@ pub fn Terminal(comptime App: type) type {
             };
             const vx = s.terminal;
             const w = s.tty.writer();
-            Frame.resetMouse(s, w) catch {};
-            if (!s.view.ui.fullscreen) Frame.finishScreen(s);
+            const reset = last(s, w);
             const unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
-            // A failed fullscreen startup before entry enabled no modes.
-            // resetState outside alternate would erase primary rows.
-            if (!s.view.ui.fullscreen or vx.state.alt_screen) vx.resetState(w) catch {};
+            if (reset) vx.resetState(w) catch {};
             vx.state.mouse = false;
             if (unicode) w.writeAll(v.ctlseqs.unicode_reset) catch {};
             w.writeAll(@import("term_proto").clear) catch {};
@@ -309,6 +325,14 @@ pub fn Terminal(comptime App: type) type {
         /// Take the terminal back after `release`: raw mode, then the modes Hanu
         /// starts with. The terminal state the shell left becomes the one restored.
         pub fn acquire(s: *App) !void {
+            return take(s, enter);
+        }
+
+        fn enter(s: *App, w: *Io.Writer) !void {
+            if (s.view.ui.fullscreen) try Frame.enter(s, w, try size(s.tty));
+        }
+
+        pub fn take(s: *App, comptime first: fn (*App, *Io.Writer) anyerror!void) !void {
             if (s.held) return;
             Handback.lock();
             defer Handback.unlock();
@@ -316,7 +340,7 @@ pub fn Terminal(comptime App: type) type {
             s.held = true;
             v.tty.global_tty = s.tty.*;
             const w = s.tty.writer();
-            if (s.view.ui.fullscreen) try Frame.enter(s, w, try size(s.tty));
+            try first(s, w);
             try s.terminal.enableDetectedFeatures(w);
             try s.terminal.setBracketedPaste(w, true);
         }
@@ -352,7 +376,7 @@ pub fn Terminal(comptime App: type) type {
         }
 
         /// Whether this process group owns the terminal, as after `fg` but not `bg`.
-        fn foreground(s: *App) bool {
+        pub fn foreground(s: *App) bool {
             if (comptime !@hasField(v.Tty, "termios")) return true;
             const fd = s.tty.fd.handle;
             if (builtin.os.tag == .linux) {
