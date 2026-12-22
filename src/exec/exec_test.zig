@@ -1212,6 +1212,28 @@ test "turn diff finds a small dirty set among 20k tracked files" {
     for (result.files, [_][]const u8{ "1", "1234", "new" }) |file, path| try t.expectEqualStrings(path, file.path);
 }
 
+test "a turn diff waits for another Hanu's sweep" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    var first = try r.start();
+    defer first.deinit();
+    // A second handle holds the lock that a starting Hanu takes to sweep.
+    const parent = try first.parent.openDir(t.io, ".", .{ .iterate = true });
+    defer parent.close(t.io);
+    const file: Io.File = .{ .handle = parent.handle, .flags = .{ .nonblocking = false } };
+    try file.lock(t.io, .exclusive);
+    var release = try t.io.concurrent(struct {
+        fn run(held: Io.File) void {
+            t.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            held.unlock(t.io);
+        }
+    }.run, .{file});
+    defer release.await(t.io);
+    var d = try r.start();
+    d.deinit();
+}
+
 test "turn diff sweep leaves live captures locked and removes crash debris" {
     var r: Repo = undefined;
     try r.init();
@@ -1224,7 +1246,12 @@ test "turn diff sweep leaves live captures locked and removes crash debris" {
     // A crashed process drops its descriptors without calling deinit.
     abandoned.dir.close(t.io);
     abandoned.parent.close(t.io);
-    Diff.sweep(t.io);
+    // A sweep skips its turn while another process scans or sweeps the shared directory.
+    for (0..200) |_| {
+        Diff.sweep(t.io);
+        Io.Dir.accessAbsolute(t.io, path, .{}) catch break;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
     try t.expectError(error.FileNotFound, Io.Dir.accessAbsolute(t.io, path, .{}));
     try Io.Dir.accessAbsolute(t.io, d.path, .{});
     try r.tmp.dir.access(t.io, ".git/HEAD", .{});
