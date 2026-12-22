@@ -199,7 +199,12 @@ pub const Popup = struct {
             at += 1;
             i += 1;
         };
-        _ = kit.hintsRight(pal, w, y, &words.popup_keys, first.end + 2, first.bg);
+        const selected = p.selection(draft) orelse return;
+        const exact = find(draft) != null;
+        var hints = words.popup_keys;
+        if (selected.args == .required and !exact) hints[2] = words.chat.complete;
+        const start: usize = if (count(draft) > 1) 0 else if (exact and selected.args == .none) 2 else 1;
+        _ = kit.hintsRight(pal, w, y, hints[start..], first.end + 2, first.bg);
     }
 };
 

@@ -124,7 +124,7 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
             .word = word,
             .elapsed = if (task.start_ms) |start| @intCast(@max(0, now - start)) else null,
             .task = task.id,
-            .facts = if (task.archive_pending) null else task.progress,
+            .facts = if (task.archive_pending) null else task_view.visibleArchive(task.progress),
         });
     }
     for (ui.blocks.items) |*b| {
@@ -142,7 +142,7 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
             .word = if (b.code) |code| try a.print("{s} {d}", .{ words.exit, code }) else words.failed,
             .elapsed = b.ms,
             .task = id,
-            .facts = b.bg,
+            .facts = task_view.visibleArchive(b.bg),
         });
     }
     std.sort.insertion(Line, list.items, {}, lessThan);
@@ -156,7 +156,7 @@ fn finished(a: A, ui: *const View, id: []const u8) !Line {
     const task = m.task.Id.parse(id) catch null;
     const title = if (task) |t| task_view.taskTitle(ui, t) orelse "" else "";
     const result = if (task) |t| task_view.settled(ui, t) else null;
-    return .{ .id = try a.dupe(u8, id), .title = try Doc.single(a, title), .state = .done, .word = i18n.of(ui.lang).viewer.done, .task = task, .facts = if (result) |b| b.bg else null };
+    return .{ .id = try a.dupe(u8, id), .title = try Doc.single(a, title), .state = .done, .word = i18n.of(ui.lang).viewer.done, .task = task, .facts = if (result) |b| task_view.visibleArchive(b.bg) else null };
 }
 
 /// Find the selected line by ID. Outside the follow view a line that is gone
@@ -334,14 +334,8 @@ fn planItem(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, todo:
 /// A task's archive facts on the row under its own, from column `x`; on a
 /// narrow window a cut or failure keeps its labels and drops the counts.
 fn detail(lang: m.Language, pal: *const theme.Palette, a: A, w: v.Window, y: u16, x: u16, end: u16, facts: m.task.Progress) !void {
-    var buf: std.Io.Writer.Allocating = .init(a);
-    try @import("pager.zig").writeStatus(&buf.writer, lang, facts);
-    const full = buf.written();
-    const text = if (theme.width(full) <= end -| x or (facts.cut == null and facts.archive_error == null)) full else if (lang == .en) try task_view.archiveText(a, facts, true) else blk: {
-        const words = &i18n.of(lang).viewer;
-        if (facts.archive_error) |err| break :blk try a.print("{s}：{t}", .{ words.io_failure, err });
-        break :blk try a.print("{s} {t}@{d}", .{ words.cut, facts.cut.?, facts.cut_offset.? });
-    };
+    const full = try task_view.archiveText(a, lang, facts, false);
+    const text = if (theme.width(full) <= end -| x or (facts.cut == null and facts.archive_error == null)) full else try task_view.archiveText(a, lang, facts, true);
     _ = pal.write(theme.strip(w, 0, end), y, x, text, .{ .fg = task_view.archiveColor(pal, facts) });
 }
 

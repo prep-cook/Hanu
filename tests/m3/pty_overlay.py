@@ -509,7 +509,7 @@ def check_hierarchy():
         c = composer(live)
         assert live[c].startswith('❯ Queue another message…') and live[c-1] == live[c+1] == '─'*len(live[c-1])
         assert re.fullmatch(r'[·∘○◎◉●◈] \w+… \(↓ 6 tokens\) · Esc to interrupt', live[c-2]), live[c-2]
-        assert live[-1] == '◆ Hanu  fixture · medium · /tmp/project (main) · ctx ~22% · 209k/922k', live[-1]
+        assert re.fullmatch(r'◆ Hanu  fixture · medium · /tmp/project \(main\) · ctx ~22% · 209k/922k +Ctrl\+T progress · /context', live[-1]), live[-1]
         # The dim command stays above the failure. Live output is in Ctrl+O.
         assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed (Ctrl+O to expand)'], live
         assert sum(bool(re.fullmatch(r'  ⎿  \$ g\(\)\{ git .* · exit 1', row)) for row in live) == 1, live
@@ -624,7 +624,7 @@ def check_hierarchy():
         at = t.submit('READY BURST', 'working')
         try:
             t.until(at, [b'LIVE-QUEUE'], 5)
-            settle(lambda: '  +98 queued' in t.screen.lines())  # a cell diff may reuse the digits
+            settle(lambda: '  +98 queued (Ctrl+O to expand)' in t.screen.lines())  # a cell diff may reuse the digits
             settle(lambda: any(row.startswith('  ⎿  $ echo LIVE-QUEUE') for row in t.screen.lines()))
             _, queue = inline()
             print('102 real ready notices:\n'+'\n'.join(queue),flush=True)
@@ -633,7 +633,7 @@ def check_hierarchy():
             assert '     LIVE-QUEUE' not in queue, queue
             assert queue[queue.index('● Running 2 shell commands… · 1 failed (Ctrl+O to expand)')+1].startswith('  ⎿  $ echo LIVE-QUEUE'), queue
             assert [row for row in queue if row.startswith('○ Bash(')] == ['○ Bash(true queue-0)', '○ Bash(true queue-1)']
-            assert '  +98 queued' in queue
+            assert '  +98 queued (Ctrl+O to expand)' in queue
             send(b'/theme sky\r')
             _, custom = inline()
             assert 'theme: sky' in custom[composer(custom)-2], custom

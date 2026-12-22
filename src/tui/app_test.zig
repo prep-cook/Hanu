@@ -3169,7 +3169,7 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     const footer = try screenRow(a, win, 15);
     try s.editor.set(s.a, "/");
     try chrome.render(&s.view, a, win, &s.editor);
-    try t.expectEqualStrings(footer, try screenRow(a, win, 15));
+    try t.expectEqualStrings(std.mem.trimEnd(u8, footer[0..std.mem.find(u8, footer, "Enter send").?], " "), try screenRow(a, win, 15));
     try t.expectEqualStrings("❯ /", try screenRow(a, win, 13));
     // Ten rows: the list fills rows 2..11 above the rule on row 12, starting at its first group.
     // The first row carries the keys flush right.
@@ -4564,7 +4564,7 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     const w = try Frame.sheet(a, 120, 2);
     try projection.update(&s.view, .{ .status = .{ .working = .{} } });
     try projection.update(&s.view, .{ .reasoning = "thinking" });
-    try chrome.statusLine(&s.view, a, w, 0, s.view.began + 3000, .{});
+    try chrome.statusLine(&s.view, a, w, 0, s.view.began + 3000, .{}, .{});
     try t.expect(std.mem.find(u8, try screenRow(a, w, 0), "thinking with high effort") != null);
 }
 
@@ -5170,4 +5170,32 @@ test "logs: the original serial must survive, first click picks and the second o
     try paintHits(&app, a, w);
     try app.decoder.feed(&app, down ++ up);
     try t.expectEqualStrings("one", app.overlay.?.pager.text.body.text.items);
+}
+
+test "chat command labels match Enter completion, /help and the open transcript" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    defer s.closeOverlay();
+    for ([_]u16{ 60, 120 }) |cols| {
+        var screen = try v.Screen.init(a, .{ .cols = cols, .rows = 20, .x_pixel = 0, .y_pixel = 0 });
+        const w: v.Window = .{ .screen = &screen, .width = cols, .height = 20, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+        try chrome.render(&s.view, a, w, &s.editor);
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 17), "/help for keys") != null);
+        try s.decoder.feed(&s, "/help\r");
+        try t.expect(s.overlay.? == .help);
+        try s.decoder.feed(&s, "q/br");
+        try chrome.render(&s.view, a, w, &s.editor);
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 14), "Enter complete") != null);
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings("/branch ", s.editor.bytes.items);
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, "\x0f");
+        try t.expect(s.overlay.? == .transcript);
+        try s.decoder.feed(&s, "q");
+    }
 }

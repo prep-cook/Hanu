@@ -310,19 +310,20 @@ pub const Editor = struct {
     }
 
     /// What the composer shows for paste `slot`.
-    pub fn label(e: *const Editor, buf: *[32]u8, slot: usize) []const u8 {
+    pub fn label(e: *const Editor, buf: *[32]u8, slot: usize, lang: m.Language) []const u8 {
         const text = e.pastes.items[slot];
         const n = lines(text);
+        const words = &@import("i18n.zig").of(lang).chat;
         return (if (n > 1)
-            std.fmt.bufPrint(buf, "[pasted {d} lines]", .{n})
+            std.fmt.bufPrint(buf, "[{s}{s}{d} {s}]", .{ words.pasted_lines, if (lang == .en) " " else "", n, words.lines })
         else
-            std.fmt.bufPrint(buf, "[pasted {d} KiB]", .{(text.len + 1023) / 1024})) catch unreachable;
+            std.fmt.bufPrint(buf, "[{s} {d} KiB]", .{ words.pasted, (text.len + 1023) / 1024 })) catch unreachable;
     }
 
-    // Placeholders are as wide as their labels.
+    // Each translation takes the same columns as the ASCII label (input_test).
     fn cells(e: *const Editor, glyph: []const u8) usize {
         var buf: [32]u8 = undefined;
-        return if (e.token(glyph, 0)) |slot| e.label(&buf, slot).len else v.gwidth.gwidth(glyph, .unicode);
+        return if (e.token(glyph, 0)) |slot| e.label(&buf, slot, .en).len else v.gwidth.gwidth(glyph, .unicode);
     }
 
     /// Marks where a bracketed paste begins; `endPaste` may fold it.

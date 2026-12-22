@@ -380,7 +380,7 @@ test "Ctrl+R panel shows the query, the count and the newest matches above the s
     const w = try testWindow(a, 56, 16);
     try chrome.render(&view, a, w, &editor);
     const rows = [_][]const u8{
-        "History search    Ctrl+R/↑ older · ↓ newer · Enter edit",
+        "History search      Ctrl+R older · ↓ newer · Enter edit",
         kit.glyph.select ++ " fix the failing test",
         "zig build test --summary all",
     };
@@ -789,7 +789,7 @@ test "clock boundaries and steering fallback stay on the status row without inpu
     const w = try testWindow(a, 108, 9);
     for ([_]u64{ 4999, 5000, 59000, 60000, 65000, 1408000 }, [_][]const u8{ "", "5s · ", "59s · ", "1m 0s · ", "1m 5s · ", "23m 28s · " }) |tick, expected| {
         view.palette().canvas(w);
-        try chrome.statusLine(&view, a, w, 4, @intCast(tick), .{});
+        try chrome.statusLine(&view, a, w, 4, @intCast(tick), .{}, .{});
         try t.expect(mem.find(u8, try rowText(a, w, 4), try a.print("… ({s}↓ 0 tokens) · Esc to interrupt · steer 2", .{expected})) != null);
     }
 }
@@ -817,20 +817,23 @@ test "footer: model, effort, place and context; narrow widths drop the place, ef
         const cols, const want = case;
         const w = theme.strip(screen, 0, cols);
         try chrome.render(&view, a, w, &.{});
-        try t.expectEqualStrings(want, try rowText(a, w, 8));
+        const footer = try rowText(a, w, 8);
+        const end = mem.find(u8, footer, "/context") orelse footer.len;
+        try t.expectEqualStrings(want, mem.trimEnd(u8, footer[0..end], " "));
+        if (cols >= 99) try t.expect(mem.endsWith(u8, footer, "/context"));
         try t.expectEqual(view.palette().accent, w.readCell(0, 8).?.style.fg);
         for ([_][]const u8{ "━", "─", "cache", "Σ", "^P", "^O" }) |bad| try t.expect(mem.find(u8, try rowText(a, w, 8), bad) == null);
     }
     // Unknown capacity keeps the token count; no count at all is a dash.
     try projection.update(&view, .{ .budget = .{ .last_in = 150200 } });
     try chrome.render(&view, a, screen, &.{});
-    try t.expect(mem.endsWith(u8, try rowText(a, screen, 8), " · ctx 150.2k/?"));
+    try t.expect(mem.find(u8, try rowText(a, screen, 8), " · ctx 150.2k/?") != null);
     try projection.update(&view, .{ .budget = .{} });
     try chrome.render(&view, a, screen, &.{});
-    try t.expect(mem.endsWith(u8, try rowText(a, screen, 8), " · ctx —/?"));
+    try t.expect(mem.find(u8, try rowText(a, screen, 8), " · ctx —/?") != null);
     try projection.update(&view, .{ .budget = .{ .capacity = 922000 } });
     try chrome.render(&view, a, screen, &.{});
-    try t.expect(mem.endsWith(u8, try rowText(a, screen, 8), " · ctx —/922k"));
+    try t.expect(mem.find(u8, try rowText(a, screen, 8), " · ctx —/922k") != null);
     view.role = .advisor;
     try chrome.render(&view, a, screen, &.{});
     try t.expect(mem.startsWith(u8, try rowText(a, screen, 8), "◆ Hanu Advisor  fixture"));
@@ -863,8 +866,8 @@ test "footer: the soft budget and a large file tint only the context, never the 
             const line = try rowText(a, w, 8);
             try t.expectEqual(!stale and size < threshold, mem.find(u8, line, "ctx ~43% · 43/100") != null);
             try t.expectEqual(stale, mem.find(u8, line, "edited · file ") != null);
-            if (stale and size == 123) try t.expect(mem.endsWith(u8, line, " · edited · file 123 B/8 MiB"));
-            if (size == threshold) try t.expect(mem.endsWith(u8, line, "file 6.0/8 MiB"));
+            if (stale and size == 123) try t.expect(mem.find(u8, line, " · edited · file 123 B/8 MiB") != null);
+            if (size == threshold) try t.expect(mem.find(u8, line, "file 6.0/8 MiB") != null);
             if (mem.find(u8, line, "file ")) |at| {
                 try t.expectEqual(if (size == threshold) pal.warning else pal.subtle, w.readCell(theme.width(line[0..at]), 8).?.style.fg);
             }
@@ -957,7 +960,7 @@ test "status row: busy shows the running command or cooking verb, idle with no f
     var editor: Editor = .{};
     try chrome.render(&view, a, w, &editor);
     try expectRule(w, 5); // the rule sits right under the transcript
-    try t.expectEqualStrings("❯ Message Hanu…", try rowText(a, w, 6));
+    try t.expectEqualStrings("❯ Message Hanu… (/ for commands, /help for keys)", try rowText(a, w, 6));
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try chrome.render(&view, a, w, &editor);
     try t.expect(mem.endsWith(u8, try rowText(a, w, 4), "… (↓ 0 tokens) · Esc to interrupt"));
@@ -1107,19 +1110,19 @@ test "narrow status drops the timer then counters before hints" {
     try projection.update(&view, .{ .reasoning = &@as([4800]u8, @splat('a')) });
     const w = try testWindow(a, 120, 4);
     const tick = view.began + 12000;
-    try chrome.statusLine(&view, a, w, 0, tick, .{});
+    try chrome.statusLine(&view, a, w, 0, tick, .{}, .{});
     const wide = try rowText(a, w, 0);
     const tail = "↓ ~1.2k tokens · thinking with high effort) · Esc to interrupt";
     try t.expect(mem.endsWith(u8, wide, "… (12s · " ++ tail));
     const short = theme.strip(w, 0, theme.width(wide) - 1);
-    try chrome.statusLine(&view, a, short, 1, tick, .{});
+    try chrome.statusLine(&view, a, short, 1, tick, .{}, .{});
     try t.expect(mem.endsWith(u8, try rowText(a, short, 1), "… (" ++ tail));
     const narrow = theme.strip(w, 0, 60);
-    try chrome.statusLine(&view, a, narrow, 2, tick, .{});
+    try chrome.statusLine(&view, a, narrow, 2, tick, .{}, .{});
     const cut = try rowText(a, narrow, 2);
     try t.expect(mem.endsWith(u8, cut, "… · Esc to interrupt"));
     try projection.update(&view, .{ .text = "ok" });
-    try chrome.statusLine(&view, a, w, 3, tick, .{});
+    try chrome.statusLine(&view, a, w, 3, tick, .{}, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 3), "thought for ") != null);
 }
 
@@ -1136,11 +1139,11 @@ test "live estimates yield to each measured response, without carrying usage int
     try projection.update(&view, .{ .reasoning = "abcdefgh" });
     view.turn.thinking_since = view.now() - 3100;
     try projection.update(&view, .{ .reasoning_done = "abcdefgh" });
-    try chrome.statusLine(&view, a, w, 0, view.began + 4000, .{});
+    try chrome.statusLine(&view, a, w, 0, view.began + 4000, .{}, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 0), "(↓ ~2 tokens · thought for 3s)") != null);
     try projection.update(&view, .{ .budget = .{ .usage = .{ .turn = 5, .output = 600 } } });
     try projection.update(&view, .{ .text = "next" });
-    try chrome.statusLine(&view, a, w, 1, view.began + 5000, .{});
+    try chrome.statusLine(&view, a, w, 1, view.began + 5000, .{}, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 1), "(5s · ↓ ~101 tokens · thought for 3s)") != null);
     try projection.update(&view, .{ .budget = .{ .usage = .{ .turn = 6, .output = 1700 } } });
     try projection.update(&view, .{ .bg_count = 2 });
@@ -1149,7 +1152,7 @@ test "live estimates yield to each measured response, without carrying usage int
     try t.expectEqual(verb, view.turn.verb);
     try t.expect(mem.endsWith(u8, summary, " · 1.2k tokens · 2 tasks still running"));
     try projection.update(&view, .{ .status = .{ .working = .{} } });
-    try chrome.statusLine(&view, a, w, 2, view.began, .{});
+    try chrome.statusLine(&view, a, w, 2, view.began, .{}, .{});
     try t.expect(mem.endsWith(u8, try rowText(a, w, 2), "… (↓ 0 tokens) · Esc to interrupt"));
 }
 
@@ -1211,7 +1214,7 @@ test "working and retry breathe one cell per frame and static states do not anim
         for (expected, 0..) |glyph, i| {
             const elapsed: i64 = @intCast(i * frame_ms);
             view.palette().canvas(w);
-            try chrome.statusLine(&view, a, w, 6, view.began + elapsed, .{});
+            try chrome.statusLine(&view, a, w, 6, view.began + elapsed, .{}, .{});
             const icon = w.readCell(0, 6).?;
             try t.expectEqualStrings(glyph, icon.char.grapheme);
             try t.expectEqual(1, icon.char.width);
@@ -1223,7 +1226,7 @@ test "working and retry breathe one cell per frame and static states do not anim
         }
         view.reduced_motion = true;
         for ([_]i64{ 0, frame_ms, 5 * frame_ms }) |elapsed| {
-            try chrome.statusLine(&view, a, w, 6, view.began + elapsed, .{});
+            try chrome.statusLine(&view, a, w, 6, view.began + elapsed, .{}, .{});
             try t.expectEqualStrings("◈", w.readCell(0, 6).?.char.grapheme);
         }
         view.reduced_motion = false;
@@ -1232,7 +1235,7 @@ test "working and retry breathe one cell per frame and static states do not anim
         try projection.update(&view, .{ .status = state });
         for ([_]i64{ 0, frame_ms, 1900 }) |tick| {
             view.palette().canvas(w);
-            try chrome.statusLine(&view, a, w, 6, view.began + tick, .{});
+            try chrome.statusLine(&view, a, w, 6, view.began + tick, .{}, .{});
             const row = try rowText(a, w, 6);
             try t.expect(if (label.len == 0) row.len == 0 else mem.startsWith(u8, row, label));
         }
@@ -1369,7 +1372,7 @@ test "durable status survives feedback, narrow states, raw TAB cursor and core d
     } });
     try view.note("auto-retry on");
     view.queued = 4;
-    try chrome.statusLine(&view, a, theme.strip(w, 0, 24), 6, view.began, .{});
+    try chrome.statusLine(&view, a, theme.strip(w, 0, 24), 6, view.began, .{}, .{});
     const row = try rowText(a, w, 6);
     try t.expect(mem.find(u8, row, "retry") != null and mem.endsWith(u8, row, "steer 4"));
     try view.showFeedback("copied 2 chars");
@@ -1608,7 +1611,7 @@ test "lost live background receipt replaces working OSC and survives transient f
     try t.expectEqualDeep(unknown, view.tasks[0].?);
     try view.note("theme: moon");
     const w = try testWindow(a, 90, 8);
-    try chrome.statusLine(&view, a, w, 3, view.began, .{});
+    try chrome.statusLine(&view, a, w, 3, view.began, .{}, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 3), "effects unknown (0 + bg 1) · /ack-effects") != null);
     try r.post(.ack_effects);
     try r.drainCommands();
@@ -1651,12 +1654,12 @@ test "task dock clocks use slot origins only while working; static states never 
     view.palette().canvas(w);
     try task_view.taskRows(&view, a, w, full, 10000);
     const first = try rowText(a, w, 1);
-    try t.expect(mem.startsWith(u8, first, "▸ bg-12-3-1  echo 界  running 9s/300s") and mem.endsWith(u8, first, "   /bg to manage"));
+    try t.expect(mem.startsWith(u8, first, "▸ bg-12-3-1  echo 界  running 9s/300s") and mem.endsWith(u8, first, "  /bg to manage"));
     try t.expect(mem.find(u8, try rowText(a, w, 2), "/bg") == null);
     try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel requested 8s/300s") != null);
     const staged = try rowText(a, w, 3);
     const ready = try rowText(a, w, 4);
-    try t.expect(mem.endsWith(u8, staged, "界  staged · timeout 300s") and mem.endsWith(u8, ready, "界  ready · timeout 300s"));
+    try t.expect(mem.find(u8, staged, "界  staged · timeout 300s") != null and mem.endsWith(u8, staged, "/bg cancel bg-12-3-3") and mem.endsWith(u8, ready, "界  ready · timeout 300s"));
     view.palette().canvas(w);
     try task_view.taskRows(&view, a, w, full, 10000 + frame_ms);
     try t.expectEqualStrings(first, try rowText(a, w, 1)); // the glyph is static; the clock moves by the second
@@ -1712,7 +1715,7 @@ test "task rows align id, command, state and the last output line in columns" {
     const two = try rowText(a, w, d.top + 1);
     try t.expect(mem.startsWith(u8, one, "▸ bg-12-3-1    zig build -Doptimize=ReleaseSafe  running 9s/300s  Compiling app (412/980)"));
     try t.expect(mem.endsWith(u8, one, "/bg to manage"));
-    try t.expectEqualStrings("▸ bg-12-123-2  make                              running 8s/300s", two);
+    try t.expect(mem.startsWith(u8, two, "▸ bg-12-123-2  make                              running 8s/300s") and mem.endsWith(u8, two, "/bg cancel bg-12-123-2"));
     // The output line is secondary text.
     const col: u16 = @intCast(mem.find(u8, one, "Compiling").? - 2); // "▸" is three bytes, one column
     try t.expectEqual(view.palette().muted, w.readCell(col, d.top).?.style.fg);
@@ -1789,13 +1792,14 @@ test "task dock deduplicates visible counts and restores the status fallback wit
     try t.expect(mem.find(u8, try rowText(a, short, 1), "steer 2 · bg 4") != null);
     view.tasks[0].?.state = .unknown;
     try chrome.render(&view, a, short, &.{});
-    try t.expect(mem.startsWith(u8, try rowText(a, short, 1), "▲ effects unknown (0 + bg 1) · /ack-effects"));
+    try t.expect(mem.startsWith(u8, try rowText(a, short, 1), "▲ effects unknown (0 + bg 1)"));
     try chrome.render(&view, a, w, &.{});
-    try t.expect(mem.startsWith(u8, try rowText(a, w, 15), "▲ effects unknown (0 + bg 1) · /ack-effects"));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 15), "▲ effects unknown (0 + bg 1)"));
 
     const narrow = theme.strip(short, 0, 24);
     try chrome.render(&view, a, narrow, &.{});
-    try t.expect(mem.startsWith(u8, try rowText(a, narrow, 1), "▲ unknown /ack-effects"));
+    try t.expect(mem.startsWith(u8, try rowText(a, narrow, 1), "▲ effects unknown"));
+    try t.expect(mem.find(u8, try rowText(a, w, 15), "/ack-effects") == null);
     try t.expect(view.blocks.items.len == 0);
 }
 
@@ -1926,7 +1930,7 @@ test "the short unknown warning fits at 22 to 24 columns" {
         for ([_]u16{ 22, 23, 24 }) |cols| {
             const w = theme.strip(screen, 0, cols);
             view.palette().canvas(w);
-            try chrome.statusLine(&view, a, w, 0, 0, .{ .count = @intFromBool(bg), .unknown = @intFromBool(bg) });
+            try chrome.statusLine(&view, a, w, 0, 0, .{ .count = @intFromBool(bg), .unknown = @intFromBool(bg) }, .{});
             const text = try rowText(a, w, 0);
             try t.expect(mem.startsWith(u8, text, "▲ unknown /ack-effects"));
         }
@@ -3060,7 +3064,7 @@ test "dock rows show saved and observed bytes, each cut with its offset and an I
     } });
     for (all, want) |task, text| {
         const b = task_view.settled(&view, task.id).?;
-        try t.expectEqualStrings(text, try task_view.archiveText(a, b.bg.?, false));
+        try t.expectEqualStrings(text, try task_view.archiveText(a, .en, b.bg.?, false));
         try t.expect(mem.find(u8, b.doc.text.items, text) != null);
     }
 }
@@ -3355,4 +3359,140 @@ test "a dirty Bash member invalidates the folded head but not its expanded sibli
     try view.syncUi();
     try t.expectEqual(0, view.ui.progress.laid_blocks);
     try t.expectEqual(1, view.ui.transcript.laid_blocks);
+}
+
+fn chatText(a: A, view: *View, editor: *const Editor, width: u16) ![]const u8 {
+    const w = try testWindow(a, width, if (width == 120) 40 else 20);
+    try chrome.render(view, a, w, editor);
+    var text: Bytes = .empty;
+    for (0..w.height) |y| {
+        try text.appendSlice(a, try rowText(a, w, @intCast(y)));
+        try text.append(a, '\n');
+    }
+    return text.items;
+}
+
+test "chat actions follow the draft, search, popup, queue and live turn" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]u16{ 60, 120 }) |width| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+        var ed: Editor = .{};
+        const idle = try chatText(a, &view, &ed, width);
+        try t.expect(mem.find(u8, idle, "Message Hanu… (/ for commands, /help for keys)") != null);
+        try t.expect(mem.find(u8, try chatText(a, &view, &ed, 35), "(/ ") == null);
+        for ([_][]const u8{ "Ctrl+T", "Ctrl+P", "Enter send", "Alt+↑", "Esc to interrupt" }) |key| try t.expect(mem.find(u8, idle, key) == null);
+        try t.expect(mem.find(u8, idle, "/context") != null);
+        for ([_][]const u8{ "/model", "/effort" }) |key| try t.expect(mem.find(u8, idle, key) == null);
+        try ed.set(a, "Hello");
+        const draft = try chatText(a, &view, &ed, width);
+        try t.expect(mem.find(u8, draft, "Enter send") != null and mem.find(u8, draft, "/help") == null);
+        const enter: v.Key = .{ .codepoint = v.Key.enter };
+        try t.expectEqual(.submit, try ed.press(a, enter, false, false, 0));
+        view.status = .working;
+        try t.expect(mem.find(u8, try chatText(a, &view, &ed, width), "Enter queue") != null);
+        try t.expectEqual(.submit, try ed.press(a, enter, false, true, 1));
+        _ = try ed.press(a, .{ .codepoint = v.Key.enter, .mods = .{ .alt = true } }, false, true, 1);
+        try t.expectEqualStrings("Hello\n", ed.bytes.items);
+        view.steering = queuedInputs();
+        view.queued = 16;
+        const busy = try chatText(a, &view, &ed, width);
+        try t.expect(mem.find(u8, busy, "Alt+↑") == null and mem.find(u8, busy, "Enter send") == null and mem.find(u8, busy, "Enter queue") == null);
+        ed.clear(a);
+        const empty = try chatText(a, &view, &ed, width);
+        for ([_][]const u8{ "Ctrl+T", "Alt+↑ edit", "Esc to interrupt" }) |key| try t.expect(mem.find(u8, empty, key) != null);
+        try t.expectEqual(.thinking, try ed.press(a, .{ .codepoint = 't', .mods = .{ .ctrl = true } }, false, true, 1));
+        try t.expectEqual(.recall, try ed.press(a, .{ .codepoint = v.Key.up, .mods = .{ .alt = true } }, false, true, 1));
+        try ed.set(a, "/br");
+        const popup = try chatText(a, &view, &ed, width);
+        try t.expect(mem.find(u8, popup, "Esc to interrupt") == null and mem.find(u8, popup, "Enter run") == null);
+        ed.clear(a);
+        _ = try ed.press(a, .{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false, true, 2);
+        const search = try chatText(a, &view, &ed, width);
+        for ([_][]const u8{ "Esc to interrupt", "Enter edit", "Alt+↑", "Ctrl+B" }) |key| try t.expect(mem.find(u8, search, key) == null);
+        const esc: v.Key = .{ .codepoint = v.Key.escape };
+        try t.expectEqual(.none, try ed.press(a, esc, false, true, 3));
+        try t.expectEqual(.cancel, try ed.press(a, esc, false, true, 4));
+        view.status = .idle;
+        view.tasks = fourTasks();
+        try t.expect(mem.find(u8, try chatText(a, &view, &ed, width), "Ctrl+T") != null);
+    }
+}
+
+test "Chinese chat chrome includes no English actions at either width" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| for ([_]u16{ 60, 120 }) |width| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang, .tasks = fourTasks(), .steering = queuedInputs(), .queued = 16 };
+        var ed: Editor = .{};
+        const idle = try chatText(a, &view, &ed, width);
+        try t.expect(mem.find(u8, idle, "/help") != null);
+        view.status = .working;
+        const busy = try chatText(a, &view, &ed, width);
+        _ = try ed.press(a, .{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false, true, 1);
+        const all = try mem.concat(a, u8, &.{ idle, busy, try chatText(a, &view, &ed, width) });
+        for ([_][]const u8{ "Message Hanu", "Queue another", " edit", " queued ", "paused", " to manage", "running", "waiting", "timeout", "History", "search:", "no history", "progress", "interrupt", "ctx " }) |en| try t.expect(mem.find(u8, all, en) == null);
+    };
+}
+
+test "dock commands target only live actions and yield to output and drafts" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    var editor: Editor = .{};
+    view.tasks[0].?.progress = .{ .observed_bytes = 15, .saved_bytes = 15 };
+    view.tasks[1].?.state = .ready;
+    view.tasks[2].?.state = .staged;
+    view.tasks[3].?.state = .unknown;
+    const wide = try chatText(a, &view, &editor, 120);
+    for ([_][]const u8{ "/bg cancel bg-12-3-1", "/pager bg-12-3-1", "/bg cancel bg-12-3-3" }) |cmd| try t.expect(mem.find(u8, wide, cmd) != null);
+    for ([_][]const u8{ "/bg cancel bg-12-3-2", "/bg cancel bg-12-3-4", "/pager bg-12-3-3" }) |cmd| try t.expect(mem.find(u8, wide, cmd) == null);
+    const narrow = try chatText(a, &view, &editor, 60);
+    try t.expect(mem.find(u8, narrow, "saved 15/15 B") != null and mem.find(u8, narrow, "/bg can") == null);
+    try editor.set(a, "draft");
+    const draft = try chatText(a, &view, &editor, 120);
+    try t.expect(mem.find(u8, draft, "/bg") == null and mem.find(u8, draft, "/pager") == null);
+}
+
+test "movable commands keep whole short bindings beside Esc" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = .@"zh-TW", .status = .working };
+    view.movable = .{ .token = .{ .key = .{ .epoch = .initial, .attempt = 1 }, .ordinal = 1 }, .start_ms = 0 };
+    for ([_]bool{ false, true }) |tmux| {
+        view.tmux = tmux;
+        const w = try testWindow(a, if (tmux) 36 else 30, 2);
+        try chrome.statusLine(&view, a, w, 0, 2001, .{}, .{});
+        try t.expect(mem.endsWith(u8, try rowText(a, w, 0), if (tmux) " · Ctrl+B Ctrl+B · Esc 中斷" else " · Ctrl+B · Esc 中斷"));
+        try chrome.statusLine(&view, a, theme.strip(w, 0, 20), 1, 2001, .{}, .{});
+        try t.expect(mem.find(u8, try rowText(a, w, 1), "Ctrl") == null);
+    }
+}
+
+test "silent tasks reserve no archive row or pager hint but keep failures" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for (std.enums.values(m.Language)) |lang| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        var task = fourTasks()[0].?;
+        for ([_]bool{ false, true }) |failed| {
+            task.progress = if (failed) .{ .log_incomplete = true, .archive_error = .open } else .{};
+            try task_view.setTasks(&view, .{ .rows = &.{task}, .total = 1 });
+            const dock = try chatText(a, &view, &.{}, 120);
+            try t.expectEqual(failed, mem.find(u8, dock, "open") != null);
+            if (!failed) try t.expect(mem.find(u8, dock, "0/0 B") == null and mem.find(u8, dock, "/pager") == null);
+            const lines = try @import("panel/progress.zig").lines(a, &view, 3000);
+            try t.expectEqual(failed, lines.list[0].facts != null);
+        }
+    }
 }
