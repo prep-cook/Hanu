@@ -47,7 +47,7 @@ def main():
         initial, original = user.read_bytes(), path.read_bytes()
         term.submit('/config', None)
         see(term, 'Write to: User')
-        keys(DOWN * 4 + b'\raAuthorization' + DOWN, 'Authorization')
+        keys(DOWN * 6 + b'\raAuthorization' + DOWN, 'Authorization')
         type_secret(TOKEN)
         keys(b'\r', 'Reserved header')
         assert user.read_bytes() == initial
@@ -67,7 +67,9 @@ def main():
         assert user.read_bytes() == initial
         keys(b'\re' + DOWN, 'Enter stage')
         type_secret(TOKEN)
-        keys(b'\r' + SAVE, 'Saved')
+        keys(b'\r' + SAVE[:-1], 'Enter save')
+        keys(b'\r', 'Restart now')
+        keys(b'\r', 'Saved')
         assert json.loads(user.read_bytes())['extra_headers'] == {'X-Demo': TOKEN.decode()}
         before = user.read_bytes()
         keys(b'\rax-DEMO' + DOWN, 'x-DEMO')
@@ -85,7 +87,7 @@ def main():
         assert saved['mcp_servers']['demo'] == dict(transport='stdio', command='/never/start',
                                                     args=[ARG.decode()], env={'KEY': 'MCP_TEST'})
         assert saved['extra_headers'] == {'X-Demo': TOKEN.decode()}
-        keys(HOME + b']' + DOWN * 4 + b'\r', 'User only')
+        keys(HOME + b']' + DOWN * 6 + b'\r', 'User only')
         keys(END + UP * 7 + b'\ra/tmp/skills\r', 'Pending: 1')
         keys(b'[', '2. /tmp/skills')
         keys(DOWN + b'd', '2. /tmp/skills')

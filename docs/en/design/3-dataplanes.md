@@ -52,6 +52,8 @@ The store syncs the final foreground batch and publishes its head in `meta.json`
 
 The launch fingerprint includes `PATH` and `HOME` but excludes terminal, pane, window and connection variables such as `TERM`, `TMUX_PANE`, `WINDOWID`, `DISPLAY`, `SSH_TTY`, `SSH_CONNECTION`, `SSH_AUTH_SOCK` and `MOSH_*`. Resumed commands inherit their current values unless the shell delta overrides them.
 
+New sessions record up to four excluded key variable names in `session_init.key_names` beside `base_env_hash`: the parent, optional worker source, default AA and configured AA. Hanu stores neither their values nor hashes of those values. Resume and `--fork` first exclude the recorded names. On mismatch they also exclude the current key names and retry once. Any remaining mismatch blocks startup. Children inherit neither set, even through a shell delta. A fork keeps the source root. Without recorded names, use the original fingerprint rules below.
+
 Both frontends probe Git once per launch in the launch directory, including `-c`, `--resume` and `/resume` relaunches. `meta.json` keeps only these latest values. Turns and directory changes never refresh them:
 
 - `git_branch`: latest launch's short branch name. `git symbolic-ref` works before the first commit. A detached HEAD gives an empty branch.

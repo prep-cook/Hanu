@@ -47,16 +47,16 @@ def selection(lab, name, source):
 
 def reports(term):
     at = term.submit('/config', None)
-    lines = see(term, '❯ base_url')
-    assert lines[0] == TABS and any(re.match(r'❯ base_url +.*user', l) for l in lines), lines
+    lines = see(term, '❯ Provider')
+    assert lines[0] == TABS and any(re.match(r'❯ Provider +Responses', l) for l in lines), lines
     assert any(re.match(r'  model +fixture +flag', l) for l in lines), lines
     for rows, cols in ((20, 60), (40, 120), (20, 60)):
         _, lines = term.repaint(rows, cols, lambda ls: ls[0] == TABS)
         assert lines[-1].endswith('Esc close') and len(lines[-1]) == cols - 2, lines
     os.write(term.fd, b'\x1b[<65;4;5M\x1b[<65;4;5M')
-    wait(lambda: term.pump(.02) or not any('❯ base_url' in l for l in term.screen.lines()), 'wheel')
+    wait(lambda: term.pump(.02) or not any('❯ Provider' in l for l in term.screen.lines()), 'wheel')
     os.write(term.fd, b'\x1b[H')
-    see(term, '❯ base_url')
+    see(term, '❯ Provider')
     os.write(term.fd, b'\t')
     header = [TABS, '', '  Session · Agents', '', '  this session']
     assert see(term, 'no responses yet')[:5] == header
@@ -146,8 +146,10 @@ def main():
             # The shell moved, but Project still means the launch directory.
             term.submit('/config', None)
             see(term, 'Write to: User')
-            os.write(term.fd, b']' + b'\x1b[B' * 6 + b'\r \r\x13\r')
-            see(term, 'Saved')
+            os.write(term.fd, b']' + b'\x1b[B' * 8 + b'\r \r\x13')
+            see(term, 'Enter save')
+            os.write(term.fd, b'\r')
+            see(term, 'Restart now')
             assert json.loads((project / '.hanu/config.json').read_bytes())['store'] is True
             assert not (project / 'changed/.hanu/config.json').exists()
             close(term, 'FINISHED')

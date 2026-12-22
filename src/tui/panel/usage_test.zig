@@ -705,7 +705,7 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
                 },
                 .config => {
                     const row = try rowText(a, win, 5);
-                    try testing.expect(has(row, "context_window") and has(row, "8192") and has(row, "flag"));
+                    try testing.expect(has(row, "context_window") and has(row, "8192") and has(row, @import("../i18n.zig").of(gold.lang).config.sources.flag));
                 },
                 .usage => {
                     try testing.expectEqualStrings(gold.modes, try rowText(a, win, 2));
@@ -802,7 +802,7 @@ test "Config keeps the caret, controls and error inside short and split frames" 
     defer ar.deinit();
     const a = ar.allocator();
     var panel: Settings = .{ .tab = .config };
-    panel.config.rows = &.{.{ .key = "model", .value = "很長的模型名稱", .source = "project" }};
+    panel.config.rows = &.{.{ .key = "worker_api_key_env", .value = "很長的變數名稱", .source = "project" }};
     _ = panel.key(.{ .codepoint = v.Key.enter }, false);
     panel.config.notice = .invalid;
     for ([_]u16{ 1, 18, 60, 95, 96, 120, 60 }) |cols| {
@@ -862,7 +862,7 @@ test "Config separates all five headings and scrolls to the last setting and bac
                 try testing.expectEqualStrings("", try rowText(a, list, y - 1));
                 try testing.expectEqualStrings(heading, try rowText(a, list, y));
             }
-            if (cols == 120) try testing.expectEqualStrings("  retry.initial_delay_ms  0                project", try rowText(a, list, 11));
+            if (cols == 120) try testing.expectEqualStrings("  retry.initial_delay_ms  0                   專案", try rowText(a, list, 11));
         }
     }
 }
@@ -1321,4 +1321,160 @@ test "collection forms separate fields when tall and keep every field when compa
             }
         }
     }
+}
+
+test "connection cells keep both margins, mask replacements and wrap the reviewed proxy on resize" {
+    const Config = @import("config.zig");
+    const Net = Config.Connection;
+    const token = "TokenForMaskedField";
+    const base = "http://gateway.invalid/" ++ "proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/proxy/" ++ "end-of-path";
+    for (std.enums.values(@import("../i18n.zig").Language)) |lang| {
+        var panel: Settings = .{ .tab = .config };
+        defer panel.deinit();
+        const c = &panel.config;
+        c.rows = &.{.{ .key = "provider", .value = "Responses", .source = "models.json" }};
+        c.net.state = .{ .url = base, .base = base, .destination = base ++ "/responses", .variable = "TEST_VARIABLE", .headers = "X-Proxy", .remote = true };
+        Net.open(c);
+        c.net.op = .save;
+        c.focus = 4;
+        try testing.expect(c.hidden.line.insert(token));
+        for ([_]u16{ 60, 120, 60 }) |cols| {
+            var ar = std.heap.ArenaAllocator.init(testing.allocator);
+            defer ar.deinit();
+            const a = ar.allocator();
+            for ([_]u16{ 1, 4, 7, 20, 40 }) |height| {
+                const win = try testWindow(a, cols, height);
+                c.mode = .connect;
+                try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+                const shown = try screenText(a, win);
+                try testing.expect(!has(shown, token) and !has(shown, "******"));
+                if (height >= 20) {
+                    try testing.expect(has(shown, "*****"));
+                    for (4..height - 2) |y| {
+                        const line = try rowText(a, win, @intCast(y));
+                        try testing.expect(line.len == 0 or mem.startsWith(u8, line, "  "));
+                        try testing.expect(theme.width(line) <= cols - 2);
+                    }
+                }
+                c.mode = .http;
+                c.net.scroll = .{};
+                try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+                if (height < 10) try testing.expect(!c.net.visible);
+                if (height >= 20) {
+                    _ = panel.key(.{ .codepoint = v.Key.end }, false);
+                    try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+                    try testing.expect(c.net.visible);
+                    try testing.expect(has(try screenText(a, win), "end-of-path"));
+                }
+            }
+        }
+        Net.edit(c, true);
+        c.net.fields.getPtr(.id).set("很長的模型名稱很長的模型名稱很長的模型名稱很長的模型名稱很長的模型名稱");
+        c.net.fields.getPtr(.input).set("0.000000001");
+        for ([_]u16{ 60, 120, 60 }) |cols| {
+            var ar = std.heap.ArenaAllocator.init(testing.allocator);
+            defer ar.deinit();
+            const a = ar.allocator();
+            const win = try testWindow(a, cols, 20);
+            try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+            const screen = try screenText(a, win);
+            try testing.expect(has(screen, "0.000000001") and !has(screen, token));
+        }
+    }
+}
+
+test "Restart now during a turn explains the wait and keeps the selection until idle" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    defer panel.deinit();
+    const c = &panel.config;
+    c.rows = &.{.{ .key = "provider", .value = "Responses", .source = "models.json" }};
+    c.mode = .restart;
+    c.busy = true;
+    const win = try testWindow(a, 60, 20);
+    _ = c.key(.{ .codepoint = v.Key.down }, false);
+    try panel.render(a, win, theme.palette(.main), .{});
+    try testing.expect(has(try screenText(a, win), "You can restart when the turn ends."));
+    const enter = v.Key{ .codepoint = v.Key.enter };
+    try testing.expectEqual(.none, c.key(enter, false));
+    try testing.expect(c.mode == .restart and c.net.restart);
+    c.busy = false;
+    try panel.render(a, win, theme.palette(.main), .{});
+    try testing.expect(!has(try screenText(a, win), "when the turn ends"));
+    try testing.expectEqual(.restart, c.key(enter, false));
+}
+
+test "Config translates sources, empty keys and saved providers in list, detail and review" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| {
+        const tw = lang == .@"zh-TW";
+        var panel: Settings = .{ .tab = .config };
+        defer panel.deinit();
+        const c = &panel.config;
+        c.rows = &.{
+            .{ .key = "api_key", .value = "none", .source = "" },
+            .{ .key = "model", .value = "atlas", .source = "user" },
+            .{ .key = "tui", .value = "default", .source = "default" },
+        };
+        const win = try testWindow(a, 120, 40);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const list = try screenText(a, win);
+        try testing.expect(has(list, if (tw) "使用者" else "用户"));
+        try testing.expect(has(list, if (tw) "預設" else "默认"));
+        try testing.expect(has(list, if (tw) "無" else "无"));
+        for ([_][]const u8{ "default", "user", "none" }) |word| try testing.expect(!has(list, word));
+        c.net.state.source_kind = .saved;
+        for ([_]@import("config.zig").Mode{ .list, .summary, .http }) |mode| {
+            c.mode = mode;
+            try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+            try testing.expect(has(try screenText(a, win), if (tw) "已儲存（Responses）" else "已保存（Responses）"));
+        }
+    }
+}
+
+test "Config choice rows show whole options and cycling hints above a labeled price group" {
+    const i18n = @import("../i18n.zig");
+    const Net = @import("config.zig").Connection;
+    for (std.enums.values(m.Language)) |lang| for ([_]u16{ 60, 120 }) |cols| {
+        var ar = std.heap.ArenaAllocator.init(testing.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const win = try testWindow(a, cols, if (cols == 60) 20 else 40);
+        const w = &i18n.of(lang).config;
+        var panel: Settings = .{ .tab = .config };
+        defer panel.deinit();
+        const c = &panel.config;
+        c.rows = &.{.{ .key = "provider", .value = "Responses", .source = "models.json" }};
+        Net.open(c);
+        _ = c.key(.{ .codepoint = '[' }, false);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const row = try rowText(a, win, 4);
+        try testing.expect(has(row, "Claude Messages") and !has(row, kit.glyph.ellipsis));
+        try testing.expect(has(row, if (cols == 60) "5/5" else "DeepSeek"));
+        const x = theme.width(row[0..mem.find(u8, row, "Claude Messages").?]);
+        try testing.expectEqual(theme.palette(.main).focus, win.readCell(x, 4).?.style.fg);
+        try testing.expect(has(try screenText(a, win), w.cycle));
+        c.focus = 3;
+        c.net.state.saved.insert(.messages);
+        _ = c.key(.{ .codepoint = ']' }, false);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const ops = try rowText(a, win, 9);
+        try testing.expect(has(ops, w.operations[1]) and !has(ops, kit.glyph.ellipsis));
+        try testing.expect(has(ops, "2/4") or (has(ops, w.operations[3]) and has(ops, w.operations[4])));
+        try testing.expect(has(try screenText(a, win), w.cycle));
+        Net.edit(c, true);
+        c.net.fields.getPtr(.efforts).set("low,high");
+        c.focus = 3;
+        _ = c.key(.{ .codepoint = '[' }, false);
+        try testing.expectEqualStrings("high", c.net.fields.getPtrConst(.default_effort).text());
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const screen = try screenText(a, win);
+        try testing.expect(has(screen, "low · high") and has(screen, w.cycle));
+        try testing.expect(mem.find(u8, screen, w.price_units).? < mem.find(u8, screen, w.model_fields[6]).?);
+        try testing.expect(!has(try rowText(a, win, win.height - 2), w.price_units));
+    };
 }

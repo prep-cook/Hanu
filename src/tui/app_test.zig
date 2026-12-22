@@ -5056,3 +5056,26 @@ fn onePage(full: bool) !void {
     try s.decoder.feed(&s, "\x1b[F");
     try t.expect(vp.anchor == null);
 }
+
+test "API key edits and rejected pastes never reach history, undo, transcript copy or the composer" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const c = &s.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "api_key", .value = "none", .source = "" }};
+    try s.decoder.feed(&s, "\r]]\x1b[B\x1b[200~bad\npaste\x1b[201~tail");
+    try t.expectEqual(App.Config.Notice.bad_paste, c.notice);
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, "\x15\x1b[200~FQ7N4rKxb2Z9wGv8\x1b[201~\x02\x7f\x12\x10\x0f\x14");
+    try t.expect(c.hidden.line.len != 0);
+    try s.decoder.feed(&s, "\t\x1b[Z");
+    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+    try s.decoder.feed(&s, "example-replacement\x03");
+    try t.expect(s.overlay == null);
+    try t.expectEqual(0, s.editor.history.items.len);
+    try t.expectEqual(0, s.editor.undo.items.len);
+    try t.expectEqual(0, s.editor.bytes.items.len);
+    try t.expectEqual(0, s.view.pending.items.len);
+}

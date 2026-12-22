@@ -127,12 +127,13 @@ pub const Form = struct {
         return if (f.effort == null) words.required else "";
     }
 
-    fn drawLevels(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, y: u16) !void {
+    fn drawLevels(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, y: u16, words: *const Words) !void {
         var x = pal.write(w, y, kit.item_x, kit.glyph.effort, .{ .fg = pal.accent });
         for (levels) |level| {
             if (!f.row().levels.contains(level)) continue;
             const chosen = level == f.effort;
-            const label = if (chosen) try a.print("[{t}]", .{level}) else @tagName(level);
+            const name = if (f.mode == .embedded and level == .none) words.none else @tagName(level);
+            const label = if (chosen) try a.print("[{s}]", .{name}) else name;
             x = pal.write(w, y, x + 2, label, .{ .fg = if (chosen) pal.focus else pal.subtle, .bold = chosen });
         }
     }
@@ -142,7 +143,7 @@ pub const Form = struct {
         f.visible = false;
         if (w.width < 56 or w.height == 0) return;
         if (f.mode == .effort) {
-            try f.drawLevels(a, pal, w, 0);
+            try f.drawLevels(a, pal, w, 0, words);
             f.visible = true;
             return;
         }
@@ -183,7 +184,7 @@ pub const Form = struct {
             _ = kit.flushRight(pal, w, y, c.price, subtle, 0);
             y += 1;
             if (selected) {
-                try f.drawLevels(a, pal, w, y);
+                try f.drawLevels(a, pal, w, y, words);
                 y += 1;
             }
         }
@@ -227,7 +228,7 @@ fn single(a: A, text: Text) !Text {
     return clean.items;
 }
 
-fn rate(a: A, n: u64) !Text {
+pub fn rate(a: A, n: u64) !Text {
     const scale = m.Price.scale;
     if (n % scale == 0) return a.print("{d}", .{n / scale});
     return std.mem.trimEnd(u8, try a.print("{d}.{d:0>9}", .{ n / scale, n % scale }), "0");
@@ -280,7 +281,7 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: 
     } else if (effort) {
         _ = kit.hints(pal, w, h - 3, kit.item_x, &.{words.cycle}, .default);
     } else {
-        _ = kit.hints(pal, w, h - 3, kit.item_x, &.{ words.move, words.cycle }, .default);
+        _ = kit.hints(pal, w, h - 3, kit.item_x, &.{ words.move, words.cycle, words.model_keys }, .default);
     }
     kit.footer(pal, win, h - 1, &.{ words.save, words.session }, &.{words.cancel});
 }
@@ -298,6 +299,7 @@ pub fn outcome(words: *const Words, save: bool, result: Model.Result) Text {
     if (!save) return words.applied;
     if (result.dir_sync_failed) return if (result.project) words.masked_sync else words.sync;
     if (result.launch_error) |err| {
+        if (err == error.UnsupportedEffort and result.effort_flag) return if (result.project) words.masked_effort_flag else words.effort_flag;
         if (err == error.UnsupportedEffort) return if (result.project) words.masked_unsupported else words.unsupported;
         return if (result.project) words.masked_launch else words.launch;
     }

@@ -166,7 +166,15 @@ pub fn PanelIO(comptime App: type) type {
             if (s.opened.load(.monotonic) != opening or s.overlay == null or s.overlay.? != .settings) return;
             const c = &s.overlay.?.settings.config;
             const data = result catch |err| {
+                if (req.action == .save) c.suspendSecrets();
                 c.notice = switch (err) {
+                    error.InvalidCredential => .bad_key,
+                    error.MissingEnvironment => .no_env,
+                    error.InvalidModelsCatalog, error.UnsupportedEffort, error.EffortRequired => .bad_model,
+                    error.InvalidPrice => .bad_price,
+                    error.InvalidCredentials, error.UnsafeCredentials, error.MissingHome, error.ReadableCredentials => .no_store,
+                    error.ReflectedSecret => .unsafe,
+                    error.BindingConflict, error.InsecureHttp => .binding,
                     error.ReservedHeader => .reserved,
                     error.HeaderTooLong => .header_limit,
                     error.InvalidBinding => .bad_binding,
@@ -188,7 +196,7 @@ pub fn PanelIO(comptime App: type) type {
                 c.form_palette = data.palette;
                 return;
             }
-            if (req.action == .save) {
+            if (req.action == .save and data.partial.len == 0) {
                 if (data.palette) |active| s.view.ui.active = active;
                 if (data.language) |lang| s.view.lang = lang;
                 s.display = data.display;

@@ -26,6 +26,17 @@ chmod 600 "$HOME/.config/hanu/credentials"
 
 Hanu never repairs the file automatically. A valid environment key still works. Nested workers and Artificial Analysis use only environment keys. Hanu warns before sending a key over non-loopback HTTP. Use HTTPS for remote gateways. Provider error messages hide the active key and nonempty extra header values.
 
+To store a key in `/config`, choose User:
+
+1. Open Provider. Use `[` and `]` to choose the provider and `↑` and `↓` to move between fields. Check `base_url` and `api_key_env`. You can clear extra headers when changing destinations.
+2. On API key, choose Save or Replace. Press `↓` and type or paste the key. Blank input never deletes a key. Choose Remove to delete the record. Use environment requires a nonempty variable. If you unset it later, Hanu still checks for a matching saved key.
+3. Press `Enter` to stage. If you changed providers, choose a model or press `a` to add one. Separate supported efforts with commas, for example `low,high`. Use `[` and `]` to choose the default effort. Press `e` to edit a model’s prices in USD per million tokens. `Ctrl+G` returns to the Config list.
+4. Press `Ctrl+S`. Check the destination, header names and key source before pressing `Enter`. Non-loopback HTTP requires a second confirmation. After saving, choose Later to keep the current connection or Restart now to reload settings and resume this session.
+
+Switching providers resets `api_key_env` to `HANU_API_KEY`. If review warns that commands in new sessions can read the old variable, unset it in your shell before starting a new session.
+
+Changing `api_key_env` does not require a new session. On resume or `--fork`, Hanu checks the launch environment without the key variables recorded at session creation (names only). If the fingerprint differs, Hanu tries again without the current key variables too. Commands inherit neither set. Other changes to compared variables still block resume. Older sessions without recorded names keep the old check using the current settings.
+
 ## Limit Advisor background tasks
 
 In the project directory, run `hanu config set background.max_tasks 3`, then `hanu config get background.max_tasks` to check the effective value. Project settings can override the user file. In a new interactive Advisor session on Responses, a fourth watch returns `background.max_tasks=3 reached` rather than waiting if three slots are occupied. `/bg ls` shows occupied and running counts.
@@ -140,7 +151,7 @@ If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, Hanu counts
 
 In chat, `/status` shows the current session and key source. `/config` lists where each setting came from. `/usage` and `/cost` open Usage. Use `Tab` or `→` to cycle through Status, Config, Usage and Stats. `Shift+Tab` or `←` goes back. Scroll with `↑`/`↓` and close with `Esc`.
 
-In Config, press `[` or `]` to choose the user or project file. Press `Enter` to edit a setting and again to stage it, or `r` to reset it. Press `Ctrl+S` to review and `Enter` to save. `Esc` discards unsaved changes. The panel shows environment overrides, `base_url` and API key variable names as read-only. Language and theme changes apply on save. `/tui` shows the requested display mode (`tui` or `HANU_TUI`) and the active mode. Both `default` and `fullscreen` currently use inline chat. Other changes apply next session.
+In Config, press `[` or `]` to choose the user or project file. Press `Enter` to edit a setting and again to stage it, or `r` to reset it. Press `Ctrl+S` to review and `Enter` to save. `Esc` discards unsaved changes. Settings supplied by environment variables are read-only. Language and theme changes apply on save. `/tui` shows the requested display mode (`tui` or `HANU_TUI`) and the active mode. Both `default` and `fullscreen` currently use inline chat. Other changes apply next session.
 
 Open `skills_dirs` in either file, or `extra_headers` and `mcp_servers` in the user file. Press `a` to add, `e` to edit or `d` to remove an entry. In the directory list, use `[` and `]` to change the search order. In a form, use `↑` and `↓` to switch fields. Press `Enter` to stage the entry and `Ctrl+G` to return to the main list. Header values and literal arguments are masked on screen but stored as plaintext. Switching tabs or suspending Hanu clears unsaved masked input.
 

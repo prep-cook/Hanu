@@ -36,6 +36,7 @@ pub const glyph = struct {
     pub const gutter = "│";
     /// The newest queued input, the one Alt+Up edits.
     pub const newest = "›";
+    pub const previous = "‹";
     /// The composer scrolled past its first row.
     pub const more = "⋮";
     pub const ellipsis = theme.ellipsis;
@@ -408,6 +409,8 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         .{ "panel/sessions_scan.zig", @embedFile("panel/sessions_scan.zig") },
         .{ "panel/text_viewer.zig", @embedFile("panel/text_viewer.zig") },
         .{ "panel/config_view.zig", @embedFile("panel/config_view.zig") },
+        .{ "panel/connection_view.zig", @embedFile("panel/connection_view.zig") },
+        .{ "panel/connection.zig", @embedFile("panel/connection.zig") },
         .{ "panel/config.zig", @embedFile("panel/config.zig") },
         .{ "panel/hidden.zig", @embedFile("panel/hidden.zig") },
         .{ "panel/report.zig", @embedFile("panel/report.zig") },

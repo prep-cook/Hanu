@@ -302,8 +302,25 @@ pub fn event(s: *App, e: framing.Event) !void {
                 switch (act) {
                     .none, .agents, .stats => {},
                     // The overlay owns the text; keep a copy past the lock.
+                    .catalog => |add| {
+                        if (s.busy()) return;
+                        const id = try kept.allocator().dupe(u8, o.model.form.row().model);
+                        s.closeOverlay();
+                        s.overlay = .{ .settings = .{ .tab = .config } };
+                        opening = s.opened.load(.monotonic);
+                        config_request = .{ .picker = .{ .add = add, .id = id } };
+                    },
                     .model => |save| model_request = try o.model.request(kept.allocator(), save),
-                    .config => |action| config_request = try o.settings.config.request(kept.allocator(), action),
+                    .config => |action| if (action == .restart) {
+                        if (!s.busy()) {
+                            s.next = try s.a.dupe(u8, s.engine.opts.session_id);
+                            s.closeOverlay();
+                            s.quitting = true;
+                            break :blk .close;
+                        }
+                    } else {
+                        config_request = try o.settings.config.request(kept.allocator(), action);
+                    },
                     .session => |asked| picked = try asked.copy(kept.allocator()),
                     .close, .rewind => s.closeOverlay(),
                     .logs => {

@@ -41,7 +41,7 @@ pub const Lines = struct {
         try l.wrapped(width, x, value, .text);
     }
 
-    fn wrapped(l: *Lines, width: u16, x: u16, value: []const u8, tone: Tone) !void {
+    pub fn wrapped(l: *Lines, width: u16, x: u16, value: []const u8, tone: Tone) !void {
         var doc: Doc = .{};
         try doc.replace(l.a, value);
         try doc.layout(l.a, width - x);

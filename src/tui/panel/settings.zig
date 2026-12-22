@@ -121,6 +121,8 @@ fn tabs(pal: *const theme.Palette, body: v.Window, y: u16, labels: []const []con
 pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const theme.Palette, input: Input) !void {
     const pal = if (s.tab == .config) s.config.palette(active) else active;
     const lang = if (s.tab == .config) s.config.language(input.lang) else input.lang;
+    s.config.net.visible = false;
+    if (s.config.net.form) |*form| form.visible = false;
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;

@@ -12,6 +12,7 @@
 `src/app/` 内部按职责拆分：
 
 - `settings.zig` 用启动目录、环境变量和命令行参数处理配置页和模型选择请求。它不向 TUI 传递已保存的敏感值，离线校验列表和映射的修改，与 CLI 共用配置写入逻辑。
+- `connection.zig` 核对配置页的模型目录和凭据绑定，准备写入，并报告已替换的文件。
 - `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。
 - `main.zig` 分派命令。`launch.zig` 检查启动目录、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
 
@@ -55,5 +56,6 @@
 - `panel_io.zig` 负责读取会话、预览、用量快照、代理账本和计划。`panel/overlays.zig` 用标签联合体分派面板。`panel/picker.zig` 绘制回退和日志列表。`panel/text_viewer.zig` 用 `panel/find.zig` 搜索、用 `panel/pager.zig` 读取归档窗口。
 - `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/context.zig` 和 `panel/help.zig` 绘制上下文和帮助面板。
 - `panel/model.zig` 绘制模型和推理强度表单，处理按键。`panel_io.zig` 在视图锁外读取目录并提交选择的副本。
+- `panel/connection.zig` 把模型选择器和隐藏输入字段用于配置页。`panel/connection_view.zig` 绘制表单、确认页和重启选项。
 - `panel/settings.zig` 负责切换和滚动标签页。`panel/status.zig` 显示当前会话。`panel/config.zig` 管理草稿和预览。`panel/hidden.zig` 隐藏输入并清除缓冲区。`panel/config_view.zig` 绘制列表、表单和确认页。`panel/usage.zig` 和 `panel/stats.zig` 共用 `panel/report.zig` 中的表格布局。`panel/stats.zig` 绘制概览和模型视图，并生成当前视图的文本报告。
 - `list_cursor.zig` 与 `line_input.zig` 提供不分配堆内存的视口和单行编辑状态。各语言共用 `i18n/strings.zig`。只有测试构建加载同级 `*_test.zig`，包括 `app_test.zig`、`view_test.zig`、`markdown_test.zig` 以及 `panel/` 下的测试。

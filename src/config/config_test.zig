@@ -1392,13 +1392,8 @@ test "credentials require explicit confirmation for non-loopback HTTP and an abs
     const remote = "http://localhost.example:1234/proxy";
     try t.expectError(error.MissingHome, prepare(a, t.io, "relative", .responses, remote, "fixture", null));
     try t.expectError(error.InsecureHttp, prepare(a, t.io, home, .responses, remote, "fixture", null));
-    const confirm = struct {
-        fn yes(url: []const u8) bool {
-            return mem.eql(u8, url, remote);
-        }
-    }.yes;
-    _ = try prepare(a, t.io, home, .responses, remote, "fixture", confirm);
-    try t.expectError(error.InsecureHttp, prepare(a, t.io, home, .responses, "http://127.example", "fixture", confirm));
+    _ = try prepare(a, t.io, home, .responses, remote, "fixture", remote);
+    try t.expectError(error.InsecureHttp, prepare(a, t.io, home, .responses, "http://127.example", "fixture", remote));
     for ([_][]const u8{ "http://127.0.0.1:8317", "http://[::1]/v1", "http://localhost/v1", "https://example.org" }) |url|
         _ = try prepare(a, t.io, home, .responses, url, "fixture", null);
 }
@@ -1526,4 +1521,52 @@ test "display is a user preference, overridden by HANU_TUI" {
     try t.expectEqualStrings("env", it.source);
     try env.put("HANU_TUI", "invalid");
     try t.expectError(error.InvalidConfig, config.explain(a, t.io, tmp.dir, &env, .{}));
+}
+
+test "saved key after overrides needs both trusted profile and normalized destination" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    const catalog = "{\"version\":1,\"models\":{\"a\":{\"api\":\"chat_completions\",\"profile\":\"glm\"}}}";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data = catalog });
+    try env.put("HANU_MODEL", "a");
+    try env.put("HANU_BASE_URL", "https://gateway.invalid/v1");
+    const good = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    try saveKey(a, tmp.dir, good, "example-only");
+    const changed = "{\"version\":1,\"models\":{\"a\":{\"profile\":\"kimi\"}}}";
+    for ([_]bool{ false, true }) |different_profile| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data = if (different_profile) changed else catalog });
+        for ([_]bool{ false, true }) |different_url| {
+            try env.put("HANU_BASE_URL", if (different_url) "https://gateway.invalid/other" else "https://gateway.invalid/v1/chat/completions/");
+            const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+            const auth = try config.auth.load(a, t.io, cfg, &env);
+            try t.expectEqual(!different_url and !different_profile, auth.source == .saved);
+            try t.expectEqual(auth.source == .saved, auth.key.len != 0);
+        }
+    }
+}
+
+test "model patches keep unrelated literals, edit prices together and never inject JSON" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const orig =
+        \\{"version":1,"models":{"a":{"notes":"local","context_budget":0.2500,"context_window":18446744073709551615,"price":{"input":1.2300,"output":4.50}},"b":{"api":"messages","max_tokens":1}}}
+    ;
+    var patch: config.models.Patch = .{ .id = "a", .add = true };
+    try t.expectError(error.DuplicateEntry, patch.apply(a, orig));
+    patch.add = false;
+    patch.fields.set(.output, "0.000000001");
+    const out = try patch.apply(a, orig);
+    for ([_][]const u8{ "local", "0.2500", "18446744073709551615", "1.2300", "0.000000001", "max_tokens" }) |literal| try t.expect(mem.find(u8, out, literal) != null);
+    for ([_][]const u8{ "0.0000000001", "-1", "1E2", "01", "1,\"x\":1", "1." }) |bad| {
+        patch.fields.set(.output, bad);
+        try t.expectError(error.InvalidPrice, patch.apply(a, orig));
+    }
 }

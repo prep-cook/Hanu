@@ -321,14 +321,19 @@ pub fn explain(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, optio
     var preview: schema.Preview = .{ .options = options };
     const cfg = try resolve(arena, io, project, env, options.flags, .{ .purpose = .run, .diagnostic = options.diagnostic, .preview = &preview });
     if (options.target_bytes) |out| out.* = preview.raw;
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, preview.raw orelse "{}", .{ .parse_numbers = false });
+    return describe(arena, cfg.settings, preview.raw);
+}
+
+/// Describe the same snapshot that supplied the reviewed destination.
+pub fn describe(arena: Allocator, settings: schema.Settings, raw: ?[]const u8) ![]const Item {
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw orelse "{}", .{ .parse_numbers = false });
     const items = try arena.alloc(Item, keys.len);
     inline for (keys, 0..) |key, i| {
         items[i] = .{
             .key = key.name,
             .target = try targetText(arena, root.object, key),
-            .value = try valueText(arena, cfg.settings, key.name),
-            .source = @tagName(cfg.settings.sources[i]),
+            .value = try valueText(arena, settings, key.name),
+            .source = @tagName(settings.sources[i]),
         };
     }
     return items;

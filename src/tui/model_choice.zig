@@ -5,7 +5,11 @@ const rt = @import("hanu_runtime");
 const Text = []const u8;
 const A = std.mem.Allocator;
 
+const Connection = @import("panel/connection.zig");
+
 pub const Row = struct {
+    provider: Connection.Provider = .responses,
+    fields: Connection.Fields = .initFill(""),
     model: Text,
     notes: ?Text,
     levels: std.EnumSet(m.Effort),
@@ -31,6 +35,7 @@ pub const Choice = struct {
 
 pub const Result = struct {
     install: ?rt.Selection,
+    effort_flag: bool = false,
     launch_error: ?anyerror = null,
     /// Name of the environment variable that prevented a save.
     env: ?Text = null,

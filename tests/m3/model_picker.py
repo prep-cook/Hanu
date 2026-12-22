@@ -185,6 +185,8 @@ def nondefault(name, default, running, layer, env):
                 pick(t, DOWN * 2 + b's', SESSION)
             press(t, b'/effort\r', EFFORT)
             warning = running + ' is not your default. s to apply, or save it with /model.'
+            if env:
+                warning = next(iter(env)) + ' sets it. Not saved. s to apply.'
             lines = press(t, b']\r', warning)
             assert lines[-3].strip() == warning and '[high]' in lines[-5], lines
             assert (USER.read_bytes(), PROJECT.read_bytes()) == before
@@ -204,6 +206,7 @@ def nondefault(name, default, running, layer, env):
 def precedence():
     nondefault('project', 'second', 'fixture', dict(model='fixture'), {})
     nondefault('environment', 'fixture', 'second', {}, dict(HANU_MODEL='second'))
+    nondefault('effort-env', 'second', 'fixture', dict(model='fixture'), dict(HANU_REASONING_EFFORT='low'))
     nondefault('temporary', 'fixture', 'second', {}, {})
     for name, layer, cmd, keys, saved, message in [
         ('project-model', dict(model='fixture'), b'/model', DOWN * 2 + b']',
@@ -252,7 +255,7 @@ def invalid_launch():
     with Lab('invalid-launch', reply):
         user = prepare()
         with Terminal('invalid-launch', ['--effort', 'low']) as t:
-            lines = pick(t, DOWN + b']\r', 'Saved and applied. Effort blocks startup here.')
+            lines = pick(t, DOWN + b']\r', 'Saved and applied. --effort blocks startup.')
             assert 'only-high · high' in lines[-1], lines
             assert json.loads(USER.read_bytes()) == dict(user, model='only-high', reasoning_effort='high')
         failed = subprocess.run([exe, 'status', '--effort', 'low'], cwd=project, capture_output=True, timeout=10)

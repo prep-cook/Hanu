@@ -6,7 +6,7 @@
 
 | `NodeKind` | Persisted Contents |
 |---|---|
-| `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, model name, and system prompt hash |
+| `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, excluded key variable names (new sessions only), model name, and system prompt hash |
 | `user_message` | Text plus source `prompt` or `steer` |
 | `model_turn` | `model` (the request model used for pricing), assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
 | `bash_handover` | Closed, non-projecting receipt: call ID, task ID (epoch and ordinal), slot, branch, command hash, timeout, byte count, frozen output and `handed_to_background` |
