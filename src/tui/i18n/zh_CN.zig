@@ -533,7 +533,7 @@ pub const strings: Strings = .{
                 .{ .key = "Ctrl+W / Alt+Backspace", .about = "删除词" },
                 .{ .key = "Ctrl+Y / Alt+Y", .about = "粘贴删除的文本 / 更早的文本" },
                 .{ .key = "Ctrl+_ / Ctrl+/", .about = "撤销" },
-                .{ .key = "大段粘贴", .about = "[pasted N lines]，完整发送" },
+                .{ .key = "大段粘贴", .about = "[粘贴内容：N 行]，完整发送" },
             } },
         },
         .fullscreen = &.{

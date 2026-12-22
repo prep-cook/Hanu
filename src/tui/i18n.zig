@@ -51,6 +51,8 @@ fn kept(word: []const u8) bool {
     if (word.len == 1) return true;
     // A hyphen in prose is not a shortcut or a flag.
     if (std.mem.eql(u8, word, "re-reads") or std.mem.eql(u8, word, "read-only") or std.mem.eql(u8, word, "auto-retry") or std.mem.eql(u8, word, "pre-edit")) return false;
+    // The paste label in /help is translated as in the composer.
+    if (std.mem.eql(u8, word, "[pasted") or std.mem.eql(u8, word, "lines]")) return false;
     // Accented cooking verbs are words, not literal symbols.
     var parts = std.mem.splitSequence(u8, word, "é");
     while (parts.next()) |part| {
@@ -170,4 +172,24 @@ test "every placeholder takes its value in every language" {
     try t.expectEqualStrings(words.no_list, try substitute(a, words.no_list, "x"));
     try t.expect(std.mem.endsWith(u8, try substitute(a, of(.en).chat.lost, "bg-1-1-1"), "No automatic rerun or rollback."));
     try t.expectEqualStrings("无法和 h 建立加密连接", try substitute(a, of(.@"zh-CN").setup.trouble.tls, "h"));
+}
+
+test "/help shows the paste label as the composer draws it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var e: @import("editor.zig").Editor = .{};
+    defer e.deinit(a);
+    e.startPaste();
+    for (0..20) |_| _ = try e.press(a, .{ .codepoint = 0, .text = "x\n" }, true, false, 0);
+    _ = try e.endPaste(a);
+    for (std.enums.values(Language)) |lang| {
+        var buf: [32]u8 = undefined;
+        const label = try std.mem.replaceOwned(u8, a, e.label(&buf, 0, lang), "20", "N");
+        defer a.free(label);
+        var found = false;
+        for (of(lang).help.groups) |g| for (g.rows) |row| {
+            found = found or std.mem.startsWith(u8, row.about, label);
+        };
+        try t.expect(found);
+    }
 }

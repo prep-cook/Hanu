@@ -495,7 +495,7 @@ pub fn PanelIO(comptime App: type) type {
         /// Preview links must outlive the picker. Name images without reading them.
         pub fn previewView(s: *App) !*View {
             const tv = try s.a.create(View);
-            tv.* = .{ .a = s.a, .io = s.io, .host = s.view.host, .model = "", .effort = "", .home_dir = s.view.home_dir, .read_images = false, .ui = .{
+            tv.* = .{ .a = s.a, .io = s.io, .lang = s.view.lang, .host = s.view.host, .model = "", .effort = "", .home_dir = s.view.home_dir, .read_images = false, .ui = .{
                 .active = s.view.ui.active,
                 .borrowed_links = &s.view.ui.link_pool,
             } };

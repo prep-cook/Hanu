@@ -3074,6 +3074,17 @@ test "/resume opens no other session while a turn runs, and does once it ends" {
     try t.expectEqualStrings("other", s.next.?.id);
 }
 
+test "the /resume preview follows the interface language" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    s.view.lang = .@"zh-TW";
+    const preview = try PanelIO.previewView(&s);
+    defer s.a.destroy(preview);
+    defer preview.deinit();
+    try t.expectEqual(m.Language.@"zh-TW", preview.lang);
+}
+
 test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project and resumes one in its launch directory" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
