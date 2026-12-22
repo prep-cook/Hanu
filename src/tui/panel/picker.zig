@@ -32,7 +32,8 @@ pub const Tree = struct {
     }
 
     pub fn init(a: A, r: *rt, lang: m.Language) !Tree {
-        const words = &@import("../i18n.zig").of(lang).viewer;
+        const labels = @import("../i18n.zig").of(lang);
+        const words = &labels.viewer;
         var o: Tree = .{};
         errdefer o.deinit(a);
         try o.info.replace(a, words.navigation);
@@ -47,6 +48,9 @@ pub const Tree = struct {
             const w = &label.writer;
             try w.print("#{d}", .{@backingInt(id)});
             if (batch[0].parent_id) |p| try w.print(" <- #{d}", .{@backingInt(p)}) else try w.print(" {s}", .{words.root});
+            const last = batch[batch.len - 1].kind;
+            if (last == .model_turn and last.model_turn.status == .interrupted)
+                try w.print("  {s}", .{labels.chat.answer_interrupted});
             for (pos.branches) |br| if (br.head == id) try w.print(" [{s}{s}]", .{ if (std.mem.eql(u8, br.name, pos.branch)) @as([]const u8, "*") else "", br.name });
             if (batch[0].kind == .background_result) for (batch) |n| try w.print("  {s}", .{n.kind.background_result.id});
             const text = try summary(tmp, batch);

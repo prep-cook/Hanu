@@ -250,9 +250,15 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.published_upto = s.blocks.items.len; // reported after its batch's commit
         },
         .interrupted => |event| {
+            if (event.answer) |answer| {
+                try finishIncomplete(s, answer, "", &.{}, .cancelled);
+                s.published_upto = s.blocks.items.len;
+                if (event.calls.len == 0) return;
+            }
             const text = try notices.interrupted(s, event);
             defer s.a.free(text);
             _ = try s.block(.interruption, text, false);
+            if (event.answer != null) return;
             const notice = try s.a.print("{s} · {s}", .{ s.words().interrupted, s.words().workspace });
             defer s.a.free(notice);
             try s.note(notice);
@@ -682,6 +688,7 @@ pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
         .user_message => |u| try update(s, .{ .user = u.text }),
         .context_edit => unreachable,
         .model_turn => |turn| {
+            if (turn.status == .interrupted) return finishIncomplete(s, turn.assistant_text, "", &.{}, .cancelled);
             if (turn.status == .incomplete) return finishIncomplete(s, turn.assistant_text, turn.reasoning_summary, turn.tool_calls, .@"error");
             if (turn.reasoning_summary.len != 0) try final(s, .thought, turn.reasoning_summary, null);
             if (turn.assistant_text.len != 0) try final(s, .assistant, turn.assistant_text, null);

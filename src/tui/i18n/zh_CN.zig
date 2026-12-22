@@ -23,6 +23,7 @@ pub const strings: Strings = .{
         .partial = "部分输出",
         .empty_output = "无输出",
         .queued = "排队中",
+        .answer_interrupted = "已中断",
         .incomplete = "内容不完整 · 未纳入模型上下文",
         .stream_cut = "内容不完整 · 工具执行后流式传输中断",
         .effort = "推理强度：N",

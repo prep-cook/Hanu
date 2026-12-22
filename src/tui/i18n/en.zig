@@ -23,6 +23,7 @@ pub const strings: Strings = .{
         .partial = "partial output",
         .empty_output = "no output",
         .queued = "queued",
+        .answer_interrupted = "interrupted",
         .incomplete = "incomplete · not in model context",
         .stream_cut = "incomplete · stream cut off after tool work ran",
         .effort = "N effort",

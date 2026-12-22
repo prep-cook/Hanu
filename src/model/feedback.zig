@@ -54,12 +54,13 @@ pub fn toolLine(a: A, call: m.CallFact) ![]const u8 {
 pub fn interrupted(a: A, event: m.Interruption) ![]const u8 {
     var out: Text = .empty;
     errdefer out.deinit(a);
-    try out.print(a, "Interrupted (/{t})", .{event.action});
+    if (event.answer == null) try out.print(a, "Interrupted (/{t})", .{event.action});
     for (event.calls) |call| {
+        if (out.items.len != 0) try out.append(a, '\n');
         try out.appendSlice(a, switch (call.state) {
-            .ok, .failed, .timed_out, .handed_to_background => "\n  Result available: ",
-            .cancelled => "\n  Cancelled while running; partial side effects possible: ",
-            .not_started => "\n  Planned but never started; no side effects: ",
+            .ok, .failed, .timed_out, .handed_to_background => "  Result available: ",
+            .cancelled => "  Cancelled while running; partial side effects possible: ",
+            .not_started => "  Planned but never started; no side effects: ",
             .queued, .running, .unknown => unreachable,
         });
         try appendCall(&out, a, call);

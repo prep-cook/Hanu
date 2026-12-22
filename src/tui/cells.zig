@@ -416,6 +416,7 @@ pub fn expand(c: Ctx, n: usize, earlier: bool, size: []const u8) !Label {
 
 fn incomplete(c: Ctx, reason: m.StopReason) []const u8 {
     const words = &i18n.of(c.lang).chat;
+    if (reason == .cancelled) return words.answer_interrupted;
     return if (reason == .stream_dropped_after_tool) words.stream_cut else words.incomplete;
 }
 

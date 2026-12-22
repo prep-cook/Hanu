@@ -11,7 +11,7 @@ In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs o
 | `Enter` | Send. During a turn, queue the message to steer it |
 | `Alt+Enter`, `Shift+Enter` | New line |
 | `Alt+↑` on an empty draft | Take back the newest queued message |
-| `Esc`, `Ctrl+C`, `/cancel` | Cancel the turn and pause the queue. The next message sends the paused ones first |
+| `Esc`, `Ctrl+C`, `/cancel` | Stop the turn and pause the queue. Hanu keeps any answer text so you can ask it to continue. Queued messages go first when you send again |
 | `Ctrl+C` when idle | Clear the draft. Twice within 1.5 s on an empty draft exits |
 | `/exit` | Exit. Queued messages are not saved |
 | `Ctrl+Z` | Suspend; `fg` returns |

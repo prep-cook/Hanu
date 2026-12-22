@@ -44,6 +44,7 @@ pub const Chat = struct {
     partial: []const u8,
     empty_output: []const u8,
     queued: []const u8,
+    answer_interrupted: []const u8,
     incomplete: []const u8,
     stream_cut: []const u8,
     effort: []const u8,
