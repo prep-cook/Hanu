@@ -505,9 +505,9 @@ def check_hierarchy():
         assert re.fullmatch(r'[·∘○◎◉●◈] g\(\)\{ git \(↓ 6 tokens\) · esc to interrupt', live[c-2]), live[c-2]
         assert live[-1] == '◆ Hanu  fixture · medium · /tmp/project (main) · ctx ~22% · 209k/922k', live[-1]
         # The dim command stays above the failure. Live output is in Ctrl+O.
-        assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed'], live
+        assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed (ctrl+o to expand)'], live
         assert sum(bool(re.fullmatch(r'  ⎿  \$ g\(\)\{ git .* · exit 1', row)) for row in live) == 1, live
-        head = live.index('● Running 64 shell commands… · 1 failed')
+        head = live.index('● Running 64 shell commands… · 1 failed (ctrl+o to expand)')
         hint = live[head+1]
         assert hint.startswith(latest) and ' · ' not in hint, live
         colors = re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', raw[:raw.rindex(hint.removeprefix('  ⎿  '))])
@@ -576,7 +576,7 @@ def check_hierarchy():
         settle(lambda: (project / 'reached70').exists(), 10)
         _, live = inline()
         # No text between the batches: all 70 calls stay in the one open group.
-        assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 70 shell commands… · 1 failed'], live
+        assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 70 shell commands… · 1 failed (ctrl+o to expand)'], live
         assert 'LIVE-70' not in '\n'.join(live)
         at = len(t.raw)
         (project / 'release70').touch()
@@ -622,10 +622,10 @@ def check_hierarchy():
             settle(lambda: any(row.startswith('  ⎿  $ echo LIVE-QUEUE') for row in t.screen.lines()))
             _, queue = inline()
             print('102 real ready notices:\n'+'\n'.join(queue),flush=True)
-            assert queue.count('● Running 2 shell commands… · 1 failed') == 1 and not any(row.startswith('● Bash(') for row in queue), queue
+            assert queue.count('● Running 2 shell commands… · 1 failed (ctrl+o to expand)') == 1 and not any(row.startswith('● Bash(') for row in queue), queue
             assert '  ⎿  $ pwd · no exit code' in queue
             assert '     LIVE-QUEUE' not in queue, queue
-            assert queue[queue.index('● Running 2 shell commands… · 1 failed')+1].startswith('  ⎿  $ echo LIVE-QUEUE'), queue
+            assert queue[queue.index('● Running 2 shell commands… · 1 failed (ctrl+o to expand)')+1].startswith('  ⎿  $ echo LIVE-QUEUE'), queue
             assert [row for row in queue if row.startswith('○ Bash(')] == ['○ Bash(true queue-0)', '○ Bash(true queue-1)']
             assert '  +98 queued' in queue
             send(b'/theme sky\r')

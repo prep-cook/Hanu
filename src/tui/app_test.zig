@@ -2138,14 +2138,14 @@ test "real layout commits published cells once and paints the live chrome on the
     const status = try screenRow(a, win, 9);
     try t.expect(std.mem.find(u8, status, "echo hello") == null and std.mem.endsWith(u8, status, " · esc to interrupt"));
     try t.expectEqualStrings("❯ request", try screenRow(a, win, 0));
-    try t.expectEqualStrings("● Running 1 shell command…", try screenRow(a, win, 2));
+    try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
     try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
     for (4..9) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
     try projection.update(&app.view, .{ .tool_summary = .{ .id = "x", .output = "hello\n", .code = 0, .failed = false, .bytes = 6, .ms = 3 } });
     try projection.update(&app.view, .{ .published = @fromBackingInt(1) });
     try Frame.paint(&app, a, &out.writer, 14, 60, null);
     try t.expectEqual(2, app.region.tail.items.len);
-    try t.expectEqualStrings("● Running 1 shell command…", try screenRow(a, win, 2));
+    try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
     try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
     for (4..9) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
     try projection.update(&app.view, .{ .answer = "done." });
@@ -4193,7 +4193,7 @@ test "Ctrl+B hint starts strictly after two seconds from spawn without output" {
         s.view.tmux = elapsed == 3000;
         try chrome.render(&s.view, a, w, &.{});
         try t.expectEqual(3, s.view.ui.live_rows);
-        try t.expectEqualStrings("● Running 1 shell command…", try screenRow(a, w, 0));
+        try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, w, 0));
         try t.expectEqualStrings("  ⎿  $ sleep 30", try screenRow(a, w, 1));
         try t.expectEqualStrings("❯ Queue another message…", try screenRow(a, w, 9));
         const status = try screenRow(a, w, 7);
@@ -4882,7 +4882,7 @@ test "fullscreen keeps a running group just below the prompt and Ctrl+B on statu
         try chrome.render(view, a, win, &s.editor);
         try t.expectEqualStrings("❯ request", try screenRow(a, win, 0));
         try t.expectEqualStrings("", try screenRow(a, win, 1));
-        try t.expectEqualStrings("● Running 1 shell command…", try screenRow(a, win, 2));
+        try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
         try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
         for (4..7) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
         const status = try screenRow(a, win, 7);

@@ -26,6 +26,10 @@ def steady_groups(fullscreen=None):
             at = term.submit(f'check commands {turn}', 'working')
             positions = []
 
+            def visible(text):
+                term.pump(.05)
+                return not term.screen.syncing and any(row.rstrip('▕ ') == text for row in term.screen.lines())
+
             def sample():
                 term.pump(.05)
                 if term.screen.syncing: return
@@ -34,10 +38,16 @@ def steady_groups(fullscreen=None):
                     lines = [line.removesuffix('▕').rstrip() for line in lines]
                 for y, line in enumerate(lines):
                     if line.startswith(('● Running 1 shell', '● Running 2 shell')):
+                        assert line.endswith(' (ctrl+o to expand)'), line
                         positions.append(y)
                         assert y == lines.index(f'❯ check commands {turn}') + 2, lines
                         assert lines[y+1].startswith('  ⎿  $ seq 101 104') and not lines[y+2], lines
                         assert '     104' not in lines, lines
+                        if turn == 0 and len(positions) == 1:
+                            os.write(term.fd, b'\x0f')
+                            wait(lambda: visible('     104'), 'live output in Ctrl+O')
+                            os.write(term.fd, b'\x0f')
+                            wait(lambda: visible(line), 'running group restored')
                         (project / f'seen-{turn * 3 + int(line.split()[2])}').touch()
                     elif line.startswith('● Ran 2 shell commands') and lines[y+2].startswith('◆ Finished'):
                         return y

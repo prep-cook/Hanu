@@ -344,7 +344,7 @@ test "the group line fits 60 and 120 columns in every language" {
         try t.expect(mem.startsWith(u8, line, "● "));
         try t.expect(mem.find(u8, line, words) != null and mem.find(u8, line, try counted(a, text.failed, 1)) != null);
         try t.expect(theme.width(line) <= cols);
-        try t.expectEqual(open, mem.find(u8, line, text.expand) == null);
+        try t.expect(mem.endsWith(u8, line, try a.print(" ({s})", .{text.expand})));
     };
 }
 

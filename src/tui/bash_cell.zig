@@ -359,7 +359,7 @@ pub fn Bash(comptime C: type) type {
                 x = kit.separator(pal, w, y, x, .default);
                 x = pal.write(w, y, x, failure, .{ .fg = pal.@"error" });
             }
-            if (!g.open and w.width -| x >= theme.width(text.expand) + 3)
+            if ((!g.open or c.running_expand) and w.width -| x >= theme.width(text.expand) + 3)
                 _ = kit.dim(pal, w, y, x, try c.a.print(" ({s})", .{text.expand}));
         }
 

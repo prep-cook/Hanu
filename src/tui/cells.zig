@@ -213,6 +213,7 @@ pub const Ctx = struct {
     links: ?Doc.Links = null,
     tick: i64 = 0,
     fold: Fold = .committed,
+    running_expand: bool = true, // Progress follow does not bind Ctrl+O.
     thinking: bool = true, // the viewer's Ctrl+T
     home: []const u8 = "",
     head: Head = .{},

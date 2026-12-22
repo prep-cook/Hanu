@@ -54,7 +54,7 @@ test "a single Bash call hides output until done, then shows five lines and a fo
     try projection.update(&view, .{ .tool_preview = .{ .id = "k", .text = lines.items, .total = lines.items.len } });
     const w = try testWindow(a, 60, 24);
     try transcript.paint(&view, &view.ui.chat, a, w, 0);
-    const running = [_][]const u8{ "● Running 1 shell command…", "  ⎿  $ test", "", "○ Bash(true)" };
+    const running = [_][]const u8{ "● Running 1 shell command… (ctrl+o to expand)", "  ⎿  $ test", "", "○ Bash(true)" };
     for (running, 0..) |want, y| try t.expectEqualStrings(want, try rowText(a, w, @intCast(y)));
     try projection.update(&view, .{ .tool_summary = .{ .id = "k", .output = lines.items, .code = 0, .failed = false, .bytes = lines.items.len, .ms = 180 } });
     view.palette().canvas(w);
@@ -2553,7 +2553,7 @@ test "an open group stays two rows from the first call through thinking, output 
         try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
         try projection.update(&view, .{ .tool_started = id });
         const want: []const []const u8 = &.{
-            if (i == 1) "● Running 1 shell command…" else try a.print("● Running {d} shell commands…", .{i}),
+            if (i == 1) "● Running 1 shell command… (ctrl+o to expand)" else try a.print("● Running {d} shell commands… (ctrl+o to expand)", .{i}),
             try a.print("  ⎿  $ {s}", .{cmd}),
             "",
         };
@@ -2592,9 +2592,11 @@ test "an open group holds the latest command for 700 ms above a failure" {
     try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "one\ntwo\nthree\nfour\n", .total = 19 } });
     const w = try testWindow(a, 60, 8);
     const first = try liveRows(a, &view, w, 1000);
-    const want = [_][]const u8{ "● Running 2 shell commands…", "  ⎿  $ zig build test", "" };
+    const want = [_][]const u8{ "● Running 2 shell commands… (ctrl+o to expand)", "  ⎿  $ zig build test", "" };
     try t.expectEqual(want.len, first.len);
     for (want, first) |line, got| try t.expectEqualStrings(line, got);
+    const narrow = try liveRows(a, &view, try testWindow(a, 45, 8), 1000);
+    try t.expectEqualStrings("● Running 2 shell commands…", narrow[0]);
     // The call fails: the hint stays above its tail.
     try projection.update(&view, .{ .tool_summary = .{ .id = "b", .output = "", .code = 1, .failed = true, .bytes = 0, .ms = 5 } });
     const failed = try liveRows(a, &view, w, 1100);
@@ -2603,7 +2605,7 @@ test "an open group holds the latest command for 700 ms above a failure" {
     // A quick call later the hint still holds `zig build test`, in the same place.
     try runCall(&view, "c", "git status", 0, "");
     const held = try liveRows(a, &view, w, 1500);
-    try t.expectEqualStrings("● Running 3 shell commands… · 1 failed", held[0]);
+    try t.expectEqualStrings("● Running 3 shell commands… · 1 failed (ctrl+o to expand)", held[0]);
     try t.expectEqualStrings(failed[1], held[1]);
     try t.expectEqualStrings(failed[2], held[2]);
     const moved = try liveRows(a, &view, w, 1700);
@@ -2758,7 +2760,7 @@ test "an open group keeps each failed call's label and tail while the next call 
     try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "tick\n", .total = 5 } });
     const got = try liveRows(a, &view, w, 1000);
     try t.expectEqualDeep(failed[2..], got[2..]);
-    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed", "  ⎿  $ sleep 60", "  ⎿  $ make · exit 2", "     e1", "     e2", "" };
+    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed (ctrl+o to expand)", "  ⎿  $ sleep 60", "  ⎿  $ make · exit 2", "     e1", "     e2", "" };
     try t.expectEqual(want.len, got.len);
     for (want, got) |line, row| try t.expectEqualStrings(line, row);
 }
