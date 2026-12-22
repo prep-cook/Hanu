@@ -222,6 +222,7 @@ pub const Sessions = struct {
     gone: []const u8,
     moved: []const u8,
     cannot: []const u8,
+    running_elsewhere: []const u8,
     bg: []const u8,
     now: []const u8,
     minutes: []const u8,

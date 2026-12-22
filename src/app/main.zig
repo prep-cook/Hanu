@@ -104,7 +104,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (command == .run) {
             if (launch.sid) |sid| {
-                if (!launch.started and (parsed.fork or agent.Issue.from(err) != null))
+                if (!launch.started and (parsed.fork or err == error.SessionRunning or agent.Issue.from(err) != null))
                     return agent.sessionFailure(arena, sid, json, out, err);
             }
             if (err == error.WriteFailed) return err;

@@ -1,5 +1,6 @@
 """Exercise the real resolver. Only the loopback server sees fixture secrets."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -86,6 +87,16 @@ class Credentials(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn(b'Key: ' + label.encode(), result.stdout)
         return result.stderr
+
+    def test_running(self):
+        self.env['HANU_API_KEY'] = live
+        self.assertEqual(self.invoke('--session-id', 'held', '--json-events').returncode, 0)
+        with next(self.root.rglob('session.jsonl')).open() as journal:
+            fcntl.flock(journal, fcntl.LOCK_EX)
+            result = self.invoke('--resume', 'held', '--json-events')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b'session held is running in another process', result.stderr)
+            self.assertEqual(json.loads(result.stdout)['start_error']['code'], 'SessionRunning')
 
     def test_precedence(self):
         self.status('env HANU_API_KEY', HANU_API_KEY=live)

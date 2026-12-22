@@ -199,6 +199,7 @@ pub const strings: Strings = .{
         .checksum = "已損毀或由舊版寫入",
         .gone = "已移除",
         .moved = "啟動資料夾已移動或不存在",
+        .running_elsewhere = "其他程序正在使用這個工作階段",
         .cannot = "無法繼續：",
         .bg = "背景工作",
         .now = "剛剛",

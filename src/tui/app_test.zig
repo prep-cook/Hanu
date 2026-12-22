@@ -3013,7 +3013,7 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     // Another Hanu takes `other` after the list was read.
     const taken = try other.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
     defer taken.close(t.io);
-    for ([_]struct { []const u8, Index.State, []const u8 }{ .{ "other", .busy, "in use" }, .{ "broken", .damaged, "damaged" } }) |c| {
+    for ([_]struct { []const u8, Index.State, []const u8 }{ .{ "other", .busy, "running in another process" }, .{ "broken", .damaged, "damaged" } }) |c| {
         try s.decoder.feed(&s, "\x15");
         try s.decoder.feed(&s, c[0]);
         try t.expectEqualStrings(c[0], s.overlay.?.sessions.index.chosen().?.id);

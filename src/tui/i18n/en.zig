@@ -199,6 +199,7 @@ pub const strings: Strings = .{
         .checksum = "damaged or written by an older version",
         .gone = "removed",
         .moved = "launch folder moved or missing",
+        .running_elsewhere = "session is running in another process",
         .cannot = "Cannot resume: ",
         .bg = "bg",
         .now = "now",

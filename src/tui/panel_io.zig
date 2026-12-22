@@ -574,7 +574,7 @@ pub fn PanelIO(comptime App: type) type {
                 _ = old.refuse(p.project, p.id, why);
             }
             var buf: [160]u8 = undefined;
-            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s}{s}", .{ old.words.cannot, why.text(old.words) }));
+            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s}{s}", .{ old.words.cannot, why.refusal(old.words) }));
         }
 
         /// Ctrl+R in /resume: name `p` under its journal lock, so a session another
