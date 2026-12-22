@@ -1530,6 +1530,26 @@ test "display is a user preference, overridden by HANU_TUI" {
     try t.expectError(error.InvalidConfig, config.explain(a, t.io, tmp.dir, &env, .{}));
 }
 
+test "symbols is a user preference, overridden by HANU_SYMBOLS" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const symbols = comptime config.schema.keyIndex("symbols");
+    try t.expectEqualStrings("\"auto\"", (try config.explain(a, t.io, tmp.dir, &env, .{}))[symbols].value);
+    try t.expectError(error.UserOnlyKey, config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "symbols", .text = "ascii" }}));
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "symbols", .text = "1" }}));
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "symbols", .text = "nerd" }});
+    try t.expectEqualStrings("\"nerd\"", (try config.explain(a, t.io, tmp.dir, &env, .{}))[symbols].value);
+    try env.put("HANU_SYMBOLS", "ascii");
+    try t.expectEqualStrings("\"ascii\"", (try config.explain(a, t.io, tmp.dir, &env, .{}))[symbols].value);
+    try env.put("HANU_SYMBOLS", "emoji");
+    try t.expectError(error.InvalidConfig, config.explain(a, t.io, tmp.dir, &env, .{}));
+}
+
 test "saved key after overrides needs both trusted profile and normalized destination" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

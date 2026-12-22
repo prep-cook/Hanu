@@ -731,3 +731,89 @@ test "command hints run their commands and a task row opens its log" {
     defer got.release(t.allocator);
     try t.expectEqualDeep(call.token, got.data.command.move_to_background);
 }
+
+const symbols = @import("symbols.zig");
+
+/// Every cell as painted, for a comparison with the same frame in another set.
+fn cells(c: *Chat) ![]v.Cell {
+    return c.arena.allocator().dupe(v.Cell, c.vx.screen.buf);
+}
+
+/// The frame again in ASCII: same widths and styles, and only what the console draws.
+fn sameInAscii(c: *Chat) !void {
+    c.app.region.symbols = .unicode;
+    try c.paint();
+    const before = try cells(c);
+    c.app.region.symbols = .ascii;
+    try c.paint();
+    var replaced: usize = 0;
+    for (before, c.vx.screen.buf) |was, now| {
+        const g = now.char.grapheme;
+        try t.expectEqual(was.char.width, now.char.width);
+        try t.expect(was.style.eql(now.style));
+        const whole = std.mem.eql(u8, was.char.grapheme, "▀") and was.style.fg.eql(was.style.bg);
+        try t.expectEqualStrings(if (whole) "█" else symbols.glyph(.ascii, was.char.grapheme), g);
+        try t.expect(g.len < 2 or std.mem.find(u8, symbols.console_font, g) != null);
+        replaced += @intFromBool(!std.mem.eql(u8, was.char.grapheme, g));
+    }
+    try t.expect(replaced != 0);
+}
+
+test "ASCII replaces glyphs cell for cell in chat, panels, inline and late rows, and never in the text" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.twoGroups();
+    try c.update(.{ .answer = "Done ✓ and saved…\n\n> quoted\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |" });
+    try sameInAscii(&c);
+    const at = c.find("Done + and saved.").?;
+    try c.mouse(0, at.x, at.y, false);
+    try c.mouse(32, at.x + 16, at.y, false);
+    try t.expectEqualStrings("Done ✓ and saved…", try release(&c, at.x + 16, at.y));
+    try c.send("\x0f"); // the open group
+    try sameInAscii(&c);
+    try c.send("\x06"); // find, in the transcript viewer
+    try sameInAscii(&c);
+    c.app.closeOverlay();
+    try c.send("/"); // the popup
+    try sameInAscii(&c);
+    try c.send("\x15");
+
+    // The primary screen, whose committed rows keep the original.
+    try c.vx.exitAltScreen(c.tty.writer());
+    c.app.view.ui.fullscreen = false;
+    try c.app.region.start(&c.vx, c.tty.writer(), rows, cols, 0);
+    try sameInAscii(&c);
+    var kept = false;
+    for (c.app.region.tail.items) |row| kept = kept or std.mem.find(u8, row.bytes, "Done ✓ and saved…") != null;
+    try t.expect(kept);
+    try c.update(.{ .answer = "Late ✓" });
+    try c.update(.{ .status = .{ .done = .{} } });
+    c.tty.writer().end = 0;
+    Frame.printLate(&c.app);
+    try t.expect(std.mem.find(u8, c.tty.writer().buffered(), "* Late +\n") != null);
+}
+
+test "a half block of one colour is a full block on the console, whose backgrounds are dim" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.paint();
+    const w = c.vx.window();
+    w.clear();
+    theme.chick(theme.palette(.main), w, 0, 1);
+    try symbols.render(.ascii, &c.vx, c.tty.writer());
+    try t.expectEqualStrings("█▀▄▀██▀▀", try c.line(0));
+}
+
+test "Nerd Font replaces only the pictures" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.update(.{ .user = "request" });
+    try c.update(.{ .answer = "π ≈ 3.14 ✓" });
+    c.app.region.symbols = .nerd;
+    try c.paint();
+    try t.expect(c.find("\u{f0142} request") != null);
+    try t.expect(c.find("◆ π ≈ 3.14 \u{f012c}") != null);
+}

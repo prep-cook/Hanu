@@ -142,7 +142,7 @@ def quick_clicks(t):
     close(t)
 
     # Config is no longer a target once clicked; a key and Ctrl+S review follow.
-    keys(t, b'/config\r]' + END + UP * 7 + b'\ra/tmp/more\r' + BACK + HOME, 'User only')
+    keys(t, b'/config\r]' + END + UP * 8 + b'\ra/tmp/more\r' + BACK + HOME, 'User only')
 
     def config_tab():
         if 'Enter save' in '\n'.join(t.screen.lines()):
@@ -306,7 +306,7 @@ def click_connection(t):
     assert not t.screen.mouse_modes
     # In Project the first row is locked, so review and save share a cell.
     path = project/'.hanu/config.json'
-    keys(t, b'/config\r]' + END + UP * 7 + b'\ra/tmp/skills\r' + BACK + HOME, 'User only')
+    keys(t, b'/config\r]' + END + UP * 8 + b'\ra/tmp/skills\r' + BACK + HOME, 'User only')
     click_through(t, 'Ctrl+S review', 'Enter save', path, 'Saved')
     close(t)
     quick_clicks(t)

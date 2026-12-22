@@ -70,6 +70,7 @@ const RetryPatch = struct {
 
 pub const Transport = provider.segment.Mode;
 pub const Language = @import("hanu_model").Language;
+pub const Symbols = @import("hanu_model").Symbols;
 
 // Configuration validates names only. The interactive frontend resolves them.
 pub fn validNamePart(name: []const u8) bool {
@@ -137,6 +138,7 @@ const Patch = struct {
     transport: ?Transport = null,
     language: ?Language = null,
     tui: ?Display = null,
+    symbols: ?Symbols = null,
     reasoning_effort: ?[]const u8 = null,
     store: ?bool = null,
     handoff_note: ?bool = null,
@@ -209,6 +211,7 @@ pub const Settings = struct {
     sources: [keys.len]Source = @splat(.default),
     theme: []const u8 = "main",
     tui: Display = .default,
+    symbols: Symbols = .auto,
     /// Unset: a run takes it from the locale (`localeLanguage`).
     language: ?Language = null,
     base_url: []const u8 = "http://127.0.0.1:8317/v1",
@@ -379,7 +382,7 @@ pub const Settings = struct {
             .window = patch.context_window,
             .effort = patch.reasoning_effort,
         };
-        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "language", "tui", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
+        inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "language", "tui", "symbols", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| s.assign(k, source, v);
         if (patch.extra_headers) |obj| try s.headers(arena, obj, source);
         inline for (@typeInfo(BackgroundPatch).@"struct".field_names) |k|
@@ -530,6 +533,7 @@ pub const keys = [_]Key{
     .{ .name = "theme", .env = "HANU_THEME", .kind = .string },
     .{ .name = "language", .env = "HANU_LANGUAGE", .kind = .string },
     .{ .name = "tui", .env = "HANU_TUI", .kind = .string, .user_only = true },
+    .{ .name = "symbols", .env = "HANU_SYMBOLS", .kind = .string, .user_only = true },
     .{ .name = "transport", .env = "HANU_TRANSPORT", .kind = .string },
     .{ .name = "store", .env = "HANU_STORE", .kind = .boolean, .user_only = true },
     .{ .name = "handoff_note", .env = "HANU_HANDOFF_NOTE", .kind = .boolean },

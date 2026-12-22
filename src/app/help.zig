@@ -179,7 +179,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
 ++ environmentHelp() ++
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
     \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env,
-    \\  providers, mcp_servers, store, tui (not in .hanu/config.json)
+    \\  providers, mcp_servers, store, tui, symbols (not in .hanu/config.json)
     \\Exit codes: 0 ok, 1 failure, 2 usage error, 3 hard limit, 4 unknown effects,
     \\  77 no API key, 124 hard timeout, 130 cancelled
     \\

@@ -85,8 +85,10 @@ pub fn runLimits(env: *const Env, cli: Limits) !Limits {
 
 /// The interface language the locale asks for. The first nonempty of
 /// `LC_ALL`, `LC_MESSAGES` and `LANG` decides: `zh_TW`, `zh_HK` and `zh_Hant`
-/// give zh-TW, any other `zh` gives zh-CN, everything else English.
+/// give zh-TW, any other `zh` gives zh-CN, everything else English. The Linux
+/// console has no Chinese font, so it is always English.
 pub fn localeLanguage(env: *const Env) schema.Language {
+    if (mem.eql(u8, env.get("TERM") orelse "", "linux")) return .en;
     const locale = for ([_][]const u8{ "LC_ALL", "LC_MESSAGES", "LANG" }) |name| {
         if (env.get(name)) |v| if (v.len != 0) break v;
     } else return .en;
@@ -187,6 +189,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
         if (environment(env, "context_budget")) |v| env_layer.budget = try SoftBudget.parse(v);
         if (environment(env, "theme")) |v| s.assign("theme", .env, try schema.themeName(v));
         if (environment(env, "tui")) |v| s.assign("tui", .env, std.meta.stringToEnum(schema.Display, v) orelse return error.InvalidConfig);
+        if (environment(env, "symbols")) |v| s.assign("symbols", .env, std.meta.stringToEnum(schema.Symbols, v) orelse return error.InvalidConfig);
         if (environment(env, "language")) |v| s.assign("language", .env, std.meta.stringToEnum(schema.Language, v) orelse return error.InvalidLanguage);
         if (s.language == null) s.assign("language", .locale, localeLanguage(env));
         if (environment(env, "retry.enabled")) |v| s.assign("retry.enabled", .env, try parseBool(v));

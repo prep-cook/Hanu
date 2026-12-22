@@ -22,6 +22,7 @@ const term = @import("term.zig");
 const i18n = @import("i18n.zig");
 const history = @import("transcript.zig");
 const projection = @import("projection.zig");
+const symbols = @import("symbols.zig");
 
 const Opener = @import("opener.zig").Opener(App);
 const Worker = @import("worker.zig").Worker(App);
@@ -690,6 +691,7 @@ pub const Preferences = struct {
     status: Status.Data = .{},
     started: ?*bool = null,
     theme: []const u8,
+    symbols: m.Symbols = .auto,
     language: m.Language,
     config_dir: ?[]const u8,
     /// Borrowed until run returns; null without a private cache.
@@ -762,6 +764,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         defer std.debug.unlockStderr();
         for (taken.items) |n| stderr.file_writer.interface.print("{s}\n", .{n.text}) catch {};
     };
+    const set = symbols.resolve(base, prefs.symbols);
     const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
@@ -814,7 +817,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .tmux = base.get("TMUX") != null,
             .zone = if (zone) |*z| z else null,
             .twelve_hour = Turn.timeLocale(gpa, io, base),
-            .reduced_motion = if (base.get("NO_MOTION")) |value| value.len != 0 else false,
+            .reduced_motion = set == .nerd or if (base.get("NO_MOTION")) |value| value.len != 0 else false,
             .home_dir = prefs.home,
             .role = opts.identity.role,
             .version = @import("features").version,
@@ -833,7 +836,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         .terminal = &vx,
         .tty = &tty,
         .held = true, // raw since term.open
-        .region = .{ .a = gpa },
+        .region = .{ .a = gpa, .symbols = set },
         .chosen = prefs.chosen,
     };
     defer app.view.deinit();

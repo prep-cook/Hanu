@@ -17,13 +17,28 @@ pub const Language = enum {
     @"zh-TW",
     @"zh-CN",
 
-    /// The exact name only: std.json alone would also read `1` or `"1"` as `zh-TW`.
-    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Language {
-        if (try source.peekNextTokenType() != .string) return error.InvalidEnumTag;
-        const name = try std.json.innerParse([]const u8, a, source, options);
-        return std.meta.stringToEnum(Language, name) orelse error.InvalidEnumTag;
-    }
+    pub const jsonParse = ByName(Language).jsonParse;
 };
+/// The symbols the TUI draws with. `auto` follows the terminal.
+pub const Symbols = enum {
+    auto,
+    unicode,
+    nerd,
+    ascii,
+
+    pub const jsonParse = ByName(Symbols).jsonParse;
+};
+
+/// The exact name only: std.json alone would also read `1` or `"1"` as `zh-TW`.
+fn ByName(comptime T: type) type {
+    return struct {
+        fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !T {
+            if (try source.peekNextTokenType() != .string) return error.InvalidEnumTag;
+            const name = try std.json.innerParse([]const u8, a, source, options);
+            return std.meta.stringToEnum(T, name) orelse error.InvalidEnumTag;
+        }
+    };
+}
 
 /// Unicode space separators (Zs), not line breaks or controls.
 pub fn isSpaceSeparator(cp: u21) bool {
