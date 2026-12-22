@@ -556,7 +556,7 @@ pub const Selection = struct {
             .{ .name = "model", .text = choice.model },
             .{ .name = "reasoning_effort", .text = @tagName(choice.effort) },
         };
-        const edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes, null);
+        const edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes, choice.hint);
         if (reopens) if (try self.refusal(tmp, a, typed, edit.write.bytes)) |refused| return refused;
         const saved = try edit.saveSelection(tmp, adapter.io, adapter.project, adapter.env, adapter.flags, choice.versions, choice.model != null);
         return .{

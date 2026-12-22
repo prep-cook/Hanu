@@ -238,6 +238,15 @@ class Credentials(unittest.TestCase):
         self.assertIn(b'chmod', result.stderr)
         self.assertEqual(config.read_text(), '{}')
 
+    def test_hard_linked_config(self):
+        config = self.user / 'config.json'
+        config.write_text('{}')
+        os.link(config, self.root / 'second')
+        result = self.invoke('config', 'set', 'model', 'new')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'config.json: Hanu does not replace a file with several hard links; edit it directly', result.stderr)
+        self.assertEqual(config.read_text(), '{}')
+
     def test_bad_skills(self):
         skills = self.project / 'skills'
         self.env['HANU_API_KEY'] = live

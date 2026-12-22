@@ -299,20 +299,21 @@ pub fn snapshot(a: A, io: Io, dir: Io.Dir, dest: Destination, access: Access, li
         };
         if (err == error.UnsafeFile and access != .credentials) {
             const st = dir.statFile(io, @tagName(dest), .{ .follow_symlinks = false }) catch return err;
-            if (st.kind != .file or st.nlink != 1) return err;
-            explainFile(dest, .of(path), hint, if (writable(st.permissions.toMode()) != null) .writable else .owner);
+            if (st.kind != .file) return err;
+            explainFile(dest, .of(path), hint, if (writable(st.permissions.toMode()) != null) .writable else if (st.nlink != 1) .links else .owner);
         }
         return err;
     };
 }
 
-fn explainFile(dest: Destination, place: Place, hint: Hint, cause: enum { owner, writable }) void {
+fn explainFile(dest: Destination, place: Place, hint: Hint, cause: enum { owner, writable, links }) void {
     const out = hint orelse return;
     out.* = switch (place) {
         inline else => |p| switch (dest) {
             inline else => |d| switch (cause) {
                 .owner => p.label() ++ "/" ++ @tagName(d) ++ " is not yours; use a file you own",
                 .writable => @tagName(d) ++ " is writable by others; run chmod go-w " ++ p.label() ++ "/" ++ @tagName(d),
+                .links => @tagName(d) ++ ": Hanu does not replace a file with several hard links; edit it directly",
             },
         },
     };

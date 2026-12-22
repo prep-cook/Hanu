@@ -4811,7 +4811,10 @@ test "a model on another gateway reopens this session with the pick; a refusal k
         }
         fn confirm(ctx: *const anyopaque, _: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
             const f: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
-            if (f.fail) |err| return err;
+            if (f.fail) |err| {
+                if (err == error.UnsafeFile) req.hint.?.* = "run chmod go-w config.json";
+                return err;
+            }
             if (!f.key) return .{ .install = null, .no_key = .{ .provider = "gw", .variable = "GW_KEY" } };
             f.saves += 1;
             return .{ .install = .{ .model = req.model.?, .effort = req.effort, .context_window = 0, .context_budget = 0 } };
@@ -4865,7 +4868,7 @@ test "a model on another gateway reopens this session with the pick; a refusal k
     try refuse(&s, a, win, words.tui.queued);
     r.clearInputs();
     try refuse(&s, a, win, "gw has no key. Set GW_KEY and restart Hanu.");
-    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key }) |err, why| {
+    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey, error.UnsafeFile }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key, "run chmod go-w config.json" }) |err, why| {
         gateways.fail = err;
         try refuse(&s, a, win, why);
     }

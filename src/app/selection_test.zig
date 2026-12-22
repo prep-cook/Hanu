@@ -161,7 +161,10 @@ test "selection session: read-only User, no writes, current effort keeps live te
     // A file the interactive writer cannot even stage still permits a session change.
     try file.setPermissions(t.io, .fromMode(0o600));
     try f.tmp.dir.hardLink(user, f.tmp.dir, "second", t.io, .{});
-    try t.expectError(error.UnsafeFile, f.choose(null, .high, true));
+    var hint: ?Text = null;
+    const svc = f.selection.service();
+    try t.expectError(error.UnsafeFile, svc.confirm(svc.ctx, f.a(), live, .{ .versions = (try f.load()).versions, .effort = .high, .save = true, .hint = &hint }));
+    try t.expectEqualStrings("config.json: Hanu does not replace a file with several hard links; edit it directly", hint.?);
     _ = try f.choose(null, .high, false);
 }
 

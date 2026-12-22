@@ -124,7 +124,10 @@ pub fn PanelIO(comptime App: type) type {
                 if (s.opened.load(.monotonic) == opening and s.overlay != null and s.overlay.? == .model) s.overlay.?.model.notice = .{ .text = text };
                 return;
             }
-            const result = s.confirmModel(a, opening, req);
+            var hint: ?[]const u8 = null;
+            var choice = req;
+            choice.hint = &hint;
+            const result = s.confirmModel(a, opening, choice);
             // A masked save changed the User layer. Reload its versions and
             // model-bound settings so `s` can apply the draft without a write.
             var refreshed: ?Model = null;
@@ -140,7 +143,7 @@ pub fn PanelIO(comptime App: type) type {
             const p = &s.overlay.?.model;
             const words = &i18n.of(s.view.lang).picker;
             const done = result catch |err| {
-                p.notice = switch (err) {
+                p.notice = if (hint) |message| .{ .apply = message } else switch (err) {
                     error.NotDefaultModel => .not_default,
                     error.Busy => .{ .text = words.busy },
                     error.FileChanged => .{ .text = words.stale },
