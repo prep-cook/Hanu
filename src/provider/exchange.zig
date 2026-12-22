@@ -8,6 +8,7 @@ const seg = @import("segment.zig");
 const ws = @import("wire_ws.zig");
 const sse = @import("wire_sse.zig");
 const codec = @import("codec.zig");
+const Deadline = @import("deadline.zig");
 const Exchange = @This();
 
 pub const Fence = struct {
@@ -25,6 +26,7 @@ pub const Fence = struct {
 pub const Ticket = struct {
     source: *Fence,
     generation: u64,
+    exchange: ?*Exchange = null,
     sent: ?*std.atomic.Value(bool) = null,
 
     pub fn check(t: Ticket) !void {
@@ -38,7 +40,7 @@ pub const Ticket = struct {
 
     pub fn create(t: Ticket, io: Io, w: *Io.Writer, body: []const u8) !void {
         try t.check();
-        try ws.write(io, w, 1, body);
+        try ws.write(io, w, 1, body, if (t.exchange) |x| &x.deadline else null);
     }
 };
 
@@ -57,9 +59,8 @@ pub const Stream = union(enum) { responses: codec.Stream, chat_completions: @imp
 
 stream: Stream,
 obs: Observer,
-done: Io.Event = .unset,
-idle_timeout_ms: u32,
-deadline_ms: std.atomic.Value(i64) = .init(0),
+deadline: Deadline,
+phase: seg.Phase = .opening,
 result: ?Outcome = null,
 
 pub fn fail(x: *Exchange, f: seg.Failure) void {
@@ -68,39 +69,35 @@ pub fn fail(x: *Exchange, f: seg.Failure) void {
         inline else => |*stream| {
             if (stream.finished and x.result != null) return;
             var why = f;
-            why.partial = stream.seen;
-            x.result = .{ .failed = .{ .why = why, .partial = stream.partial(), .usage = stream.latest_usage } };
+            const interrupted = x.phase == .sent and !stream.finished and f.kind != .http;
+            why.partial = interrupted or stream.seen;
+            x.result = .{ .failed = .{ .why = why, .partial = stream.partial(), .usage = if (interrupted) null else stream.latest_usage } };
         },
     }
 }
 
-pub fn advance(x: *Exchange, io: Io) void {
-    x.deadline_ms.store(Io.Clock.awake.now(io).toMilliseconds() + x.idle_timeout_ms, .release);
+pub fn uploading(x: *Exchange) void {
+    x.phase = .upload;
+    x.deadline.beat();
 }
 
-// Only the receiver advances the deadline. No wakeup per delta: on expiry
-// the owner rechecks progress, even if the receiver is blocked mid-frame.
-pub fn wait(x: *Exchange, io: Io) !void {
-    while (!x.done.isSet()) {
-        const deadline = x.deadline_ms.load(.acquire);
-        const until: Io.Clock.Timestamp = .{ .clock = .awake, .raw = .fromNanoseconds(@as(i96, deadline) * std.time.ns_per_ms) };
-        x.done.waitTimeout(io, .{ .deadline = until }) catch |err| {
-            if (err == error.Timeout and x.deadline_ms.load(.acquire) > deadline) continue;
-            return err;
-        };
-    }
+/// Flush completed locally. The peer may have received only part of the request.
+pub fn sent(x: *Exchange, t: Ticket) void {
+    x.phase = .sent;
+    if (t.sent) |flag| flag.store(true, .release);
+    x.deadline.advance();
 }
 
-pub fn feedResponses(x: *Exchange, io: Io, raw: []const u8) !void {
-    x.apply(io, try x.stream.responses.feed(raw));
+pub fn feedResponses(x: *Exchange, raw: []const u8) !void {
+    x.apply(try x.stream.responses.feed(raw));
 }
 
-pub fn feedSse(x: *Exchange, io: Io, frame: sse.Frame) !void {
+pub fn feedSse(x: *Exchange, frame: sse.Frame) !void {
     switch (x.stream) {
-        .responses => try x.feedResponses(io, codec.sseData(frame) catch return x.fail(.{ .kind = .drop })),
-        .messages => |*stream| x.apply(io, try stream.feed(frame)),
+        .responses => try x.feedResponses(codec.sseData(frame) catch return x.fail(.{ .kind = .drop })),
+        .messages => |*stream| x.apply(try stream.feed(frame)),
         .chat_completions => |*stream| {
-            x.apply(io, try stream.feed(frame));
+            x.apply(try stream.feed(frame));
             while (stream.nextReady()) |notice| x.obs.emit(notice);
         },
     }
@@ -126,32 +123,39 @@ pub fn peekType(raw: []const u8) ?[]const u8 {
     return rest[0..@min(end, 48)];
 }
 
-fn apply(x: *Exchange, io: Io, update: common.Update) void {
+fn apply(x: *Exchange, update: common.Update) void {
     switch (update) {
         .ignored => return,
-        .none => {},
-        .notice => |n| x.obs.emit(n),
+        .none => return x.deadline.beat(),
+        .content => {},
+        .notice => |n| {
+            x.obs.emit(n);
+            switch (n) {
+                .text, .reasoning => |bytes| if (bytes.len == 0) return x.deadline.beat(),
+                .ready => {},
+            }
+        },
         .completed => |v| x.result = .{ .complete = v },
         .failed => |c| {
             const retry_after = if (c.retry_after) |raw|
-                http.retryAfter(raw, @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000), 300_000)
+                http.retryAfter(raw, @divFloor(Io.Clock.real.now(x.deadline.io).toMilliseconds(), 1000), 300_000)
             else
                 null;
             x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status, .retry_after = retry_after, .excerpt = c.excerpt });
         },
     }
-    x.advance(io);
+    x.deadline.advance();
 }
 
-pub fn receiveSse(x: *Exchange, io: Io, a: std.mem.Allocator, opened: *http.Opened) void {
-    defer x.done.set(io);
+pub fn receiveSse(x: *Exchange, a: std.mem.Allocator, opened: *http.Opened) void {
+    defer x.deadline.finish();
     var resp: std.http.Client.Response = .{ .request = &opened.req, .head = opened.head };
     var buf: [8192]u8 = undefined;
     const r = resp.reader(&buf);
-    var frames: sse.Frames = .{};
+    var frames: sse.Frames = .{ .heartbeat = &x.deadline };
     defer frames.deinit(a);
     while (x.result == null) {
         const frame = frames.next(a, r) catch |err| return x.fail(seg.classify(err, false));
-        x.feedSse(io, frame) catch |err| x.fail(seg.protocolFailure("sse", err, frame.event orelse peekType(frame.data), x.secrets()));
+        x.feedSse(frame) catch |err| x.fail(seg.protocolFailure("sse", err, frame.event orelse peekType(frame.data), x.secrets()));
     }
 }

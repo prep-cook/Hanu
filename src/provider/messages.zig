@@ -183,7 +183,11 @@ const Fault = struct {
     code: common.FailureCode = .unknown,
     status: u16 = 0,
 
-    fn classify(name: Text) Fault {
+    fn classify(detail: Value) Fault {
+        const kind = common.field(detail, "type");
+        const name = if (kind == .string) kind.string else "";
+        const code = common.field(detail, "code");
+        if (common.contextCode(name) or (code == .string and common.contextCode(code.string))) return .{ .code = .context_length_exceeded };
         if (eq(u8, name, "rate_limit_error")) return .{ .code = .rate_limit_exceeded, .status = 429 };
         if (eq(u8, name, "api_error")) return .{ .code = .server_error, .status = 500 };
         if (eq(u8, name, "timeout_error")) return .{ .code = .server_error, .status = 504 };
@@ -193,11 +197,11 @@ const Fault = struct {
 };
 
 pub fn httpError(a: A, body: Text) common.FailureCode {
-    const parsed = std.json.parseFromSliceLeaky(struct { @"error": struct { type: Text } }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
-    return Fault.classify(parsed.@"error".type).code;
+    const parsed = std.json.parseFromSliceLeaky(struct { @"error": Value }, a, body, .{ .ignore_unknown_fields = true }) catch return .unknown;
+    return Fault.classify(parsed.@"error").code;
 }
 
-const Event = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error" };
+const Event = enum { ping, message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error" };
 const Stop = enum { end_turn, stop_sequence, tool_use, max_tokens, model_context_window_exceeded, refusal, pause_turn };
 const Kind = enum { text, thinking, redacted_thinking, tool_use };
 
@@ -292,12 +296,13 @@ pub const Stream = struct {
             .tool_use => _ = try object(fields, "input"),
         }
         s.seen = true;
-        return .none;
+        return .content;
     }
 
     fn delta(s: *Stream, d: Object) !common.Update {
         const b = if (s.open) |*v| v else return error.InvalidBlock;
         const kind = try string(d, "type");
+        const before = b.data.items.len + b.signature.items.len;
         switch (b.kind) {
             .text => {
                 if (!eq(u8, kind, "text_delta")) return error.InvalidBlock;
@@ -318,7 +323,7 @@ pub const Stream = struct {
             },
             .redacted_thinking => return error.InvalidBlock,
         }
-        return .none;
+        return if (b.data.items.len + b.signature.items.len > before) .content else .none;
     }
 
     fn seal(s: *Stream) !common.Update {
@@ -356,7 +361,13 @@ pub const Stream = struct {
             .end_turn, .stop_sequence => if (s.calls.items.len != 0) return error.InvalidFinish,
             .tool_use => if (s.probe or s.calls.items.len == 0) return error.InvalidFinish,
             // A one-token probe can hit the limit. Still require message_stop and valid usage.
-            .max_tokens => if (!s.probe or s.calls.items.len != 0) return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
+            .max_tokens => if (!s.probe or s.calls.items.len != 0) return .{ .failed = .{
+                .incomplete = true,
+                .code = .unknown,
+                .status = 0,
+                .excerpt = .fromText("output limit reached; raise max_tokens for this model in models.json", .{}),
+            } },
+            .model_context_window_exceeded => return .{ .failed = .{ .incomplete = true, .code = .context_length_exceeded, .status = 0 } },
             else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
         }
         if (s.invalid_usage) return error.InvalidUsage;
@@ -383,10 +394,10 @@ pub const Stream = struct {
         if (frame.event) |event| if (!eq(u8, event, name)) return error.EventMismatch;
         const event = std.meta.stringToEnum(Event, name) orelse return .ignored;
         switch (event) {
+            .ping => return .none,
             .@"error" => {
                 const detail = p.get("error") orelse .null;
-                const kind = if (detail == .object) (if (detail.object.get("type")) |v| (if (v == .string) v.string else "") else "") else "";
-                var fault = Fault.classify(kind);
+                var fault = Fault.classify(detail);
                 if (fault.status == 0) {
                     const raw = (if (detail == .object) detail.object.get("code") else null) orelse (p.get("status") orelse .null);
                     if (raw == .integer and raw.integer >= 400 and raw.integer <= 599) fault.status = @intCast(raw.integer);

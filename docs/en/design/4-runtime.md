@@ -93,7 +93,7 @@ In headless JSON, the first idle user line reserves a turn. Active steering uses
 
 Each [run limit](5.3-herdr.md#run-limits) replaces only its own meter field: `turn` becomes `turns`, `elapsed` becomes `time`, and `cost` includes reported worker costs. Numerators cover this process, including earlier stdin turns. The timeout starts at `Runtime.init` after config and session setup and includes idle time.
 
-Charge each attempt once at its latest valid usage, even if incomplete, failed, retried, cancelled, rewound or never committed. Rejection without usage, failed handshake and unfinished writes cost nothing. Otherwise missing usage after a full send makes cost unknown.
+Charge each attempt once. On a terminal event, use the latest valid usage, even for failed, retried, rewound or uncommitted attempts. Rejection without usage, failed handshakes and unfinished writes cost nothing. On disconnect or cancellation, follow the [provider billing rules](../guide/headless.md#provider-deadlines-and-billing) rather than pricing interim usage as final.
 
 [Local Stats](2-model.md#local-stats) counts recorded responses, not attempts, provider bills or subscription allowances. Do not add worker ledger totals or reprice history. Keep the priced count, recorded microdollar subtotal and estimate flag. Zero priced responses means unknown cost. Fewer priced responses than requests means partial cost. Sort models by descending recorded cost, then descending tokens, then ascending model ID bytes.
 

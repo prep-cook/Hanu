@@ -80,7 +80,7 @@ test "Chat replays interleaved calls as one assistant, then exact receipts and s
     defer frames.deinit(t.allocator);
     for (0..4) |i| {
         const u = try s.feed(try frames.next(t.allocator, &r));
-        try t.expect(if (i == 0) u == .ignored else u == .none);
+        try t.expect(if (i == 0) u == .ignored else u == .content);
         try t.expectEqual(i != 0, s.seen);
         try t.expectEqualStrings("", s.partial().reasoning_summary);
     }
@@ -380,7 +380,7 @@ test "Chat prefers root usage, falls back to choice zero and tracks absent cache
     }
 }
 
-test "Chat keeps the latest valid usage on drop and completion despite invalid reports" {
+test "Chat keeps the latest valid usage through completion despite invalid reports" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     var s = try stream(ar.allocator());
@@ -575,7 +575,10 @@ test "Chat joins split private and tool bytes separately and rejects truncated U
         "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\x81\",\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\x98\x95\\\"}\"}}]}}]}",
         tools,
         trailer,
-    }) |chunk| try t.expect((try feed(&s, chunk)) == .none);
+    }, 0..) |chunk, i| {
+        const update = try feed(&s, chunk);
+        try t.expect(if (i < 2) update == .content else update == .none);
+    }
     const done = (try feed(&s, "[DONE]")).completed;
     try t.expectEqualStrings("咖", done.model.tool_calls[0].call_id);
     try t.expectEqualStrings("echo ☕", done.model.tool_calls[0].args.command);

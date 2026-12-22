@@ -33,6 +33,7 @@ pub fn protocolFailure(stage: []const u8, err: anyerror, event_type: ?[]const u8
 
 pub fn classify(err: anyerror, handshake: bool) Failure {
     const kind: Failure.Kind = switch (err) {
+        error.Silence => return .{ .kind = .incomplete, .excerpt = .fromText("30 minutes without content; the generation was running and has been billed; cost unknown; not retrying", .{}) },
         error.Canceled => .canceled,
         error.TlsInitializationFailed, error.CertificateBundleLoadFailure => .tls,
         error.EndOfStream,
@@ -64,9 +65,47 @@ pub fn classify(err: anyerror, handshake: bool) Failure {
     };
 }
 
+pub const Phase = enum { opening, upgrade, upload, sent };
+
+pub fn openFailure(err: anyerror, handshake: bool, phase: Phase, url: []const u8, secrets: common.Secrets) Failure {
+    var f = classify(err, handshake);
+    if (phase == .upload or phase == .sent) {
+        if (err == error.Timeout) f.excerpt = .fromText(if (phase == .sent) "response headers timed out" else "upload stalled", .{});
+        return f;
+    }
+    f.connection = switch (err) {
+        error.ConnectionTimedOut => "connection timed out; check base_url",
+        // Client.request opens TCP and negotiates TLS in one cancelable operation.
+        error.Timeout => if (phase == .upgrade)
+            "WebSocket upgrade timed out; check base_url"
+        else if (std.ascii.startsWithIgnoreCase(url, "https:"))
+            "connection or TLS handshake timed out; check base_url"
+        else
+            "connection timed out; check base_url",
+        error.ConnectionRefused => "connection refused; set base_url or run a gateway there",
+        error.UnknownHostName,
+        error.HostLacksNetworkAddresses,
+        error.NoAddressReturned,
+        error.TemporaryNameServerFailure,
+        error.NameServerFailure,
+        error.ResolvConfParseFailed,
+        error.DetectingNetworkConfigurationFailed,
+        error.InvalidDnsARecord,
+        error.InvalidDnsAAAARecord,
+        error.InvalidDnsCnameRecord,
+        => "DNS lookup failed; check the host in base_url",
+        error.TlsInitializationFailed => "TLS handshake failed; check the certificate and the scheme in base_url",
+        error.CertificateBundleLoadFailure => "TLS certificate bundle failed to load; check the system CA certificates",
+        else => return f,
+    };
+    f.excerpt = .fromText(url, secrets);
+    return f;
+}
+
 pub const Failure = struct {
     pub const Kind = enum { http, remote, drop, closed, tls, protocol, incomplete, canceled };
     kind: Kind,
+    connection: ?[]const u8 = null,
     handshake: bool = false,
     empty_ws: bool = false,
     status: u16 = 0,
@@ -76,24 +115,44 @@ pub const Failure = struct {
     partial: bool = false,
     excerpt: common.Excerpt = .{},
 
-    pub const description_limit = 80 + common.Excerpt.limit;
+    const recovery = "; use /rewind or /branch from an earlier turn; /compact also needs the full history";
+    pub const description_limit = 80 + common.Excerpt.limit + recovery.len;
+
+    fn contextOverflow(f: Failure, message: []const u8) bool {
+        if (f.code == .context_length_exceeded) return true;
+        // Providers such as Anthropic can return a generic invalid_request_error.
+        // Use its text only for the hint, never for retry decisions.
+        if (f.kind != .http and f.kind != .remote and f.kind != .incomplete) return false;
+        for ([_][]const u8{ "prompt is too long", "maximum context length", "context length exceeded", "context window exceeded", "exceeds the context window", "context_length_exceeded" }) |phrase| {
+            if (std.ascii.findIgnoreCase(message, phrase) != null) return true;
+        }
+        return false;
+    }
 
     pub fn describe(f: Failure, buf: []u8, background: bool) ![]const u8 {
-        const label = if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
-        if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.close_code });
-        const message = f.excerpt.bytes[0..f.excerpt.len];
+        const label = if (f.code == .context_length_exceeded) "context window exceeded" else if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
+        const billing = if (f.partial and f.kind != .remote and f.kind != .incomplete) "; attempt may have been billed; cost unknown" else "";
+        if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}{s}", .{ label, f.close_code, billing });
+        const message = if (f.status != 0 and f.code == .context_length_exceeded and f.excerpt.len == 0) label else f.excerpt.bytes[0..f.excerpt.len];
+        if (f.connection) |hint| {
+            const base = std.mem.cutSuffix(u8, message, "/responses") orelse std.mem.cutSuffix(u8, message, "/chat/completions") orelse std.mem.cutSuffix(u8, message, "/messages") orelse message;
+            return std.fmt.bufPrint(buf, "cannot connect to {s}: {s}", .{ base, hint });
+        }
+        const hint = if (f.contextOverflow(message)) recovery else billing;
         const sep = if (message.len == 0) "" else ": ";
         if (f.status != 0) {
             const developer = background and !f.handshake and (f.kind == .http or f.kind == .remote) and f.status == 400;
-            return std.fmt.bufPrint(buf, "http {d}{s}{s}{s}", .{ f.status, sep, message, if (developer) " · developer replay" else "" });
+            return std.fmt.bufPrint(buf, "http {d}{s}{s}{s}{s}", .{ f.status, sep, message, if (developer) " · developer replay" else "", hint });
         }
-        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ label, sep, message });
+        return std.fmt.bufPrint(buf, "{s}{s}{s}{s}", .{ label, sep, message, hint });
     }
 };
 
 pub const Decision = union(enum) { stop, incomplete, canceled, retry: u32 };
 pub const default_soft_s = 2700;
 pub const default_idle_s = 480;
+pub const default_open_timeout_ms = 20_000;
+pub const default_silence_timeout_ms = 30 * 60 * 1000;
 pub const default_idle_timeout_ms = 300_000; // active request, independent of connection rollover
 
 pub const Link = struct {
@@ -152,7 +211,7 @@ pub const Budget = struct {
                 400 => reset,
                 408, 429, 500, 502, 503, 504, 529 => true,
                 // A transient code does not turn a permanent status (e.g. 402) into a retry.
-                0 => f.code != .unknown,
+                0 => f.code != .unknown and f.code != .context_length_exceeded,
                 else => reset,
             },
             else => false,

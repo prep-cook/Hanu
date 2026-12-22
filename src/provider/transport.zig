@@ -36,8 +36,9 @@ pub const Options = struct {
     policy: seg.Policy = .{},
     soft_s: u32 = seg.default_soft_s,
     idle_s: u32 = seg.default_idle_s,
-    open_timeout_ms: u32 = 20_000,
+    open_timeout_ms: u32 = seg.default_open_timeout_ms,
     idle_timeout_ms: u32 = seg.default_idle_timeout_ms,
+    silence_timeout_ms: u32 = seg.default_silence_timeout_ms,
 
     fn secrets(o: Options) Secrets {
         return .{ .key = o.key, .headers = o.headers };
@@ -114,7 +115,8 @@ pub const Session = struct {
         return d;
     }
 
-    fn openOne(s: *Session, wire: seg.Wire, body: []const u8, t: Ticket) !OpenResult {
+    fn openOne(s: *Session, wire: seg.Wire, body: []const u8, t: Ticket, x: *Exchange) !OpenResult {
+        defer x.deadline.finish();
         const a = s.client.allocator;
         const io = s.client.io;
         const o = try a.create(http.Opened);
@@ -149,10 +151,23 @@ pub const Session = struct {
             o.req.connection.?.closing = true;
             o.req.deinit();
         };
-        if (is_ws) try o.req.sendBodiless() else {
+        if (is_ws) {
+            x.phase = .upgrade;
+            try o.req.sendBodiless();
+        } else {
             try t.check();
-            try o.req.sendBodyComplete(@constCast(body));
-            if (t.sent) |sent| sent.store(true, .release);
+            x.uploading();
+            o.req.transfer_encoding = .{ .content_length = body.len };
+            var bw = try o.req.sendBodyUnflushed(&.{});
+            var rest = body;
+            while (rest.len != 0) {
+                const n = try bw.writer.write(rest[0..@min(rest.len, 16384)]);
+                rest = rest[n..];
+                if (n != 0) x.deadline.beat();
+            }
+            try bw.end();
+            try o.req.connection.?.flush();
+            x.sent(t);
         }
         var resp = try o.req.receiveHead(&.{});
         o.head = resp.head;
@@ -167,6 +182,7 @@ pub const Session = struct {
                 const len = o.head.content_length orelse return .{ .failed = why };
                 if (o.head.transfer_encoding != .none or len > o.req.reader.in.bufferedLen()) return .{ .failed = why };
             }
+            if (!is_ws) x.deadline.beat();
             var buf: [2048]u8 = undefined;
             const error_body = resp.reader(&buf).allocRemaining(tmp, .limited(65536)) catch "";
             why.excerpt = .fromBody(tmp, error_body, s.opts.secrets());
@@ -182,29 +198,19 @@ pub const Session = struct {
         return .{ .ok = o };
     }
 
-    fn open(s: *Session, wire: seg.Wire, body: []const u8, t: Ticket) !OpenResult {
+    fn open(s: *Session, wire: seg.Wire, body: []const u8, t: Ticket, x: *Exchange) !OpenResult {
         const io = s.client.io;
-        const Race = union(enum) { open: anyerror!OpenResult, deadline: Io.Cancelable!void };
-        var slots: [2]Race = undefined;
-        var race = Io.Select(Race).init(io, &slots);
-        defer while (race.cancel()) |loser| if (loser == .open) {
-            const res = loser.open catch continue;
-            if (res == .ok) res.ok.close(s.client.allocator);
+        x.deadline.after(s.opts.open_timeout_ms);
+        var task = try io.concurrent(openOne, .{ s, wire, body, t, x });
+        x.deadline.wait() catch |err| {
+            // A definitive rejection still wins if its optional error body stalls.
+            if (task.cancel(io)) |res| switch (res) {
+                .failed => if (err == error.Timeout) return res,
+                .ok => |o| o.close(s.client.allocator),
+            } else |_| {}
+            return err;
         };
-        try race.concurrent(.open, openOne, .{ s, wire, body, t });
-        try race.concurrent(.deadline, Io.sleep, .{ io, .fromMilliseconds(s.opts.open_timeout_ms), .awake });
-        switch (try race.await()) {
-            .open => |v| return v,
-            .deadline => |v| try v,
-        }
-        // The deadline can interrupt the optional error body after a definitive head.
-        const loser = race.cancel() orelse return error.Timeout;
-        const res = loser.open catch return error.Timeout;
-        switch (res) {
-            .failed => |f| if (f.kind == .http) return res,
-            .ok => |o| o.close(s.client.allocator),
-        }
-        return error.Timeout;
+        return task.await(io);
     }
 
     pub const Request = struct { wire: seg.Wire, body: []const u8, stream: Exchange.Stream };
@@ -238,14 +244,14 @@ pub const Session = struct {
     pub fn attempt(s: *Session, request: Request, t: Ticket, obs: Observer) !Outcome {
         try t.check();
         const wire = request.wire;
+        const io = s.client.io;
         var x: Exchange = .{
             .stream = request.stream,
             .obs = obs,
-            .idle_timeout_ms = s.opts.idle_timeout_ms,
+            .deadline = .{ .io = io, .idle_ms = s.opts.idle_timeout_ms, .silence_ms = s.opts.silence_timeout_ms },
         };
-        const io = s.client.io;
         if (wire == .sse or s.link == null) {
-            const res: OpenResult = s.open(wire, request.body, t) catch |err| .{ .failed = seg.classify(err, wire == .ws) };
+            const res: OpenResult = s.open(wire, request.body, t, &x) catch |err| .{ .failed = seg.openFailure(err, wire == .ws, x.phase, s.opts.url, s.opts.secrets()) };
             switch (res) {
                 .failed => |f| {
                     x.fail(f);
@@ -260,9 +266,9 @@ pub const Session = struct {
                     if (s.last_wire != .sse) s.segment_seq += 1;
                     s.last_wire = .sse;
                     defer opened.close(s.client.allocator);
-                    x.advance(io);
-                    var receiver = try io.concurrent(Exchange.receiveSse, .{ &x, io, s.client.allocator, opened });
-                    if (x.wait(io)) receiver.await(io) else |err| {
+                    x.deadline.beat();
+                    var receiver = try io.concurrent(Exchange.receiveSse, .{ &x, s.client.allocator, opened });
+                    if (x.deadline.wait()) receiver.await(io) else |err| {
                         receiver.cancel(io);
                         x.fail(seg.classify(err, false));
                     }

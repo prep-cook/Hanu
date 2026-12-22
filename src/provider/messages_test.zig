@@ -142,7 +142,7 @@ fn calls(a: A) !c.Complete {
                 try t.expectEqualStrings(if (previews == 0) "pwd" else "ls", n.ready.args.command);
                 previews += 1;
             },
-            .none, .ignored => {},
+            .none, .ignored, .content => {},
             .failed => return error.UnexpectedFailure,
         }
         try t.expect(!s.finished);
@@ -196,7 +196,7 @@ test "Messages M3: signed resume preserves ordered blocks, original inputs, resu
         switch (try f.next(&stream)) {
             .completed => |complete| break complete,
             .notice => |n| try text.appendSlice(a, n.text),
-            .none, .ignored => {},
+            .none, .ignored, .content => {},
             .failed => return error.UnexpectedFailure,
         }
     };
@@ -232,23 +232,17 @@ test "Messages M3: signed resume preserves ordered blocks, original inputs, resu
     try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
 }
 
-test "Messages M3: drop and cancellation retain usage, block stops only preview" {
+test "Messages M3: usage is provisional before message_stop, block stops only preview" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var s = try request(a);
     var f = try Fixture.init(a, "calls");
-    var budget = seg.Budget.init(.sse);
-    try budget.issue(.{});
     _ = try f.next(&s);
     try t.expect(!s.seen and !s.finished);
     try t.expectEqual(41, charge((try s.latest_usage).?).cost_microusd.?);
-    try t.expect(budget.failed(.{}, .{ .kind = .drop, .partial = s.seen }, false, 0) == .retry);
     while ((try f.next(&s)) != .notice) {}
     try t.expect(s.seen and !s.finished);
-    const drop: seg.Failure = .{ .kind = .drop, .partial = s.seen };
-    try t.expect(budget.failed(.{ .retry_on_midstream_drop = false }, drop, false, 0) == .incomplete);
-    try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, drop, false, 0) == .retry);
     try t.expect(s.partial().status == .incomplete and s.partial().opaque_blobs.len == 0);
     try t.expectEqual(41, charge((try s.latest_usage).?).cost_microusd.?);
 }
@@ -386,7 +380,7 @@ test "Messages reject malformed transitions, mismatched names, unsupported block
     defer ar.deinit();
     const a = ar.allocator();
     var s = try request(a);
-    try t.expect(try feed(&s, "{\"type\":\"ping\"}") == .ignored);
+    try t.expect(try feed(&s, "{\"type\":\"ping\"}") == .none);
     try t.expect(try feed(&s, "{\"type\":\"future\"}") == .ignored);
     try t.expect(!s.seen);
     try t.expectError(error.EventMismatch, s.feed(.{ .event = "ping", .data = start }));
@@ -426,7 +420,7 @@ test "Messages reject malformed transitions, mismatched names, unsupported block
     const delta = try feed(&hidden,
         \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private"}}
     );
-    try t.expect(delta == .none and hidden.seen);
+    try t.expect(delta == .content and hidden.seen);
     try t.expectEqualStrings("", hidden.partial().reasoning_summary);
 }
 
@@ -534,7 +528,7 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
         switch (try f.next(&s)) {
             .completed => |v| break v,
             .notice => |n| try t.expectEqualStrings("OK", n.text),
-            .none, .ignored => {},
+            .none, .ignored, .content => {},
             .failed => return error.UnexpectedFailure,
         }
     };

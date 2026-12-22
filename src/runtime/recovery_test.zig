@@ -12,6 +12,7 @@ const Trace = struct {
     runtime: *R = undefined,
     stop_at: ?std.meta.Tag(R.Report) = null,
     events: std.ArrayList(R.Report) = .empty,
+    charges: std.ArrayList(?u64) = .empty,
     dispatches: std.ArrayList(m.Budget) = .empty,
     published: ?m.NodeId = null,
     watch_files: bool = false,
@@ -112,8 +113,12 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
     }
 }
 
+fn completedPacket(comptime items: []const u8) []const u8 {
+    return "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ items ++ "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}";
+}
+
 fn complete(comptime items: []const u8) []const u8 {
-    return "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ items ++ "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
+    return comptime "data: " ++ completedPacket(items) ++ "\n\n";
 }
 
 const sealed =
@@ -314,7 +319,7 @@ test "incomplete report follows durable sealed turn but context stays empty" {
     const event = all[all.len - 2].turn_incomplete;
     try t.expectEqualStrings("draft", event.text);
     try t.expectEqualStrings("thinking", event.reasoning);
-    try t.expectEqualStrings("drop", event.reason);
+    try t.expectEqualStrings("drop; attempt may have been billed; cost unknown", event.reason);
     try t.expectEqual(1, event.calls.len);
     try t.expectEqualStrings("waiting", event.calls[0].call_id);
     const bytes = try tmp.dir.readFileAlloc(t.io, "working/context.jsonl", a, .unlimited);
@@ -562,4 +567,141 @@ test "turn files span all Bash batches and follow the last published head includ
         try t.expectEqualStrings("turn.txt", files.files[0].path);
         try t.expectEqual(2, files.files[0].added.?);
     }
+}
+
+const DeadlinePeer = struct {
+    const Case = enum { no_headers, silent, close, pings, partial, cap, hard, soft };
+    requests: usize = 0,
+
+    fn charged(ptr: *anyopaque, meter: m.MeterSnapshot, _: ?R.ServedModel) void {
+        const trace: *Trace = @ptrCast(@alignCast(ptr));
+        trace.charges.append(trace.a, meter.cost_microusd) catch unreachable;
+    }
+
+    fn reply(self: *DeadlinePeer, listener: *Io.net.Server, scenario: Case) !void {
+        const io = t.io;
+        for (0..2) |attempt| {
+            const stream = try listener.accept(io);
+            defer stream.close(io);
+            var in: [65536]u8 = undefined;
+            var out: [512]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &out);
+            const w = &writer.interface;
+            var http = std.http.Server.init(&reader.interface, w);
+            var req = try http.receiveHead();
+            const ws = req.upgradeRequested() == .websocket;
+            if (!ws) _ = try req.readerExpectNone(&.{}).discardRemaining();
+            if (attempt == 0 and scenario == .no_headers) {
+                // A stalled upgrade has not received a model request.
+                if (!ws) self.requests += 1;
+                try t.expectError(error.EndOfStream, reader.interface.takeByte());
+                continue;
+            }
+            if (ws) {
+                var socket = try req.respondWebSocket(.{ .key = req.upgradeRequested().websocket.? });
+                try w.flush();
+                _ = try socket.readSmallMessage();
+            }
+            self.requests += 1;
+            if (attempt == 0 and scenario == .close) {
+                if (ws) try w.writeAll("\x88\x02\x03\xf3"); // 1011
+                try w.flush();
+                continue;
+            }
+            if (!ws) try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            try w.flush();
+            if (attempt != 0 or scenario == .partial) {
+                const data = if (attempt != 0) completedPacket("") else
+                    \\{"type":"response.output_text.delta","delta":"draft"}
+                ;
+                if (ws) try w.writeAll(&.{ 0x81, @intCast(data.len) }) else try w.writeAll("data: ");
+                try w.writeAll(data);
+                if (!ws) try w.writeAll("\n\n");
+                try w.flush();
+                continue;
+            }
+            if (scenario == .pings or scenario == .cap) for (0..3) |_| {
+                try io.sleep(.fromMilliseconds(90), .awake);
+                try w.writeAll(if (ws) "\x89\x00" else ": ping\n\n");
+                try w.flush();
+                if (ws) try reader.interface.discardAll(6); // masked Pong
+            };
+            try t.expectError(error.EndOfStream, reader.interface.takeByte());
+        }
+    }
+
+    fn check(ws: bool, scenario: Case, retry: bool) anyerror!void {
+        errdefer std.debug.print("ws={} scenario={s} retry={}\n", .{ ws, @tagName(scenario), retry });
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        const limited = scenario == .hard or scenario == .soft;
+        const opts: R.Options = .{ .model = "local", .session_id = "s", .link = .{
+            .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+            .key = "fixture",
+            .mode = if (ws) .ws else .sse,
+            .open_timeout_ms = 500,
+            .idle_timeout_ms = 600,
+            .silence_timeout_ms = if (scenario == .cap) 450 else 2000,
+            .policy = .{ .max_attempts = 2, .retry_on_midstream_drop = retry, .initial_delay_ms = 0 },
+        }, .price = .{ .input = m.Price.scale, .output = m.Price.scale }, .limits = .{ .max_cost_microusd = if (limited) 100 else null, .hard = scenario == .hard } };
+        var trace: Trace = .{ .a = a };
+        const env = std.process.Environ.Map.init(a);
+        var r = try R.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{ .ptr = &trace, .receive = Trace.observe, .charged = charged });
+        defer r.deinit();
+        trace.runtime = &r;
+        var server: DeadlinePeer = .{};
+        var peer = try t.io.concurrent(reply, .{ &server, &listener, scenario });
+        const result = r.run(.human, "go");
+        peer.cancel(t.io) catch |err| if (err != error.Canceled) return err;
+        const upgrade = ws and scenario == .no_headers;
+        const success = upgrade or (retry and scenario != .hard and scenario != .cap);
+        const expected: []const ?u64 = if (upgrade) &.{3} else if (success) &.{ null, 3 } else &.{null};
+        try t.expectEqual(expected.len, server.requests);
+        try t.expectEqualSlices(?u64, expected, trace.charges.items);
+        try t.expectEqual(@as(?u64, if (upgrade) 3 else null), r.spend.cost_microusd);
+        try t.expectEqual(@intFromBool(success), r.spend.turns);
+        if (success) try result else try t.expectError(if (scenario == .hard) error.LimitReached else error.ProviderFailed, result);
+        var notices: usize = 0;
+        var limits: usize = 0;
+        for (trace.events.items) |event| switch (event) {
+            .retrying, .turn_incomplete => {
+                const reason = if (event == .retrying) event.retrying.reason else event.turn_incomplete.reason;
+                try t.expectEqual(success or scenario == .hard, event == .retrying);
+                try t.expect(std.mem.find(u8, reason, if (upgrade) "WebSocket upgrade timed out" else if (scenario == .cap) "has been billed" else "may have been billed") != null);
+                notices += 1;
+            },
+            .limit => |l| {
+                try t.expect(l.kind == .cost and !l.known and l.hard == opts.limits.hard);
+                limits += 1;
+            },
+            else => {},
+        };
+        try t.expectEqual(1, notices);
+        try t.expectEqual(@intFromBool(limited), limits);
+    }
+};
+
+test "provider deadline matrix: retries, notices and charges on both transports" {
+    var jobs: std.ArrayList(Io.Future(anyerror!void)) = .empty;
+    defer jobs.deinit(t.allocator);
+    try jobs.ensureTotalCapacity(t.allocator, 4 * std.enums.values(DeadlinePeer.Case).len);
+    defer for (jobs.items) |*job| job.cancel(t.io) catch {};
+    for ([_]bool{ true, false }) |ws| for (std.enums.values(DeadlinePeer.Case)) |scenario| {
+        for ([_]bool{ true, false }) |retry| {
+            jobs.appendAssumeCapacity(try t.io.concurrent(DeadlinePeer.check, .{ ws, scenario, retry }));
+            if (scenario == .hard or scenario == .soft) break;
+        }
+    };
+    var result: anyerror!void = {};
+    for (jobs.items) |*job| job.await(t.io) catch |err| {
+        result = err;
+    };
+    return result;
 }

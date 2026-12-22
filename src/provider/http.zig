@@ -144,28 +144,13 @@ pub fn retryAfter(raw: []const u8, wall_s: i64, cap: u32) ?u32 {
         if (!std.ascii.isDigit(b)) break;
         seconds = seconds *| 10 +| (b - '0');
     } else return @intCast(@min(cap, seconds *| 1000));
-    const stamp = stamp: {
-        if (v.len == 29 and v[3] == ',' and v[4] == ' ' and v[7] == ' ' and v[11] == ' ' and v[16] == ' ' and std.mem.eql(u8, v[25..], " GMT") and weekday(v[0..3], false))
-            break :stamp date(num(v[12..16]) orelse return null, v[8..11], num(v[5..7]) orelse return null, v[17..25]) orelse return null;
-        if (std.mem.cut(u8, v, ", ")) |pair| {
-            const d = pair[1];
-            if (!weekday(pair[0], true) or d.len != 22 or d[2] != '-' or d[6] != '-' or d[9] != ' ' or !std.mem.eql(u8, d[18..], " GMT")) return null;
-            const dayno = @divFloor(std.math.clamp(wall_s, days(1601, 1, 1) * 86400, days(9999, 12, 31) * 86400), 86400);
-            var year = 1970 + @divFloor(dayno * 400, 146097);
-            if (days(year + 1, 1, 1) <= dayno) year += 1;
-            if (days(year, 1, 1) > dayno) year -= 1;
-            var y = @divFloor(year, 100) * 100 + (num(d[7..9]) orelse return null);
-            if (y > year + 50) y -= 100;
-            break :stamp date(y, d[3..6], num(d[0..2]) orelse return null, d[10..18]) orelse return null;
-        }
-        if (v.len == 24 and weekday(v[0..3], false) and v[3] == ' ' and v[7] == ' ' and v[10] == ' ' and v[19] == ' ')
-            break :stamp date(num(v[20..24]) orelse return null, v[4..7], num(std.mem.trimStart(u8, v[8..10], " ")) orelse return null, v[11..19]) orelse return null;
-        return null;
-    };
+    if (v.len != 29 or !weekday(v[0..3]) or !std.mem.eql(u8, v[3..5], ", ") or
+        v[7] != ' ' or v[11] != ' ' or v[16] != ' ' or !std.mem.eql(u8, v[25..], " GMT")) return null;
+    const stamp = date(num(v[12..16]) orelse return null, v[8..11], num(v[5..7]) orelse return null, v[17..25]) orelse return null;
     return @intCast(@min(@as(i64, cap), @max(0, stamp -| wall_s) *| 1000));
 }
 
-fn weekday(v: []const u8, long: bool) bool {
-    for ([_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }) |d| if (std.mem.eql(u8, v, if (long) d else d[0..3])) return true;
+fn weekday(v: []const u8) bool {
+    for ([_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }) |d| if (std.mem.eql(u8, v, d)) return true;
     return false;
 }

@@ -126,6 +126,19 @@ test "default retry budget allows ten capped waits after the first attempt" {
     try t.expectError(error.Exhausted, budget.issue(policy));
 }
 
+test "Retry-After accepts seconds and IMF-fixdate only" {
+    const instant = 784111777;
+    const cap = 5000;
+    const date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    try t.expectEqual(@as(?u32, 3000), http.retryAfter(date, instant - 3, cap));
+    try t.expectEqual(@as(?u32, 0), http.retryAfter(date, instant + 1, cap));
+    try t.expectEqual(@as(?u32, 3000), http.retryAfter(" 3\t", instant, cap));
+    try t.expectEqual(@as(?u32, cap), http.retryAfter("9999999999999999999999999", 0, cap));
+    for ([_][]const u8{ "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "broken", "Sun, 31 Feb 1994 08:49:37 GMT", "0.5" }) |invalid| {
+        try t.expect(http.retryAfter(invalid, instant - 3, cap) == null);
+    }
+}
+
 test "virtual clock: 128 schedules cover segmentation, classifications, full jitter and one budget" {
     const l: seg.Link = .{ .opened_ms = 0, .last_ms = 2699999 };
     try t.expect(!l.roll(2699999, .user) and l.roll(2700000, .user));
@@ -134,13 +147,6 @@ test "virtual clock: 128 schedules cover segmentation, classifications, full jit
     try t.expect((seg.Link{ .opened_ms = 0, .last_ms = 0 }).roll(480000, .user));
     const cap = 5000;
     const policy: seg.Policy = .{ .max_attempts = 4, .initial_delay_ms = 1000, .max_delay_ms = cap, .jitter = true };
-    const instant = 784111777;
-    for ([_][]const u8{ "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994" }) |d| {
-        try t.expectEqual(@as(?u32, 3000), http.retryAfter(d, instant - 3, cap));
-        try t.expectEqual(@as(?u32, 0), http.retryAfter(d, instant + 1, cap));
-    }
-    try t.expectEqual(@as(?u32, cap), http.retryAfter("9999999999999999999999999", 0, cap));
-    try t.expect(http.retryAfter("broken", 0, cap) == null);
     // No Retry-After floor: sample both ends and the midpoint of the first 1000 ms window.
     for ([_]u32{ 0, 0x8000_0000, std.math.maxInt(u32) }, [_]u32{ 0, 500, 1000 }) |random, expected| {
         var b = seg.Budget.init(.ws);

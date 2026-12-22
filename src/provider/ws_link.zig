@@ -64,9 +64,11 @@ pub const Link = struct {
             return;
         }
         std.debug.assert(l.active == null);
-        x.advance(l.io);
+        var ticket = t;
+        ticket.exchange = x;
+        x.uploading();
         l.active = x;
-        l.pending = .{ .t = t, .body = body };
+        l.pending = .{ .t = ticket, .body = body };
         l.lock.unlock(l.io);
         l.signal();
         defer {
@@ -77,7 +79,7 @@ pub const Link = struct {
         }
         // On timeout/cancel, attempt resets the link (joining its sole owner)
         // before inspecting the partial stream or releasing the borrowed body.
-        try x.wait(l.io);
+        try x.deadline.wait();
     }
 
     fn broken(l: *Link, why: seg.Failure) void {
@@ -88,13 +90,13 @@ pub const Link = struct {
         l.failed.?.empty_ws = if (l.active) |x| x.stream.responses.bytes == 0 else true;
         if (l.active) |x| if (x.result == null) {
             x.fail(l.failed.?);
-            x.done.set(l.io);
+            x.deadline.finish();
         };
     }
 
     fn control(l: *Link, op: u4, p: []const u8) !void {
         const conn = l.opened.req.connection.?;
-        try ws.write(l.io, conn.writer(), op, p);
+        try ws.write(l.io, conn.writer(), op, p, null);
         try conn.flush();
     }
 
@@ -110,7 +112,7 @@ pub const Link = struct {
                 d.err = err;
                 return switch (err) {
                     error.EndOfStream => error.EndOfStream,
-                    error.WriteFailed => error.WriteFailed,
+                    // A failed socket write is a failure of this duplex reader, not of w.
                     else => error.ReadFailed,
                 };
             };
@@ -128,7 +130,7 @@ pub const Link = struct {
                 if (pending) |req| {
                     try req.t.create(l.io, conn.writer(), req.body);
                     try conn.flush();
-                    if (req.t.sent) |sent| sent.store(true, .release);
+                    req.t.exchange.?.sent(req.t);
                 }
                 const now = Io.Clock.awake.now(l.io).toMilliseconds();
                 if (now >= d.ping_at) {
@@ -174,9 +176,16 @@ pub const Link = struct {
             };
             switch (f) {
                 .pong => {},
-                .ping => |p| l.control(10, p) catch |err| {
-                    l.broken(seg.classify(err, false));
-                    return;
+                .ping => |p| {
+                    l.lock.lockUncancelable(l.io);
+                    if (l.active) |x| {
+                        if (x.result == null and x.phase == .sent) x.deadline.beat();
+                    }
+                    l.lock.unlock(l.io);
+                    l.control(10, p) catch |err| {
+                        l.broken(seg.classify(err, false));
+                        return;
+                    };
                 },
                 .close => |p| {
                     l.control(8, p) catch {};
@@ -196,10 +205,10 @@ pub const Link = struct {
                         l.failed = .{ .kind = .drop, .empty_ws = true };
                         return;
                     }
-                    x.feedResponses(l.io, p) catch |err| {
+                    x.feedResponses(p) catch |err| {
                         x.fail(seg.protocolFailure("responses", err, Exchange.peekType(p), x.secrets()));
                     };
-                    if (x.result != null) x.done.set(l.io);
+                    if (x.result != null) x.deadline.finish();
                 },
             }
         }

@@ -290,26 +290,30 @@ def drops():
 
         with Lab('drop-' + name, reply, mode='auto', retry={'retry_on_midstream_drop': name == 'retry'}) as lab:
             lab.release = threading.Event()
-            rows = interactive(lab, True) if name == 'cancel' else lab.cli(*ARGS, code=int(name in ('late', 'truncated')))
+            rows = interactive(lab, True) if name == 'cancel' else lab.cli(*ARGS, code=int(name != 'retry'))
             sd = locate(rows[0]['start']['session_id'])
             meta, ctx, hist = lab.snapshot(sd, name)
             turns = events(hist, 'model_turn')
             result, = [row['result'] for row in rows if 'result' in row]
             cost = result['cost_microusd']
             assert len(events(hist, 'tool_exec')) == int(name == 'retry')
-            if name == 'early':
-                assert lab.posts == 2 and len(turns) == 1 and cost == 41 + 89 and meta['usage']['cost_microusd'] == 89
-            elif name == 'retry':
+            if name != 'truncated':
+                assert cost is None
+            if name == 'retry':
                 assert marker.read_text() == 'x\n'
                 assert lab.posts == 3 and len(turns) == 2
-                assert cost == 106*4 + 13109*5 + 16*8 + meta['usage']['cost_microusd']
+                retry, = [row['retrying'] for row in rows if 'retrying' in row]
+                assert 'may have been billed' in retry['reason'] and meta['usage']['cost_microusd'] is not None
             else:
                 assert not marker.exists() and lab.posts == 1 and not ctx and not list((sd/'blobs').iterdir())
                 if name == 'cancel':
-                    assert not turns and cost == 41
+                    assert not turns
                 else:
                     assert len(turns) == 1 and turns[0]['status'] == 'incomplete'
-                    assert cost == (106*4 + 13124 + 400*8 if name == 'truncated' else 106*4 + 13109*5 + 16*8)
+                    if name == 'truncated':
+                        assert cost == 106*4 + 13124 + 400*8
+                    else:
+                        assert 'may have been billed' in result['error_detail']
 
 
 def limits():

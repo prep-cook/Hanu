@@ -104,7 +104,7 @@ Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 
 <a id="sse-frames-and-usage"></a>
 ### SSE 帧与用量
 
-`wire_sse.Frames.next` 返回 `{event?, data}`。跳过开头的 UTF-8 BOM、注释和空 keep-alive。接受 LF、CRLF 和 CR。空行结束一帧。若至少有一个 `data` 字段，返回最后一个事件名和用 LF 连接的 data 值。将 `[DONE]` 作为 data 原样传递。
+`wire_sse.Frames.next` 返回 `{event?, data}`。跳过开头的 UTF-8 BOM。注释行表示连接仍然有效，不会提交或清空正在解析的帧。接受 LF、CRLF 和 CR。空行结束一帧。若至少有一个 `data` 字段，返回最后一个事件名和用 LF 连接的 data 值。将 `[DONE]` 作为 data 原样传递。
 
 - Responses 从 JSON 读取事件类型，忽略 SSE 名称。在终止事件之前收到 `[DONE]` 表示连接断开，而不是成功。
 - Chat 要求在 `[DONE]` 之前收到成功的结束事件和用量报告。一次结束事件可以封口多个调用。读取下一帧前，排空所有已就绪的预览。
@@ -124,9 +124,9 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 
 每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和原始工具参数。工具参数不补默认值，也不改写 JSON 数字。重放同一来源的数据时，编解码器只核对本条 assistant 消息投影中文本和调用的摘要。修改系统提示或删除此前的行不影响该摘要。摘要不符则在本地报 `PrivateHistoryMismatch`。若服务端[拒绝历史前缀](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)，不得删除带签名的块再重试。
 
-SSE 事件名若存在，须与 JSON 类型一致。`message_start` 和首个 `message_delta` 之间的块须按连续索引依次开始和结束。只预览文本和参数已确认的 Bash 调用，思考和工具数据也算作已收到部分内容。心跳和未知通知不计入进度。收到至少一个增量事件和 `message_stop` 后，无调用时仅 `end_turn` 和 `stop_sequence` 表示成功，有调用时仅 `tool_use` 表示成功。截断和 `pause_turn` 视为未完成。`refusal` 单独标明拒答，丢弃已收到的文本和调用，按未完成处理。结束原因缺失、未知或矛盾均为协议错误。流内限流、API 错误、超时和过载分别按 429、500、504 和 529 判断是否重试。
+SSE 事件名若存在，须与 JSON 类型一致。`message_start` 和首个 `message_delta` 之间的块须按连续索引依次开始和结束。只预览文本和参数已确认的 Bash 调用，思考和工具数据也算作已收到部分内容。忽略未知通知。收到至少一个增量事件和 `message_stop` 后，无调用时仅 `end_turn` 和 `stop_sequence` 表示成功，有调用时仅 `tool_use` 表示成功。截断和 `pause_turn` 视为未完成。`refusal` 单独标明拒答，丢弃已收到的文本和调用，按未完成处理。结束原因缺失、未知或矛盾均为协议错误。流内限流、API 错误、超时和过载分别按 429、500、504 和 529 判断是否重试。
 
-Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累计用量，逐字段取最大值。编解码器忽略错误事件中的用量，也不读取 `total_tokens`。输入量为 `input_tokens`、`cache_read_input_tokens` 和 `cache_creation_input_tokens` 之和。若有[缓存写入明细](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#1-hour-cache-duration)，编解码器按缓存时长分项求和。写入总量缺失或为 `null` 时采用分项之和，总量与明细不符时报错。缓存命中量只计读取，写入量另传给 `Price.charge`，按 `price.cache_write` 计费。缺少读取量时费用为估算值，缺少写入量时费用未知。计数无效或缺少输入量、输出量时，不得判定为成功。失败的尝试保留最后一份有效的合并报告。
+Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累计用量，逐字段取最大值。编解码器忽略错误事件中的用量，也不读取 `total_tokens`。输入量为 `input_tokens`、`cache_read_input_tokens` 和 `cache_creation_input_tokens` 之和。若有[缓存写入明细](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#1-hour-cache-duration)，编解码器按缓存时长分项求和。写入总量缺失或为 `null` 时采用分项之和，总量与明细不符时报错。缓存命中量只计读取，写入量另传给 `Price.charge`，按 `price.cache_write` 计费。缺少读取量时费用为估算值，缺少写入量时费用未知。计数无效或缺少输入量、输出量时，不得判定为成功。收到终止错误事件时，保留最后一份有效的合并报告。
 
 <a id="replay-and-segment-boundaries"></a>
 ### 重放与分段边界
@@ -160,10 +160,12 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 - WS 升级失败时，只要收到 HTTP 响应头，Hanu 就显示 `http N`，即使读取错误响应体超时。若两次 WS 连接都在收到首个数据帧前断开，且允许重试，`auto` 会改用 SSE 完成本次请求的剩余尝试。Ping 和 Pong 不算数据帧。
 - 对 HTTP POST，普通 `400` 和 `401/403/404/422` 立即失败，不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
 - 报告 HTTP 和流式请求错误时，附上[限制长度的错误消息](6-invariants.md#61-resource-limits)。HTTP 错误响应体最多读取 `64 KiB`。对于 `401/403/404/422`，只在响应体已随响应头完整到达时提取错误消息。错误消息不影响重试判断。流式错误帧容忍数值型 `code`/`status` 和字符串形式的 `error`；协议错误在摘要中附带经脱敏与限长的阶段名和错误名。
-- 收到 SSE 成功响应头或发出 WS 请求后，若 `300 s` 内没有解码后的 API 进展，就按断连中止。只有这种进展会重置期限，SSE 注释、空行或 WS Ping/Pong 不算。取消立即生效。此超时独立于轮次时长和请求间的 `ws_idle_ttl_s`。
-- 重试首个内容之前的断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）以及 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。
-- 文本、私有推理内容和工具数据都算内容。默认重试流中途断连和可重试的 WS 关闭，除非响应已有未结算的副作用。只丢弃部分响应。此前的调用和结果保持已提交。使用相同的 `retry.max_attempts` 和退避。在部分丢弃时，若重试关闭、`retry.retry_on_midstream_drop` 为 `false`、尝试次数耗尽或关闭码不可重试，则提交 `model_turn(status = .incomplete)`。
-- `max_attempts` 包含首次尝试。计算 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`。启用抖动时，在 `[0, ms]` 内使用整数 Full Jitter。启用 `respect_retry_after` 时，将 `Retry-After`（来自 HTTP 响应头或 Responses WS `error` 帧的 `headers`）作为下限，并以上限 `max_delay_ms` 封顶。保持 `.working`，在编辑器上方显示尝试次数、原因和倒计时。取消或 `/retry off` 立即结束等待。
+- 连接被拒绝、打开连接超时、DNS 解析失败或 TLS 出错时，显示失败阶段和脱敏后的网关 URL。上下文超限时，提示用 `/rewind` 回到较早的轮次或用 `/branch` 从该轮创建分支，因为 `/compact` 也要发送完整历史。Messages 因 `max_tokens` 停止时，提示调高该模型的 `max_tokens`。
+- SSE 和 WS 共用[超时与计费规则](../guide/headless.md#provider-deadlines-and-billing)。取消立即生效。请求间的 `ws_idle_ttl_s` 不影响正在进行的请求。
+- [Anthropic Messages 的 `ping`](https://platform.claude.com/docs/en/build-with-claude/streaming#ping-events)、[SSE 注释（如 DeepSeek 的 `: keep-alive`）](https://api-docs.deepseek.com/quick_start/rate_limit)和收到的 [WS Ping 帧](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2)都会重置空闲计时，空行和 WS Pong 不会。
+- 可重试的错误包括断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）和 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误码不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。
+- 若当前响应有未结算的副作用，不得重试。重试时只丢弃当前响应，保留此前已提交的调用和结果。发完请求后若断连且不再重试，则提交 `model_turn(status = .incomplete)`。
+- `max_attempts` 包含首次尝试。计算 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`。启用抖动时，在 `[0, ms]` 内使用整数 Full Jitter。启用 `respect_retry_after` 时，将 `Retry-After`（来自 HTTP 响应头或 Responses WS `error` 帧的 `headers`）作为下限，并以上限 `max_delay_ms` 封顶。只接受整数秒或 IMF-fixdate 格式的日期，如 `Sun, 06 Nov 1994 08:49:37 GMT`。保持 `.working`，在编辑器上方显示尝试次数、原因和倒计时。取消或 `/retry off` 立即结束等待。
 - 即使 Bash 正在运行，也有一个专用任务处理 WS 读写。每 `25 s` 发送 Ping，收到 Ping 时回复 Pong，并在报告断连前尝试刷新 Close 回复。空闲套接字上收到未预期的文本帧时，将链路按可重试断连退役，不永久阻塞下一次请求。
 
 <a id="33-bash-execution-hanu_exec"></a>
