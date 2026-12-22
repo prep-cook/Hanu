@@ -63,10 +63,11 @@ pub const Store = struct {
         return store.providers.contains(name(api));
     }
 
-    pub fn matches(store: Store, cfg: Config) bool {
-        if (!std.meta.eql(cfg.trusted_api orelse return false, cfg.api)) return false;
-        const record = store.providers.get(name(cfg.api)) orelse return false;
-        return eql(u8, record.object.get("base").?.string, cfg.urls.base);
+    pub fn matchingKey(store: Store, cfg: Config) ?Text {
+        if (!std.meta.eql(cfg.trusted_api orelse return null, cfg.api)) return null;
+        const record = store.providers.get(name(cfg.api)) orelse return null;
+        if (!eql(u8, record.object.get("base").?.string, cfg.urls.base)) return null;
+        return record.object.get("key").?.string;
     }
 
     pub fn reflected(store: Store, text: Text) bool {
@@ -114,7 +115,7 @@ pub fn get(a: A, io: Io, cfg: Config) !?Text {
         return null;
     };
     if (store.providers.count() == 0) return null;
-    if (store.matches(cfg)) return try string(store.providers.get(name(cfg.api)).?, "key");
+    if (store.matchingKey(cfg)) |key| return key;
     std.log.warn("no matching saved key; check the provider and base_url in your setup", .{});
     return null;
 }

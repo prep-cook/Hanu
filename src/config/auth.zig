@@ -8,17 +8,22 @@ const Text = []const u8;
 pub const Source = union(enum) { none, env: Text, saved };
 pub const Credential = struct { key: Text = "", source: Source = .none };
 
-pub fn load(a: std.mem.Allocator, io: std.Io, cfg: Config, env: *const std.process.Environ.Map) !Credential {
+/// Null permits saved lookup. Workers without a live key stop at none.
+pub fn environment(cfg: Config, env: *const std.process.Environ.Map) !?Credential {
     const name = cfg.settings.api_key_env;
-    const worker = nested(env) or std.mem.eql(u8, name, "HANU_WORKER_KEY");
-    if (env.get(name)) |key| {
-        if (key.len != 0) {
-            try validateKey(key);
-            if (!worker) credentials.checkPermissions(io, cfg.home);
-            return .{ .key = key, .source = .{ .env = name } };
-        }
+    if (env.get(name)) |key| if (key.len != 0) {
+        try validateKey(key);
+        return .{ .key = key, .source = .{ .env = name } };
+    };
+    if (nested(env) or std.mem.eql(u8, name, "HANU_WORKER_KEY")) return Credential{};
+    return null;
+}
+
+pub fn load(a: std.mem.Allocator, io: std.Io, cfg: Config, env: *const std.process.Environ.Map) !Credential {
+    if (try environment(cfg, env)) |live| {
+        if (!nested(env) and !std.mem.eql(u8, cfg.settings.api_key_env, "HANU_WORKER_KEY")) credentials.checkPermissions(io, cfg.home);
+        return live;
     }
-    if (worker) return .{};
     const key = try credentials.get(a, io, cfg) orelse return .{};
     return .{ .key = key, .source = .saved };
 }
