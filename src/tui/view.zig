@@ -144,16 +144,18 @@ ui: struct {
     chat: Viewport = .{ .surface = .chat },
     transcript: Viewport = .{ .surface = .transcript },
     progress: Viewport = .{ .surface = .progress },
-    layout: ?struct { key: Viewport.Layout, count: usize, wraps_valid: bool = true, move_hint: bool = false, hint_until: ?i64 = null } = null,
+    layout: ?struct { key: Viewport.Layout, count: usize, wraps_valid: bool = true, hint_until: ?i64 = null } = null,
     // The primary screen owns rows before commit. Lineage requires publication.
     commit: struct { block: usize = 0, row: usize = 0 } = .{},
-    live_top: u16 = 0, // first row of the last live frame
+    live_top: u16 = 0, // first row of the bottom chrome
+    live_rows: u16 = 0, // transcript rows at the top of the sheet
     /// The `/` popup above the composer.
     slash: Popup = .{},
     popup_rows: u16 = 0, // rows of the popup in the last live frame
     /// Archive tails for the dock and the Progress follow view.
     tails: [4]struct { id: ?m.task.Id = null, line: [160]u8 = @splat(0), at: i64 = 0 } = @splat(.{}),
     followed: struct { id: ?m.task.Id = null, raw: std.ArrayList(u8) = .empty, at: i64 = 0 } = .{},
+    command_visible: bool = false, // chat painted the open group's $ cmd row
     /// The call an open group's hint shows, and since when.
     hint_call: struct { serial: usize = 0, at: i64 = 0 } = .{},
 } = .{},
@@ -359,7 +361,7 @@ pub fn dropHeld(s: *View) void {
 
 pub fn cellCtx(s: *const View, vp: *const Viewport, a: A, tick: i64) cells.Ctx {
     const cwd = s.shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .thinking = vp.thinking, .lang = s.lang, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .running_expand = vp.surface == .chat, .thinking = vp.thinking, .lang = s.lang, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",

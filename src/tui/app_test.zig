@@ -2136,11 +2136,18 @@ test "real layout commits published cells once and paints the live chrome on the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 13), "◆ Hanu  m · low"));
     try t.expectEqualStrings("❯ Queue another message…", try screenRow(a, win, 11));
     const status = try screenRow(a, win, 9);
-    try t.expect(std.mem.find(u8, status, " echo hello (↓ ") != null and std.mem.endsWith(u8, status, " · esc to interrupt"));
-    try t.expectEqualStrings("● Bash(echo hello)", try screenRow(a, win, 6));
-    try t.expectEqualStrings("❯ request", try screenRow(a, win, 4));
+    try t.expect(std.mem.find(u8, status, "echo hello") == null and std.mem.endsWith(u8, status, " · esc to interrupt"));
+    try t.expectEqualStrings("❯ request", try screenRow(a, win, 0));
+    try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
+    try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
+    for (4..9) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
     try projection.update(&app.view, .{ .tool_summary = .{ .id = "x", .output = "hello\n", .code = 0, .failed = false, .bytes = 6, .ms = 3 } });
     try projection.update(&app.view, .{ .published = @fromBackingInt(1) });
+    try Frame.paint(&app, a, &out.writer, 14, 60, null);
+    try t.expectEqual(2, app.region.tail.items.len);
+    try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
+    try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
+    for (4..9) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
     try projection.update(&app.view, .{ .answer = "done." });
     try projection.update(&app.view, .{ .status = .{ .done = .{} } });
     try Frame.paint(&app, a, &out.writer, 14, 60, null);
@@ -4167,24 +4174,40 @@ test "Ctrl+B hint starts strictly after two seconds from spawn without output" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var screen = try v.Screen.init(a, .{ .cols = 60, .rows = 8, .x_pixel = 0, .y_pixel = 0 });
-    const w: v.Window = .{ .screen = &screen, .width = 60, .height = 8, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const w = try Frame.sheet(a, 60, 12);
+    var clock = t.io.vtable.*;
+    clock.now = struct {
+        fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+            return .fromNanoseconds(4000 * std.time.ns_per_ms);
+        }
+    }.now;
     var s = testApp(undefined);
     defer s.view.deinit();
+    s.view.io.vtable = &clock;
     try projection.update(&s.view, .{ .status = .{ .working = .{} } });
-    try projection.update(&s.view, .{ .tool_call = .{ .call_id = "call", .args = .{ .command = "sleep 30" } } });
+    try projection.update(&s.view, .{ .tool_call = .{ .call_id = "call", .args = .{ .command = "sleep 30", .description = "Wait" } } });
     try projection.update(&s.view, .{ .tool_started = "call" });
-    try t.expectEqual(2, try history.liveCells(&s.view, a, w, 9000));
     const spawned = Worker.observer(&s).movable orelse return error.MissingObserver;
-    try spawned(&s, moving_call);
-    try t.expectEqual(2, try history.liveCells(&s.view, a, w, 3000));
-    s.view.palette().canvas(w);
-    try t.expectEqual(3, try history.liveCells(&s.view, a, w, 3001));
-    try t.expectEqualStrings("     ctrl+b to run in background", try screenRow(a, w, 6));
-    s.view.tmux = true;
-    s.view.palette().canvas(w);
-    _ = try history.liveCells(&s.view, a, w, 4000);
-    try t.expectEqualStrings("     ctrl+b ctrl+b to run in background", try screenRow(a, w, 6));
+    for ([_]i64{ 0, 2000, 2001, 3000 }) |elapsed| {
+        if (elapsed != 0) try spawned(&s, .{ .token = moving_call.token, .start_ms = s.view.now() - elapsed });
+        s.view.tmux = elapsed == 3000;
+        try chrome.render(&s.view, a, w, &.{});
+        try t.expectEqual(3, s.view.ui.live_rows);
+        try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, w, 0));
+        try t.expectEqualStrings("  ⎿  $ sleep 30", try screenRow(a, w, 1));
+        try t.expectEqualStrings("❯ Queue another message…", try screenRow(a, w, 9));
+        const status = try screenRow(a, w, 7);
+        if (elapsed <= 2000) {
+            try t.expect(std.mem.endsWith(u8, status, " Wait (↓ 0 tokens) · esc to interrupt"));
+        } else {
+            try t.expect(std.mem.endsWith(u8, status, "ctrl+b to run in background · esc to interrupt"));
+            try t.expectEqual(@as(usize, if (s.view.tmux) 2 else 1), std.mem.count(u8, status, "ctrl+b"));
+            try t.expect(std.mem.find(u8, status, "tokens") == null);
+        }
+    }
+    const wide = try Frame.sheet(a, 100, 12);
+    try chrome.render(&s.view, a, wide, &.{});
+    try t.expect(std.mem.endsWith(u8, try screenRow(a, wide, 7), " Wait (↓ 0 tokens) · ctrl+b ctrl+b to run in background · esc to interrupt"));
     try projection.update(&s.view, .rollback);
     try t.expect(s.view.movable == null);
 }
@@ -4641,7 +4664,7 @@ fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
     return w.buffered();
 }
 
-test "whole inline writer stream matches the recorded frames" {
+test "whole inline writer stream keeps live cells below committed rows" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     inline for (.{ .{ 40, 120 }, .{ 20, 60 } }) |size| {
@@ -4835,6 +4858,37 @@ fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool, full:
     };
     if (change == .retry and std.mem.eql(u8, key, page_down)) try t.expectEqual(61, vp.selection.port.top);
     return vp;
+}
+
+test "fullscreen keeps a running group just below the prompt and Ctrl+B on status" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    const view = &s.view;
+    view.ui.fullscreen = true;
+    try projection.update(view, .{ .status = .{ .working = .{} } });
+    try projection.update(view, .{ .user = "request" });
+    try projection.update(view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "echo hello" } } });
+    try projection.update(view, .{ .tool_started = "x" });
+    const win = try Frame.sheet(a, 60, 12);
+    for ([_]bool{ false, true }) |output| {
+        if (output) {
+            try projection.update(view, .{ .tool_preview = .{ .id = "x", .text = "hello\n", .total = 6 } });
+            view.movable = .{ .token = moving_call.token, .start_ms = view.now() - 2001 };
+        }
+        try chrome.render(view, a, win, &s.editor);
+        try t.expectEqualStrings("❯ request", try screenRow(a, win, 0));
+        try t.expectEqualStrings("", try screenRow(a, win, 1));
+        try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
+        try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
+        for (4..7) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
+        const status = try screenRow(a, win, 7);
+        try t.expect(std.mem.find(u8, status, "echo hello") == null);
+        try t.expectEqual(output, std.mem.find(u8, status, "ctrl+b") != null);
+    }
 }
 
 test "the model picker covers the bottom of fullscreen chat at its own height" {

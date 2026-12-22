@@ -278,7 +278,11 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     // sit in the footer like every other panel's, `esc back` at the right margin.
     try t.expectEqualStrings("  main  split the billing module  1/3 · 1m50s", rows[0]);
     var found = false;
-    for (rows[2..11]) |r| found = found or mem.find(u8, r, "Bash(zig build test --test-filter export)") != null;
+    for (rows[2..11], 2..) |r, y| {
+        if (mem.find(u8, r, "$ zig build test --test-filter export") == null) continue;
+        try t.expectEqualStrings("● Running 1 shell command…", mem.trim(u8, rows[y - 1], " "));
+        found = true;
+    }
     try t.expect(found);
     try t.expect(mem.startsWith(u8, rows[11], "  read-only · live  [ ] prev/next"));
     try t.expect(mem.endsWith(u8, rows[11], "esc back"));

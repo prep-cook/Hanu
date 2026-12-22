@@ -255,12 +255,23 @@ fn inputRows(s: *View, a: A, w: v.Window, dock: Dock) !void {
     }
 }
 
-/// The command a running call shows on the status row: up to its first
-/// option, at most 40 columns.
-fn runningLabel(s: *const View, a: A, b: *const cells.Block) ![]const u8 {
+fn runningLabel(s: *const View, a: A, b: *const cells.Block) !?[]const u8 {
+    if (b.description.len != 0) return try Doc.single(a, b.description);
+    if (s.ui.command_visible) return null;
     const line = try command.literal(a, b.cmd);
     const cut = if (mem.find(u8, line, " -")) |i| line[0..i] else line;
-    return command.preview(a, cut, b.base, s.home_dir, 40);
+    return try command.preview(a, cut, b.base, s.home_dir, 40);
+}
+
+fn busyKeys(s: *const View, a: A, tick: i64, available: u16) ![]const u8 {
+    const words = i18n.of(s.lang);
+    const esc = try a.print(kit.glyph.sep ++ "{s}", .{words.turn.interrupt});
+    const info = s.movable orelse return esc;
+    if (tick - info.start_ms <= 2000) return esc;
+    const move = if (s.tmux) words.activity.move_hint_tmux else words.activity.move_hint;
+    const short = if (s.tmux) "ctrl+b ctrl+b" else "ctrl+b";
+    const fits = theme.width(move) + theme.width(esc) + 4 <= available;
+    return a.print(kit.glyph.sep ++ "{s}{s}", .{ if (fits) move else short, esc });
 }
 
 /// Whether the status row has anything to say. Idle with no feedback, it
@@ -293,7 +304,7 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !v
     } else if (s.status == .working) blk: {
         accent = pal.accent;
         if (s.running) |i| {
-            break :blk try a.print("{s} {s}", .{ spinner, try runningLabel(s, a, &s.blocks.items[i]) });
+            if (try runningLabel(s, a, &s.blocks.items[i])) |label| break :blk try a.print("{s} {s}", .{ spinner, label });
         }
         break :blk try a.print("{s} {s}" ++ kit.glyph.ellipsis, .{ spinner, i18n.of(s.lang).turn.live[s.turn.verb] });
     } else "";
@@ -308,23 +319,26 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock) !v
         (!warning or left.width >= theme.width(state) + steer.len + 1);
     const reserved: u16 = if (show_steer) @intCast(steer.len + (if (left.width >= theme.width(state) + steer.len + 3) @as(usize, 3) else 1)) else 0;
     const available = left.width - reserved;
-    const full_label = if (available < 3) mem.sliceTo(state, ' ') else state;
-    const detail = if (busy) blk: {
-        var space = available -| theme.width(full_label);
+    // Feedback such as a rejected Ctrl+B must still fit on a narrow screen.
+    const hints = if (busy) try busyKeys(s, a, tick, available) else "";
+    const keys = if (hint.len != 0 and theme.width(hint) +| 4 +| theme.width(hints) > available) "" else hints;
+    const room = theme.strip(left, 0, available);
+    const label_width = @max(@min(available, 1), available -| theme.width(keys));
+    // Leave room for a key's explanation even beside a long command.
+    const crowded = busy and hint.len != 0 and theme.width(state) +| 3 +| theme.width(hint) > label_width;
+    const label = if (crowded or available < 3) mem.sliceTo(state, ' ') else state;
+    var used = pal.write(theme.strip(room, 0, label_width), y, 0, label, .{ .fg = if (busy) pal.text else accent });
+    if (busy) {
+        _ = pal.write(room, y, 0, spinner, .{ .fg = accent });
+        var space = label_width -| used;
+        if (hint.len != 0) space -|= 3 + theme.width(hint);
+        const counter_room = space;
         if (plan.len != 0) space -|= 3 + theme.width(plan);
         if (item.len != 0) space -|= 3 + theme.width(item);
         const elapsed: u64 = @intCast(@max(0, tick - s.began));
-        break :blk try s.turn.detail(a, words, try Doc.single(a, s.effort), elapsed, space);
-    } else "";
-    // Leave room for a key's explanation even beside a long command.
-    const crowded = hint.len != 0 and detail.len != 0 and
-        theme.width(state) +| theme.width(detail) +| 3 +| theme.width(hint) > available;
-    const label = if (crowded) mem.sliceTo(state, ' ') else full_label;
-    const room = theme.strip(left, 0, available);
-    var used = pal.write(room, y, 0, label, .{ .fg = if (busy) pal.text else accent });
-    if (busy) {
-        _ = pal.write(room, y, 0, spinner, .{ .fg = accent });
-        if (!crowded) used = kit.dim(pal, room, y, used, detail);
+        const detail = try s.turn.detail(a, words, try Doc.single(a, s.effort), elapsed, space);
+        if (theme.width(detail) <= counter_room) used = kit.dim(pal, room, y, used, detail);
+        used = kit.dim(pal, room, y, used, keys);
     }
     if (show_steer) {
         if (used != 0 and reserved > steer.len + 1) used = kit.separator(pal, left, y, used, .default) else used += @intFromBool(used != 0);
@@ -389,9 +403,11 @@ pub fn ensureChat(s: *View, a: A, cols: u16, rows: u16, editor: *const Editor) !
     try transcript.prepareChat(s, a, cols, space.limit, s.now());
 }
 
-/// Bottom-anchor the live frame; live_top is its first row.
+/// Paint transcript rows at the top of the sheet and chrome at the bottom.
 pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     s.ui.live_top = win.height;
+    s.ui.live_rows = 0;
+    s.ui.command_visible = false;
     s.ui.popup_rows = 0;
     if (win.height == 0 or win.width == 0) return;
     const pal = s.palette();
@@ -408,11 +424,12 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const dock = space.dock;
     const limit = space.limit;
     s.ui.popup_rows = popup;
-    // Only inline reserves the first row for committed cells.
-    const used = if (s.ui.fullscreen) used: {
+    if (s.ui.fullscreen) {
         try transcript.chat(s, a, win.child(.{ .height = limit }), tick);
-        break :used limit;
-    } else if (limit > 1) try transcript.liveCells(s, a, win.child(.{ .y_off = 1, .height = limit - 1 }), tick) else 0;
+    } else if (limit > 1) {
+        // Only inline reserves a row for committed history.
+        s.ui.live_rows = try transcript.liveCells(s, a, win.child(.{ .height = limit - 1 }), tick);
+    }
     s.ui.slash.paint(pal, s.lang, win, edge, popup, draft);
     if (dock.rows != 0) {
         tasks.refreshTails(s, a, tick);
@@ -431,5 +448,5 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
         pal.canvas(win.child(.{ .y_off = y, .height = 1 }));
         try statusLine(s, a, win, y, tick, dock);
     }
-    s.ui.live_top = if (win.height < 3) 0 else limit - used;
+    s.ui.live_top = if (win.height < 3) 0 else limit;
 }

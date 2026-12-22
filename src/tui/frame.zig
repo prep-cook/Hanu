@@ -170,10 +170,10 @@ pub fn Frame(comptime App: type) type {
                 try r.pageBreak(vx, out);
             }
             try commit(s, a, out);
-            // Bottom-anchor the live area. Only the popup and bottom panels cover tail
-            // rows; leave the oldest rows above the panel (the header in short sessions).
+            // Only the popup and bottom panels may cover committed rows.
             const live = try sheet(a, r.cols, r.rows);
             var top: u16 = undefined;
+            var live_rows: u16 = 0;
             var cover: usize = undefined;
             if (panel(s)) |o| {
                 const keep = panelKeep(o, r.rows, r.cols);
@@ -183,29 +183,32 @@ pub fn Frame(comptime App: type) type {
             } else {
                 try chrome.render(&s.view, a, live, &s.editor);
                 top = s.view.ui.live_top;
+                live_rows = s.view.ui.live_rows;
                 cover = s.view.ui.popup_rows;
             }
-            const live_h = r.rows - top;
+            const live_h = live_rows + (r.rows - top);
             try r.settle(vx, out, live_h, @intCast(@min(cover, live_h)));
             const win = vx.window();
             win.clear();
-            const h = r.height();
-            const at = h -| live_h;
-            r.paintTail(win, at);
-            for (top..r.rows) |y| {
-                const to = at + (y - top);
-                if (to >= h) break;
-                for (0..r.cols) |x| win.writeCell(@intCast(x), @intCast(to), live.readCell(@intCast(x), @intCast(y)).?);
-            }
+            // Settle may scroll off shell or tail rows. Only now do we know
+            // where the next committed row would land.
+            const start = @min(r.height() - live_h, r.tail.items.len);
+            r.paintTail(win, start);
+            for (0..live_rows) |y| copyRow(win, start + y, live, y);
+            for (top..r.rows) |y| copyRow(win, y - r.origin, live, y);
             const cursor = live.screen.cursor;
-            if (live.screen.cursor_vis and cursor.row >= top and at + cursor.row - top < h) {
-                win.showCursor(cursor.col, at + cursor.row - top);
+            if (live.screen.cursor_vis and cursor.row >= top and cursor.row < r.rows) {
+                win.showCursor(cursor.col, cursor.row - r.origin);
             } else win.hideCursor();
             try vx.render(out);
             if (reprint) {
                 try w.writeAll(whole.written());
                 try w.flush();
             }
+        }
+
+        fn copyRow(win: v.Window, to: usize, src: v.Window, from: usize) void {
+            for (0..src.width) |x| win.writeCell(@intCast(x), @intCast(to), src.readCell(@intCast(x), @intCast(from)).?);
         }
 
         /// Commit finished cells a screen of rows at a time, each painted before it

@@ -81,7 +81,7 @@ pub fn detail(t: Turn, a: A, words: *const Words, effort: Text, elapsed: u64, ro
         try substitute(a, words.thought, try duration(a, ms, words))
     else
         "";
-    const tail = try a.print("↓ {s}{s}{s})" ++ kit.glyph.sep ++ "{s}", .{ try t.tokens(a, words), if (thought.len == 0) "" else kit.glyph.sep, thought, words.interrupt });
+    const tail = try a.print("↓ {s}{s}{s})", .{ try t.tokens(a, words), if (thought.len == 0) "" else kit.glyph.sep, thought });
     if (elapsed >= 5000) {
         const timer = try duration(a, elapsed, words);
         if (theme.width(timer) +| 5 +| theme.width(tail) <= room) return a.print(" ({s}" ++ kit.glyph.sep ++ "{s}", .{ timer, tail });
