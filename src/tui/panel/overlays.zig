@@ -144,6 +144,7 @@ pub const Overlay = union(enum) {
         const id = e.target.id;
         switch (o.*) {
             .settings => |*s| return s.valid(e),
+            .sessions => |*p| return p.resolve(e),
             .model => |*p| {
                 if (e.cp != 0) return p.form.target(.{}).id == id;
                 if (p.form.pick(.{}, e.target)) p.notice = .none;
@@ -260,7 +261,7 @@ pub const Overlay = union(enum) {
         switch (o.*) {
             .transcript => try history.viewer(ui, &ui.ui.transcript, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
-            .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items),
+            .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items, ui.ui.hits),
             .model => |*p| try p.render(frame, win, pal, i18n.of(ui.lang), ui.ui.hits),
             .settings => |*p| try p.render(frame, win, pal, .{
                 .lang = ui.lang,

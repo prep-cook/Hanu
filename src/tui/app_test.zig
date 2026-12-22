@@ -3480,7 +3480,7 @@ test "/resume is a bottom panel on the primary screen: the header stays above it
         app.terminal = &vx;
         try panelFrame(a, &vx, &out, &app, rows, cols);
         const w = vx.window();
-        try t.expect(!vx.state.alt_screen and !vx.state.mouse);
+        try t.expect(!vx.state.alt_screen and vx.state.mouse);
         try t.expectEqual(rows, w.height);
         // The header and its gap, then the panel to the bottom row. The
         // committed header is one line at 40 columns: rows are cols - 1 wide.
@@ -3507,6 +3507,7 @@ test "/resume is a bottom panel on the primary screen: the header stays above it
         const first = try screenRow(a, w, 0);
         app.closeOverlay();
         try Frame.paint(&app, a, &out.writer, rows, cols, null);
+        try t.expect(!vx.state.mouse);
         try t.expectEqualStrings(first, try screenRow(a, w, 0));
         try t.expect(std.mem.startsWith(u8, try screenRow(a, w, rows - 1), kit.glyph.assistant ++ " Hanu"));
     };
@@ -3530,7 +3531,7 @@ test "/resume on a short screen takes the whole screen; the preview still takes 
     app.terminal = &vx;
     try panelFrame(a, &vx, &out, &app, 14, 80);
     const w = vx.window();
-    try t.expect(!vx.state.alt_screen);
+    try t.expect(!vx.state.alt_screen and vx.state.mouse);
     try t.expectEqualStrings(kit.glyph.edge, w.readCell(0, 0).?.char.grapheme);
     try t.expectEqualStrings("  Resume session", try screenRow(a, w, 1));
     _ = try app.overlay.?.sessions.key(.{ .codepoint = v.Key.space }, false);
@@ -3538,7 +3539,7 @@ test "/resume on a short screen takes the whole screen; the preview still takes 
     try t.expect(vx.state.alt_screen and vx.state.mouse);
     _ = try app.overlay.?.sessions.key(.{ .codepoint = v.Key.escape }, false);
     try Frame.paint(&app, a, &out.writer, 14, 80, null);
-    try t.expect(!vx.state.alt_screen and !vx.state.mouse);
+    try t.expect(!vx.state.alt_screen and vx.state.mouse);
 }
 
 test "live and restored Bash groups count relative paths in each execution directory" {
@@ -5277,7 +5278,9 @@ test "primary model and effort clicks address terminal rows, change drafts only 
     var hits: @import("hit.zig") = .{};
     app.hits = &hits;
     try app.region.start(&vx, &out.writer, 30, 60, 3);
+    _ = try PanelClicks.init(&app, a, 60, 30); // the clock
     for ([_]Model.Mode{ .model, .effort }) |mode| {
+        PanelClicks.ms += 500; // both panels paint Esc cancel in one cell
         app.overlay = .{ .model = .{ .form = try Model.Form.init(&rows, "atlas", "atlas", .low, mode), .arena = .init(t.allocator), .versions = @splat(null) } };
         const f = &app.overlay.?.model.form;
         for ([_][]const u8{ "月亮", "月亮", "high", "high", "Esc cancel" }) |label| {
@@ -5537,7 +5540,12 @@ test "settings clicks: a press at 499 ms cannot approve HTTP or save, one at 500
         var down = up;
         down.kind = .press;
         PanelClicks.ms += 499;
-        try app.event(.{ .mouse = down });
+        var near = down;
+        near.col += 2;
+        for ([_]@TypeOf(down){ down, near }) |press| {
+            try app.event(.{ .mouse = press });
+            try t.expect(hits.press == null);
+        }
         PanelClicks.ms += 1;
         try app.event(.{ .mouse = up });
         try t.expect(c.notice == .none);
@@ -5644,4 +5652,147 @@ test "settings clicks: scope and embedded model use public IDs, never a screen r
     try t.expect(c.mode == .models and c.net.form.?.effort == .high and c.notice == .none);
     try p.click("e edit", 1);
     try t.expect(c.mode == .model_edit);
+}
+
+test "primary /resume clicks: the mouse is captured while open, and a reload between two clicks acts on no other row" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.terminal = &vx;
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    _ = try PanelClicks.init(&app, a, 80, 30); // the clock
+    try app.region.start(&vx, &out.writer, 30, 80, 3);
+    // The second row cannot be resumed, so opening it only says why.
+    const list = [_]@import("panel/sessions_scan.zig").Session{
+        .{ .id = "one", .first = "first session", .last_ms = 3 },
+        .{ .id = "two", .first = "held elsewhere", .last_ms = 2, .busy = true },
+        .{ .id = "three", .first = "third session", .last_ms = 1 },
+    };
+    app.overlay = .{ .sessions = try Sessions.init(t.allocator, &list, .{ .current = "me", .now_ms = 4 }) };
+
+    const at = struct {
+        fn row(app_: *App, a_: A, out_: *Io.Writer, label: []const u8) !@import("decoder.zig").Mouse {
+            try Frame.paint(app_, a_, out_, 30, 80, null);
+            for (0..app_.terminal.window().height) |y| {
+                const line = try screenRow(a_, app_.terminal.window(), @intCast(y));
+                const i = std.mem.find(u8, line, label) orelse continue;
+                return .{ .row = @intCast(y + app_.region.origin), .col = theme.width(line[0..i]), .button = .left, .kind = .press };
+            }
+            return error.MissingControl;
+        }
+        fn click(app_: *App, m_: @import("decoder.zig").Mouse) !void {
+            var event = m_;
+            try app_.event(.{ .mouse = event });
+            event.kind = .release;
+            try app_.event(.{ .mouse = event });
+        }
+    };
+    PanelClicks.ms = 1000;
+    const held = try at.row(&app, a, &out.writer, "held elsewhere");
+    try t.expect(!vx.state.alt_screen and vx.state.mouse);
+    try at.click(&app, held);
+    const s = &app.overlay.?.sessions;
+    try t.expectEqualStrings("two", s.index.chosen().?.id);
+    try t.expect(!s.refused);
+    PanelClicks.ms += 100;
+    _ = try at.row(&app, a, &out.writer, "held elsewhere");
+    try at.click(&app, held);
+    try t.expect(app.overlay != null and s.refused);
+
+    // Read again between two clicks: another session now sits under the pointer.
+    PanelClicks.ms += 1000;
+    const third = try at.row(&app, a, &out.writer, "third session");
+    try at.click(&app, third);
+    try t.expectEqualStrings("three", s.index.chosen().?.id);
+    s.deinit();
+    s.* = try Sessions.init(t.allocator, &.{ list[0], list[1], .{ .id = "four", .first = "fourth session", .last_ms = 1 } }, .{ .current = "me", .now_ms = 4 });
+    PanelClicks.ms += 100;
+    _ = try at.row(&app, a, &out.writer, "fourth session");
+    try at.click(&app, third);
+    try t.expectEqualStrings("one", s.index.chosen().?.id);
+
+    // A footer hint acts as its key, and closing hands the mouse back.
+    PanelClicks.ms += 1000;
+    try at.click(&app, try at.row(&app, a, &out.writer, "Esc close"));
+    try t.expect(app.overlay == null);
+    try Frame.paint(&app, a, &out.writer, 30, 80, null);
+    try t.expect(!vx.state.mouse and hits.current().len == 0);
+}
+
+test "/resume clicks: the 500 ms guard outlasts a filter typed between two clicks and leaving the preview" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.terminal = &vx;
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    _ = try PanelClicks.init(&app, a, 120, 30); // the clock
+    try app.region.start(&vx, &out.writer, 30, 120, 3);
+    const list = [_]@import("panel/sessions_scan.zig").Session{
+        .{ .id = "drop", .first = "drop new", .last_ms = 3 },
+        .{ .id = "mid", .first = "keep mid", .last_ms = 2 },
+        .{ .id = "old", .first = "keep old", .last_ms = 1 },
+    };
+    app.overlay = .{ .sessions = try Sessions.init(t.allocator, &list, .{ .current = "me", .now_ms = 4 }) };
+    const Mouse = @import("decoder.zig").Mouse;
+    const at = struct {
+        fn cell(app_: *App, a_: A, out_: *Io.Writer, label: []const u8) !Mouse {
+            try Frame.paint(app_, a_, out_, 30, 120, null);
+            const origin = if (app_.terminal.state.alt_screen) 0 else app_.region.origin;
+            for (0..app_.terminal.window().height) |y| {
+                const line = try screenRow(a_, app_.terminal.window(), @intCast(y));
+                const i = std.mem.find(u8, line, label) orelse continue;
+                return .{ .row = @intCast(y + origin), .col = theme.width(line[0..i]), .button = .left, .kind = .press };
+            }
+            return error.MissingControl;
+        }
+        fn click(app_: *App, m_: Mouse) !void {
+            var event = m_;
+            try app_.event(.{ .mouse = event });
+            event.kind = .release;
+            try app_.event(.{ .mouse = event });
+        }
+    };
+    PanelClicks.ms = 1000;
+    try app.event(.{ .key = .{ .k = .{ .codepoint = v.Key.down }, .pasted = false } });
+    const first = try at.cell(&app, a, &out.writer, "drop new");
+    try at.click(&app, first);
+    for ("keep") |c| try app.event(.{ .key = .{ .k = .{ .codepoint = c, .text = &.{c} }, .pasted = false } });
+    PanelClicks.ms += 165;
+    try t.expectEqual(first.row, (try at.cell(&app, a, &out.writer, "keep mid")).row);
+    try app.event(.{ .mouse = first });
+    try t.expect(hits.press == null);
+
+    PanelClicks.ms += 1000;
+    _ = try app.overlay.?.sessions.key(.{ .codepoint = v.Key.space }, false);
+    const back = try at.cell(&app, a, &out.writer, "Esc back");
+    try at.click(&app, back);
+    try t.expectEqual(.list, app.overlay.?.sessions.mode);
+    PanelClicks.ms += 156;
+    const under = try at.cell(&app, a, &out.writer, "Enter resume");
+    try t.expectEqual(back.row, under.row);
+    try app.event(.{ .mouse = back });
+    try t.expect(hits.press == null);
+    PanelClicks.ms += 500;
+    try app.event(.{ .mouse = back });
+    try t.expect(hits.press != null);
 }

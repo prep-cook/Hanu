@@ -11,6 +11,7 @@ const command = @import("../command.zig");
 const Context = @import("context.zig");
 const Doc = @import("../render_text.zig");
 const history = @import("../transcript.zig");
+const Hit = @import("../hit.zig");
 const View = @import("../view.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -272,6 +273,26 @@ fn refine(s: *Sessions, f: Index.Filter) !Action {
     return .none;
 }
 
+/// What a click on a session, or on a hint shown for it, addresses.
+fn target(entry: ?*const Index.Entry) Hit.Target {
+    const e = entry orelse return .{};
+    const t = (Hit.Target{}).named(e.project).named(e.id);
+    // `arg` tells two rows apart when the 500 ms rule compares row picks.
+    return t.pick(.item, @as(u32, @truncate(t.id)));
+}
+
+/// Select a clicked row, or check that a painted key still addresses its session.
+pub fn resolve(s: *Sessions, hit: Hit.Entry) bool {
+    const id = hit.target.id;
+    if (hit.cp != 0) return id == 0 or id == target(s.index.chosen()).id;
+    for (s.index.visible.items, 0..) |i, p| if (target(&s.index.entries[i]).id == id) {
+        s.index.sel = p;
+        s.list.reveal = true;
+        return true;
+    };
+    return false;
+}
+
 pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
     s.note = "";
     s.refused = false;
@@ -393,44 +414,86 @@ fn renameKey(s: *Sessions, k: v.Key, pasted: bool) Action {
     return .none;
 }
 
-fn hintItems(s: *const Sessions, buf: *[8][]const u8) []const []const u8 {
-    const t = s.words;
+/// A footer hint, named after its label in the catalog.
+const Hint = std.meta.FieldEnum(Words);
+
+fn hintList(s: *const Sessions, buf: *[8]Hint) []const Hint {
     switch (s.mode) {
         .preview => {
-            buf[0..3].* = .{ t.scroll, t.open, t.back };
+            buf[0..3].* = .{ .scroll, .open, .back };
             return buf[0..3];
         },
         .rename => {
-            buf[0..2].* = .{ t.save, t.cancel };
+            buf[0..2].* = .{ .save, .cancel };
             return buf[0..2];
         },
         .list => {},
     }
     const n = s.index.visible.items.len;
     if (n == 0 and s.query.len != 0) {
-        buf[0] = t.clear;
+        buf[0] = .clear;
         return buf[0..1];
     }
     var used: usize = 0;
     if (n > 1) {
-        buf[used] = t.move;
+        buf[used] = .move;
         used += 1;
     }
     if (s.index.chosen()) |e| if (e.state == .free) {
-        buf[used..][0..3].* = .{ t.preview, t.open, t.rename };
+        buf[used..][0..3].* = .{ .preview, .open, .rename };
         used += 3;
     };
     const filter = s.index.filter;
     if (filter.range == .projects) {
-        buf[used] = t.here;
+        buf[used] = .here;
         used += 1;
     }
     buf[used..][0..3].* = .{
-        if (filter.branch) t.branches else t.branch,
-        if (filter.range == .worktrees) t.tree else t.trees,
-        if (s.query.len != 0) t.clear else t.close,
+        if (filter.branch) .branches else .branch,
+        if (filter.range == .worktrees) .tree else .trees,
+        if (s.query.len != 0) .clear else .close,
     };
     return buf[0 .. used + 3];
+}
+
+fn hintTexts(s: *const Sessions, list: []const Hint, buf: *[8][]const u8) []const []const u8 {
+    for (list, buf[0..list.len]) |hint, *text| text.* = switch (hint) {
+        inline else => |h| @field(s.words, @tagName(h)),
+    };
+    return buf[0..list.len];
+}
+
+/// Paint the hints from row `y` of `w` and record the key each one shows.
+fn paintHints(s: *Sessions, pal: *const theme.Palette, w: v.Window, y: u16, width: u16, hits: ?*Hit.Map) void {
+    var list_buf: [8]Hint = undefined;
+    var text_buf: [8][]const u8 = undefined;
+    var at: [8][2]u16 = undefined;
+    const list = s.hintList(&list_buf);
+    const items = s.hintTexts(list, &text_buf);
+    _ = kit.wrapHintsAt(pal, w, y, kit.item_x, items, width, &at);
+    const map = hits orelse return;
+    const t = target(s.index.chosen());
+    for (list, items, at[0..items.len]) |hint, text, cell| {
+        const x, const row = cell;
+        const right = x +| theme.width(text);
+        const k: v.Key = switch (hint) {
+            // One key per arrow; the slash between them is inert.
+            .move, .scroll => {
+                map.add(w, row, x, x + 1, .{ .codepoint = v.Key.up }, t);
+                map.add(w, row, x + 2, right, .{ .codepoint = v.Key.down }, t);
+                continue;
+            },
+            .preview => .{ .codepoint = v.Key.space },
+            .open, .save => .{ .codepoint = v.Key.enter },
+            .close, .clear, .back, .cancel => .{ .codepoint = v.Key.escape },
+            .rename => .{ .codepoint = 'r', .mods = .{ .ctrl = true } },
+            .here => .{ .codepoint = 'a', .mods = .{ .ctrl = true } },
+            .branch, .branches => .{ .codepoint = 'b', .mods = .{ .ctrl = true } },
+            .tree, .trees => .{ .codepoint = 'w', .mods = .{ .ctrl = true } },
+            else => unreachable,
+        };
+        map.add(w, row, x, right, k, t);
+    }
 }
 
 const Layout = struct {
@@ -456,28 +519,46 @@ pub const full_rows = 12;
 const entry_rows = 3;
 
 /// Paint the picker. `feedback`, when set, takes the footer.
-pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feedback: []const u8) !void {
+pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feedback: []const u8, hits: ?*Hit.Map) !void {
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
-    if (s.mode == .preview) if (s.index.chosen()) |e| return s.paintPreview(a, win, pal, e);
+    if (s.mode == .preview) if (s.index.chosen()) |e| return s.paintPreview(a, win, pal, e, hits);
     kit.panelEdge(pal, win, 0, pal.border);
     if (win.height < 2) return;
     const room = kit.bottomPanel(win);
     _ = pal.write(room, 1, kit.item_x, s.words.title, .{ .fg = pal.accent, .bold = true });
-    const note = if (feedback.len != 0) feedback else if (s.refused and s.index.chosen() != null)
-        try a.print("{s}{s}", .{ s.words.cannot, s.index.chosen().?.state.text(s.words) })
-    else
-        s.note;
-    var buf: [8][]const u8 = undefined;
-    const items = s.hintItems(&buf);
-    const foot: u16 = if (win.height < 4) 0 else if (note.len != 0) 1 else @min(kit.hintRows(items, kit.item_x, room.width), win.height / 4 + 1);
-    const lay: Layout = .of(win.height, foot);
+    const n = s.index.visible.items.len;
+    var list_buf: [8]Hint = undefined;
+    var text_buf: [8][]const u8 = undefined;
+    var note: []const u8 = undefined;
+    var foot: u16 = undefined;
+    var lay: Layout = undefined;
+    // The footer names the selection, and its height sets how far the wheel moved it:
+    // settle both before painting. A selection that moves again only moves up.
+    while (true) {
+        const before = s.index.sel;
+        note = if (feedback.len != 0) feedback else if (s.refused and s.index.chosen() != null)
+            try a.print("{s}{s}", .{ s.words.cannot, s.index.chosen().?.state.text(s.words) })
+        else
+            s.note;
+        const items = s.hintTexts(s.hintList(&list_buf), &text_buf);
+        foot = if (win.height < 4) 0 else if (note.len != 0) 1 else @min(kit.hintRows(items, kit.item_x, room.width), win.height / 4 + 1);
+        lay = .of(win.height, foot);
+        s.list.page = @max(1, (lay.end -| lay.top + 1) / entry_rows);
+        const pos = s.index.sel orelse s.list.top;
+        s.list.fit(n, pos, pos +| 1);
+        // The wheel moved the list past the selection: the selection follows into view.
+        if (!s.list.reveal) if (s.index.sel) |p| if (!s.inView()) {
+            s.index.sel = if (p < s.list.top) s.list.top else @min(n, s.list.top + s.list.page) - 1;
+        };
+        if (s.index.sel == before) break;
+    }
     if (foot != 0) {
         if (note.len != 0)
             _ = pal.write(room, lay.footer, kit.item_x, try Doc.single(a, note), .{ .fg = pal.subtle })
         else
-            _ = kit.wrapHints(pal, room.child(.{ .y_off = lay.footer, .height = foot }), 0, kit.item_x, items);
+            s.paintHints(pal, room.child(.{ .y_off = lay.footer, .height = foot }), 0, room.width, hits);
     }
     if (lay.search < lay.footer) {
         const x = pal.write(room, lay.search, kit.item_x, kit.glyph.search, .{ .fg = pal.muted }) + 1;
@@ -485,16 +566,7 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
         const end = pal.write(room, lay.search, x, if (empty) s.words.search else s.query.text(), .{ .fg = if (empty) pal.muted else pal.text });
         if (s.mode == .list and (empty or end < room.width)) win.showCursor(if (empty) x else end, lay.search);
     }
-    const rows = lay.end -| lay.top;
-    s.list.page = @max(1, (rows + 1) / entry_rows);
-    const n = s.index.visible.items.len;
-    const pos = s.index.sel orelse s.list.top;
-    s.list.fit(n, pos, pos +| 1);
-    // The wheel moved the list past the selection: the selection follows into view.
-    if (!s.list.reveal) if (s.index.sel) |p| if (!s.inView()) {
-        s.index.sel = if (p < s.list.top) s.list.top else @min(n, s.list.top + s.list.page) - 1;
-    };
-    if (lay.scope) |y| if (y < lay.footer) try s.paintScope(a, room, pal, y);
+    if (lay.scope) |y| if (y < lay.footer) try s.paintScope(a, room, pal, y, hits);
     if (n == 0 and s.query.len != 0) {
         if (lay.top -| 1 > lay.search and lay.top -| 1 < lay.footer)
             _ = pal.write(room, lay.top - 1, kit.item_x, try a.print("{s} \"{s}\"", .{ s.words.no_match, s.query.text() }), .{ .fg = pal.subtle });
@@ -506,11 +578,16 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
         const y = lay.top + @as(u16, @intCast((p - s.list.top) * entry_rows));
         if (y >= lay.end) break;
         const active = s.index.sel == p;
-        try s.paintEntry(a, room, pal, y, lay.end, s.index.entries[s.index.visible.items[p]], active, if (active and s.mode == .rename) s.draft.text() else null);
+        const e = &s.index.entries[s.index.visible.items[p]];
+        try s.paintEntry(a, room, pal, y, lay.end, e.*, active, if (active and s.mode == .rename) s.draft.text() else null);
+        // Renaming keeps the selection, as its keys do.
+        if (hits) |map| if (s.mode == .list) {
+            for (y..@min(y + 2, lay.end)) |line| map.item(room, @intCast(line), active, target(e));
+        };
     }
 }
 
-fn paintScope(s: *Sessions, a: A, room: v.Window, pal: *const theme.Palette, y: u16) !void {
+fn paintScope(s: *Sessions, a: A, room: v.Window, pal: *const theme.Palette, y: u16, hits: ?*Hit.Map) !void {
     const idx = &s.index;
     const t = s.words;
     const sep = kit.glyph.sep;
@@ -538,7 +615,10 @@ fn paintScope(s: *Sessions, a: A, room: v.Window, pal: *const theme.Palette, y: 
         try a.print("{s}{s}{s}{s}", .{ title, sep, count, suffix })
     else
         try a.print("{s}{s}", .{ count, suffix });
-    _ = kit.dim(pal, room, y, kit.item_x, text);
+    const end = kit.dim(pal, room, y, kit.item_x, text);
+    if (all and s.mode == .list and theme.width(text) <= width) if (hits) |map| {
+        map.add(room, y, end - theme.width(t.all), end, .{ .codepoint = 'a', .mods = .{ .ctrl = true } }, target(idx.chosen()));
+    };
 }
 
 /// One entry: the name or first message, then its facts dim below.
@@ -624,7 +704,7 @@ fn tail(a: A, text: []const u8, cols: u16) ![]const u8 {
 
 /// The preview: the selected session's transcript in the cells of the main
 /// view, then a rule, its facts and the key hints.
-fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e: *const Index.Entry) !void {
+fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e: *const Index.Entry, hits: ?*Hit.Map) !void {
     const room = kit.bottomPanel(win);
     const rows = win.height;
     if (rows < 4) {
@@ -633,8 +713,8 @@ fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e:
     }
     kit.rule(pal, win, rows - 3, pal.border, &.{});
     _ = kit.dim(pal, room, rows - 2, kit.item_x, if (s.shown_facts.len != 0) s.shown_facts else e.when);
-    var buf: [8][]const u8 = undefined;
-    _ = kit.hints(pal, room, rows - 1, kit.item_x, s.hintItems(&buf), .default);
+    // One line: what does not fit is clipped, and a clipped hint has no target.
+    s.paintHints(pal, room, rows - 1, std.math.maxInt(u16), hits);
     const body = win.child(.{ .height = history.bodyHeight(rows) });
     if (s.shown) |tv| {
         if (body.width == s.shown_width) return history.previewInto(tv, &tv.ui.transcript, a, body);

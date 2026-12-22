@@ -127,10 +127,11 @@ pub fn Frame(comptime App: type) type {
             try s.view.syncUi();
             const vx = s.terminal;
             const modal = fullWindow(s);
-            const model = s.overlay != null and s.overlay.? == .model;
-            if (model) s.overlay.?.model.busy = s.busy();
+            // A bottom panel, /model, /effort or /resume, takes the mouse while open.
+            const bottom = panel(s) != null;
+            if (s.overlay != null and s.overlay.? == .model) s.overlay.?.model.busy = s.busy();
             errdefer resetMouse(s, w) catch {};
-            if (!modal and !model) if (s.hits) |hits| hits.invalidate();
+            if (!modal and !bottom) if (s.hits) |hits| hits.invalidate();
             defer s.view.ui.hits = null;
             if (s.view.ui.fullscreen or modal) {
                 if (!vx.state.alt_screen) try enter(s, w, winsize(rows, cols));
@@ -150,22 +151,22 @@ pub fn Frame(comptime App: type) type {
                     try o.render(&s.view, a, vx.window(), s.view.palette());
                 } else {
                     try chrome.render(&s.view, a, vx.window(), &s.editor);
-                    if (model) if (s.hits) |hits| {
+                    if (bottom) if (s.hits) |hits| {
                         s.view.ui.hits = hits.begin(vx.window(), s.opened.load(.monotonic));
                     };
                     if (panel(s)) |o| try o.render(&s.view, a, vx.window().child(.{ .y_off = panelKeep(o, rows, cols) }), s.view.palette());
                 }
                 _ = syncPointer(s);
                 try vx.render(w);
-                if (modal or model) if (s.hits) |hits| {
+                if (modal or bottom) if (s.hits) |hits| {
                     try w.flush();
                     hits.publish();
                 };
                 return;
             }
             if (vx.state.alt_screen) try leaveOverlay(s, w, rows, cols);
-            if (model != vx.state.mouse) {
-                if (model) try vx.setMouseMode(w, true) else try resetMouse(s, w);
+            if (bottom != vx.state.mouse) {
+                if (bottom) try vx.setMouseMode(w, true) else try resetMouse(s, w);
             }
             const r = &s.region;
             const reprint = switch (r.change(rows, cols)) {
@@ -200,9 +201,9 @@ pub fn Frame(comptime App: type) type {
                 cover = r.tail.items.len -| keep;
                 // This sheet already uses terminal coordinates. After settle,
                 // row y is copied to y - origin in the region at origin.
-                if (model) if (s.hits) |hits| {
+                if (s.hits) |hits| {
                     s.view.ui.hits = hits.begin(live, s.opened.load(.monotonic));
-                };
+                }
                 try o.render(&s.view, a, live.child(.{ .y_off = top }), s.view.palette());
             } else {
                 try chrome.render(&s.view, a, live, &s.editor);
@@ -224,16 +225,16 @@ pub fn Frame(comptime App: type) type {
             if (live.screen.cursor_vis and cursor.row >= top and cursor.row < r.rows) {
                 win.showCursor(cursor.col, cursor.row - r.origin);
             } else win.hideCursor();
-            if (model) _ = syncPointer(s);
+            if (bottom) _ = syncPointer(s);
             try vx.render(out);
             // With no cell or cursor change vaxis emits nothing, leaving our
             // sync_set buffered. Close it before flushing the picker map.
-            if (model and !reprint and out.end != 0) try out.writeAll(v.ctlseqs.sync_reset);
+            if (bottom and !reprint and out.end != 0) try out.writeAll(v.ctlseqs.sync_reset);
             if (reprint) {
                 try w.writeAll(whole.written());
                 try w.flush();
             }
-            if (model) if (s.hits) |hits| {
+            if (bottom) if (s.hits) |hits| {
                 try w.flush();
                 hits.publish();
             };
