@@ -8,9 +8,22 @@ Hanu 是面向 Linux 与 macOS 的终端编程助手，模型只用一个工具 
 
 <p align="center"><img src="docs/assets/chat.zh-CN.png" alt="Hanu 修复一个失败的测试：Bash 命令的分组摘要、测试输出、简短回答和 cart.py 的改动"></p>
 
-## 构建
+## 安装
 
-需要 Linux 或 macOS、Zig `0.17.1`、`bash`，以及 `PATH` 上支持 `-0` 的 `env`。从仓库根目录运行：
+需要 Linux 或 macOS，`PATH` 上要有 `bash` 和支持 `-0` 的 `env`。
+
+```sh
+v=0.1.0-alpha target=x86_64-linux       # 或 aarch64-linux、aarch64-macos
+curl -fLO https://github.com/prep-cook/Hanu/releases/download/v$v/hanu-$v-$target.tar.gz
+tar -xzf hanu-$v-$target.tar.gz hanu
+mkdir -p ~/.local/bin && install -m 755 hanu ~/.local/bin/   # 或 PATH 上的其他目录
+```
+
+校验和与已知限制见[发布页](https://github.com/prep-cook/Hanu/releases)。macOS 版未经公证，用浏览器下载后需运行 `xattr -d com.apple.quarantine hanu`。
+
+## 从源码构建
+
+还需要 Zig `0.17.1`。从仓库根目录运行：
 
 ```sh
 zig build                 # 安装到 zig-out/bin/hanu；首次构建 TUI 需取得固定依赖
