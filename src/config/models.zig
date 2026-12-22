@@ -300,7 +300,7 @@ fn duplicateKey(a: A, raw: Text) !?Text {
 const filename = "models.json";
 const project_dir = ".hanu";
 const project_file = project_dir ++ "/" ++ filename;
-const file_limit = 256 * 1024;
+pub const file_limit = 256 * 1024;
 
 fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
     var reason: ?Text = null;
@@ -483,3 +483,74 @@ fn validateDirectory(dir: Directory, d: *Diagnostic) !void {
         }
     }
 }
+
+/// Only changed fields cross the layer boundary. In particular editing a
+/// project price does not copy the user's API, window or effort defaults.
+pub const Patch = struct {
+    id: Text,
+    add: bool,
+    api: ?transport.Api = null,
+    fields: std.EnumArray(Field, ?Text) = .initFill(null),
+
+    pub const Field = enum { efforts, default_effort, context_window, max_tokens, input, output, cached_input, cache_write };
+
+    fn priceNumber(text: Text) !Value {
+        const whole, const fraction = mem.cutScalar(u8, text, '.') orelse .{ text, "0" };
+        if (!SoftBudget.digits(whole) or !SoftBudget.digits(fraction) or (whole.len > 1 and whole[0] == '0')) return error.InvalidPrice;
+        const v: Value = .{ .number_string = text };
+        _ = rate(v) catch return error.InvalidPrice;
+        return v;
+    }
+
+    /// Input is the parsed layer's original JSON. The caller validates the
+    /// result with loadDirectory before returning a preview or publishing.
+    pub fn apply(p: Patch, a: A, original: ?Text) !Text {
+        if (!validId(p.id)) return error.InvalidModelsCatalog;
+        var root = try std.json.parseFromSliceLeaky(Value, a, original orelse "{\"version\":1,\"models\":{}}", .{ .parse_numbers = false });
+        const entries = &root.object.getPtr("models").?.object;
+        const slot = try entries.getOrPut(a, p.id);
+        if (p.add and slot.found_existing) return error.DuplicateEntry;
+        if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
+        const obj = &slot.value_ptr.object;
+        if (p.api) |api| {
+            try obj.put(a, "api", .{ .string = @tagName(api) });
+            if (api == .chat_completions) try obj.put(a, "profile", .{ .string = @tagName(api.chat_completions) }) else _ = obj.orderedRemove("profile");
+        }
+        var price = obj.get("price") orelse Value{ .object = .empty };
+        var changed_price = false;
+        for (std.enums.values(Field)) |field| {
+            const value = p.fields.get(field) orelse continue;
+            const name = @tagName(field);
+            const rates = switch (field) {
+                .input, .output, .cached_input, .cache_write => true,
+                else => false,
+            };
+            changed_price = changed_price or rates;
+            const dest = if (rates) &price.object else obj;
+            if (value.len == 0) {
+                _ = dest.orderedRemove(name);
+                continue;
+            }
+            try dest.put(a, name, switch (field) {
+                .efforts => blk: {
+                    var list: Value = .{ .array = std.array_list.Managed(Value).init(a) };
+                    var parts = mem.splitScalar(u8, value, ',');
+                    while (parts.next()) |part| try list.array.append(.{ .string = mem.trim(u8, part, " ") });
+                    break :blk list;
+                },
+                .default_effort => .{ .string = value },
+                .context_window, .max_tokens => blk: {
+                    if (!SoftBudget.digits(value) or (value.len > 1 and value[0] == '0')) return error.InvalidModelsCatalog;
+                    break :blk .{ .number_string = value };
+                },
+                else => try priceNumber(value),
+            });
+        }
+        if (changed_price) {
+            if (price.object.count() == 0) _ = obj.orderedRemove("price") else try obj.put(a, "price", price);
+        }
+        const bytes = try std.json.Stringify.valueAlloc(a, root, .{ .whitespace = .indent_2 });
+        if (bytes.len >= file_limit) return error.FileTooLarge;
+        return mem.concat(a, u8, &.{ bytes, "\n" });
+    }
+};

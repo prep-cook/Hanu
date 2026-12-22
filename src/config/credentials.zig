@@ -53,9 +53,31 @@ fn parse(a: A, bytes: Text) !std.json.ObjectMap {
     return providers.object;
 }
 
-const Store = struct { original: ?Text = null, providers: std.json.ObjectMap = .empty };
+/// Keep this snapshot in wiping scratch. Only presence and the version
+/// digest belong in the panel, never the records themselves.
+pub const Store = struct {
+    original: ?Text = null,
+    providers: std.json.ObjectMap = .empty,
 
-fn read(a: A, io: Io, home: Text) !Store {
+    pub fn has(store: Store, api: Api) bool {
+        return store.providers.contains(name(api));
+    }
+
+    pub fn matches(store: Store, cfg: Config) bool {
+        if (!std.meta.eql(cfg.trusted_api orelse return false, cfg.api)) return false;
+        const record = store.providers.get(name(cfg.api)) orelse return false;
+        return eql(u8, record.object.get("base").?.string, cfg.urls.base);
+    }
+
+    pub fn reflected(store: Store, text: Text) bool {
+        for (store.providers.values()) |record| {
+            if (std.mem.find(u8, text, record.object.get("key").?.string) != null) return true;
+        }
+        return false;
+    }
+};
+
+pub fn read(a: A, io: Io, home: Text) !Store {
     const dir = files.credentialDirectory(io, home, false) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
@@ -92,11 +114,7 @@ pub fn get(a: A, io: Io, cfg: Config) !?Text {
         return null;
     };
     if (store.providers.count() == 0) return null;
-    if (cfg.trusted_api != null and std.meta.eql(cfg.trusted_api.?, cfg.api)) {
-        if (store.providers.get(name(cfg.api))) |record| {
-            if (eql(u8, try string(record, "base"), cfg.urls.base)) return try string(record, "key");
-        }
-    }
+    if (store.matches(cfg)) return try string(store.providers.get(name(cfg.api)).?, "key");
     std.log.warn("no matching saved key; check the provider and base_url in your setup", .{});
     return null;
 }
@@ -116,19 +134,15 @@ pub fn insecureHttp(url: Text) bool {
     return std.mem.startsWith(u8, url, "http://") and !loopback(url);
 }
 
-/// Review receives the complete normalized destination, never the paste.
-pub const Confirm = *const fn (base: Text) bool;
-
 /// Stage a pasted key (or explicit removal) for files.publish. Never write on review.
-pub fn prepare(a: A, io: Io, home: Text, api: Api, url: Text, paste: ?Text, confirm: ?Confirm) !files.Write {
+pub fn prepare(a: A, io: Io, home: Text, api: Api, url: Text, paste: ?Text, confirmed_base: ?Text) !files.Write {
     var store = try read(a, io, home);
     const id = name(api);
     if (paste) |key| {
         try provider.catalog.validateKey(key);
         const base = (try transport.endpoints(a, url, api)).base;
         if (insecureHttp(base)) {
-            const review = confirm orelse return error.InsecureHttp;
-            if (!review(base)) return error.InsecureHttp;
+            if (!eql(u8, base, confirmed_base orelse return error.InsecureHttp)) return error.InsecureHttp;
         }
         var record: std.json.ObjectMap = .empty;
         try record.put(a, "api", .{ .string = @tagName(api) });
