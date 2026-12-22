@@ -3035,6 +3035,45 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     try t.expectEqual(Index.State.gone, s.overlay.?.sessions.index.chosen().?.state);
 }
 
+test "/resume opens no other session while a turn runs, and does once it ends" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    const other = try tmp.dir.createDirPathOpen(t.io, "sessions/other", .{});
+    defer other.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "other";
+    var done = try rt.init(t.allocator, t.io, other, &env, "/", opts, false, .{});
+    try seedSession(&done);
+    done.deinit();
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    defer s.closeOverlay();
+    defer if (s.next) |n| n.free(s.a);
+    r.observer = Worker.observer(&s);
+    try s.decoder.feed(&s, "/resume\rother");
+    // The turn starts after the list opened.
+    s.worker = .{ .any_future = null, .result = {} };
+    for (std.enums.values(m.Language)) |lang| {
+        s.view.lang = lang;
+        try s.decoder.feed(&s, "\r");
+        try t.expect(!s.quitting and s.next == null);
+        try t.expectEqualStrings(i18n.of(lang).tui.turn, s.view.feedback.items);
+        try t.expectEqualStrings("other", s.overlay.?.sessions.index.chosen().?.id);
+    }
+    s.worker = null;
+    try s.decoder.feed(&s, "\r");
+    try t.expect(s.quitting);
+    try t.expectEqualStrings("other", s.next.?.id);
+}
+
 test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project and resumes one in its launch directory" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

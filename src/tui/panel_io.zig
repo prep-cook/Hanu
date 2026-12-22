@@ -22,6 +22,8 @@ const A = std.mem.Allocator;
 
 pub fn PanelIO(comptime App: type) type {
     return struct {
+        const Worker = @import("worker.zig").Worker(App);
+
         /// Read the plan file outside `view.mutex`, then update `view.todo` under it.
         pub fn readTodo(s: *App) !void {
             if (s.view.session_dir == null) return; // immutable after startup; null in engine-less tests
@@ -532,6 +534,12 @@ pub fn PanelIO(comptime App: type) type {
                     else => break :check .damaged,
                 };
             } orelse {
+                // As in /tui: replacing the process would kill the running command.
+                if (!try Worker.joinFinished(s) or s.worker != null) {
+                    try s.view.mutex.lock(s.io);
+                    defer s.view.mutex.unlock(s.io);
+                    return s.view.showFeedback(i18n.of(s.view.lang).tui.turn);
+                }
                 const id = try s.a.dupe(u8, p.id);
                 errdefer s.a.free(id);
                 const dir = if (p.elsewhere) |d| try s.a.dupe(u8, d) else null;
