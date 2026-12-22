@@ -7,22 +7,40 @@ const Io = std.Io;
 const mem = std.mem;
 const Index = @This();
 
-pub const State = enum { free, current, busy, incomplete, gone, moved };
+const i18n = @import("../i18n.zig");
+const Words = i18n.Strings.Sessions;
 
-pub fn stateText(st: State) []const u8 {
-    return switch (st) {
-        .free => "",
-        .current, .incomplete, .moved => @tagName(st),
-        .busy => "in use",
-        .gone => "removed",
-    };
-}
+pub const State = enum {
+    free,
+    current,
+    busy,
+    version,
+    denied,
+    damaged,
+    checksum,
+    gone,
+    moved,
+
+    pub fn text(st: State, words: *const Words) []const u8 {
+        return switch (st) {
+            .free => "",
+            inline else => |tag| @field(words, @tagName(tag)),
+        };
+    }
+
+    fn unreadable(issue: rt.inventory.Issue) State {
+        return switch (issue) {
+            inline else => |tag| @field(State, @tagName(tag)),
+        };
+    }
+};
 
 /// One session as the inventory reports it.
 pub const Session = struct {
     id: []const u8,
     name: ?[]const u8 = null,
     first: ?[]const u8 = null,
+    branched: bool = false,
     role: ?m.Role = null,
     last_ms: ?i64 = null,
     /// The journal's head node when listed: the preview reads up to it.
@@ -38,14 +56,13 @@ pub const Session = struct {
     git_branch: []const u8 = "",
     git_worktree: []const u8 = "",
     git_common_dir: []const u8 = "",
-    /// No journal: the session never started or its files are gone.
-    missing: bool = false,
+    issue: ?rt.inventory.Issue = null,
 
     pub fn state(s: Session, here: bool, current: []const u8) State {
         if (here and mem.eql(u8, s.id, current)) return .current;
-        if (s.missing) return .incomplete;
+        if (s.issue) |issue| return .unreadable(issue);
         if (s.busy) return .busy;
-        return if (!here and s.launch == null) .incomplete else .free;
+        return if (!here and s.launch == null) .damaged else .free;
     }
 };
 
@@ -78,12 +95,13 @@ pub const Entry = struct {
     }
 
     pub fn title(e: Entry) []const u8 {
-        return e.name orelse e.first orelse "";
+        return e.name orelse e.first orelse e.id;
     }
 };
 
 /// What the list shows and whose session is this one.
 pub const Scope = struct {
+    lang: m.Language = .en,
     current: []const u8,
     now_ms: i64,
     /// This directory's project name under the sessions root.
@@ -101,6 +119,8 @@ entries: []Entry,
 filter: Filter = .{},
 /// The list holds every project's sessions, not only this directory's.
 every: bool = false,
+others: bool = false,
+scope_count: usize = 0,
 /// Latest launch until the probe reports; detached HEAD has no branch.
 known_branch: []const u8 = "",
 known_common_dir: []const u8 = "",
@@ -111,13 +131,13 @@ common_dir: []const u8 = "",
 branch_name: []const u8 = "",
 /// Entry indexes the filter keeps, in list order.
 visible: std.ArrayList(usize) = .empty,
-/// The selected position in `visible`; null when no entry can be chosen.
+/// The selected position in `visible`; null only for an empty list.
 sel: ?usize = null,
 /// This directory's name: the last part of the current session's launch directory.
 here_name: []const u8 = "",
 
 /// Read each journal once, under `scope.here` or across all projects.
-pub fn collect(gpa: A, tmp: A, io: Io, root: Io.Dir, scope: Scope) ![]const Session {
+pub fn collect(gpa: A, tmp: A, io: Io, root: Io.Dir, scope: Scope, others: *bool) ![]const Session {
     var c: Collect = .{ .gpa = gpa, .tmp = tmp, .scope = scope };
     if (scope.all) {
         try rt.inventory.each(io, root, &c);
@@ -125,6 +145,15 @@ pub fn collect(gpa: A, tmp: A, io: Io, root: Io.Dir, scope: Scope) ![]const Sess
         const dir = try root.openDir(io, scope.here, .{ .iterate = true, .follow_symlinks = false });
         defer dir.close(io);
         try rt.inventory.eachIn(io, dir, scope.here, &c);
+        // Stop at the first nonempty session elsewhere. Don't materialize the
+        // rest of the all-project list until the user asks for it.
+        c.probing = true;
+        const base = try root.openDir(io, ".", .{ .iterate = true });
+        defer base.close(io);
+        rt.inventory.each(io, base, &c) catch |err| switch (err) {
+            error.OtherProject => others.* = true,
+            else => return err,
+        };
     }
     return c.list.items;
 }
@@ -134,19 +163,35 @@ const Collect = struct {
     tmp: A,
     scope: Scope,
     list: std.ArrayList(Session) = .empty,
+    probing: bool = false,
 
     pub fn visit(c: *Collect, io: Io, project_name: []const u8, id: []const u8, dir: Io.Dir) !void {
+        const here = mem.eql(u8, project_name, c.scope.here);
+        if (c.probing and here) return;
         var one = std.heap.ArenaAllocator.init(c.gpa);
         defer one.deinit();
         // Glance at the journal head. Only Enter verifies (`recheck`).
         const sv = try rt.inventory.glance(one.allocator(), io, dir);
-        const f = try rt.inventory.summarize(c.tmp, id, &sv, try rt.inventory.readName(one.allocator(), io, dir));
-        const own = mem.eql(u8, project_name, c.scope.here) and mem.eql(u8, f.id, c.scope.current);
         const size = try journalSize(io, dir);
+        const own = here and mem.eql(u8, id, c.scope.current);
+        if (!own and (size orelse 0) == 0 and sv.meta == null) return;
+        const a = one.allocator();
+        const name = rt.inventory.readName(a, io, dir) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => null,
+        };
+        const f = try rt.inventory.summarize(if (c.probing) a else c.tmp, id, &sv, name);
+        // A message beyond the bounded glance, or a broken journal, is not
+        // evidence of an empty session. Fall back to its ID for display.
+        const issue = f.issue orelse if ((size orelse 0) == 0) rt.inventory.Issue.damaged else null;
+        const first = f.first_message orelse if (issue != null or (size orelse 0) > rt.inventory.head_bytes) f.id else null;
+        if (!own and !rt.inventory.resumable(f.name, first, f.branched)) return;
+        if (c.probing) return error.OtherProject;
         try c.list.append(c.tmp, .{
             .id = f.id,
             .name = f.name,
-            .first = f.first_message,
+            .first = first,
+            .branched = f.branched,
             .role = f.role,
             .head = f.head,
             // The head holds only the oldest nodes; the last write is the newest.
@@ -158,7 +203,7 @@ const Collect = struct {
             }),
             .bg = if (sv.meta) |md| md.pending_bg.len != 0 else false,
             .size = size,
-            .missing = size == null,
+            .issue = issue,
             .project = try c.tmp.dupe(u8, project_name),
             .launch = f.launch_path,
             .git_branch = f.git_branch orelse "",
@@ -187,13 +232,11 @@ pub fn recheck(gpa: A, io: Io, project: Io.Dir, id: []const u8) !?State {
         else => return err,
     };
     defer dir.close(io);
-    if (rt.inventory.running(io, dir) catch |err| switch (err) {
-        error.Canceled => return err,
-        else => true,
-    }) return .busy;
+    if (try rt.inventory.running(io, dir)) return .busy;
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    return if ((try rt.inventory.read(ar.allocator(), io, dir)).complete) null else .incomplete;
+    const sv = try rt.inventory.read(ar.allocator(), io, dir);
+    return if (sv.complete) null else .unreadable(rt.inventory.problem(&sv) orelse .damaged);
 }
 
 /// Whether `--resume` run in `launch` finds the session under `project`:
@@ -228,14 +271,19 @@ pub fn bytes(a: A, size: ?u64) ![]const u8 {
 
 /// `now`, `3m ago`, `2h ago`, then the UTC date: `Dec 14`, or
 /// `2025-12-14` in another year. Empty when the session never started.
-pub fn ago(a: A, then_ms: ?i64, now_ms: i64) ![]const u8 {
+pub fn ago(a: A, lang: m.Language, then_ms: ?i64, now_ms: i64) ![]const u8 {
     const then = then_ms orelse return "";
     const d = now_ms - then;
-    if (d < std.time.ms_per_min) return "now";
+    const words = &i18n.of(lang).sessions;
+    if (d < std.time.ms_per_min) return words.now;
+    if (lang != .en) {
+        if (d < std.time.ms_per_hour) return a.print("{d}{s}", .{ @divFloor(d, std.time.ms_per_min), words.minutes });
+        if (d < std.time.ms_per_day) return a.print("{d}{s}", .{ @divFloor(d, std.time.ms_per_hour), words.hours });
+    }
     if (d < std.time.ms_per_hour) return a.print("{d}m ago", .{@divFloor(d, std.time.ms_per_min)});
     if (d < std.time.ms_per_day) return a.print("{d}h ago", .{@divFloor(d, std.time.ms_per_hour)});
     const date = day(then);
-    if (date.year == day(now_ms).year) return a.print("{s} {d}", .{ months[date.month - 1], date.day });
+    if (lang == .en and date.year == day(now_ms).year) return a.print("{s} {d}", .{ months[date.month - 1], date.day });
     return a.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ date.year, date.month, date.day });
 }
 
@@ -268,23 +316,17 @@ pub fn refilter(s: *Index, a: A, query: []const u8) !void {
     const kept = s.chosen();
     s.visible.clearRetainingCapacity();
     s.sel = null;
+    s.scope_count = 0;
+    var first_free: ?usize = null;
     for (s.entries, 0..) |*e, i| {
-        if (!s.shows(e.*) or !matches(e.*, query)) continue;
-        if (e.state == .free and (s.sel == null or kept == e)) s.sel = s.visible.items.len;
+        if (!s.shows(e.*)) continue;
+        s.scope_count += 1;
+        if (!matches(e.*, query)) continue;
+        if (kept == e) s.sel = s.visible.items.len;
+        if (e.state == .free and first_free == null) first_free = s.visible.items.len;
         try s.visible.append(a, i);
     }
-}
-
-/// The first selectable position from `from` on, in either direction.
-pub fn seek(s: *const Index, from: usize, down: bool) ?usize {
-    const n = s.visible.items.len;
-    if (n == 0) return null;
-    var p = @min(from, n - 1);
-    while (s.entries[s.visible.items[p]].state != .free) {
-        if (if (down) p + 1 >= n else p == 0) return null;
-        p = if (down) p + 1 else p - 1;
-    }
-    return p;
+    if (s.sel == null and s.visible.items.len != 0) s.sel = first_free orelse 0;
 }
 
 /// The selected session, if one can be chosen.
@@ -298,6 +340,17 @@ pub fn chosen(s: *const Index) ?*const Entry {
 pub fn live(s: *Index, a: A, branch: []const u8, common_dir: []const u8) !void {
     s.known_branch = try a.dupe(u8, branch);
     s.known_common_dir = try a.dupe(u8, common_dir);
+}
+
+/// A refresh may reorder the list or change a row's availability.
+pub fn select(s: *Index, project: []const u8, id: []const u8) ?*Entry {
+    for (s.visible.items, 0..) |i, pos| {
+        const e = &s.entries[i];
+        if (!e.is(project, id)) continue;
+        s.sel = pos;
+        return e;
+    }
+    return null;
 }
 
 /// Take over the Git values of `old`, the list this one replaces.

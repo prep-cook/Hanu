@@ -16,6 +16,15 @@ After a crash, `EffectsUnknown` blocks sending, changing heads and rerunning com
 
 `hanu session export <sid> -f json` includes `changed_files` for turns on the selected history. Each entry reports net worktree changes, including concurrent edits, by session `head`. Hanu skips ignored untracked files at the start of a turn. Adding a file to `.gitignore` during the turn does not count as deleting it. If `truncated` is false, `ok` with an empty `files` list means Hanu detected no changes. `unavailable` and `not_git` explain why there is no list. A missing entry means Hanu has no record for that turn. Export reads the journal without running Git. It includes paths and line counts, not patches. Markdown and run-wide handoffs keep their own formats.
 
-In the TUI, `/resume` lists this directory's sessions, newest first, two lines each: the name or first message, then the last activity, Git branch, role, journal size, `bg` while background tasks are pending, and the state. Typing searches and `Esc` clears the search; `Space` previews the whole transcript; `Enter` ends this session and continues the selected one in the same terminal; `Ctrl+R` renames the selected session; `Ctrl+A` switches between this directory and all projects; `Ctrl+B` shows only the current Git branch; `Ctrl+W` adds this repository's other worktrees; `Esc` on an empty search closes. The current session, sessions another Hanu holds (`in use`) cannot be chosen; one taken or broken after the list opened is caught on `Enter`, and this session goes on. The new process keeps this launch's flags and starts another project's session in its launch directory. `/rename NAME` names the current session; `/rename` shows the name.
+## Pick a session
+
+Open `/resume` in the TUI or run `hanu --resume` without an ID. Under the title, check the folder and session count. If there's only one session here, the arrows have nowhere to move. Press `Ctrl+A` to include other projects. Press it again to return to this folder.
+
+- Type to search by name, ID or first message. `Esc` clears the search, then closes the picker.
+- `Ctrl+B` filters by the current Git branch. `Ctrl+W` includes this repository's other worktrees.
+- Use `↑` and `↓` to select any row. Dim rows include the current session, sessions in use and sessions Hanu can't read. Press `Enter` on a dim row to see why. Your session stays open.
+- `Space` previews a conversation. `Enter` switches to the selected session in its launch folder, keeping your command-line settings. `Ctrl+R` renames it. Outside the picker, use `/rename NAME` for the current session.
+
+The picker and `-c` include sessions with a name or an extra branch even before the first message. `hanu session list` also includes empty sessions. If you open the TUI and leave without starting a turn, Hanu removes the untouched session, even when you switch to another one. Giving it a name or explicit ID keeps it.
 
 `/rewind` is not `git reset`: it moves the session head, restores closed context and committed Bash `cwd`/exported environment, and resets the WS prefix. Modified workspace files, Git refs and other external side effects are never reverted.

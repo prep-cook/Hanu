@@ -17,12 +17,16 @@ const Io = std.Io;
 const mem = std.mem;
 const Sessions = @This();
 
+const i18n = @import("../i18n.zig");
+const Words = i18n.Strings.Sessions;
 const Index = @import("sessions_scan.zig");
 const ListCursor = @import("../list_cursor.zig");
 const LineInput = @import("../line_input.zig").LineInput;
 pub const Mode = enum { list, preview, rename };
 arena: std.heap.ArenaAllocator,
 index: Index,
+words: *const Words,
+refused: bool = false,
 mode: Mode = .list,
 query: LineInput(128) = .{},
 draft: LineInput(rt.inventory.max_name) = .{},
@@ -54,15 +58,19 @@ fn hide(s: *Sessions) void {
 pub fn load(gpa: A, io: Io, root: Io.Dir, scope: Index.Scope) !Sessions {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    return init(gpa, try Index.collect(gpa, ar.allocator(), io, root, scope), scope);
+    var others = false;
+    const rows = try Index.collect(gpa, ar.allocator(), io, root, scope, &others);
+    var s = try init(gpa, rows, scope);
+    s.index.others = s.index.others or others;
+    return s;
 }
 
-/// Mark `id` of `project` as `state`, as a recheck found it, and keep `q` as the filter.
-pub fn refresh(s: *Sessions, q: []const u8, project: []const u8, id: []const u8, state: Index.State) !void {
-    for (s.index.entries) |*e| {
-        if (e.is(project, id)) e.state = state;
-    }
-    try s.search(q);
+/// Keep a refused target selected so repeating Enter cannot open a different session.
+pub fn refuse(s: *Sessions, project: []const u8, id: []const u8, state: Index.State) bool {
+    const e = s.index.select(project, id) orelse return false;
+    e.state = state;
+    s.list.reveal = true;
+    return true;
 }
 
 /// Filter by `q`, as a fresh list takes over an old one's filter.
@@ -88,7 +96,7 @@ pub fn showTranscript(s: *Sessions, project: []const u8, id: []const u8, tv: *Vi
 }
 
 /// The facts below a preview: last activity and message count.
-pub fn previewFacts(a: A, e: *const Index.Entry, nodes: []const *const m.EventNode) ![]const u8 {
+pub fn previewFacts(s: *const Sessions, a: A, e: *const Index.Entry, nodes: []const *const m.EventNode) ![]const u8 {
     var n: usize = 0;
     for (nodes) |node| switch (node.kind) {
         .user_message => n += 1,
@@ -96,7 +104,7 @@ pub fn previewFacts(a: A, e: *const Index.Entry, nodes: []const *const m.EventNo
         else => {},
     };
     const sep = if (e.when.len == 0) "" else kit.glyph.sep;
-    return a.print("{s}{s}{d} {s}", .{ e.when, sep, n, if (n == 1) "message" else "messages" });
+    return a.print("{s}{s}{d} {s}", .{ e.when, sep, n, if (n == 1) s.words.message else s.words.messages });
 }
 
 /// `id` of `project` is now named `name`.
@@ -109,10 +117,10 @@ pub fn renamed(s: *Sessions, id: []const u8, project: []const u8, name: []const 
 }
 
 pub fn init(gpa: A, list: []const Index.Session, scope: Index.Scope) !Sessions {
-    var s: Sessions = .{ .arena = .init(gpa), .index = .{ .entries = undefined, .filter = .{ .range = if (scope.all) .projects else .directory }, .every = scope.all } };
+    var s: Sessions = .{ .words = &i18n.of(scope.lang).sessions, .arena = .init(gpa), .index = .{ .entries = undefined, .filter = .{ .range = if (scope.all) .projects else .directory }, .every = scope.all } };
     errdefer s.deinit();
     const a = s.arena.allocator();
-    // An empty, unnamed current session disappears on switch.
+    // Keep the launch facts even when the current session has no messages.
     var order: std.ArrayList(usize) = .empty;
     for (list, 0..) |src, i| {
         const own = (src.project.len == 0 or mem.eql(u8, src.project, scope.here)) and mem.eql(u8, src.id, scope.current);
@@ -120,7 +128,7 @@ pub fn init(gpa: A, list: []const Index.Session, scope: Index.Scope) !Sessions {
             if (src.launch) |p| s.index.here_name = (try clean(a, Io.Dir.path.basename(p))) orelse "";
             try s.index.live(a, src.git_branch, src.git_common_dir);
         }
-        if (own and src.first == null and src.name == null) continue;
+        if (src.issue == null and !rt.inventory.resumable(src.name, src.first, src.branched)) continue;
         try order.append(a, i);
     }
     mem.sort(usize, order.items, list, Index.newer);
@@ -128,6 +136,7 @@ pub fn init(gpa: A, list: []const Index.Session, scope: Index.Scope) !Sessions {
     for (order.items, entries) |i, *e| {
         const src = list[i];
         const here = src.project.len == 0 or mem.eql(u8, src.project, scope.here);
+        if (!here) s.index.others = true;
         const elsewhere = if (here) null else src.launch;
         e.* = .{
             .id = try a.dupe(u8, src.id),
@@ -135,7 +144,7 @@ pub fn init(gpa: A, list: []const Index.Session, scope: Index.Scope) !Sessions {
             .first = if (src.first) |text| try clean(a, text) else null,
             .role = if (src.role) |r| @tagName(r) else "",
             .head = src.head,
-            .when = try Index.ago(a, src.last_ms, scope.now_ms),
+            .when = try Index.ago(a, scope.lang, src.last_ms, scope.now_ms),
             .state = src.state(here, scope.current),
             .bg = src.bg,
             .size = try Index.bytes(a, src.size),
@@ -172,15 +181,13 @@ fn refilter(s: *Sessions) !void {
     s.list = .{ .page = s.list.page };
 }
 
-/// Move by `by` entries, landing on the nearest selectable one.
+/// All rows are reachable, even if they cannot be resumed.
 fn step(s: *Sessions, by: i64) void {
     const p = s.index.sel orelse return;
     const n = s.index.visible.items.len;
-    const down = by > 0;
     const to = @min(n - 1, ListCursor.move(p, by));
     if (to == p) return;
-    // Only page jumps may fall back to the nearest row behind the target.
-    s.index.sel = s.index.seek(to, down) orelse if (@abs(by) == 1) p else s.index.seek(to, !down) orelse p;
+    s.index.sel = to;
     s.list.reveal = true;
 }
 
@@ -243,12 +250,16 @@ pub fn restale(s: *Sessions) ?Pick {
     return s.pick();
 }
 
-fn pick(s: *const Sessions) ?Pick {
+fn pick(s: *Sessions) ?Pick {
     const e = s.index.chosen() orelse return null;
+    if (e.state != .free) {
+        s.refused = true;
+        return null;
+    }
     return .{ .id = e.id, .project = e.project, .elsewhere = e.elsewhere, .head = e.head };
 }
 
-fn open(s: *const Sessions) Action {
+fn open(s: *Sessions) Action {
     return if (s.pick()) |p| .{ .open = p } else .none;
 }
 
@@ -263,6 +274,7 @@ fn refine(s: *Sessions, f: Index.Filter) !Action {
 
 pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
     s.note = "";
+    s.refused = false;
     switch (s.mode) {
         .list => {},
         .preview => return s.previewKey(k, pasted),
@@ -309,7 +321,7 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
             f.branch = !f.branch;
             if (f.branch) {
                 if (s.index.known_branch.len == 0) {
-                    s.note = if (s.index.known_common_dir.len == 0) "No current branch: not a Git repository" else "No current branch: HEAD is detached";
+                    s.note = if (s.index.known_common_dir.len == 0) s.words.no_branch else s.words.detached;
                     return .none;
                 }
                 s.index.branch = s.index.known_branch;
@@ -321,7 +333,7 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
             f.range = if (f.range == .worktrees) .directory else .worktrees;
             if (f.range == .worktrees) {
                 if (s.index.known_common_dir.len == 0) {
-                    s.note = "No other worktrees: not a Git repository";
+                    s.note = s.words.no_trees;
                     return .none;
                 }
                 s.index.common_dir = s.index.known_common_dir;
@@ -329,6 +341,7 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
             return s.refine(f);
         }
         if (k.matches('r', .{ .ctrl = true })) if (s.index.chosen()) |e| {
+            _ = s.pick() orelse return .none;
             s.draft.set(e.name orelse "");
             s.mode = .rename;
         };
@@ -360,7 +373,7 @@ fn renameKey(s: *Sessions, k: v.Key, pasted: bool) Action {
             },
             v.Key.enter => {
                 if (!rt.inventory.validName(s.draft.text())) {
-                    s.note = "Invalid name: use " ++ rt.inventory.name_rule;
+                    s.note = s.words.invalid;
                     return .none;
                 }
                 s.mode = .list;
@@ -380,29 +393,46 @@ fn renameKey(s: *Sessions, k: v.Key, pasted: bool) Action {
     return .none;
 }
 
-/// The footer's key hints, in Claude Code's words, built in `buf`.
-fn hintItems(s: *const Sessions, buf: *[7][]const u8) []const []const u8 {
-    return switch (s.mode) {
-        .list => if (s.index.visible.items.len == 0 and s.query.len != 0) &.{"Esc to clear"} else list: {
-            buf.* = .{
-                "Space to preview",
-                "Enter to resume",
-                if (s.index.filter.range == .projects) "Ctrl+A to show this directory" else "Ctrl+A to show all projects",
-                if (s.index.filter.branch) "Ctrl+B to show all branches" else "Ctrl+B to only show current branch",
-                if (s.index.filter.range == .worktrees) "Ctrl+W to show this worktree" else "Ctrl+W to show all worktrees",
-                "Ctrl+R to rename",
-                if (s.query.len != 0) "Esc to clear" else "Esc to close",
-            };
-            break :list buf;
+fn hintItems(s: *const Sessions, buf: *[8][]const u8) []const []const u8 {
+    const t = s.words;
+    switch (s.mode) {
+        .preview => {
+            buf[0..3].* = .{ t.scroll, t.open, t.back };
+            return buf[0..3];
         },
-        .preview => &.{ "↑/↓ to scroll", "Enter to resume", "Esc to go back" },
-        .rename => &.{ "Enter to save", "Esc to cancel" },
+        .rename => {
+            buf[0..2].* = .{ t.save, t.cancel };
+            return buf[0..2];
+        },
+        .list => {},
+    }
+    const n = s.index.visible.items.len;
+    if (n == 0 and s.query.len != 0) {
+        buf[0] = t.clear;
+        return buf[0..1];
+    }
+    var used: usize = 0;
+    if (n > 1) {
+        buf[used] = t.move;
+        used += 1;
+    }
+    if (s.index.chosen()) |e| if (e.state == .free) {
+        buf[used..][0..3].* = .{ t.preview, t.open, t.rename };
+        used += 3;
     };
+    const filter = s.index.filter;
+    if (filter.range == .projects) {
+        buf[used] = t.here;
+        used += 1;
+    }
+    buf[used..][0..3].* = .{
+        if (filter.branch) t.branches else t.branch,
+        if (filter.range == .worktrees) t.tree else t.trees,
+        if (s.query.len != 0) t.clear else t.close,
+    };
+    return buf[0 .. used + 3];
 }
 
-/// Where each part of the picker goes in a window `height` rows tall with
-/// `foot` footer rows: a blank row under the title and above the list when
-/// there is room, the scope line right under the search line.
 const Layout = struct {
     search: u16,
     scope: ?u16,
@@ -413,7 +443,7 @@ const Layout = struct {
 
     fn of(height: u16, foot: u16) Layout {
         const footer = height -| foot;
-        if (height >= full_rows) return .{ .search = 3, .scope = 4, .top = 6, .end = footer -| 1, .footer = footer };
+        if (height >= full_rows) return .{ .search = 3, .scope = 2, .top = 6, .end = footer -| 1, .footer = footer };
         return .{ .search = @min(2, footer), .scope = null, .top = @min(3, footer), .end = footer, .footer = footer };
     }
 };
@@ -434,9 +464,12 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     kit.panelEdge(pal, win, 0, pal.border);
     if (win.height < 2) return;
     const room = kit.bottomPanel(win);
-    _ = pal.write(room, 1, kit.item_x, "Resume session", .{ .fg = pal.accent, .bold = true });
-    const note = if (feedback.len != 0) feedback else s.note;
-    var buf: [7][]const u8 = undefined;
+    _ = pal.write(room, 1, kit.item_x, s.words.title, .{ .fg = pal.accent, .bold = true });
+    const note = if (feedback.len != 0) feedback else if (s.refused and s.index.chosen() != null)
+        try a.print("{s}{s}", .{ s.words.cannot, s.index.chosen().?.state.text(s.words) })
+    else
+        s.note;
+    var buf: [8][]const u8 = undefined;
     const items = s.hintItems(&buf);
     const foot: u16 = if (win.height < 4) 0 else if (note.len != 0) 1 else @min(kit.hintRows(items, kit.item_x, room.width), win.height / 4 + 1);
     const lay: Layout = .of(win.height, foot);
@@ -449,7 +482,7 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     if (lay.search < lay.footer) {
         const x = pal.write(room, lay.search, kit.item_x, kit.glyph.search, .{ .fg = pal.muted }) + 1;
         const empty = s.query.len == 0;
-        const end = pal.write(room, lay.search, x, if (empty) "type to search" else s.query.text(), .{ .fg = if (empty) pal.muted else pal.text });
+        const end = pal.write(room, lay.search, x, if (empty) s.words.search else s.query.text(), .{ .fg = if (empty) pal.muted else pal.text });
         if (s.mode == .list and (empty or end < room.width)) win.showCursor(if (empty) x else end, lay.search);
     }
     const rows = lay.end -| lay.top;
@@ -459,26 +492,15 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     s.list.fit(n, pos, pos +| 1);
     // The wheel moved the list past the selection: the selection follows into view.
     if (!s.list.reveal) if (s.index.sel) |p| if (!s.inView()) {
-        const down = p < s.list.top;
-        if (s.index.seek(if (down) s.list.top else s.list.top + s.list.page - 1, down)) |q| if (s.list.at(q, 0) != null) {
-            s.index.sel = q;
-        };
+        s.index.sel = if (p < s.list.top) s.list.top else @min(n, s.list.top + s.list.page) - 1;
     };
+    if (lay.scope) |y| if (y < lay.footer) try s.paintScope(a, room, pal, y);
     if (n == 0 and s.query.len != 0) {
         if (lay.top -| 1 > lay.search and lay.top -| 1 < lay.footer)
-            _ = pal.write(room, lay.top - 1, kit.item_x, try a.print("No sessions match \"{s}\".", .{s.query.text()}), .{ .fg = pal.subtle });
+            _ = pal.write(room, lay.top - 1, kit.item_x, try a.print("{s} \"{s}\"", .{ s.words.no_match, s.query.text() }), .{ .fg = pal.subtle });
         return;
     }
-    if (lay.scope) |y| if (y < lay.footer) {
-        const x = kit.item_x + 2;
-        const scope = if (s.index.filter.range == .projects) "all projects" else s.index.here_name;
-        const text = if (!s.index.filter.branch) scope else if (scope.len == 0) s.index.branch_name else text: {
-            const cut = share(room.width -| x -| theme.width(kit.glyph.sep), theme.width(s.index.branch_name), theme.width(scope));
-            break :text try a.print("{s}{s}{s}", .{ try scopePart(a, scope, cut[1]), kit.glyph.sep, try scopePart(a, s.index.branch_name, cut[0]) });
-        };
-        _ = kit.dim(pal, room, y, x, text);
-    };
-    if (n == 0 and lay.top < lay.end) _ = kit.dim(pal, room, lay.top, kit.item_x + 2, "no sessions");
+    if (n == 0 and lay.top < lay.end) _ = kit.dim(pal, room, lay.top, kit.item_x + 2, s.words.empty);
     for (s.list.top..n) |p| {
         if (p - s.list.top >= s.list.page) break;
         const y = lay.top + @as(u16, @intCast((p - s.list.top) * entry_rows));
@@ -488,9 +510,38 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     }
 }
 
-/// One entry: the name or first message, then its facts dim below: the
-/// time, the Git branch, the size and the rest. Cut
-/// text is built in `a`, the frame's arena: the screen keeps the slices.
+fn paintScope(s: *Sessions, a: A, room: v.Window, pal: *const theme.Palette, y: u16) !void {
+    const idx = &s.index;
+    const t = s.words;
+    const sep = kit.glyph.sep;
+    const here = idx.filter.range == .directory;
+    const label = switch (idx.filter.range) {
+        .directory => t.folder,
+        .projects => t.projects,
+        .worktrees => t.worktrees,
+    };
+    const count = try a.print("{d} {s}", .{ idx.scope_count, if (idx.scope_count == 1) t.one else t.many });
+    const all = idx.others and idx.filter.range != .projects;
+    const width = room.width -| kit.item_x;
+    const suffix = if (all) try a.print("{s}{s}", .{ sep, t.all }) else "";
+    const prefix = if (here and idx.here_name.len > 0) t.folder_prefix else label;
+    const left = width -| theme.width(count) -| theme.width(suffix) -| theme.width(sep);
+    const name = if (here) idx.here_name else "";
+    const branch = if (idx.filter.branch) idx.branch_name else "";
+    const budget = left -| theme.width(prefix) -| (if (branch.len > 0) theme.width(sep) else 0);
+    const cut = share(budget, theme.width(branch), theme.width(name));
+    const title = try a.print("{s}{s}{s}{s}", .{
+        prefix,                           if (name.len != 0) try scopePart(a, name, cut[1]) else "",
+        if (branch.len != 0) sep else "", if (branch.len != 0) try scopePart(a, branch, cut[0]) else "",
+    });
+    const text = if (theme.width(title) <= left)
+        try a.print("{s}{s}{s}{s}", .{ title, sep, count, suffix })
+    else
+        try a.print("{s}{s}", .{ count, suffix });
+    _ = kit.dim(pal, room, y, kit.item_x, text);
+}
+
+/// One entry: the name or first message, then its facts dim below.
 fn paintEntry(s: *const Sessions, a: A, w: v.Window, pal: *const theme.Palette, y: u16, end: u16, e: Index.Entry, active: bool, editing: ?[]const u8) !void {
     const x = kit.item_x + 2;
     const unavailable = e.state != .free;
@@ -501,13 +552,13 @@ fn paintEntry(s: *const Sessions, a: A, w: v.Window, pal: *const theme.Palette, 
     } else {
         const text = e.title();
         const fg = if (text.len == 0 or unavailable) pal.muted else if (active) pal.focus else pal.text;
-        _ = pal.write(w, y, x, if (text.len == 0) "(empty)" else text, .{ .fg = fg, .bold = active });
+        _ = pal.write(w, y, x, if (text.len == 0) e.id else text, .{ .fg = fg, .bold = active });
     }
     if (y + 1 >= end) return;
     const dim: v.Style = .{ .fg = pal.muted };
     const role = if (mem.eql(u8, e.role, "agent")) "" else e.role;
-    const bg = if (e.bg) "bg" else "";
-    const state = Index.stateText(e.state);
+    const bg = if (e.bg) s.words.bg else "";
+    const state = e.state.text(s.words);
     const place = if (s.index.filter.range == .directory) "" else e.place;
     // Everything else stays whole; the branch and the directory share what is left.
     const sep = theme.width(kit.glyph.sep);
@@ -582,7 +633,7 @@ fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e:
     }
     kit.rule(pal, win, rows - 3, pal.border, &.{});
     _ = kit.dim(pal, room, rows - 2, kit.item_x, if (s.shown_facts.len != 0) s.shown_facts else e.when);
-    var buf: [7][]const u8 = undefined;
+    var buf: [8][]const u8 = undefined;
     _ = kit.hints(pal, room, rows - 1, kit.item_x, s.hintItems(&buf), .default);
     const body = win.child(.{ .height = history.bodyHeight(rows) });
     if (s.shown) |tv| {
@@ -592,5 +643,5 @@ fn paintPreview(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, e:
         s.stale = true;
     }
     // The transcript is still being read.
-    _ = kit.dim(pal, room, 1, kit.item_x, "loading");
+    _ = kit.dim(pal, room, 1, kit.item_x, s.words.loading);
 }

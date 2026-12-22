@@ -39,7 +39,7 @@ To store a key in `/config`, choose User:
 
 Switching providers resets `api_key_env` to `HANU_API_KEY`. Unset the old variable in your shell. Commands can read it in new sessions and in resumed sessions that never used it as a key.
 
-Changing `api_key_env` does not require a new session. On resume or `--fork`, Hanu checks the launch environment without the key variables recorded at session creation (names only). If the fingerprint differs, Hanu tries again without the current key variables too. Commands inherit neither set. Other changes to compared variables still block resume. Older sessions without recorded names keep the old check using the current settings.
+Changing `api_key_env` does not require a new session. On resume or `--fork`, commands inherit neither the current key variables nor those recorded by this session. Hanu records the names, not the keys. [Other environment changes](sessions.md) no longer block resume.
 
 ## Limit Advisor background tasks
 

@@ -790,7 +790,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     app.view.notices = try prefs.take_log(logs.allocator());
     try taken.appendSlice(logs.allocator(), app.view.notices);
     try projection.restore(&app.view, &engine);
-    if (engine.session.environment_changed) _ = try app.view.block(.effects, @import("i18n.zig").of(prefs.language).environment_notice, false);
+    if (engine.session.environment_changed) _ = try app.view.block(.summary, @import("i18n.zig").of(prefs.language).environment_notice, false);
     app.view.session_dir = dir;
     if (rt.inventory.readName(logs.allocator(), io, dir) catch null) |name| {
         if (rt.inventory.validName(name)) try app.view.session_name.appendSlice(gpa, name);

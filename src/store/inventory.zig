@@ -51,6 +51,7 @@ pub fn Inventory(comptime verify: anytype) type {
         pub const peek = scan.peek;
         pub const peekUpTo = scan.peekUpTo;
         pub const glance = scan.glance;
+        pub const head_bytes = scan.head_bytes;
         pub const stream = scan.stream;
         pub const Reads = scan.Reads;
         pub const streamCounted = scan.streamCounted;

@@ -2876,6 +2876,12 @@ test "a failed relaunch, an allocation included, is reported once with the sessi
     try t.expectEqualStrings("could not relaunch: OutOfMemory · hanu --resume next\n", out.written());
 }
 
+fn seedSession(r: *rt) !void {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    _ = try r.session.commit(try r.session.begin(ar.allocator(), .human), &.{ .{ .user_message = .{ .text = r.opts.session_id } }, .{ .model_turn = .{} } }, 1);
+}
+
 test "/resume lists this directory's sessions; Enter on another ends this one and names it for run" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -2895,17 +2901,20 @@ test "/resume lists this directory's sessions; Enter on another ends this one an
     var opts = edit_opts;
     opts.session_id = "other";
     var done = try rt.init(t.allocator, t.io, other, &env, "/", opts, false, .{});
+    try seedSession(&done);
     done.deinit();
     opts.session_id = "away";
     var elsewhere = try rt.init(t.allocator, t.io, away, &pane, "/", opts, false, .{});
+    try seedSession(&elsewhere);
     elsewhere.deinit();
     opts.session_id = "held";
     var busy = try rt.init(t.allocator, t.io, held, &env, "/", opts, false, .{});
+    try seedSession(&busy);
     defer busy.deinit();
     opts.session_id = "cur";
     var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
     defer r.deinit();
-    // Named, so the picker lists it before its first message.
+    try seedSession(&r);
     try rt.inventory.writeName(t.io, cur, "here");
     var s = testApp(&r);
     defer s.view.deinit();
@@ -2943,10 +2952,13 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     defer other.close(t.io);
     const broken = try tmp.dir.createDirPathOpen(t.io, "sessions/broken", .{});
     defer broken.close(t.io);
+    const spare = try tmp.dir.createDirPathOpen(t.io, "sessions/spare", .{});
+    defer spare.close(t.io);
     var opts = edit_opts;
-    for ([_]struct { []const u8, Io.Dir }{ .{ "other", other }, .{ "broken", broken } }) |one| {
+    for ([_]struct { []const u8, Io.Dir }{ .{ "other", other }, .{ "broken", broken }, .{ "spare", spare } }) |one| {
         opts.session_id = one[0];
         var done = try rt.init(t.allocator, t.io, one[1], &env, "/", opts, false, .{});
+        try seedSession(&done);
         done.deinit();
     }
     // A repeated first line: recovery refuses the journal.
@@ -2959,7 +2971,7 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     opts.session_id = "cur";
     var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
     defer r.deinit();
-    // Named, so the picker lists it before its first message.
+    try seedSession(&r);
     try rt.inventory.writeName(t.io, cur, "here");
     var s = testApp(&r);
     defer s.view.deinit();
@@ -2969,27 +2981,36 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     defer if (s.next_project) |b| s.a.free(b);
     r.observer = Worker.observer(&s);
     try s.decoder.feed(&s, "/resume\r");
-    try t.expectEqual(3, s.overlay.?.sessions.index.entries.len);
+    try t.expectEqual(4, s.overlay.?.sessions.index.entries.len);
     // Every project, then this directory again: the broad list stays for the picker's life.
     try s.decoder.feed(&s, "\x01\x01");
     try t.expect(s.overlay.?.sessions.index.every);
     // Another Hanu takes `other` after the list was read.
     const taken = try other.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
     defer taken.close(t.io);
-    for ([_]struct { []const u8, Index.State, []const u8 }{ .{ "other", .busy, "in use" }, .{ "broken", .incomplete, "incomplete" } }) |c| {
+    for ([_]struct { []const u8, Index.State, []const u8 }{ .{ "other", .busy, "in use" }, .{ "broken", .damaged, "damaged" } }) |c| {
         try s.decoder.feed(&s, "\x15");
         try s.decoder.feed(&s, c[0]);
         try t.expectEqualStrings(c[0], s.overlay.?.sessions.index.chosen().?.id);
-        try s.decoder.feed(&s, "\r");
+        // Keep other choices in view, including a free session.
+        try s.decoder.feed(&s, "\x15e\r");
         // This session goes on, the list is read again and says why.
         try t.expect(!s.quitting and s.next == null);
         const list = &s.overlay.?.sessions;
-        try t.expectEqualStrings(c[0], list.query.text());
-        try t.expectEqual(null, list.index.chosen());
+        try t.expectEqualStrings(c[0], list.index.chosen().?.id);
+        try t.expectEqualStrings("e", list.query.text());
+        try t.expectEqual(c[1], list.index.chosen().?.state);
         for (list.index.entries) |e| if (std.mem.eql(u8, e.id, c[0])) try t.expectEqual(c[1], e.state);
         try t.expect(std.mem.find(u8, s.view.feedback.items, c[2]) != null);
         try t.expect(list.index.every);
+        try s.decoder.feed(&s, "\r");
+        try t.expect(!s.quitting and s.next == null);
     }
+    try s.decoder.feed(&s, "\x15spare\x15");
+    try tmp.dir.deleteTree(t.io, "sessions/spare");
+    try s.decoder.feed(&s, "\r\r");
+    try t.expect(!s.quitting and s.next == null);
+    try t.expectEqual(Index.State.gone, s.overlay.?.sessions.index.chosen().?.state);
 }
 
 test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project and resumes one in its launch directory" {
@@ -3014,14 +3035,16 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
     var opts = edit_opts;
     opts.session_id = "far";
     var other = try rt.init(t.allocator, t.io, far, &env, work, opts, false, .{});
+    try seedSession(&other);
     other.deinit();
     opts.session_id = "near";
     var done = try rt.init(t.allocator, t.io, near, &env, "/", opts, false, .{});
+    try seedSession(&done);
     done.deinit();
     opts.session_id = "cur";
     var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
     defer r.deinit();
-    // Named, so the picker lists it before its first message.
+    try seedSession(&r);
     try rt.inventory.writeName(t.io, cur, "here");
     var s = testApp(&r);
     defer s.view.deinit();
@@ -3042,15 +3065,17 @@ test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project
         const taken = try near.openFile(t.io, "session.jsonl", .{ .lock = .exclusive });
         defer taken.close(t.io);
         try s.decoder.feed(&s, "\x12\x15x\r");
-        try t.expect(std.mem.find(u8, s.view.feedback.items, "in use by another Hanu: not renamed") != null);
+        try t.expect(std.mem.find(u8, s.view.feedback.items, "In use by another Hanu: not renamed") != null);
         try t.expectEqualStrings("docs pass", (try rt.inventory.readName(a, t.io, near)).?);
-        try t.expectEqual(null, s.overlay.?.sessions.index.chosen());
+        try t.expectEqual(Index.State.busy, s.overlay.?.sessions.index.chosen().?.state);
     }
+    try s.decoder.feed(&s, "cur\x15");
     // Ctrl+A: every project. The other project's session resumes in its own directory.
     try s.decoder.feed(&s, "\x01");
     const list = &s.overlay.?.sessions;
     try t.expectEqual(.projects, list.index.filter.range);
     try t.expectEqual(3, list.index.entries.len);
+    try t.expectEqualStrings("cur", list.index.chosen().?.id);
     try s.decoder.feed(&s, "far");
     try t.expectEqualStrings("far", list.index.chosen().?.id);
     try t.expectEqualStrings(work, list.index.chosen().?.elsewhere.?);
@@ -3223,6 +3248,7 @@ test "/resume: Ctrl+B takes the branch the launch directory is on now, not the o
     var r = try rt.init(t.allocator, t.io, cur, &env, work, opts, false, .{});
     defer r.deinit();
     try rt.inventory.writeName(t.io, cur, "here");
+    try seedSession(&r);
     // Launched on main; on topic now.
     try git.run(a, work, &env, &.{ "switch", "-q", "-c", "topic" });
     var s = testApp(&r);
@@ -3468,7 +3494,7 @@ test "/resume is a bottom panel on the primary screen: the header stays above it
         for (0..cols) |x| try t.expectEqualStrings(kit.glyph.edge, w.readCell(@intCast(x), top).?.char.grapheme);
         try t.expectEqualStrings("  Resume session", try screenRow(a, w, top + 1));
         try t.expectEqualStrings("  ⌕ type to search", try screenRow(a, w, top + 3));
-        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, rows - 1), "Esc to close"));
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, rows - 1), "Esc close"));
         // As many entries as fit: both here.
         var found: usize = 0;
         for (0..rows) |y| {
@@ -4815,7 +4841,7 @@ fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool, full:
     for (0..98) |n| try text.print(a, "a{d:0>2}{s}\n", .{ n, if (n < 17) " long enough to wrap at the old width" else "" });
     if (change == .b_toggle_thinking_at_end) _ = try s.view.block(.thought, text.items, false);
     const view = if (change == .preview) preview: {
-        s.overlay = .{ .sessions = try Sessions.init(s.a, &.{.{ .id = "other" }}, .{ .current = "me", .now_ms = 2 }) };
+        s.overlay = .{ .sessions = try Sessions.init(s.a, &.{.{ .id = "other", .first = "other" }}, .{ .current = "me", .now_ms = 2 }) };
         const picker = &s.overlay.?.sessions;
         picker.mode = .preview;
         const tv = try PanelIO.previewView(&s);
