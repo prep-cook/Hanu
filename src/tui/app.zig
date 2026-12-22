@@ -597,6 +597,7 @@ pub fn loop(s: *App, initial: ?[]const u8) !void {
 pub const Status = @import("panel/status.zig");
 
 pub const Preferences = struct {
+    scratch_root: ?Io.Dir = null,
     config: ?Config.Service = null,
     selection: ?ModelChoice.Service = null,
     display: Config.Display = .{},
@@ -694,9 +695,15 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     // Whether Hanu still owned the terminal once shutdown had joined everything.
     var owned = false;
     var tokens: ?Tokens = null;
+    var discarded = false;
     defer {
         term.close(io, &tty);
-        if (started and owned) writeExitLine(out, opts.session_id, tokens);
+        if (started and owned) {
+            if (discarded) {
+                out.writeAll("Hanu session not saved: no messages.\n") catch {};
+                out.flush() catch {};
+            } else writeExitLine(out, opts.session_id, tokens);
+        }
     }
     var vx = try term.init(io, gpa, base);
     defer term.deinit(&vx, gpa);
@@ -752,6 +759,11 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         return err;
     };
     defer {
+        if (prefs.scratch_root) |root| {
+            // Restart now reopens this same session. A picker switch opens another.
+            if (next.id == null or !std.mem.eql(u8, next.id.?, opts.session_id))
+                discarded = engine.session.discardUntouched(root, opts.session_id) catch false;
+        }
         owned = Terminal.stopEngine(&app, &engine, owned);
         if (started and app.view.ui.fullscreen) {
             const usage = app.view.budget.usage;

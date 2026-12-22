@@ -276,6 +276,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .cache_dir = cache_dir,
             .home = cfg.home,
             .pick = parsed.pick,
+            .scratch_root = if (session == null and parsed.new_id == null) root else null,
             .take_log = startup.takeLog,
             .flush_log = startup.flushLog,
         }, out, .{ .moved = parsed.cwd != null, .flags = parsed.flags });

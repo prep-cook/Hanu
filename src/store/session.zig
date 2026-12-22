@@ -94,6 +94,20 @@ auto_limit: u32 = 0,
 local: std.AutoHashMapUnmanaged(u32, m.task.Token) = .empty,
 history: @import("background_history.zig") = .{},
 
+/// Called after shutdown joins, while this process still holds the journal lock.
+/// Every turn (including intents and tasks) and head change advances the epoch.
+pub fn discardUntouched(s: *Session, root: Io.Dir, id: []const u8) !bool {
+    if (!s.usable or s.meta.epoch != .initial or !inventory.validId(id)) return false;
+    const dir = try root.openDir(s.io, id, .{ .follow_symlinks = false });
+    defer dir.close(s.io);
+    if ((try dir.stat(s.io)).inode != (try s.dir.stat(s.io)).inode) return false;
+    const named = try dir.statFile(s.io, "session.jsonl", .{ .follow_symlinks = false });
+    if (named.inode != (try s.journal.stat(s.io)).inode) return false;
+    if (dir.statFile(s.io, inventory.name_file, .{ .follow_symlinks = false })) |_| return false else |err| if (err != error.FileNotFound) return err;
+    try root.deleteTree(s.io, id);
+    return true;
+}
+
 pub fn close(s: *Session) void {
     s.local.deinit(s.gpa);
     s.history.deinit(s.gpa);

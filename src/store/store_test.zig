@@ -3126,3 +3126,58 @@ test "private call files reject oversized todos on both seed and import without 
     try t.expectError(error.TodoTooLarge, files.accept(a));
     try t.expectEqualStrings("original", try s.working.readFileAlloc(t.io, "todo.md", a, .unlimited));
 }
+
+test "untouched cleanup preserves each independent reason to keep a session" {
+    const Case = enum { uncertain, branch, invalid_id, directory, journal, name };
+    inline for (std.meta.tags(Case)) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const id = if (case == .invalid_id) "bad.id" else "scratch";
+        const dir = try tmp.dir.createDirPathOpen(t.io, id, .{ .open_options = .{ .iterate = true } });
+        defer dir.close(t.io);
+        var s = try S.create(t.allocator, t.io, dir, .{}, init(), .agent);
+        defer s.close();
+        switch (case) {
+            .uncertain => s.usable = false,
+            .branch => _ = try s.selectHead("side", .root, null),
+            .invalid_id => {},
+            .directory => {
+                // The replacement points at the same journal. Only the directory changed.
+                try tmp.dir.rename(id, tmp.dir, "previous", t.io);
+                const fresh = try tmp.dir.createDirPathOpen(t.io, id, .{});
+                defer fresh.close(t.io);
+                try dir.hardLink("session.jsonl", fresh, "session.jsonl", t.io, .{});
+            },
+            .journal => try fs.atomic(t.io, dir, "session.jsonl", "replacement"),
+            .name => try S.inventory.writeName(t.io, dir, "keep"),
+        }
+        try t.expect(!try s.discardUntouched(tmp.dir, id));
+        _ = try tmp.dir.statFile(t.io, id, .{});
+    }
+}
+
+test "untouched cleanup holds the original journal lock through unlink" {
+    const Probe = struct {
+        var locked: bool = false;
+        fn unlink(_: ?*anyopaque, dir: std.Io.Dir, path: []const u8) std.Io.Dir.DeleteFileError!void {
+            if (std.mem.eql(u8, path, "session.jsonl")) {
+                locked = S.inventory.running(t.io, dir) catch unreachable;
+                return error.AccessDenied;
+            }
+            return dir.deleteFile(t.io, path);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.createDirPathOpen(t.io, "scratch", .{});
+    defer dir.close(t.io);
+    var io = t.io;
+    var hooks = io.vtable.*;
+    hooks.dirDeleteFile = Probe.unlink;
+    io.vtable = &hooks;
+    var s = try S.create(t.allocator, io, dir, .{}, init(), .agent);
+    defer s.close();
+    try t.expectError(error.AccessDenied, s.discardUntouched(tmp.dir, "scratch"));
+    try t.expect(Probe.locked);
+    _ = try dir.statFile(t.io, "session.jsonl", .{});
+}

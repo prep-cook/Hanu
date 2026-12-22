@@ -24,6 +24,19 @@ def panel(lines):
 def main():
     setup()
 
+    assert not sessions()
+    with Terminal('untouched', ('--resume',)) as empty:
+        os.write(empty.fd, b'\x1b')
+        wait(lambda: empty.pump(.02) or 'Message Hanu' in '\n'.join(empty.screen.lines()), 'closed')
+        live, = sessions()
+        with Terminal('other-process'):
+            assert len(sessions()) == 2
+        assert sessions() == [live]
+    assert not sessions()
+    with Terminal('named', ('-n', 'archive')):
+        pass
+    assert len(sessions()) == 1
+
     release = threading.Event()
     def reply(body, i, conn):
         if users(body)[-1] == 'ACTIVE':
@@ -120,18 +133,18 @@ def main():
             assert 'Hanu' in lines[0] and 'Resume session' not in '\n'.join(lines), lines[:4]
             assert any(line.startswith('◆ Hanu') for line in lines[-3:]), lines[-3:]
             assert len(sessions()) == len(before) + 1
-            # /resume again and switch: the empty session stays, as the others do.
+            # /resume again and switch: discard this scratch directory before exec.
             at = len(term.raw)
             os.write(term.fd, b'/resume\r')
             wait(lambda: term.pump(.02) or any('Resume session' in line for line in term.screen.lines()), 'Resume session', 8)
             os.write(term.fd, b'alp')
             wait(lambda: term.pump(.02) or any('⌕ alp' in line for line in term.screen.lines()), 'filter', 8)
             os.write(term.fd, b'\r')
-            term.until(at, [b'hanu session log '])
-            term.until(term.raw.find(b'hanu session log ', at), [term.osc('idle')])
+            term.until(at, [b'Hanu session not saved:'])
+            term.until(term.raw.find(b'Hanu session not saved:', at), [term.osc('idle')])
             term.pump(.3)
             after = sessions()
-            assert len(after) == len(before) + 1 and set(before) <= set(after), (after, before)
+            assert len(after) == len(before) and before == after, (after, before)
             # The old process restored the terminal before exec: the new one saved cooked
             # mode, so its own exit leaves cooked mode, not the raw mode a skipped restore leaves.
             at = len(term.raw)

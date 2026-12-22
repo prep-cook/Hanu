@@ -623,7 +623,7 @@ class Terminal:
         try:
             at = len(self.raw)
             os.write(self.fd, b'\x03\x03')
-            self.until(at, [b'hanu session log '])
+            self.until(at, [b'hanu session log ', b'Hanu session not saved:'])
             if self.shell:
                 # The shell exits with Hanu's status.
                 self.until(at, [self.prompt])
