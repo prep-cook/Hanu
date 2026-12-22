@@ -39,13 +39,24 @@ def prefix():
 
 def private_names():
     # Use separate sources: resuming one also copies its root names to meta.
+    # The background command waits at a FIFO until its turn has ended, so it always wakes the
+    # model in a new turn. Ctrl+C during that turn would cancel it instead of leaving.
+    gate = project / 'gate'
+    os.mkfifo(gate)
+
+    def release():
+        try:
+            return os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            return None  # no reader yet
+
     def reply(body, i, conn):
-        if i % 2 == 0:
+        if body['input'][-1] != dict(role='user', content='check'):
             return [complete(str(i), answer('done'))], False
         check = 'test -z "${MCP_FORMER_KEY+x}${HANU_API_KEY+x}"'
         cmd = (f'{check} && touch foreground; '
                'hanu mcp ls 2>&1 | grep -q "MissingEnvironment: MCP_FORMER_KEY" && touch missing; '
-               f"hanu task watch --timeout-s 30 -- '{check} && touch background; touch finished'")
+               f"hanu task watch --timeout-s 30 -- '{check} && touch background; cat gate'")
         return [complete(str(i), tool(str(i), cmd))], False
 
     with patch.dict(os.environ, MCP_FORMER_KEY='fixture-only'), Lab('names', reply, mode='sse') as lab:
@@ -59,8 +70,9 @@ def private_names():
             lab.cli('advisor', '--session-id', sid, '--api-key-env', 'MCP_FORMER_KEY', '--json-events')
             with Terminal(sid, ['--resume', sid, *extra]) as t:
                 t.submit('check')
-                wait((project/'finished').exists, 'background marker')
-                (project/'finished').unlink()
+                at = len(t.raw)
+                os.close(wait(release, 'background command at the gate'))
+                t.until(at, [t.osc('done')])
             markers = ('foreground', 'background', 'server', 'missing')
             observed[sid] = [m for m in markers if not (project/m).exists()]
             for marker in markers:
