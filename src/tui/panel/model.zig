@@ -240,6 +240,8 @@ pub fn height(p: *const Panel) u16 {
 pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: *const Words) !void {
     const f = &p.form;
     const effort = f.mode == .effort;
+    pal.canvas(win);
+    win.hideCursor();
     const w = kit.bottomPanel(win);
     const h = win.height;
     f.visible = false;

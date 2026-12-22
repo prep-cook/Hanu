@@ -4837,7 +4837,7 @@ fn scrollAfter(change: ScrollChange, key: []const u8, paint_between: bool, full:
     return vp;
 }
 
-test "the model picker keeps its own height at the bottom in fullscreen" {
+test "the model picker covers the bottom of fullscreen chat at its own height" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -4856,22 +4856,30 @@ test "the model picker keeps its own height at the bottom in fullscreen" {
     s.terminal = &vx;
     s.held = true;
     s.view.ui.fullscreen = true;
-    try projection.update(&s.view, .{ .text = "answer above the panel\n" });
+    var text: std.ArrayList(u8) = .empty;
+    const long: [60]u8 = @splat('z');
+    for (0..60) |n| try text.print(a, "chat {d:0>2} {s}\n", .{ n, long });
+    try projection.update(&s.view, .{ .text = text.items });
     const rows = [_]@import("model_choice.zig").Row{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }};
     s.overlay = .{ .model = .{
         .arena = .init(s.a),
         .versions = @splat(null),
         .form = try @import("panel/model.zig").Form.init(&rows, "m", "m", .low, .model),
     } };
-    const top = 40 - s.overlay.?.model.height();
-    try Frame.paint(&s, a, w, 40, 80, null);
+    const height = s.overlay.?.model.height();
     const title = i18n.of(.en).picker.switch_model;
-    for (0..40) |y| {
-        const found = std.mem.indexOf(u8, try screenRow(a, vx.window(), @intCast(y)), title) != null;
-        try t.expectEqual(y == top + 1, found);
+    // The test TTY reports 80x40; one row is too short for the picker.
+    for ([_]u16{ 40, 1 }) |total| {
+        try Frame.paint(&s, a, w, total, 80, null);
+        const top = total -| height;
+        for (0..total) |y| {
+            const line = try screenRow(a, vx.window(), @intCast(y));
+            errdefer std.debug.print("rows={d}, y={d}: {s}\n", .{ total, y, line });
+            try t.expectEqual(total == 40 and y == top + 1, std.mem.indexOf(u8, line, title) != null);
+            try t.expectEqual(y < top, std.mem.indexOf(u8, line, "zzz") != null);
+        }
+        try t.expect(!vx.screen.cursor_vis);
     }
-    try t.expect(std.mem.indexOf(u8, try screenRow(a, vx.window(), 1), "answer above") != null or
-        std.mem.indexOf(u8, try screenRow(a, vx.window(), 0), "answer above") != null);
 }
 
 test "transcript scroll matches a paint between the change and the key" {
