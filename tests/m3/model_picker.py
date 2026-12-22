@@ -12,7 +12,8 @@ UP, DOWN, HOME, END = b'\x1b[A', b'\x1b[B', b'\x1b[H', b'\x1b[F'
 SESSION = 'Applied to this session only.'
 SAVED = 'Saved as default and applied now.'
 MASKED = 'Saved. Project overrides it here. Session unchanged.'
-REPLAY = 'Switching models re-reads the context once.'
+MODEL = 'Switch model'
+EFFORT = 'Reasoning effort'
 
 
 def prepare(**overrides):
@@ -41,7 +42,7 @@ def press(t, keys, expected):
 
 
 def pick(t, keys, expected):
-    press(t, b'/model\r', REPLAY)
+    press(t, b'/model\r', MODEL)
     return press(t, keys, expected)
 
 
@@ -62,9 +63,12 @@ def idle():
             for command in [b'/model arg', b'/effort high']:
                 press(t, command + b'\r', 'without arguments')
             press(t, b'/m\t', '❯ /model')
-            press(t, b'\r', REPLAY)
-            press(t, b'\x1b[6~', '❯ test-3')
-            press(t, b'\x1b[5~', '❯ fixture')
+            lines = press(t, b'\r', MODEL)
+            assert not lines[-4], lines
+            lines = press(t, b'\x1b[6~', '❯ test-3')
+            assert lines[-4].strip() == 'Switching models re-reads the context once.', lines
+            lines = press(t, b'\x1b[5~', '❯ fixture')
+            assert not lines[-4], lines
             press(t, END, 'Connection settings differ')
             press(t, b'\rs', '❯ z-chat')
             press(t, HOME + DOWN, 'Choose an effort')
@@ -89,7 +93,7 @@ def idle():
             press(t, b']', '[high]')
             press(t, b'\x03', 'Message Hanu')
             for command, cancel in [(b'/m', b'q'), (b'/e', b'\x1b'), (b'/ef\t', b'q'), (b'/effort', b'\x03')]:
-                press(t, command + b'\r', REPLAY)
+                press(t, command + b'\r', MODEL if command == b'/m' else EFFORT)
                 press(t, cancel, 'Message Hanu')
             os.write(t.fd, UP)
             t.pump(.1)
@@ -97,7 +101,7 @@ def idle():
             assert not lab.wires and lab.gets == lab.posts == 0
             assert [p.read_bytes() for p in files] == before
             assert all(x not in t.raw for x in (b'\x1b[?1049h', b'\x1b[?1049l', chr(0x273b).encode()))
-            press(t, b'/model\r', REPLAY)
+            press(t, b'/model\r', MODEL)
             CATALOG.write_text(CATALOG.read_text() + '\n')
             press(t, END + HOME + b']\r', 'Settings changed')
             press(t, b'q', 'Message Hanu')
@@ -154,15 +158,11 @@ def wire(mode):
                 assert users(bodies[3]) == prompts[:4] and users(bodies[4]) == ['five']
             else:
                 assert all('previous_response_id' not in b and users(b) == prompts[:i+1] for i, b in enumerate(bodies))
-            # Effort-only Enter while running a temporary model must not save its ID.
+            # Enter changes only the effort on the newly saved default.
             prefix = settled(journal, 5)
-            pick(t, HOME + b's', SESSION)
-            press(t, b'/e\r', REPLAY)
-            press(t, b'\r', SAVED)
+            press(t, b'/e\r', EFFORT)
+            press(t, b'[\r', SAVED)
             assert json.loads(USER.read_bytes()) == dict(user, model='second')
-            lines = press(t, b'/status\r', 'Setting sources')
-            assert '  Model            fixture (session only)' in lines, lines
-            close(t)
             assert journal.read_bytes() == prefix and PROJECT.read_bytes() == project_bytes
         for args in [('--resume', mode), ('-c',), ('--resume', mode, '--fork')]:
             start = lab.cli(*args, '--json-events')[0]['start']
@@ -175,14 +175,43 @@ def wire(mode):
     print('PASS picker', mode, 'replay, pricing, Status, Context, Usage, resume and fork')
 
 
+def nondefault(name, default, running, layer, env):
+    with patch.dict(os.environ, env), Lab(name, reply) as lab:
+        user = prepare(**layer)
+        USER.write_text(json.dumps(dict(user, model=default)))
+        before = USER.read_bytes(), PROJECT.read_bytes()
+        with Terminal(name, ['--session-id', name]) as t:
+            if name == 'temporary':
+                pick(t, DOWN * 2 + b's', SESSION)
+            press(t, b'/effort\r', EFFORT)
+            warning = running + ' is not your default. s to apply, or save it with /model.'
+            lines = press(t, b']\r', warning)
+            assert lines[-3].strip() == warning and '[high]' in lines[-5], lines
+            assert (USER.read_bytes(), PROJECT.read_bytes()) == before
+            lines = press(t, b's', SESSION)
+            assert running + ' · high' in lines[-1], lines
+            if name == 'temporary':
+                lines = press(t, b'/status\r', 'Setting sources')
+                assert '  Model            second (session only)' in lines, lines
+                close(t)
+            assert (USER.read_bytes(), PROJECT.read_bytes()) == before and not lab.wires
+        start = lab.cli('--resume', name, '--json-events')[0]['start']
+        expected = default if name == 'temporary' else running
+        assert (start['model'], start['effort']) == (expected, 'low'), start
+    print('PASS effort stays local on a nondefault model:', name)
+
+
 def precedence():
+    nondefault('project', 'second', 'fixture', dict(model='fixture'), {})
+    nondefault('environment', 'fixture', 'second', {}, dict(HANU_MODEL='second'))
+    nondefault('temporary', 'fixture', 'second', {}, {})
     for name, layer, cmd, keys, saved, message in [
         ('project-model', dict(model='fixture'), b'/model', DOWN * 2 + b']',
          dict(model='second', reasoning_effort='high'), MASKED),
         ('project-effort', dict(reasoning_effort='low'), b'/effort', b']',
          dict(reasoning_effort='high'), MASKED),
         ('unsupported', dict(reasoning_effort='low'), b'/model', DOWN + b']',
-         dict(model='only-high', reasoning_effort='high'), 'Saved. Project effort unsupported. Cannot start here.'),
+         dict(model='only-high', reasoning_effort='high'), 'Saved. Session unchanged. Effort blocks startup here.'),
     ]:
         with Lab(name, reply) as lab:
             user = prepare(**layer)
@@ -190,9 +219,10 @@ def precedence():
             with Terminal(name, ['--session-id', name]) as t:
                 journal = locate(name) / 'session.jsonl'
                 initial = journal.read_bytes()
-                press(t, cmd + b'\r', REPLAY)
+                press(t, cmd + b'\r', MODEL if cmd == b'/model' else EFFORT)
                 lines = press(t, keys + b'\r', message)
-                assert sum(l.strip() == message for l in lines) == 1 and any('fixture · low' in l for l in lines), lines
+                assert sum(l.strip() == message for l in lines) == 1, lines
+                assert any(l.endswith('In use: fixture · low') for l in lines), lines
                 assert json.loads(USER.read_bytes()) == dict(user, **saved)
                 published = USER.read_bytes()
                 lines = press(t, b's', SESSION)
@@ -211,11 +241,23 @@ def precedence():
             prepare()
             before = USER.read_bytes()
             with Terminal(key) as t:
-                press(t, command + b'\r', REPLAY)
+                press(t, command + b'\r', MODEL if command == b'/model' else EFFORT)
                 press(t, change + b'\r', key + ' sets it. Not saved. s to apply.')
                 press(t, b's', SESSION)
                 assert USER.read_bytes() == before and not lab.wires
     print('PASS project model, effort, unsupported next launch and both environment locks')
+
+
+def invalid_launch():
+    with Lab('invalid-launch', reply):
+        user = prepare()
+        with Terminal('invalid-launch', ['--effort', 'low']) as t:
+            lines = pick(t, DOWN + b']\r', 'Saved and applied. Effort blocks startup here.')
+            assert 'only-high · high' in lines[-1], lines
+            assert json.loads(USER.read_bytes()) == dict(user, model='only-high', reasoning_effort='high')
+        failed = subprocess.run([exe, 'status', '--effort', 'low'], cwd=project, capture_output=True, timeout=10)
+        assert failed.returncode != 0 and b'UnsupportedEffort' in failed.stderr, failed
+    print('PASS saved and applied despite invalid launch override')
 
 
 def relaunch():
@@ -265,7 +307,7 @@ def busy():
                 else:
                     see(t, 'retry ' if work == 'retry' else 'partial reply')
                 try:
-                    press(t, b'/model\r', REPLAY)
+                    press(t, b'/model\r', MODEL)
                     press(t, DOWN * 2 + b'\x02\x13\r', 'Wait until the session is idle')
                     press(t, b's', 'Wait until the session is idle')
                     press(t, b'\x1b', 'Queue another message')
@@ -307,6 +349,7 @@ if __name__ == '__main__':
     wire('ws')
     wire('sse')
     precedence()
+    invalid_launch()
     relaunch()
     busy()
     headless()

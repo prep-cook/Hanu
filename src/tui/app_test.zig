@@ -4460,6 +4460,7 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
         fn confirm(ctx: *const anyopaque, a: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
             const count: *usize = @ptrCast(@alignCast(@constCast(ctx)));
             count.* += 1;
+            if (count.* == 1) return .{ .install = null, .project = true, .dir_sync_failed = true };
             return .{ .install = .{ .model = try a.dupe(u8, req.model.?), .effort = req.effort, .context_window = 400, .context_budget = 111 }, .dir_sync_failed = true };
         }
     };
@@ -4510,11 +4511,18 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
         s.quitting = false;
         try t.expectEqual(0, count);
         PanelIO.modelAction(&s, a, opening, req);
+        try t.expect(s.overlay != null);
+        try t.expectEqualStrings("m", s.view.model);
+        try s.overlay.?.render(&s.view, a, win, s.view.palette());
+        try t.expectEqualStrings("  Saved. Session unchanged. Directory sync failed.", try screenRow(a, win, 9));
+        try t.expectEqualStrings("B", s.overlay.?.model.form.row().model);
+        try t.expectEqual(m.Effort.high, s.overlay.?.model.form.effort);
+        PanelIO.modelAction(&s, a, opening, req);
         try t.expect(s.overlay == null);
         try t.expectEqualStrings(i18n.of(.en).picker.sync, s.view.hint.items);
         PanelIO.modelAction(&s, a, opening, req);
     }
-    try t.expectEqual(1, count);
+    try t.expectEqual(2, count);
     try t.expectEqualStrings("B", s.view.model);
     try t.expectEqualStrings("high", s.view.effort);
     try t.expectEqual(400, s.view.budget.capacity);

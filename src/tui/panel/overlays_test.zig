@@ -1837,6 +1837,8 @@ test "model picker cells keep CJK notes, live choice and exact prices apart at b
         try o.render(&ui, a, w, ui.palette());
         const header = try screenRow(a, w, 1);
         try t.expect(std.mem.endsWith(u8, header, "model-0 · low"));
+        const words = &i18n.of(lang).picker;
+        try t.expectEqualStrings(words.replay, std.mem.trim(u8, try screenRow(a, w, 12), " "));
         for ([_]u16{ 2, 11, 14 }) |y| try t.expectEqualStrings("", try screenRow(a, w, y));
         try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 4), "?"));
         const selected = try screenRow(a, w, 7);
@@ -1853,4 +1855,52 @@ test "model picker cells keep CJK notes, live choice and exact prices apart at b
             try t.expect((try o.key(&ui, .{ .codepoint = 's' }, false)) == .none);
         }
     };
+    try o.scroll(&ui, -3);
+    const same = try testScreen(a, 60, o.model.height());
+    try o.render(&ui, a, same, ui.palette());
+    try t.expectEqualStrings("", try screenRow(a, same, 12));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, same, 4), kit.glyph.select ++ " model-0"));
+}
+
+test "effort picker omits the replay row and keeps the running effort on long IDs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id = "model-with-a-long-name-that-does-not-fit-in-the-picker-header";
+    const row: @import("../model_choice.zig").Row = .{
+        .model = id,
+        .levels = .initMany(&.{ .low, .high }),
+        .effort = .low,
+        .price = null,
+        .context_window = 0,
+        .context_budget = 0,
+        .max_tokens = null,
+        .notes = null,
+    };
+    var o: O = .{ .model = .{
+        .arena = .init(a),
+        .versions = @splat(null),
+        .form = try @import("model.zig").Form.init(&.{row}, id, id, .high, .effort),
+    } };
+    defer o.deinit(a);
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = id, .effort = "low" };
+    defer ui.deinit();
+    for (std.enums.values(i18n.Language)) |lang| {
+        ui.lang = lang;
+        const w = try testScreen(a, 60, o.model.height());
+        try o.render(&ui, a, w, ui.palette());
+        const words = &i18n.of(lang).picker;
+        try t.expect(std.mem.find(u8, try screenText(a, w), words.replay) == null);
+        try t.expectEqual(8, w.height);
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 1), kit.glyph.ellipsis ++ " · low"));
+        try t.expectEqualStrings("  " ++ kit.glyph.effort ++ "  low  [high]", try screenRow(a, w, 3));
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 5), words.cycle));
+        o.model.notice = .not_default;
+        const narrow = try testScreen(a, 60, o.model.height());
+        try o.render(&ui, a, narrow, ui.palette());
+        const notice = try screenRow(a, narrow, 5);
+        try t.expect(std.mem.find(u8, notice, " s ") != null and std.mem.find(u8, notice, "/model") != null);
+        o.model.notice = .none;
+    }
 }

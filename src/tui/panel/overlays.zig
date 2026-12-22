@@ -100,7 +100,7 @@ pub const Overlay = union(enum) {
             .progress => |*p| p.list.scroll(by),
             .sessions => |*p| p.scroll(by),
             .model => |*p| {
-                p.notice = "";
+                p.notice = .none;
                 p.form.move(by);
             },
             .settings => |*p| if (p.tab == .config) p.config.scroll(by) else p.cursor().scroll(by),
@@ -141,7 +141,7 @@ pub const Overlay = union(enum) {
                 const before = p.form.picker.selected;
                 const effort = p.form.effort;
                 const action = p.form.key(k, pasted);
-                if (before != p.form.picker.selected or effort != p.form.effort) p.notice = "";
+                if (before != p.form.picker.selected or effort != p.form.effort) p.notice = .none;
                 return switch (action) {
                     .none => .none,
                     .cancel => .close,

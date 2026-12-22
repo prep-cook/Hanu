@@ -225,27 +225,28 @@ test "selection masks: User pair survives Project model, Project effort and flag
     try t.expectEqualStrings(models, try f.bytes(catalog));
 }
 
-test "selection binding: effort saves only User effort, never a temporary ID" {
+test "selection binding: effort saves only for the User model, including its built-in default" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const original = "{\"model\":\"B\"}";
     try f.write(user, original);
-    try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{\"efforts\":[\"low\"],\"default_effort\":\"low\"}}}");
     try f.start();
-    try t.expectError(error.UnsupportedEffort, f.choose(null, .high, true));
+    try t.expectError(error.NotDefaultModel, f.choose(null, .high, true));
     try t.expectEqualStrings(original, try f.bytes(user));
-    _ = try f.choose(null, .high, false);
-    const no_op = try f.choose(null, .low, true);
-    try f.start();
-    try t.expectEqualStrings("B", f.launch.settings.model);
-    try t.expectEqualStrings("A", no_op.install.?.model);
-    const obj = (try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object;
-    try t.expectEqualStrings("B", obj.get("model").?.string);
-    try t.expectEqualStrings("low", obj.get("reasoning_effort").?.string);
+    try t.expectEqual(.high, (try f.choose(null, .high, false)).install.?.effort);
     try f.tmp.dir.deleteFile(t.io, user);
-    _ = try f.choose(null, .high, true);
-    try t.expect(!(try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object.contains("model"));
+    try f.start();
+    try t.expectError(error.NotDefaultModel, f.choose(null, .high, true));
+    try t.expectError(error.FileNotFound, f.bytes(user));
+    const svc = f.selection.service();
+    var current = live;
+    current.model = f.launch.settings.model;
+    const saved = try svc.confirm(svc.ctx, f.a(), current, .{ .versions = (try f.load()).versions, .effort = .high, .save = true });
+    try t.expectEqual(.high, saved.install.?.effort);
+    const obj = (try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object;
+    try t.expect(!obj.contains("model"));
+    try t.expectEqualStrings("high", obj.get("reasoning_effort").?.string);
 }
 
 test "selection rebound: validate masked User budget without rebinding live capacity" {
@@ -282,12 +283,12 @@ test "selection publication: locked target fails before rename, failed sync acce
     const guard = try config.files.lock(t.io, dir, "config.json.lock");
     {
         defer guard.close(t.io);
-        try t.expectError(error.WouldBlock, f.choose(null, .high, true));
+        try t.expectError(error.WouldBlock, f.choose("A", .high, true));
         try t.expectError(error.FileNotFound, f.bytes(user));
     }
     config.files.fail_dir_sync_for_test = true;
     defer config.files.fail_dir_sync_for_test = false;
-    const result = try f.choose(null, .high, true);
+    const result = try f.choose("A", .high, true);
     try t.expect(result.dir_sync_failed and result.install.?.effort == .high);
     try f.start();
     try t.expectEqualStrings("high", f.launch.settings.reasoning_effort);
@@ -301,10 +302,10 @@ test "selection connection: no rebinding of key, headers, store or transport" {
     try f.start();
     try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{}}}");
     for ([_]Text{
-        "{\"api_key_env\":\"OTHER_KEY\"}",
-        "{\"extra_headers\":{\"X-Gateway\":\"changed\"}}",
-        "{\"store\":true}",
-        "{\"transport\":\"ws\"}",
+        "{\"model\":\"A\",\"api_key_env\":\"OTHER_KEY\"}",
+        "{\"model\":\"A\",\"extra_headers\":{\"X-Gateway\":\"changed\"}}",
+        "{\"model\":\"A\",\"store\":true}",
+        "{\"model\":\"A\",\"transport\":\"ws\"}",
     }) |changed| {
         try f.write(user, changed);
         try t.expectError(error.RestartRequired, f.choose("B", .high, true));
@@ -344,9 +345,7 @@ test "selection live trust: Project Messages uses the launch binding only for A"
     f.selection.saved_key = true;
     try t.expectError(error.RestartRequired, f.choose("B", .high, false));
     try t.expectEqual(.high, (try f.choose(null, .high, false)).install.?.effort);
-    const saved = try f.choose(null, .high, true);
-    try t.expect(!saved.project and saved.install != null);
-    try t.expectEqual(.high, saved.install.?.effort);
+    try t.expectError(error.NotDefaultModel, f.choose(null, .high, true));
     try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"api\":\"responses\"}}}");
     try t.expectError(error.UnsupportedEffort, f.choose(null, .minimal, false));
 }
@@ -524,13 +523,14 @@ test "selection masks only the keys the choice changes" {
     try f.init();
     defer f.deinit();
     try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{}}}");
+    try f.write(user, "{\"model\":\"A\"}");
     try f.write(project, "{\"model\":\"A\"}");
     try f.start();
     const effort = try f.choose(null, .high, true);
     try t.expect(!effort.project and effort.install != null);
     try t.expectEqual(.high, effort.install.?.effort);
     const data = (try std.json.parseFromSliceLeaky(std.json.Value, f.a(), try f.bytes(user), .{})).object;
-    try t.expect(!data.contains("model"));
+    try t.expectEqualStrings("A", data.get("model").?.string);
     try t.expectEqualStrings("high", data.get("reasoning_effort").?.string);
 
     try f.write(project, "{\"reasoning_effort\":\"low\"}");
@@ -554,6 +554,7 @@ test "selection environment locks only the affected keys" {
     try t.expectEqualStrings("HANU_MODEL", locked.env.?);
     try t.expectError(error.FileNotFound, f.bytes(user));
     try t.expectEqualStrings("B", (try f.choose("B", .low, false)).install.?.model);
+    try f.write(user, "{\"model\":\"A\"}");
     const effort = try f.choose(null, .high, true);
     try t.expectEqual(.high, effort.install.?.effort);
     const original = try f.bytes(user);

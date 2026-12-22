@@ -20,7 +20,7 @@ const limit = 6;
 arena: std.heap.ArenaAllocator,
 versions: [4]?[32]u8,
 form: Form,
-notice: Text = "",
+notice: union(enum) { none, text: Text, not_default } = .none,
 message: [128]u8 = undefined,
 
 pub const outcome_capacity = blk: {
@@ -234,7 +234,7 @@ fn rate(a: A, n: u64) !Text {
 }
 
 pub fn height(p: *const Panel) u16 {
-    return if (p.form.mode == .effort) 9 else 10 + @as(u16, @intCast(@min(limit, p.form.rows.len)));
+    return if (p.form.mode == .effort) 8 else 10 + @as(u16, @intCast(@min(limit, p.form.rows.len)));
 }
 
 pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: *const Words) !void {
@@ -243,7 +243,9 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: 
     const w = kit.bottomPanel(win);
     const h = win.height;
     f.visible = false;
-    if (h >= (if (effort) @as(u16, 9) else 11)) try f.draw(a, pal, w.child(.{ .y_off = 3, .height = h - 8 }), words);
+    if (h >= (if (effort) @as(u16, 8) else 11)) {
+        try f.draw(a, pal, w.child(.{ .y_off = 3, .height = if (effort) 1 else h - 8 }), words);
+    }
     if (!f.visible) {
         _ = pal.write(w, 0, kit.lead(w.width), words.small, .{ .fg = pal.warning });
         return;
@@ -253,10 +255,24 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: 
     const end = pal.write(w, 1, kit.item_x, title, .{ .fg = pal.accent, .bold = true });
     const live = f.rows[f.live];
     const name = try single(a, live.model);
-    const label = try a.print("{s} {s}" ++ kit.glyph.sep ++ "{s}", .{ words.running, name, if (live.effort) |e| @tagName(e) else "?" });
-    _ = kit.flushRight(pal, w, 1, try kit.cut(a, label, w.width - end - 2), .{ .fg = pal.subtle }, end + 2);
-    _ = kit.dim(pal, w, h - 4, kit.item_x, words.replay);
-    const notice = if (p.notice.len != 0) p.notice else f.warning(words);
+    const level = if (live.effort) |e| @tagName(e) else "?";
+    const fixed = theme.width(words.running) + 1 + theme.width(kit.glyph.sep) + theme.width(level);
+    const id = try kit.cut(a, name, w.width -| (end + 2 + fixed));
+    const label = try a.print("{s} {s}" ++ kit.glyph.sep ++ "{s}", .{ words.running, id, level });
+    _ = kit.flushRight(pal, w, 1, label, .{ .fg = pal.subtle }, end + 2);
+    if (!effort and f.picker.selected != f.live) _ = kit.dim(pal, w, h - 4, kit.item_x, words.replay);
+    const notice = switch (p.notice) {
+        .none => f.warning(words),
+        .text => |text| text,
+        .not_default => blk: {
+            const room = w.width - kit.item_x - 1;
+            const suffix = if (theme.width(words.not_default) + @min(theme.width(name), 8) <= room)
+                words.not_default
+            else
+                words.not_default_short;
+            break :blk try a.print("{s} {s}", .{ try kit.cut(a, name, room -| theme.width(suffix)), suffix });
+        },
+    };
     if (notice.len != 0) {
         _ = pal.write(w, h - 3, kit.item_x, notice, .{ .fg = pal.warning });
     } else if (effort) {
@@ -278,10 +294,10 @@ pub fn request(p: *const Panel, a: A, save: bool) !Model.Choice {
 
 pub fn outcome(words: *const Words, save: bool, result: Model.Result) Text {
     if (!save) return words.applied;
-    if (result.dir_sync_failed) return words.sync;
+    if (result.dir_sync_failed) return if (result.project) words.masked_sync else words.sync;
     if (result.launch_error) |err| {
-        if (result.project and err == error.UnsupportedEffort) return words.unsupported;
-        return words.launch;
+        if (err == error.UnsupportedEffort) return if (result.project) words.masked_unsupported else words.unsupported;
+        return if (result.project) words.masked_launch else words.launch;
     }
     if (result.project) return words.project;
     return if (result.flag) words.flag else words.saved;
@@ -348,4 +364,18 @@ test "exact price, sanitized notes and required effort; confirmations require vi
     form.visible = false;
     try t.expectEqual(.none, form.key(enter, false));
     try t.expectEqual(.none, form.key(.{ .codepoint = 's' }, false));
+}
+
+test "picker launch failures distinguish a live change from a project mask" {
+    const words = &i18n.of(.en).picker;
+    const installed: Model.Result = .{ .install = .{ .model = "atlas", .effort = .high, .context_window = 128000, .context_budget = 0 }, .launch_error = error.InvalidConfig };
+    try std.testing.expectEqualStrings("Saved and applied. Can't start here with these settings.", outcome(words, true, installed));
+}
+
+test "picker masked launch failures do not assume the project supplied the effort" {
+    const words = &i18n.of(.en).picker;
+    var masked: Model.Result = .{ .install = null, .project = true, .launch_error = error.InvalidConfig };
+    try std.testing.expectEqualStrings("Saved. Session unchanged. Hanu cannot start here.", outcome(words, true, masked));
+    masked.launch_error = error.UnsupportedEffort;
+    try std.testing.expectEqualStrings("Saved. Session unchanged. Effort blocks startup here.", outcome(words, true, masked));
 }

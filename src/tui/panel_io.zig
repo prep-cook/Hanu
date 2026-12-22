@@ -97,7 +97,7 @@ pub fn PanelIO(comptime App: type) type {
             // model-bound settings so `s` can apply the draft without a write.
             var refreshed: ?Model = null;
             if (result) |done| {
-                if (done.project and !done.dir_sync_failed) refreshed = readModel(s, if (req.model == null) .effort else .model, req) catch null;
+                if (done.project) refreshed = readModel(s, if (req.model == null) .effort else .model, req) catch null;
             } else |_| {}
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -108,25 +108,25 @@ pub fn PanelIO(comptime App: type) type {
             const p = &s.overlay.?.model;
             const words = &i18n.of(s.view.lang).picker;
             const done = result catch |err| {
-                p.notice = switch (err) {
+                p.notice = if (err == error.NotDefaultModel) .not_default else .{ .text = switch (err) {
                     error.Busy => words.busy,
                     error.FileChanged => words.stale,
                     error.RestartRequired => words.restart,
                     error.UnsupportedEffort, error.EffortRequired => words.invalid_effort,
                     error.InvalidConfig => words.invalid,
                     else => if (req.save) words.failed else words.read,
-                };
+                } };
                 return;
             };
             if (done.env) |name| {
-                p.notice = std.fmt.bufPrint(&p.message, "{s} {s}", .{ name, words.locked }) catch words.failed;
+                p.notice = .{ .text = std.fmt.bufPrint(&p.message, "{s} {s}", .{ name, words.locked }) catch words.failed };
                 return;
             }
             const text = Model.outcome(words, req.save, done);
             if (refreshed) |panel| {
                 p.deinit();
                 p.* = panel;
-                p.notice = text;
+                p.notice = .{ .text = text };
                 return;
             }
             s.closeOverlay();
