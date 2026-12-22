@@ -3077,6 +3077,26 @@ test "/resume opens no other session while a turn runs, and does once it ends" {
     try t.expectEqualStrings("other", s.next.?.id);
 }
 
+test "a finished cancellation keeps the panel opened since; a rewind closes it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    try projection.restore(&s.view, &r);
+    try projection.update(&s.view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "true" } } });
+    s.overlay = .{ .help = .{} };
+    for ([_]m.Action{ .cancel, .rewind }) |action| {
+        try Worker.observe(&s, .{ .reconciled = .{ .branch = r.session.meta.branch, .head = r.session.meta.head, .action = action } });
+        try t.expectEqual(0, s.view.calls.items.len);
+        try t.expectEqual(action == .cancel, s.overlay != null);
+    }
+}
+
 test "the /resume preview follows the interface language" {
     const t = std.testing;
     var s = testApp(undefined);

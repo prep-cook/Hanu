@@ -128,7 +128,9 @@ pub fn Worker(comptime App: type) type {
                 try PanelIO.inspect(s, e.inspect);
                 return s.wake();
             }
-            if (replaces) {
+            // A cancelled command can take seconds to end: keep a panel opened meanwhile.
+            const keeps = e == .reconciled and e.reconciled.action == .cancel;
+            if (replaces and !keeps) {
                 s.stats_load.cancel(s.io);
                 s.agents_load.cancel(s.io);
             }
@@ -138,13 +140,16 @@ pub fn Worker(comptime App: type) type {
                 switch (e) {
                     .inspect => unreachable,
                     .reconciled, .effects_resolved => {
-                        s.closeOverlay();
+                        const same = projection.sameLineage(&s.view, s.engine);
+                        const serial = if (s.overlay) |*o| o.focusedCall(&s.view) else null;
+                        if (!keeps or !same) s.closeOverlay();
                         // closeOverlay queues only the departing surface. A replacement
                         // also queues a history reset; the TTY consumes both under this lock.
-                        if (projection.sameLineage(&s.view, s.engine)) try projection.restoreState(&s.view, s.engine) else {
+                        if (same) try projection.restoreState(&s.view, s.engine) else {
                             try projection.restore(&s.view, s.engine);
                             s.page_break = true;
                         }
+                        if (s.overlay) |*o| o.followCall(&s.view, serial);
                         if (e == .reconciled) switch (e.reconciled.action) {
                             .clear, .rewind, .branch => s.view.todo.deinit(s.a),
                             .cancel, .segment => {},
