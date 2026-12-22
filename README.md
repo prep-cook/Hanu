@@ -24,6 +24,8 @@ By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v
 
 Run `hanu status` to check the [key source](docs/en/guide/configuration.md) without sending a request. A nonempty environment key takes precedence over a matching saved key. Hanu warns before sending a key over non-loopback HTTP; use HTTPS for remote gateways.
 
+To save a key, open `/config` and choose Provider in User settings. Check `base_url`. On the API key row, press `[` or `]` to choose Save or Replace, then `↓` to enter the key. Hanu masks the input and stores one plaintext key per provider in `~/.config/hanu/credentials` (mode `0600`). Only Restart now switches the current connection.
+
 In chat, use `/model` to choose a local catalog entry or `/effort` to adjust reasoning effort without switching models. Press `Enter` to save your default or `s` to apply the choice only to this session. `/effort` can save only when you’re using your default model. A [project override](docs/en/design/5.1-config.md#model-choices) can leave the running session unchanged after a save.
 
 `/status` shows the running session and key source. `/config` shows effective values and their sources. Press `[` or `]` to choose User or Project, `Enter` to edit, then `Ctrl+S` to review and `Enter` to save. `/usage` opens the session meter. Press `Tab` there for machine-wide Stats. Use `[` or `]` to switch between Overview and Models, `r` to change the range and `Esc` to close.
