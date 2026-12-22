@@ -6,6 +6,8 @@ Hanu 是面向 Linux 与 macOS 的终端编程助手，模型只用一个工具 
 
 [English](README.md) | **简体中文**
 
+<p align="center"><img src="docs/assets/chat.zh-CN.png" alt="Hanu 修复一个失败的测试：Bash 命令的分组摘要、测试输出、简短回答和 cart.py 的改动"></p>
+
 ## 构建
 
 需要 Linux 或 macOS、Zig `0.17.1`、`bash`，以及 `PATH` 上支持 `-0` 的 `env`。从仓库根目录运行：
@@ -31,6 +33,13 @@ hanu setup                              # 修改外观、服务商、密钥或�
 输入请求后按 `Enter`。`Esc` 取消当前轮次，`/help` 查看按键，`/exit` 退出。
 
 `hanu -c` 继续上一个会话。对话中 `/model` 切换模型或服务商，`/tui fullscreen` 进入全屏。已有 `credentials` 文件时，向导也不会自动打开。
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/assets/setup.zh-CN.png" alt="hanu setup 的第一屏：选择自动、深色或浅色外观，下方有预览"></td>
+<td width="50%" valign="top"><img src="docs/assets/model.zh-CN.png" alt="/model 选择器列出 OpenAI 和 Anthropic 模型的上下文与价格，并可调整推理强度"></td>
+</tr>
+</table>
 
 ## 内存占用
 
