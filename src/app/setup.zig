@@ -52,7 +52,7 @@ pub fn opens(a: A, io: std.Io, project: std.Io.Dir, env: *const Env, parsed: cli
     // A file that does not read is there: the usual start reports it.
     const inputs = config.inputs(a, io, project, env, parsed.flags, alone, false) catch return false;
     if (inputs.layers.get(.user).raw != null) return false;
-    const store = config.credentials.read(a, io, inputs.home) catch return false;
+    const store = config.credentials.read(a, io, inputs.home, null) catch return false;
     if (store.original != null) return false;
     const s = &inputs.settings;
     return s.sources[comptime schema.keyIndex("base_url")] == .default or !has(env, s.api_key_env);
@@ -111,7 +111,7 @@ pub fn init(s: *Self, a: A, gpa: A, io: std.Io, project: std.Io.Dir, env: *const
         .flags = flags,
         .files = .{ .gpa = gpa, .io = io, .project = project, .in_project = false, .env = files_env, .flags = &.{}, .config_dir = inputs.config_dir },
         .inputs = inputs,
-        .store = config.credentials.read(a, io, inputs.home) catch |err| if (err == error.OutOfMemory) return err else .{},
+        .store = config.credentials.read(a, io, inputs.home, null) catch |err| if (err == error.OutOfMemory) return err else .{},
         .current = launch,
         .start = start,
     };
@@ -287,12 +287,16 @@ fn route(s: *Self, a: A, d: *const Setup.Draft) !config.Inputs {
 pub fn connect(ctx: *anyopaque, a: A, d: *const Setup.Draft) Setup.Hooks.Reply {
     const s: *Self = @ptrCast(@alignCast(ctx));
     var failure: provider.catalog.Failure = .{};
-    return .{ .found = s.list(a, d, &failure) catch |err| return .{ .trouble = s.trouble(a, d, err, failure.status) } };
+    var hint: ?Text = null;
+    const found = s.list(a, d, &failure, &hint) catch |err| return .{
+        .trouble = s.trouble(a, d, err, failure.status, hint),
+    };
+    return .{ .found = found };
 }
 
-fn list(s: *Self, a: A, d: *const Setup.Draft, failure: *provider.catalog.Failure) !Setup.Found {
+fn list(s: *Self, a: A, d: *const Setup.Draft, failure: *provider.catalog.Failure, hint: config.files.Hint) !Setup.Found {
     const next = try s.route(a, d);
-    if (d.key == .typed) _ = config.credentials.read(a, s.io, s.inputs.home) catch return error.UnsafeCredentials;
+    if (d.key == .typed) _ = config.credentials.read(a, s.io, s.inputs.home, hint) catch return error.UnsafeCredentials;
     const api = apiOf(d.service);
     const base = s.baseOf(a, d);
     const key = try s.keyOf(a, d);
@@ -338,16 +342,18 @@ fn host(base: Text) Text {
 
 pub fn save(ctx: *anyopaque, a: A, d: *const Setup.Draft) ?Setup.Trouble {
     const s: *Self = @ptrCast(@alignCast(ctx));
-    const result = s.write(a, d) catch |err| return s.trouble(a, d, err, 0);
+    var hint: ?Text = null;
+    const result = s.write(a, d, &hint) catch |err| return s.trouble(a, d, err, 0, hint);
     if (result.partial.len != 0) return .{ .why = .partial, .detail = result.partial };
     if (result.dir_sync_failed) std.log.warn("settings saved, but the directory could not be synced to disk", .{});
     return null;
 }
 
-fn write(s: *Self, a: A, d: *const Setup.Draft) !Panel.Result {
+fn write(s: *Self, a: A, d: *const Setup.Draft, hint: config.files.Hint) !Panel.Result {
     if (!config.models.validId(d.model)) return error.InvalidModelsCatalog;
     _ = try s.route(a, d);
     var req = try s.request(a, d);
+    req.hint = hint;
     const service = s.files.service();
     const staged = try service.apply(service.ctx, a, req);
     // The adapter saw the files. The next launch adds the environment and flags.
@@ -366,7 +372,8 @@ fn write(s: *Self, a: A, d: *const Setup.Draft) !Panel.Result {
 }
 
 /// Never the response, and an error's name only when nothing better is known.
-fn trouble(s: *Self, a: A, d: *const Setup.Draft, err: anyerror, status: u16) Setup.Trouble {
+fn trouble(s: *Self, a: A, d: *const Setup.Draft, err: anyerror, status: u16, hint: ?Text) Setup.Trouble {
+    if (hint) |msg| return .{ .why = .failed, .detail = msg };
     const at = host(s.baseOf(a, d));
     return switch (err) {
         error.HttpStatus => switch (status) {

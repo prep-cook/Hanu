@@ -1,6 +1,6 @@
 # Configuration
 
-Precedence is **command-line flags > `HANU_*` variables > `.hanu/config.json` > user config > defaults**. The user config is `~/.config/hanu/config.json` (`$XDG_CONFIG_HOME/hanu/config.json` if that is set to an absolute path). `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW` and `HANU_CONTEXT_BUDGET` are among the variables; `hanu config show` prints each effective value and where it comes from.
+Precedence is **command-line flags > `HANU_*` variables > `.hanu/config.json` > user config > defaults**. The user config is `~/.config/hanu/config.json` (`$XDG_CONFIG_HOME/hanu/config.json` if that is set to an absolute path). `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW` and `HANU_CONTEXT_BUDGET` are among the variables; `hanu config show` prints each effective value and where it comes from. Hanu does not start if [another user could change your user config](../design/5.1-config.md); the message gives the repair.
 
 ## Setup and /config
 

@@ -124,7 +124,10 @@ pub fn PanelIO(comptime App: type) type {
                 if (s.opened.load(.monotonic) == opening and s.overlay != null and s.overlay.? == .model) s.overlay.?.model.notice = .{ .text = text };
                 return;
             }
-            const result = s.confirmModel(a, opening, req);
+            var hint: ?[]const u8 = null;
+            var choice = req;
+            choice.hint = &hint;
+            const result = s.confirmModel(a, opening, choice);
             // A masked save changed the User layer. Reload its versions and
             // model-bound settings so `s` can apply the draft without a write.
             var refreshed: ?Model = null;
@@ -140,7 +143,7 @@ pub fn PanelIO(comptime App: type) type {
             const p = &s.overlay.?.model;
             const words = &i18n.of(s.view.lang).picker;
             const done = result catch |err| {
-                p.notice = switch (err) {
+                p.notice = if (hint) |message| .{ .apply = message } else switch (err) {
                     error.NotDefaultModel => .not_default,
                     error.Busy => .{ .text = words.busy },
                     error.FileChanged => .{ .text = words.stale },
@@ -200,13 +203,21 @@ pub fn PanelIO(comptime App: type) type {
             var taken = false;
             defer if (!taken) ar.deinit();
             const preview = req.action == .preview;
-            const result: anyerror!Config.Result = if (preview) previewTheme(s, req.preview) else service.apply(service.ctx, ar.allocator(), req);
+            var hint: ?[]const u8 = null;
+            var request = req;
+            request.hint = &hint;
+            const result: anyerror!Config.Result = if (preview) previewTheme(s, req.preview) else service.apply(service.ctx, ar.allocator(), request);
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
             if (s.opened.load(.monotonic) != opening or s.overlay == null or s.overlay.? != .settings) return;
             const c = &s.overlay.?.settings.config;
             const data = result catch |err| {
                 if (req.action == .save) c.suspendSecrets();
+                if (hint) |message| {
+                    c.repair = message;
+                    c.notice = .repair;
+                    return;
+                }
                 c.notice = switch (err) {
                     error.InvalidCredential => .bad_key,
                     error.MissingEnvironment => .no_env,
@@ -574,7 +585,7 @@ pub fn PanelIO(comptime App: type) type {
                 _ = old.refuse(p.project, p.id, why);
             }
             var buf: [160]u8 = undefined;
-            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s}{s}", .{ old.words.cannot, why.text(old.words) }));
+            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s}{s}", .{ old.words.cannot, why.refusal(old.words) }));
         }
 
         /// Ctrl+R in /resume: name `p` under its journal lock, so a session another

@@ -106,13 +106,14 @@ pub const Store = struct {
     }
 };
 
-pub fn read(a: A, io: Io, home: Text) !Store {
-    const dir = files.credentialDirectory(io, home, false) catch |err| switch (err) {
+pub fn read(a: A, io: Io, home: Text, hint: files.Hint) !Store {
+    const dir = files.credentialDirectory(io, home, false, hint) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
     defer dir.close(io);
-    const bytes = try files.snapshot(a, io, dir, "credentials", .credentials, limit) orelse return .{};
+    const path: files.Path = .{ .root = home, .relative = ".config/hanu" };
+    const bytes = try files.snapshot(a, io, dir, .credentials, .credentials, limit, path, hint) orelse return .{};
     const providers = parse(a, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCredentials,
@@ -122,13 +123,13 @@ pub fn read(a: A, io: Io, home: Text) !Store {
 
 fn warn(err: anyerror) void {
     if (err == error.ReadableCredentials) {
-        std.log.warn("ignoring readable credentials; run chmod 600 \"$HOME/.config/hanu/credentials\"", .{});
+        std.log.warn("ignoring " ++ files.readable, .{});
     } else std.log.warn("ignoring credentials: {t}; check $HOME/.config/hanu/credentials", .{err});
 }
 
 /// A live key never needs a file read. Check permissions only, for the repair hint.
 pub fn checkPermissions(io: Io, home: Text) void {
-    const dir = files.credentialDirectory(io, home, false) catch return;
+    const dir = files.credentialDirectory(io, home, false, null) catch return;
     defer dir.close(io);
     const st = dir.statFile(io, "credentials", .{ .follow_symlinks = false }) catch return;
     if (st.kind == .file and st.nlink == 1 and st.permissions.toMode() & 0o044 != 0) warn(error.ReadableCredentials);
@@ -137,9 +138,10 @@ pub fn checkPermissions(io: Io, home: Text) void {
 /// read validates every record, including its key, before selection.
 pub fn get(a: A, io: Io, cfg: Config) !?Text {
     if (cfg.home.len == 0) return null;
-    const store = read(a, io, cfg.home) catch |err| {
+    var hint: ?Text = null;
+    const store = read(a, io, cfg.home, &hint) catch |err| {
         if (err == error.OutOfMemory) return err;
-        warn(err);
+        if (hint) |message| std.log.warn("ignoring credentials: {s}", .{message}) else warn(err);
         return null;
     };
     if (store.providers.count() == 0) return null;
@@ -165,7 +167,7 @@ pub fn insecureHttp(url: Text) bool {
 
 /// Stage a pasted key (or explicit removal) for files.publish. Never write on review.
 pub fn prepare(a: A, io: Io, home: Text, provider_name: ?Text, api: Api, url: Text, paste: ?Text, confirmed_base: ?Text) !files.Write {
-    var store = try read(a, io, home);
+    var store = try read(a, io, home, null);
     var buf: [33]u8 = undefined;
     const id = recordName(&buf, provider_name, api);
     if (paste) |key| {

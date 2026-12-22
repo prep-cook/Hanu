@@ -159,8 +159,12 @@ test "selection session: read-only User, no writes, current effort keeps live te
     try t.expectEqualStrings(original, try f.bytes(user));
     try t.expectError(error.FileNotFound, f.bytes(user ++ ".lock"));
     // A file the interactive writer cannot even stage still permits a session change.
-    try file.setPermissions(t.io, .fromMode(0o666));
-    try t.expectError(error.UnsafeFile, f.choose(null, .high, true));
+    try file.setPermissions(t.io, .fromMode(0o600));
+    try f.tmp.dir.hardLink(user, f.tmp.dir, "second", t.io, .{});
+    var hint: ?Text = null;
+    const svc = f.selection.service();
+    try t.expectError(error.UnsafeFile, svc.confirm(svc.ctx, f.a(), live, .{ .versions = (try f.load()).versions, .effort = .high, .save = true, .hint = &hint }));
+    try t.expectEqualStrings("config.json: Hanu does not replace a file with several hard links; edit it directly", hint.?);
     _ = try f.choose(null, .high, false);
 }
 
@@ -324,7 +328,7 @@ test "selection stale: recheck other inputs after staging" {
     defer f.deinit();
     try f.start();
     const versions = (try f.load()).versions;
-    const edit = try config.Edit.prepare(f.a(), t.io, f.tmp.dir, &f.env, .user, &.{.{ .name = "reasoning_effort", .text = "high" }});
+    const edit = try config.Edit.prepare(f.a(), t.io, f.tmp.dir, &f.env, .user, &.{.{ .name = "reasoning_effort", .text = "high" }}, null);
     try f.write(overlay, "{\"version\":1,\"models\":{}}");
     try t.expectError(error.FileChanged, edit.saveSelection(f.a(), t.io, f.tmp.dir, &f.env, &.{}, versions, false));
     try t.expectError(error.FileNotFound, f.bytes(user));

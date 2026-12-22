@@ -7,6 +7,7 @@ const Env = std.process.Environ.Map;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
 pub const files = @import("files.zig");
+pub const escape = @import("escape.zig");
 
 pub const credentials = @import("credentials.zig");
 pub const auth = @import("auth.zig");
@@ -163,10 +164,18 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     const cli = layers.getPtr(.flag);
     const user = schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
-    if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), layers.getPtr(.user), .user, options);
+    if (user != null) {
+        var hint: ?[]const u8 = null;
+        s.read(arena, io, project, user, layers.getPtr(.user), options, &hint) catch |err| {
+            if (hint) |text| if (options.diagnostic) |out| {
+                out.* = .{ .raw = text, .escaped = text };
+            };
+            return err;
+        };
+    }
     const user_key_env = s.api_key_env;
     const user_model = s.model;
-    if (options.project) try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), .project, options);
+    if (options.project) try s.read(arena, io, project, null, layers.getPtr(.project), options, null);
     if (purpose == .skills or purpose == .mcp) return .{
         .settings = s,
         .home = home,
@@ -436,7 +445,7 @@ fn valueText(a: Allocator, s: schema.Settings, comptime name: []const u8) ![]con
 }
 
 pub fn set(a: Allocator, io: Io, project: Io.Dir, env: *const Env, target: files.Target, changes: []const Edit.Change) !void {
-    const edit = try Edit.prepare(a, io, project, env, target, changes);
+    const edit = try Edit.prepare(a, io, project, env, target, changes, null);
     try edit.publish(a, io, project);
 }
 

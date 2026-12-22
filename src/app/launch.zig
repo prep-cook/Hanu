@@ -358,7 +358,9 @@ fn sourceMessage(arena: std.mem.Allocator, parsed: cli.Args, sid: ?[]const u8, m
 }
 
 pub fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
-    const msg = if (Issue.from(err)) |why|
+    const msg = if (err == error.SessionRunning)
+        try arena.print("session {s} is running in another process", .{id})
+    else if (Issue.from(err)) |why|
         try arena.print("session {s} cannot be resumed: {s}", .{ id, why.text() })
     else
         try arena.print("session {s}: {t}", .{ id, err });

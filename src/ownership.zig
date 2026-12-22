@@ -19,14 +19,21 @@ pub fn euid() u32 {
     return if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
 }
 
-pub fn owned(fd: std.posix.fd_t) bool {
+pub const Stat = struct { uid: u32, gid: u32, mode: u32 };
+
+pub fn stat(fd: std.posix.fd_t) ?Stat {
     if (builtin.os.tag == .linux) {
         const l = std.os.linux;
         var st: l.Statx = undefined;
-        return l.statx(fd, "", l.AT.EMPTY_PATH, .{ .UID = true }, &st) == 0 and st.mask.UID and st.uid == euid();
+        if (l.statx(fd, "", l.AT.EMPTY_PATH, .{ .UID = true, .GID = true, .MODE = true }, &st) != 0) return null;
+        return if (st.mask.UID and st.mask.GID and st.mask.MODE) .{ .uid = st.uid, .gid = st.gid, .mode = st.mode } else null;
     }
     var st: std.c.Stat = undefined;
-    return std.c.fstat(fd, &st) == 0 and st.uid == euid();
+    return if (std.c.fstat(fd, &st) == 0) .{ .uid = st.uid, .gid = st.gid, .mode = st.mode } else null;
+}
+
+pub fn owned(fd: std.posix.fd_t) bool {
+    return (stat(fd) orelse return false).uid == euid();
 }
 
 test "owned accepts current user descriptors and rejects foreign or invalid descriptors" {

@@ -218,7 +218,7 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
             }
         }
         if (changes.len != 0) {
-            edit = try config.Edit.prepare(tmp, self.io, self.project, self.env, target, changes);
+            edit = try config.Edit.prepare(tmp, self.io, self.project, self.env, target, changes, req.hint);
             // files.publish also checks under lock. This check extends that protection
             // back to the first displayed snapshot, across staging and review.
             if (!std.meta.eql(req.version, version(edit.?.write.original))) return error.FileChanged;
@@ -338,7 +338,7 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
         const reviewed = state.reviewed();
         if (reviewed.mask_url and result.restart) return error.ReflectedSecret;
         if (reviewed.remote and result.restart and !std.mem.eql(u8, req.connection.confirmed_base orelse return error.InsecureHttp, reviewed.base)) return error.InsecureHttp;
-        try connection.publish(self, tmp, &batch, &result);
+        try connection.publish(self, tmp, &batch, &result, req.hint);
     }
     return result;
 }
@@ -556,7 +556,7 @@ pub const Selection = struct {
             .{ .name = "model", .text = choice.model },
             .{ .name = "reasoning_effort", .text = @tagName(choice.effort) },
         };
-        const edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes);
+        const edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes, choice.hint);
         if (reopens) if (try self.refusal(tmp, a, typed, edit.write.bytes)) |refused| return refused;
         const saved = try edit.saveSelection(tmp, adapter.io, adapter.project, adapter.env, adapter.flags, choice.versions, choice.model != null);
         return .{
@@ -606,7 +606,7 @@ test "project locks follow the schema, including collections; environment locks 
         try t.expectEqual(Panel.Mode.list, panel.mode);
         try t.expectEqual(Panel.Action.none, panel.key(.{ .codepoint = 'r' }, false));
         if (Panel.Connection.special(r)) continue;
-        try t.expectError(error.UserOnlyKey, config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = r.key, .text = null }}));
+        try t.expectError(error.UserOnlyKey, config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = r.key, .text = null }}, null));
         if (r.is("store")) {
             try t.expectEqualStrings("true", r.value);
             try t.expectEqualStrings("HANU_STORE", r.env.?);

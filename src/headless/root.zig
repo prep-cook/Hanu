@@ -104,7 +104,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     return runSession(gpa, io, dir, env, cwd, opts, launch, started) catch |err| {
         if (!started.* and launch.forked_from != null) return err;
         if (err == error.WriteFailed or
-            (!started.* and launch.resumed and rt.inventory.Issue.from(err) != null)) return err;
+            (!started.* and launch.resumed and (err == error.SessionRunning or rt.inventory.Issue.from(err) != null))) return err;
         std.log.warn("{t}", .{err});
         if (!started.* and launch.json) {
             try writeStartError(launch.out, err);
@@ -159,7 +159,10 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
         .file, .character_device => false,
         else => true,
     } else |_| true;
-    var engine = try rt.init(gpa, io, dir, env, cwd, noninteractive, launch.resumed, view.observer());
+    var engine = rt.init(gpa, io, dir, env, cwd, noninteractive, launch.resumed, view.observer()) catch |err| {
+        if (launch.resumed and err == error.WouldBlock) return error.SessionRunning;
+        return err;
+    };
     defer engine.deinit();
     var run_arena = std.heap.ArenaAllocator.init(gpa);
     defer run_arena.deinit();

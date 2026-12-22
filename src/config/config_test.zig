@@ -1023,7 +1023,7 @@ test "setup batch is atomic, preserves exact numbers and resets only the selecte
         .{ .name = "theme", .text = "moon" }, .{ .name = "retry.max_attempts", .text = "0" },
     }));
     try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .unlimited));
-    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "theme", .text = "moon" }});
+    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "theme", .text = "moon" }}, null);
     try config.set(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "retry.jitter", .text = null }});
     try t.expectError(error.FileChanged, edit.publish(a, t.io, tmp.dir));
     const after = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
@@ -1040,7 +1040,7 @@ test "setup publication checks all original files before the first replacement" 
     defer ar.deinit();
     const a = ar.allocator();
     const env = std.process.Environ.Map.init(a);
-    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "model", .text = "m" }});
+    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "model", .text = "m" }}, null);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu", .{}));
     const files = config.files;
     var writes = files.Writes.initFill(null);
@@ -1051,11 +1051,11 @@ test "setup publication checks all original files before the first replacement" 
     try tmp.dir.createDirPath(t.io, ".hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{}" });
     var completed: files.Completed = undefined;
-    try t.expectError(error.FileChanged, files.publish(a, t.io, tmp.dir, writes, &completed));
+    try t.expectError(error.FileChanged, files.publish(a, t.io, tmp.dir, writes, &completed, null));
     try t.expectEqual(0, completed.count());
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu/models.json", .{}));
     try tmp.dir.deleteFile(t.io, ".hanu/config.json");
-    try files.publish(a, t.io, tmp.dir, writes, &completed);
+    try files.publish(a, t.io, tmp.dir, writes, &completed, null);
     try t.expect(completed.contains(.@"models.json") and completed.contains(.@"config.json"));
 }
 
@@ -1095,7 +1095,7 @@ test "setup publication rechecks the first original after staging the whole batc
     io.vtable = &ops;
 
     var completed: files.Completed = undefined;
-    try t.expectError(error.FileChanged, files.publish(a, io, tmp.dir, writes, &completed));
+    try t.expectError(error.FileChanged, files.publish(a, io, tmp.dir, writes, &completed, null));
     try t.expectEqual(0, completed.count());
     try t.expectEqualStrings("external", try tmp.dir.readFileAlloc(t.io, "models.json", a, .unlimited));
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "config.json", .{}));
@@ -1157,7 +1157,7 @@ test "setup save validates staged config and both catalogs against project, envi
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"context_budget":0.5}
     });
-    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "model", .text = "m" }});
+    const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "model", .text = "m" }}, null);
     var writes = config.files.Writes.initFill(null);
     var catalog = edit.write;
     catalog.bytes =
@@ -1179,7 +1179,7 @@ fn saveKey(a: std.mem.Allocator, dir: std.Io.Dir, cfg: config.Config, key: []con
     var writes = config.files.Writes.initFill(null);
     writes.set(.credentials, try config.credentials.prepare(a, t.io, cfg.home, cfg.settings.providerName(), cfg.api, cfg.urls.base, key, null));
     var done: config.files.Completed = .empty;
-    try config.files.publish(a, t.io, dir, writes, &done);
+    try config.files.publish(a, t.io, dir, writes, &done, null);
 }
 
 test "setup auth selects the variable before lookup and never falls through an invalid live key" {
@@ -1269,7 +1269,7 @@ test "setup batch includes the trailing newline in the 64 KiB limit" {
     defer ar.deinit();
     const a = ar.allocator();
     const env = std.process.Environ.Map.init(a);
-    const empty = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = "[\"\"]" }});
+    const empty = try config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = "skills_dirs", .text = "[\"\"]" }}, null);
     const limit = 64 * 1024;
     const padding = try a.alloc(u8, limit - empty.write.bytes.len + 1);
     @memset(padding, 'a');
@@ -1375,7 +1375,7 @@ test "credentials stage a private atomic replacement, preserve other providers a
     const base = "https://example.test/proxy/v1";
     writes.set(.credentials, try credentials.prepare(a, t.io, home, null, .messages, base, "original", null));
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, path, .{}));
-    try files.publish(a, t.io, tmp.dir, writes, &done);
+    try files.publish(a, t.io, tmp.dir, writes, &done, null);
     try t.expect(done.contains(.credentials));
     const old = try tmp.dir.openFile(t.io, path, .{});
     defer old.close(t.io);
@@ -1383,12 +1383,12 @@ test "credentials stage a private atomic replacement, preserve other providers a
     try t.expectEqual(0o600, before.permissions.toMode() & 0o7777);
     const stale = try credentials.prepare(a, t.io, home, null, .messages, base, "stale", null);
     writes.set(.credentials, try credentials.prepare(a, t.io, home, null, .responses, base ++ "/responses/", "second", null));
-    try files.publish(a, t.io, tmp.dir, writes, &done);
+    try files.publish(a, t.io, tmp.dir, writes, &done, null);
     const after = try tmp.dir.statFile(t.io, path, .{});
     try t.expect(after.inode != before.inode);
     try t.expectEqual(0o600, after.permissions.toMode() & 0o7777);
     writes.set(.credentials, stale);
-    try t.expectError(error.FileChanged, files.publish(a, t.io, tmp.dir, writes, &done));
+    try t.expectError(error.FileChanged, files.publish(a, t.io, tmp.dir, writes, &done, null));
     try t.expectEqual(0, done.count());
     const bytes = try tmp.dir.readFileAlloc(t.io, path, a, .unlimited);
     try t.expect(mem.find(u8, bytes, "original") != null and mem.find(u8, bytes, "second") != null);

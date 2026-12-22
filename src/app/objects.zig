@@ -382,7 +382,7 @@ fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
 
 fn skill(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
-    const cfg = try config.resolve(a, cx.io, cx.project, cx.env, &.{}, .skills);
+    const cfg = try config.resolve(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .skills, .diagnostic = cx.config_diagnostic });
     const idx = try config.skills.scan(a, cx.io, cx.project, cfg.settings.skills_dirs, cfg.home);
     if (idx.truncated) try cx.err.writeAll("warning: skill index truncated at 64 entries or 160 characters\n");
     var rows: std.ArrayList([]const Cell) = .empty;
@@ -479,7 +479,7 @@ fn toolBefore(_: void, lhs: []const Cell, rhs: []const Cell) bool {
 
 fn mcpRun(cx: Context, args: cli.Args, c: cli.Command, cmd: *mcp.Command) !u8 {
     const a = cx.arena;
-    const cfg = try config.resolve(a, cx.io, cx.project, cx.env, &.{}, .mcp);
+    const cfg = try config.resolve(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .mcp, .diagnostic = cx.config_diagnostic });
     const servers = cfg.settings.mcp_servers;
     if (c == .mcp_ls) {
         var rows: std.ArrayList([]const Cell) = .empty;
@@ -542,7 +542,12 @@ fn encoded(a: A, value: anytype) !Cell {
 fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     if (c == .config_set) {
-        try config.set(a, cx.io, cx.project, cx.env, if (args.project) .project else .user, &.{.{ .name = args.targets[0], .text = args.targets[1] }});
+        var hint: ?Text = null;
+        const edit = config.Edit.prepare(a, cx.io, cx.project, cx.env, if (args.project) .project else .user, &.{.{ .name = args.targets[0], .text = args.targets[1] }}, &hint) catch |err| {
+            try cx.err.print("hanu: {s}\n", .{hint orelse return err});
+            return 1;
+        };
+        try edit.publish(a, cx.io, cx.project);
         return 0;
     }
     const items = try config.explain(a, cx.io, cx.project, cx.env, .{ .diagnostic = cx.config_diagnostic });

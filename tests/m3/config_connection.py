@@ -324,6 +324,13 @@ def main():
             click_connection(t)
         scan(t)
         KEYS.unlink()
+        KEYS.parent.chmod(0o775)
+        with Terminal('unsafe-key') as t:
+            keys(t, b'/config\r' + KEY + b'\r]]' + DOWN, 'Paste key')
+            keys(t, paste(FIRST) + b'\r', 'chmod g-w ~/.config/hanu')
+            assert not KEYS.exists()
+            close(t)
+        KEYS.parent.chmod(0o700)
         with Terminal('connection', ['--session-id', 'key-test']) as t:
             keys(t, b'/config\r', 'API key')
             keys(t, KEY + b'\r]]' + DOWN, 'Paste key')

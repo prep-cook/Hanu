@@ -683,7 +683,7 @@ test "resume picker: the wheel can select an unavailable row but Enter cannot op
     try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
     try testing.expectEqual(State.busy, s.index.chosen().?.state);
     try s.render(a, w, pal, "", null);
-    try testing.expectEqualStrings("  Cannot resume: in use", try rowText(a, w, 23));
+    try testing.expectEqualStrings("  Cannot resume: session is running in another process", try rowText(a, w, 23));
 }
 
 test "resume picker: the scope line shows a clean directory name" {

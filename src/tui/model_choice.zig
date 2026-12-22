@@ -35,6 +35,8 @@ pub const Choice = struct {
     model: ?Text = null, // null pins the running model and edits only effort
     effort: m.Effort,
     save: bool,
+    /// Static repair advice on a refused file.
+    hint: ?*?Text = null,
 };
 
 pub const Result = struct {

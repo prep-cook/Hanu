@@ -567,7 +567,7 @@ pub fn render(s: *Sessions, a: A, win: v.Window, pal: *const theme.Palette, feed
     while (true) {
         const before = s.index.sel;
         note = if (feedback.len != 0) feedback else if (s.refused and s.index.chosen() != null)
-            try a.print("{s}{s}", .{ s.words.cannot, s.index.chosen().?.state.text(s.words) })
+            try a.print("{s}{s}", .{ s.words.cannot, s.index.chosen().?.state.refusal(s.words) })
         else
             s.note;
         const items = s.hintTexts(s.hintList(&list_buf), &text_buf);

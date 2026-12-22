@@ -168,7 +168,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 - 连接被拒绝、打开连接超时、DNS 解析失败或 TLS 出错时，显示失败阶段和脱敏后的网关 URL。上下文超限时，提示用 `/rewind` 回到较早的轮次或用 `/branch` 从该轮创建分支，因为 `/compact` 也要发送完整历史。Messages 因 `max_tokens` 停止时，提示调高该模型的 `max_tokens`。
 - SSE 和 WS 共用[超时与计费规则](../guide/headless.md#provider-deadlines-and-billing)。取消立即生效。请求间的 `ws_idle_ttl_s` 不影响正在进行的请求。段龄和空闲时间都计入系统睡眠时间。
 - [Anthropic Messages 的 `ping`](https://platform.claude.com/docs/en/build-with-claude/streaming#ping-events)、[SSE 注释（如 DeepSeek 的 `: keep-alive`）](https://api-docs.deepseek.com/quick_start/rate_limit)和收到的 [WS Ping 帧](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2)都会重置空闲计时，空行和 WS Pong 不会。
-- 可重试的错误包括断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）和 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误码不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。
+- 可重试的错误包括断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）和 WS 关闭码 `1001/1006/1011/1012/1013`。已收到部分输出后，遇到 `server_error` 等流错误时，Hanu 将响应标为不完整，不再重试。此时只有启用 `retry_on_midstream_drop`，且连接中断或 WS 返回可重试的关闭码，才可能重试。瞬态错误码不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。
 - 若当前响应有未结算的副作用，不得重试。重试时只丢弃当前响应，保留此前已提交的调用和结果。发完请求后若断连且不再重试，则提交 `model_turn(status = .incomplete)`。
 - `max_attempts` 包含首次尝试。计算 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`。启用抖动时，在 `[0, ms]` 内使用整数 Full Jitter。启用 `respect_retry_after` 时，将 `Retry-After`（来自 HTTP 响应头或 Responses WS `error` 帧的 `headers`）作为下限，并以上限 `max_delay_ms` 封顶。只接受整数秒或 IMF-fixdate 格式的日期，如 `Sun, 06 Nov 1994 08:49:37 GMT`。保持 `.working`，在编辑器上方显示尝试次数、原因和倒计时。取消或 `/retry off` 立即结束等待。
 - 即使 Bash 正在运行，也有一个专用任务处理 WS 读写。每 `25 s` 发送 Ping，收到 Ping 时回复 Pong，并在报告断连前尝试刷新 Close 回复。空闲套接字上收到未预期的文本帧时，将链路按可重试断连退役，不永久阻塞下一次请求。

@@ -339,3 +339,18 @@ test "a save leaves no copy of the key in memory" {
     memory.deinit();
     try t.expect(std.mem.find(u8, storage, typed) == null);
 }
+
+test "setup explains a refused credentials directory before connecting or saving" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.rename(".config", f.tmp.dir, "dotfiles", t.io);
+    try f.tmp.dir.symLink(t.io, "dotfiles", ".config", .{ .is_directory = true });
+    try f.env.put("XDG_CONFIG_HOME", try f.arena.allocator().print("{s}/xdg", .{f.env.get("HOME").?}));
+    _ = try f.open(&.{});
+    var draft = f.draft(.compatible, "orion");
+    draft.url = "http://127.0.0.1:1/v1";
+    const trouble = Self.connect(&f.s, f.arena.allocator(), &draft).trouble;
+    try t.expectEqualStrings("~/.config is a symbolic link; use a real directory", trouble.detail);
+    try f.refuses(draft, trouble.why, trouble.detail);
+}

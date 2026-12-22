@@ -1,5 +1,6 @@
 """Exercise the real resolver. Only the loopback server sees fixture secrets."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -10,8 +11,13 @@ import threading
 import unittest
 
 exe = Path(sys.argv.pop(1)).resolve()
+os.umask(0o022)  # each test sets the modes it is about
 saved, live, header = 'saved-fixture-291', 'live-fixture-837', 'proxy-fixture-417'
 repair = b'chmod 600 "$HOME/.config/hanu/credentials"'
+uid = os.geteuid()
+groups = {os.getegid(), *os.getgroups()} | ({1} if uid == 0 else set())
+private = uid if uid in groups or uid == 0 else None
+shared = next((g for g in sorted(groups) if g != uid), None)
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -86,6 +92,210 @@ class Credentials(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn(b'Key: ' + label.encode(), result.stdout)
         return result.stderr
+
+    def test_user_files(self):
+        """Refuse what others can change, through any link, and name the repair."""
+        models = '{"version":1,"models":{"m":{"api":"responses"}}}'
+        files = {'config.json': '{}', 'models.json': models}
+        everyone = 'others; run chmod o-w' if private is not None else 'everyone; run chmod go-w'
+        changes = [  # mode, group, owner, words for a directory, whether a file is refused
+            (None, None, None, None, False),
+            (0o775, private, None, None, False),
+            (0o775, shared, None, 'is writable by its group; run chmod g-w ', True),
+            (0o777, private, None, f'is writable by {everyone} ', True),
+            (0o777, shared, None, 'is writable by everyone; run chmod go-w ', True),
+            (0o755, None, 65534, 'is not yours; use a directory you own', True),
+        ]
+        case = 0
+        for explicit in (False, True):
+            label = '"$XDG_CONFIG_HOME/hanu"' if explicit else '~/.config/hanu'
+            for level in ('hanu', 'file') if explicit else ('.config', 'hanu', 'file'):
+                for link in (False, True):
+                    for mode, group, owner, words, refused in changes:
+                        if group is None and mode in (0o775, 0o777) or owner and uid:
+                            continue
+                        for names in ([], ['config.json'], ['models.json'], list(files)):
+                            if level == 'file' and not names:
+                                continue
+                            case += 1
+                            home = self.root / f'home{case}'
+                            hanu = home / ('xdg/hanu' if explicit else '.config/hanu')
+                            hanu.mkdir(parents=True)
+                            for name in names:
+                                (hanu / name).write_text(files[name])
+                            if explicit:
+                                hanu.parent.chmod(0o777)
+                            target = {'.config': hanu.parent, 'hanu': hanu}.get(level) or hanu / names[-1]
+                            if link:
+                                real = home / 'dotfiles'
+                                target.rename(real)
+                                target.symlink_to(real)
+                            if group is not None:
+                                os.chown(target, -1, group)
+                            if owner:
+                                os.chown(target, owner, -1)
+                            if mode:
+                                target.chmod(mode & 0o666 if level == 'file' else mode)
+                            want = None
+                            if refused and level == 'file':
+                                path = f'{label}/{names[-1]}'
+                                want = f'{path} is not yours' if owner else f'{names[-1]} is writable by others; run chmod go-w {path}'
+                            elif refused:
+                                place = '~/.config' if level == '.config' else label
+                                want = f'{place} {words}' + ('' if owner else place)
+                            with self.subTest(explicit=explicit, level=level, link=link, mode=mode and oct(mode),
+                                              group=group, owner=owner, names=names):
+                                start = self.invoke('--json-events', HOME=str(home), HANU_API_KEY=live,
+                                                    XDG_CONFIG_HOME=str(home / 'xdg') if explicit else '')
+                                if want is None:
+                                    self.assertEqual(start.returncode, 0, start.stderr)
+                                    self.assertIn(b'"start":', start.stdout)
+                                else:
+                                    self.assertEqual(start.returncode, 1, start.stderr)
+                                    self.assertIn(want.encode(), start.stderr)
+                                    self.assertIn(want, json.loads(start.stdout)['start_error']['message'])
+
+    def test_planted_config(self):
+        """Another user who can write ~/.config must not choose where the key goes."""
+        for name in ('HANU_BASE_URL', 'HANU_MODEL', 'XDG_CONFIG_HOME'):
+            del self.env[name]
+        config = self.path.with_name('config.json')
+        config.write_text(json.dumps(dict(base_url=self.base, model='m')))
+        for args in [('-p', 'test'), ('probe',)]:
+            self.server.received.clear()
+            self.invoke(*args, HANU_API_KEY=live)
+            self.assertTrue(set(self.server.received) == {'Bearer ' + live}, 'the control must reach the server')
+        self.server.received.clear()
+        for path in (config.parent.parent, config.parent, config):
+            mode = path.stat().st_mode & 0o777
+            path.chmod(mode | 0o022)
+            for args in [('-p', 'test'), ('probe',), ('status',), ('config', 'show'), ('model', 'list'), ('skill', 'list'), ('mcp', 'ls')]:
+                with self.subTest(path=path.name, args=args):
+                    result = self.invoke(*args, HANU_API_KEY=live)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(b'; run chmod ', result.stderr)
+                    self.assertFalse(self.server.received)
+            path.chmod(mode)
+
+    def test_home_layouts(self):
+        self.env.update(XDG_CONFIG_HOME='', XDG_DATA_HOME=str(self.root / 'data'))
+        for directory in [self.path.parent.parent, self.path.parent]:
+            name = '~/' + str(directory.relative_to(self.root))
+            for link in [True, False]:
+                if link:
+                    directory.rename(self.root / 'dotfiles')
+                    directory.symlink_to(self.root / 'dotfiles')
+                    hint = name + ' is a symbolic link'
+                else:
+                    if private is None:
+                        continue
+                    os.chown(directory, -1, private)
+                    directory.chmod(0o775)
+                    hint = f'{name} is writable by its group; run chmod g-w {name}'
+                catalog = self.path.with_name('models.json')
+                for present in [False, True]:
+                    with self.subTest(path=name, link=link, catalog=present):
+                        if present:
+                            catalog.write_text('{"version":1,"models":{"m":{"api":"responses"}}}')
+                        start = self.invoke('--json-events', HANU_API_KEY=live)
+                        self.assertEqual(start.returncode, 0, start.stderr)
+                        self.assertIn(b'"start":', start.stdout)
+                        self.assertNotIn(b'credentials', start.stderr)
+                catalog.unlink()
+                for args in [('-p', 'test'), ('config', 'set', 'model', 'm')]:
+                    with self.subTest(path=name, link=link, args=args):
+                        result = self.invoke(*args)
+                        self.assertEqual(result.returncode, 77 if args[0] == '-p' else 1)
+                        self.assertIn(hint.encode(), result.stderr)
+                        if link:
+                            self.assertIn(b'real directory', result.stderr)
+                self.assertFalse(self.server.received)
+                if link:
+                    directory.unlink()
+                    (self.root / 'dotfiles').rename(directory)
+                else:
+                    directory.chmod(0o755)
+
+    def test_dotfiles(self):
+        for name, content in [('config.json', '{}'), ('models.json', '{"version":1,"models":{"m":{"api":"messages"}}}')]:
+            (self.root / name).write_text(content)
+            (self.user / name).symlink_to(self.root / name)
+        with self.subTest(read=True):
+            self.assertIn(b'Provider: Messages', self.invoke('status', HANU_API_KEY=live).stdout)
+            self.assertEqual(self.invoke('--json-events', HANU_API_KEY=live).returncode, 0)
+        result = self.invoke('config', 'set', 'model', 'new')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'config.json', result.stderr)
+        self.assertIn(b'does not write through a symbolic link', result.stderr)
+        self.assertEqual((self.root / 'config.json').read_text(), '{}')
+
+    def test_group_writable_config(self):
+        config = self.user / 'config.json'
+        config.write_text('{}')
+        config.chmod(0o664)
+        result = self.invoke('config', 'set', 'model', 'new')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'config.json', result.stderr)
+        self.assertIn(b'chmod', result.stderr)
+        self.assertEqual(config.read_text(), '{}')
+
+    def test_hard_linked_config(self):
+        config = self.user / 'config.json'
+        config.write_text('{}')
+        os.link(config, self.root / 'second')
+        result = self.invoke('config', 'set', 'model', 'new')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'config.json: Hanu does not replace a file with several hard links; edit it directly', result.stderr)
+        self.assertEqual(config.read_text(), '{}')
+
+    def test_bad_skills(self):
+        skills = self.project / 'skills'
+        self.env['HANU_API_KEY'] = live
+
+        def starts(path):
+            with self.subTest(path=path):
+                result = self.invoke('--json-events')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.count(str(path.relative_to(self.root)).encode()), 1, result.stderr)
+
+        skills.touch()
+        starts(skills)
+        skills.unlink()
+        skills.mkdir()
+        if os.geteuid():
+            skills.chmod(0)
+            starts(skills)
+            skills.chmod(0o755)
+        (skills / 'loop').symlink_to('loop')
+        starts(skills / 'loop')
+        (skills / 'gone').symlink_to('nowhere')
+        starts(skills / 'gone')
+        for name in ('dangling', 'directory', 'fifo', 'empty'):
+            (skills / name).mkdir()
+        (skills / 'dangling/SKILL.md').symlink_to('nowhere')
+        starts(skills / 'dangling/SKILL.md')
+        (skills / 'directory/SKILL.md').mkdir()
+        starts(skills / 'directory/SKILL.md')
+        os.mkfifo(skills / 'fifo/SKILL.md')
+        starts(skills / 'fifo/SKILL.md')
+        self.assertNotIn(b'skills/empty', self.invoke('skill', 'list').stderr)
+        (skills / 'a\u009bb').symlink_to('a\u009bb')
+        named = self.invoke('skill', 'list').stderr
+        self.assertNotIn('\u009b'.encode(), named)
+        self.assertIn(b'a\\xc2\\x9bb', named)
+        (skills / 'good').mkdir()
+        (skills / 'good/SKILL.md').write_text('---\nname: good\ndescription: Still here\n---\n')
+        self.assertIn(b'good', self.invoke('skill', 'list').stdout)
+
+    def test_running(self):
+        self.env['HANU_API_KEY'] = live
+        self.assertEqual(self.invoke('--session-id', 'held', '--json-events').returncode, 0)
+        with next(self.root.rglob('session.jsonl')).open() as journal:
+            fcntl.flock(journal, fcntl.LOCK_EX)
+            result = self.invoke('--resume', 'held', '--json-events')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b'session held is running in another process', result.stderr)
+            self.assertEqual(json.loads(result.stdout)['start_error']['code'], 'SessionRunning')
 
     def test_precedence(self):
         self.status('env HANU_API_KEY', HANU_API_KEY=live)

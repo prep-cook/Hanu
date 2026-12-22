@@ -28,6 +28,10 @@ pub const State = enum {
         };
     }
 
+    pub fn refusal(st: State, words: *const Words) []const u8 {
+        return if (st == .busy) words.running_elsewhere else st.text(words);
+    }
+
     fn unreadable(issue: rt.inventory.Issue) State {
         return switch (issue) {
             inline else => |tag| @field(State, @tagName(tag)),

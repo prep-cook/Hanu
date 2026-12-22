@@ -199,6 +199,7 @@ pub const strings: Strings = .{
         .checksum = "已损坏或由旧版写入",
         .gone = "已移除",
         .moved = "启动文件夹已移动或不存在",
+        .running_elsewhere = "其他进程正在使用此会话",
         .cannot = "无法恢复：",
         .bg = "后台任务",
         .now = "刚刚",

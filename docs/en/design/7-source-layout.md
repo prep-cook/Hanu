@@ -18,7 +18,7 @@ Inside `src/app/`:
 
 Inside `src/config/`:
 
-- `settings.zig` defines keys and reads individual layers. `config.zig` resolves them and explains each value. `edit.zig` stages edits and checks the combined preview before interactive save. `files.zig` locks and publishes the batch.
+- `settings.zig` defines keys and reads individual layers. `config.zig` resolves them and explains each value. `edit.zig` stages edits and checks the combined preview before interactive save. `files.zig` checks and reads user files, then locks and publishes the batch. `escape.zig` escapes untrusted text for the terminal.
 - `models.zig` loads local capabilities and records the trusted API before applying project overrides. Only `catalog.zig` combines remote observations with benchmark data. All gateway requests use `config.gateway`. It selects the provider and calls `auth.zig`, which checks the environment before reading the saved key directly through `credentials.zig`.
 
 `src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync.
