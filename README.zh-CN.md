@@ -20,11 +20,13 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 ## 快速开始
 
-默认连接 `http://127.0.0.1:8317/v1` 的 OpenAI Responses 接口，模型为 `gpt-5.4`。将网关凭据放入环境变量 `HANU_API_KEY`。
+执行 `hanu`。首次启动会依次询问外观、服务商、密钥和模型，然后进入对话。以后可用 `hanu setup` 修改。
+
+在脚本中使用时，将网关 URL 放入环境变量 `HANU_BASE_URL`，密钥放入 `HANU_API_KEY`。未设置 URL 时，连接 `http://127.0.0.1:8317/v1` 的 OpenAI Responses 接口。默认模型为 `gpt-5.4`。
 
 执行 `hanu status` 可查看[密钥来源](docs/zh/guide/configuration.md)，不会发送请求。环境变量中的非空密钥优先于匹配的已保存密钥。通过非回环 HTTP 发送密钥前 Hanu 会发出警告；访问远程网关请使用 HTTPS。
 
-要保存密钥，请打开 `/config`，在用户配置中选择“服务商”。核对 `base_url`，在“API 密钥”一栏按 `[` 或 `]` 选择“保存”或“更换”，再按 `↓` 输入密钥。Hanu 隐藏输入，按服务商将密钥明文写入 `~/.config/hanu/credentials`（权限 `0600`）。只有选择“立即重启”才会切换当前连接。
+要在对话中更换密钥，请打开 `/config`，在用户配置中选择“服务商”。核对 `base_url`，在“API 密钥”一栏按 `[` 或 `]` 选择“保存”或“更换”，再按 `↓` 输入密钥。Hanu 隐藏输入，按服务商将密钥明文写入 `~/.config/hanu/credentials`（权限 `0600`）。只有选择“立即重启”才会切换当前连接。
 
 在对话中，用 `/model` 从本地目录选择模型，用 `/effort` 单独调整推理强度。按 `Enter` 保存为用户默认值，按 `s` 仅应用于当前会话。只有当前模型是用户默认模型时，才能用 `/effort` 保存推理强度。如果[项目配置](docs/zh/design/5.1-config.md#model-choices)覆盖了新默认值，保存后当前会话不变。
 
@@ -34,6 +36,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 ```sh
 hanu                                    # 以默认 agent 角色启动 TUI，也可传一个首题参数
+hanu setup                              # 选择外观、服务商、密钥和模型
 hanu advisor                            # 以 Advisor 角色启动 TUI（读取 ~/.config/hanu/advisor.md，仅 Responses 支持后台任务）
 hanu -p '说明这个项目如何运行测试'         # 最终回答写入 stdout，诊断写入 stderr
 hanu probe                              # Responses 默认探测 WS 和 SSE，Chat 和 Messages 仅探测 SSE

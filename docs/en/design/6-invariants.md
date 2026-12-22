@@ -77,4 +77,4 @@ Check external processes and the workspace before `/ack-effects`. Acknowledgment
 
 | # | Failure | Rule |
 |---|---|---|
-| 12 | Terminal left in raw mode or on the alternate screen | Use one [teardown](5.2-tui.md#terminal-lifecycle) on exit, SIGTERM, SIGHUP, `Ctrl+Z` and before a relaunch. Run it before shutdown joins, ignore write errors and never restore the line discipline twice. Erase only the active alternate grid on fullscreen exit. On panic, try to restore the primary screen, visible cursor and line discipline. SIGKILL and a terminal already gone are not covered. |
+| 12 | Terminal left in raw mode or on the alternate screen | Use one [teardown](5.2-tui.md#terminal-lifecycle) on exit, SIGTERM, SIGHUP, SIGINT, `Ctrl+Z` and before a relaunch. Run it before shutdown joins, ignore write errors and never restore the line discipline twice. Erase only the active alternate grid on fullscreen exit. On panic, try to restore the primary screen, visible cursor and line discipline. SIGKILL and a terminal already gone are not covered. |

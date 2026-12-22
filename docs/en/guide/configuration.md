@@ -43,6 +43,12 @@ Use the same names in `models.json`. `local/gpt-6.3-astra` can reuse the API, ef
 
 To add a gateway without editing the file, open `/config`, choose User and open Add provider. Fill in the name, URL and key variable, then save as described [below](#check-the-gateway-key). To change a gateway, open its row. If you change the URL, a saved key stays with the old address. Choose Replace to save one for the new address.
 
+## Set up a provider
+
+Run `hanu setup` to choose the look, provider, key and model. On the key screen, `Enter` asks the provider for its models. If that fails, read the reason, correct the field and press `Enter` again, or press `Ctrl+S` and type the model ID.
+
+If a variable such as `OPENAI_API_KEY` is set, Hanu uses it and saves no copy. For a Kimi or GLM account in mainland China, change the URL to the one your provider gives you. If setup says that a variable or flag overrides your choice, remove it and start again. Setup changes only your own files; a project can still choose another model.
+
 ## Check the gateway key
 
 Run `hanu status` to check the next launch without contacting the gateway. `Key: env NAME` means the named variable supplies the key. For a named provider, Hanu checks its `api_key_env`. Otherwise it checks the variable selected by `--api-key-env`, `HANU_API_KEY_ENV`, user `api_key_env` or the default `HANU_API_KEY`, in that order. An invalid nonempty value stops the launch.

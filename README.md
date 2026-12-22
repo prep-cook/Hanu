@@ -20,11 +20,13 @@ For script mode only, run `zig build -Dtui=false` (skips fetching `libvaxis`); t
 
 ## Quick start
 
-By default Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v1` with model `gpt-5.4`. Export your gateway credential in `HANU_API_KEY`.
+Run `hanu`. The first start asks for the look, provider, key and model, then opens the chat. Run `hanu setup` to change them later.
+
+For scripts, export the gateway URL in `HANU_BASE_URL` and its key in `HANU_API_KEY`. Without a URL, Hanu connects to the OpenAI Responses API at `http://127.0.0.1:8317/v1`. The default model is `gpt-5.4`.
 
 Run `hanu status` to check the [key source](docs/en/guide/configuration.md) without sending a request. A nonempty environment key takes precedence over a matching saved key. Hanu warns before sending a key over non-loopback HTTP; use HTTPS for remote gateways.
 
-To save a key, open `/config` and choose Provider in User settings. Check `base_url`. On the API key row, press `[` or `]` to choose Save or Replace, then `↓` to enter the key. Hanu masks the input and stores one plaintext key per provider in `~/.config/hanu/credentials` (mode `0600`). Only Restart now switches the current connection.
+To replace a key from the chat, open `/config` and choose Provider in User settings. Check `base_url`. On the API key row, press `[` or `]` to choose Save or Replace, then `↓` to enter the key. Hanu masks the input and stores one plaintext key per provider in `~/.config/hanu/credentials` (mode `0600`). Only Restart now switches the current connection.
 
 In chat, use `/model` to choose a local catalog entry or `/effort` to adjust reasoning effort without switching models. Press `Enter` to save your default or `s` to apply the choice only to this session. `/effort` can save only when you’re using your default model. A [project override](docs/en/design/5.1-config.md#model-choices) can leave the running session unchanged after a save.
 
@@ -34,6 +36,7 @@ Edit `skills_dirs` in either scope. For `extra_headers` and `mcp_servers`, choos
 
 ```sh
 hanu                                    # Start TUI in default agent role; accepts an optional first message
+hanu setup                              # Choose the look, provider, key and model
 hanu advisor                            # Start TUI in Advisor role (~/.config/hanu/advisor.md, background tasks on Responses)
 hanu -p 'Explain how to run the tests'  # Final answer on stdout; diagnostics on stderr
 hanu probe                              # Responses: WS and SSE by default. Chat and Messages: SSE only
