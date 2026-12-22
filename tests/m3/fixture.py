@@ -219,6 +219,9 @@ def _width(ch):
     return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
 
 
+QUERY = b'\x1b]11;?\x1b\\'  # what colour is the background?
+
+
 class Screen:
     """A small VT model (no reflow, no scroll regions) fed with raw PTY bytes.
 
@@ -238,6 +241,7 @@ class Screen:
         self.mouse_modes = set()
         self.erased = 0  # syncs completed before the latest ED (ops['ED'] counts every ED)
         self.tail = b''
+        self.background = None  # the reply to OSC 11; None stays silent
 
     def _blank(self, n):
         return [[' '] * self.cols for _ in range(n)]
@@ -288,6 +292,8 @@ class Screen:
                 if buf[j] == 0x1b:
                     if j + 1 >= len(buf):
                         return None
+                    if self.background and buf[i:j + 2] == QUERY:
+                        self.replies.append(self.background)
                     return j + 2 if buf[j + 1] == 0x5c else j
             return None
         if k in b'()*+#%':
@@ -475,10 +481,12 @@ class Terminal:
     process group, and pid is the shell's."""
     prompt = b'M3-SHELL$ '
 
-    def __init__(self, name, args=(), shell=False, *, nofile=None, sentinel=None, ready=None):
+    def __init__(self, name, args=(), shell=False, *, nofile=None, sentinel=None, ready=None, background=None, silent=False):
         self.raw = bytearray()
         self.miss_caret = False
+        self.silent = silent  # answers nothing: the test writes the replies
         self.screen = Screen(32, 110)
+        self.screen.background = background
         self.exited = self.closed = False
         self.shell = shell
         self.log = (records / (name + '.pty')).open('wb')
@@ -537,7 +545,9 @@ class Terminal:
         self.screen.feed(block)
         while self.screen.replies:
             reply = self.screen.replies.pop(0)
-            if self.miss_caret:
+            if self.silent:
+                pass
+            elif self.miss_caret:
                 self.miss_caret = False
             else:
                 os.write(self.fd, reply)

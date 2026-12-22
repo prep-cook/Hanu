@@ -13,6 +13,7 @@ const v = @import("vaxis");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;
+const Symbols = @import("symbols.zig");
 const R = @This();
 
 /// A committed row, with its graphemes and links copied out of the frame.
@@ -30,6 +31,8 @@ a: A,
 origin: u16 = 0,
 rows: u16 = 0,
 cols: u16 = 0,
+/// What every row is printed with. `tail` keeps the original text.
+symbols: Symbols.Set = .unicode,
 tail: std.ArrayList(Row) = .empty,
 
 pub fn deinit(r: *R) void {
@@ -182,7 +185,7 @@ fn paintOnly(r: *R, vx: *v.Vaxis, w: *Io.Writer) !void {
     r.paintTail(win, r.height());
     var buf: Io.Writer.Allocating = .init(r.a);
     defer buf.deinit();
-    try vx.render(&buf.writer);
+    try Symbols.render(r.symbols, vx, &buf.writer);
     const out = buf.written();
     const at = mem.findLast(u8, out, v.ctlseqs.sync_reset) orelse out.len;
     try w.writeAll(out[0..at]);
@@ -232,7 +235,7 @@ pub fn finish(r: *R, vx: *v.Vaxis, w: *Io.Writer) !void {
     win.clear();
     win.hideCursor();
     r.paintTail(win, r.tail.items.len);
-    try vx.render(w);
+    try Symbols.render(r.symbols, vx, w);
     const target = r.tail.items.len;
     const at = vx.state.cursor.row;
     try w.writeByte('\r');

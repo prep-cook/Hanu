@@ -10,7 +10,7 @@ If the gateway refuses the connection, start it at the reported address or corre
 
 If the history exceeds the model’s context window, use `/rewind` to select an earlier turn or `/branch NAME ID` to start a branch there. `/compact` needs the full history too.
 
-Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `providers`, `base_url`, `store`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers`, `tui` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have only environment overrides. Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
+Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `providers`, `base_url`, `store`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers`, `tui`, `symbols` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have only environment overrides. Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
 
 For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. Inside a Git worktree, the search starts at the launch directory and stops at the worktree root; outside Git, Hanu checks only the launch directory. Symlinks are followed only when their resolved target stays strictly inside that root; Advisor skips the search.
 
@@ -188,7 +188,7 @@ If a Kimi response omits `prompt_tokens_details.cache_write_tokens`, Hanu counts
 
 In chat, `/status` shows the current session and key source. `/config` lists where each setting came from. `/usage` and `/cost` open Usage. Use `Tab` or `→` to cycle through Status, Config, Usage and Stats. `Shift+Tab` or `←` goes back. Scroll with `↑`/`↓` and close with `Esc`.
 
-In Config, press `[` or `]` to choose the user or project file. Press `Enter` to edit a setting and again to stage it, or `r` to reset it. Press `Ctrl+S` to review and `Enter` to save. `Esc` discards unsaved changes. Settings supplied by environment variables are read-only. Language and theme changes apply on save. `tui` applies on the next start; to switch now, use [`/tui`](commands.md). Other changes apply next session.
+In Config, press `[` or `]` to choose the user or project file. Press `Enter` to edit a setting and again to stage it, or `r` to reset it. Press `Ctrl+S` to review and `Enter` to save. `Esc` discards unsaved changes. Settings supplied by environment variables are read-only. Language and theme changes apply on save. `tui` and `symbols` apply on the next start; to switch the display mode now, use [`/tui`](commands.md). Other changes apply next session.
 
 Open `skills_dirs` in either file, or `extra_headers` and `mcp_servers` in the user file. Press `a` to add, `e` to edit or `d` to remove an entry. In the directory list, use `[` and `]` to change the search order. In a form, use `↑` and `↓` to switch fields. Press `Enter` to stage the entry and `Ctrl+G` to return to the main list. Header values and literal arguments are masked on screen but stored as plaintext. Switching tabs or suspending Hanu clears unsaved masked input.
 
@@ -196,8 +196,21 @@ In Usage, press `[` or `]` to switch between Session and Agents. Session shows t
 
 ## Themes
 
-The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine) and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Place custom JSON palettes at `~/.config/hanu/themes/<name>.json` and reload them live with `/theme <name>`.
+By default, `"theme": "auto"` follows the terminal's background: `main` on dark, `dawn` on light. A terminal that does not report its background gets `main`, and the Linux console gets a 16-colour palette. The built-in themes are dark `main` and `moon`, and light `dawn` (all Rosé Pine) and `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Place custom JSON palettes at `~/.config/hanu/themes/<name>.json` and reload them live with `/theme <name>`. The name `auto` is reserved.
+
+## Symbols
+
+`"symbols"` in the user file, or `HANU_SYMBOLS`, selects the symbols Hanu draws with. Changes apply on the next start.
+
+| Value | Symbols |
+|---|---|
+| `auto` (default) | `ascii` on the Linux console (`TERM=linux`) or when the locale is not UTF-8, otherwise `unicode` |
+| `unicode` | The standard set |
+| `nerd` | Icons for the working mark, bowl, check mark and prompt. The terminal must use a [Nerd Font](https://www.nerdfonts.com) |
+| `ascii` | ASCII plus the box lines, blocks and arrows in the console's default font |
+
+Inside tmux on the Linux console, `TERM` is no longer `linux`; set `HANU_SYMBOLS=ascii` there. Copying in Hanu gives the original text. Text you select with the terminal's own mouse selection has the symbols you see.
 
 ## Language
 
-The TUI's `/` popup, `/help` and settings panel come in English, Traditional Chinese (Taiwan) and Simplified Chinese. Select one with `"language": "zh-TW"` (`en`, `zh-TW` or `zh-CN`) or `HANU_LANGUAGE`. Unset, Hanu follows the locale: `LC_ALL`, then `LC_MESSAGES`, then `LANG`. `zh_TW`, `zh_HK` and `zh_Hant` select Traditional Chinese, any other `zh` Simplified Chinese, anything else English. `hanu config show` reports that case with the source `locale`. Commands, keys and headless output stay English.
+The TUI's `/` popup, `/help` and settings panel come in English, Traditional Chinese (Taiwan) and Simplified Chinese. Select one with `"language": "zh-TW"` (`en`, `zh-TW` or `zh-CN`) or `HANU_LANGUAGE`. Unset, Hanu follows the locale: `LC_ALL`, then `LC_MESSAGES`, then `LANG`. `zh_TW`, `zh_HK` and `zh_Hant` select Traditional Chinese, any other `zh` Simplified Chinese, anything else English. On the Linux console (`TERM=linux`) it is always English. `hanu config show` reports that case with the source `locale`. Commands, keys and headless output stay English.

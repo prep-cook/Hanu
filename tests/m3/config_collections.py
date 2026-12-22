@@ -78,7 +78,7 @@ def main():
         assert user.read_bytes() == before
         lines = keys(BACK + BACK, 'Enter edit')
         assert 'Ctrl+S review' not in lines[-1]  # no pending changes
-        keys(END + UP * 9 + b'\rademo' + DOWN + b'/never/start' + DOWN + b'PATH=MCP_TEST\r', 'Invalid binding')
+        keys(END + UP * 10 + b'\rademo' + DOWN + b'/never/start' + DOWN + b'PATH=MCP_TEST\r', 'Invalid binding')
         assert user.read_bytes() == before
         keys(HOME + b'\x1b[3~' * 4 + b'KEY' + DOWN, 'KEY=MCP_TEST')
         type_secret(b'["' + ARG + b'"]')
@@ -89,7 +89,7 @@ def main():
                                                     args=[ARG.decode()], env={'KEY': 'MCP_TEST'})
         assert saved['extra_headers'] == {'X-Demo': TOKEN.decode()}
         keys(HOME + b']' + DOWN * 7 + b'\r', 'User only')
-        keys(END + UP * 7 + b'\ra/tmp/skills\r', 'Pending: 1')
+        keys(END + UP * 8 + b'\ra/tmp/skills\r', 'Pending: 1')
         keys(b'[', '2. /tmp/skills')
         keys(DOWN + b'd', '2. /tmp/skills')
         assert path.read_bytes() == original

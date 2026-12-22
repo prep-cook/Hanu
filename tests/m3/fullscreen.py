@@ -2,7 +2,7 @@
 import json, os, pathlib, shutil, signal, sys, threading, time
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Screen, Terminal, answer, complete, exe, project, setup, tool, users, wait
+from fixture import QUERY, Lab, Screen, Terminal, answer, complete, exe, project, setup, tool, users, wait
 from groups import steady_groups
 from pty_overlay import BP_RESET, CLEAR, check_hangup, check_tmux, cooked, reaped
 
@@ -45,7 +45,8 @@ class Full(Terminal):
         assert cooked(self.fd)
         history = '\n'.join(self.screen.history())
         assert PRIMARY.decode() in history and SECRET not in history, history
-        assert not self.screen.ops['ED3'] and b'\x1b[6n' not in raw
+        # The caret is asked for only to end the wait for the background.
+        assert not self.screen.ops['ED3'] and raw.count(b'\x1b[6n') == raw.count(QUERY + b'\x1b[6n')
         for mode in (ENTER, ON, OFF, BP_RESET, LEAVE):
             assert raw.count(mode) == n, (mode, n, raw[-500:])
         # Check all primary writes, including ones a later frame could have erased.

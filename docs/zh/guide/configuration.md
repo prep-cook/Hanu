@@ -10,7 +10,7 @@
 
 如果历史记录超出模型的上下文窗口，用 `/rewind` 回到较早的轮次，或用 `/branch NAME ID` 从该轮创建分支。`/compact` 也需要完整历史。
 
-信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `providers`、`base_url`、`store`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers`、`tui` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
+信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `providers`、`base_url`、`store`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers`、`tui`、`symbols` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。在 Git 工作树内时查找到工作树根目录为止；不在 Git 工作树内时只检查启动目录。符号链接仅在解析后的目标严格位于该根目录内时生效。Advisor 不查找该文件。
 
@@ -188,7 +188,7 @@ Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采�
 
 在对话中，`/status` 显示当前会话和密钥来源，`/config` 列出各项配置的来源，`/usage` 和 `/cost` 打开用量页。按 `Tab` 或 `→` 依次切换状态、配置、用量和统计，按 `Shift+Tab` 或 `←` 反向切换。按 `↑`/`↓` 滚动，按 `Esc` 关闭。
 
-在配置页按 `[` 或 `]` 选择用户或项目配置文件。按 `Enter` 编辑，再按 `Enter` 暂存。要重置某项配置，在列表中按 `r`。按 `Ctrl+S` 查看更改，按 `Enter` 保存。`Esc` 放弃未保存的更改。环境变量提供的配置项只读。语言和主题在保存后立即生效。`tui` 在下次启动时生效。要立即切换，请使用 [`/tui`](commands.md)。其他更改从下次会话起生效。
+在配置页按 `[` 或 `]` 选择用户或项目配置文件。按 `Enter` 编辑，再按 `Enter` 暂存。要重置某项配置，在列表中按 `r`。按 `Ctrl+S` 查看更改，按 `Enter` 保存。`Esc` 放弃未保存的更改。环境变量提供的配置项只读。语言和主题在保存后立即生效。`tui` 和 `symbols` 在下次启动时生效。要立即切换显示模式，请使用 [`/tui`](commands.md)。其他更改从下次会话起生效。
 
 用户和项目配置都可编辑 `skills_dirs`。`extra_headers` 和 `mcp_servers` 只能在用户配置中编辑。按 `a` 添加、`e` 编辑、`d` 删除。在目录列表中按 `[` 或 `]` 调整查找顺序。在表单中按 `↑` 和 `↓` 切换字段，按 `Enter` 暂存条目，按 `Ctrl+G` 返回主列表。请求头的值和字面量参数在屏幕上隐藏，以明文存入文件。切换标签页或挂起时，Hanu 会清除隐藏字段中未保存的输入。
 
@@ -196,8 +196,21 @@ Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采�
 
 ## 主题
 
-TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、`HANU_THEME` 或 `"theme": "dawn"` 选择，自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json`，用 `/theme <name>` 热重载。
+默认值 `"theme": "auto"` 跟随终端背景：深色背景用 `main`，浅色背景用 `dawn`。终端不报告背景色时使用 `main`，Linux 控制台使用 16 色调色板。内置主题有深色的 `main` 和 `moon`，以及浅色的 `dawn`（以上均为 Rosé Pine）和 `mist`。可用 `hanu --theme dawn`、`HANU_THEME` 或 `"theme": "dawn"` 选择，自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json`，用 `/theme <name>` 热重载。`auto` 是保留名称。
+
+## 符号
+
+用户配置文件中的 `"symbols"` 或环境变量 `HANU_SYMBOLS` 选择 Hanu 使用的符号。更改在下次启动时生效。
+
+| 值 | 符号 |
+|---|---|
+| `auto`（默认） | 在 Linux 控制台（`TERM=linux`）上或 locale 不是 UTF-8 时使用 `ascii`，其他情况使用 `unicode` |
+| `unicode` | 标准符号 |
+| `nerd` | 用图标表示工作指示器、碗、对勾和提示符。终端须使用 [Nerd Font](https://www.nerdfonts.com) |
+| `ascii` | ASCII，以及控制台默认字体中的框线、方块和箭头 |
+
+在 Linux 控制台上使用 tmux 时，`TERM` 不再是 `linux`，请设置 `HANU_SYMBOLS=ascii`。在 Hanu 中复制得到原文。用终端自身的鼠标选择功能复制时，得到的是屏幕上的符号。
 
 ## 语言
 
-TUI 的 `/` 弹窗、`/help` 和设置面板提供英文、繁体中文（台湾）和简体中文。用 `"language": "zh-CN"`（`en`、`zh-TW` 或 `zh-CN`）或 `HANU_LANGUAGE` 选择。未设置时跟随 locale，依次读取 `LC_ALL`、`LC_MESSAGES`、`LANG`：`zh_TW`、`zh_HK` 和 `zh_Hant` 选择繁体中文，其他 `zh` 选择简体中文，其余为英文。此时 `hanu config show` 将来源显示为 `locale`。命令、按键和 headless 输出保持英文。
+TUI 的 `/` 弹窗、`/help` 和设置面板提供英文、繁体中文（台湾）和简体中文。用 `"language": "zh-CN"`（`en`、`zh-TW` 或 `zh-CN`）或 `HANU_LANGUAGE` 选择。未设置时跟随 locale，依次读取 `LC_ALL`、`LC_MESSAGES`、`LANG`：`zh_TW`、`zh_HK` 和 `zh_Hant` 选择繁体中文，其他 `zh` 选择简体中文，其余为英文。在 Linux 控制台（`TERM=linux`）上一律为英文。此时 `hanu config show` 将来源显示为 `locale`。命令、按键和 headless 输出保持英文。

@@ -13,6 +13,7 @@ context_budget                 4000                                 models.json
 theme                          "moon"                               project
 language                       "en"                                 locale
 tui                            "default"                            default
+symbols                        "auto"                               default
 transport                      "sse"                                env
 store                          false                                default
 handoff_note                   false                                default

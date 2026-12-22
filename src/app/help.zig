@@ -179,7 +179,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
 ++ environmentHelp() ++
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
     \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env,
-    \\  providers, mcp_servers, store, tui (not in .hanu/config.json)
+    \\  providers, mcp_servers, store, tui, symbols (not in .hanu/config.json)
     \\Exit codes: 0 ok, 1 failure, 2 usage error, 3 hard limit, 4 unknown effects,
     \\  77 no API key, 124 hard timeout, 130 cancelled
     \\
@@ -211,8 +211,9 @@ const chat_options =
     \\                         like 0.5 (a fraction needs a known window; a token
     \\                         count cannot exceed it)
     \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
-    \\  --theme NAME           TUI theme: main (default), moon, dawn, mist, or a user
-    \\                         theme saved as ~/.config/hanu/themes/NAME.json
+    \\  --theme NAME           TUI theme: auto (default; main or dawn after the terminal's
+    \\                         background), main, moon, dawn, mist, or a user theme
+    \\                         saved as ~/.config/hanu/themes/NAME.json
     \\
 ;
 

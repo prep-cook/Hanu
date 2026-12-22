@@ -10,6 +10,7 @@ const cells = @import("cells.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const history = @import("transcript.zig");
+const symbols = @import("symbols.zig");
 
 pub fn Frame(comptime App: type) type {
     return struct {
@@ -36,7 +37,7 @@ pub fn Frame(comptime App: type) type {
                     var x: u16 = 0;
                     while (x < rows.width) {
                         const cell = rows.readCell(x, @intCast(y)).?;
-                        line.writer.writeAll(if (cell.char.grapheme.len == 0) " " else cell.char.grapheme) catch return;
+                        line.writer.writeAll(if (cell.char.grapheme.len == 0) " " else symbols.glyph(s.region.symbols, cell.char.grapheme)) catch return;
                         x += @max(1, cell.char.width);
                     }
                     w.print("{s}\n", .{std.mem.trimEnd(u8, line.written(), " ")}) catch return;
@@ -161,7 +162,7 @@ pub fn Frame(comptime App: type) type {
                     if (panel(s)) |o| try o.render(&s.view, a, vx.window().child(.{ .y_off = panelKeep(o, rows, cols) }), s.view.palette());
                 }
                 _ = syncPointer(s);
-                try vx.render(w);
+                try symbols.render(s.region.symbols, vx, w);
                 if (modal or bottom or chat) if (s.hits) |hits| {
                     try w.flush();
                     hits.publish();
@@ -230,7 +231,7 @@ pub fn Frame(comptime App: type) type {
                 win.showCursor(cursor.col, cursor.row - r.origin);
             } else win.hideCursor();
             if (bottom) _ = syncPointer(s);
-            try vx.render(out);
+            try symbols.render(s.region.symbols, vx, out);
             // With no cell or cursor change vaxis emits nothing, leaving our
             // sync_set buffered. Close it before flushing the picker map.
             if (bottom and !reprint and out.end != 0) try out.writeAll(v.ctlseqs.sync_reset);

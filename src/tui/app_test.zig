@@ -318,6 +318,8 @@ test "Home and PgUp with an empty draft open the viewer; with a draft Home and E
 }
 
 test "theme completion, selection and cycling stay local even with a busy worker" {
+    theme.background = .dark;
+    defer theme.background = null;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -353,9 +355,9 @@ test "theme completion, selection and cycling stay local even with a busy worker
     try t.expectEqualStrings("theme: moon", s.view.hint.items);
     s.worker = .{ .any_future = null, .result = {} };
     s.view.status = .working;
-    for ([_]theme.Builtin{ .dawn, .mist, .main, .moon }) |name| {
+    for ([_][]const u8{ "dawn", "mist", "auto", "main", "moon" }) |name| {
         try s.decoder.feed(&s, "/theme\r");
-        try t.expectEqualStrings(@tagName(name), s.view.ui.active.name.text());
+        try t.expectEqualStrings(name, s.view.ui.active.name.text());
         try t.expectEqual(0, s.editor.bytes.items.len);
         try t.expectEqual(0, s.editor.cursor);
     }
@@ -378,6 +380,8 @@ test "theme completion, selection and cycling stay local even with a busy worker
 }
 
 test "user themes are discovered on demand, same-name reload is atomic and failed drafts survive" {
+    theme.background = .dark;
+    defer theme.background = null;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -418,7 +422,7 @@ test "user themes are discovered on demand, same-name reload is atomic and faile
     try tmp.dir.deleteFile(t.io, path);
     try s.editor.set(s.a, "/theme");
     try s.decoder.feed(&s, "\r");
-    try t.expectEqualStrings("main", s.view.ui.active.name.text());
+    try t.expectEqualStrings("auto", s.view.ui.active.name.text());
 }
 
 test "Ctrl+P in the Ctrl+O viewer opens the logs on the last call it shows" {

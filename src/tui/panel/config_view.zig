@@ -249,7 +249,7 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
 fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Palette, words: *const i18n.Strings, hits: ?*Hit.Map) !void {
     const w = &words.config;
     const row = c.current();
-    const timing = if (row.is("language") or row.is("theme")) w.live else if (row.is("tui")) w.next_start else w.next;
+    const timing = if (row.is("language") or row.is("theme")) w.live else if (row.is("tui") or row.is("symbols")) w.next_start else w.next;
     const end = pal.write(win, top, 0, labelFor(w, row), .{ .fg = pal.accent, .bold = true });
     _ = kit.flushRight(pal, win, top, timing, .{ .fg = pal.subtle }, end +| 1);
     if (height < 2) return;

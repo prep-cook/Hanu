@@ -18,6 +18,7 @@ const Capture = struct {
     mouse: ?Mouse = null,
     queries: usize = 0,
     cursor: ?[2]u16 = null,
+    light: ?bool = null,
     last: []const u8 = "",
 
     pub fn event(s: *Capture, vv: Event) !void {
@@ -38,6 +39,7 @@ const Capture = struct {
             .invalid_text => {},
             .unbound => s.e.interrupt(),
             .cursor_position => |p| s.cursor = .{ p.row, p.col },
+            .background => |light| s.light = light,
         }
     }
 };
@@ -58,6 +60,35 @@ test "a cursor position reply is a position only while a request is pending" {
     try d.feed(&h, "\x1b[0;1R\x1b[1;2;3R");
     try t.expect(h.cursor == null and d.cpr_pending == 1);
     try t.expectEqual(0, h.e.bytes.items.len);
+}
+
+test "a background reply is light or dark, never text, however it is split" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var d: Decoder = .{};
+    for ([_]struct { []const u8, ?bool }{
+        .{ "rgb:ffff/ffff/ffff", true },
+        .{ "rgb:fafa/f4f4/eded\x07", true },
+        .{ "rgb:0000/0000/0000", false },
+        .{ "rgb:1919/1717/2424", false },
+        .{ "rgba:ffff/ffff/ffff/8000", true },
+        .{ "rgb:f/f/f", true },
+        .{ "rgb:0000/0000/ffff", false }, // blue is dark
+        .{ "rgb:ffff/ffff", null },
+        .{ "rgb:fffff/fffff/fffff", null },
+        .{ "rgb:/ff/ff", null },
+        .{ "cmyk:0/0/0/0", null },
+        .{ "?", null },
+    }) |case| {
+        h.light = null;
+        const reply = try t.allocator.print("a\x1b]11;{s}{s}b", .{ case[0], if (mem.endsWith(u8, case[0], "\x07")) "" else "\x1b\\" });
+        defer t.allocator.free(reply);
+        for (reply) |b| try d.feed(&h, &.{b});
+        try t.expectEqual(case[1], h.light);
+        try t.expectEqualStrings("ab", h.e.bytes.items);
+        h.e.clear(h.a);
+    }
 }
 
 test "SGR 1006 fragmented coordinates, modifiers, motion and wheel" {

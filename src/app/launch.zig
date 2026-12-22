@@ -304,6 +304,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .display = .{ .requested = @tagName(cfg.settings.tui), .source = @tagName(cfg.settings.sources[comptime config.schema.keyIndex("tui")]) },
             .status = try runningStatus(arena, cfg, credential.source),
             .theme = cfg.settings.theme,
+            .symbols = cfg.settings.symbols,
             .language = cfg.settings.language.?,
             .started = &launch.started,
             .config_dir = cfg.config_dir,
