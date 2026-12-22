@@ -258,6 +258,13 @@ pub fn mouse(s: *View, vp: *Viewport, m_event: @import("decoder.zig").Mouse) !bo
     // Hit-test the last painted rows. Remeasuring a growing tail here would
     // move different text under the pointer before the next paint.
     const prior = vp.selection.port.top;
+    if (m_event.kind == .press) {
+        const i = s.blockAt(vp, prior + (m_event.row -| vp.selection.port.y));
+        const serial = if (i) |n| s.blocks.items[n].serial else 0;
+        // Another cell took the place of the one clicked last.
+        if (serial != vp.clicked) vp.selection.click = null;
+        vp.clicked = serial;
+    }
     const action = vp.selection.mouse(s.rows(vp), m_event, s.now(), true);
     if (s.selectionChanged(vp)) {
         vp.selection.port.top = prior;
@@ -309,6 +316,14 @@ fn cancelLayout(s: *View, vp: *Viewport) !void {
     try s.showFeedback(s.words().layout_changed);
 }
 
+/// Chat at its end follows output. Under a selection it stays put until output
+/// arrives: the copy notice takes a row and must not move the text.
+fn follow(vp: *const Viewport, p: *Selection.Viewport, prior: Selection.Viewport, tick: i64) void {
+    if (vp.surface != .chat or vp.anchor != null) return;
+    const bottom = p.total -| p.height;
+    p.top = if (vp.selection.holds(tick) and prior.total == p.total) @min(prior.top, bottom) else bottom;
+}
+
 fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: i64) !void {
     const same = s.matchesLayout(vp);
     if (s.ui.layout) |old| {
@@ -353,7 +368,13 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
     total -|= gap;
     p.total = total;
     p.top = top(s, vp, total, height);
-    if ((vp.selection.port.cols() != p.cols() or vp.selection.port.y != p.y or vp.selection.port.height != p.height) and (vp.selection.range != null or vp.selection.press != null)) try cancelLayout(s, vp);
+    follow(vp, &p, vp.selection.port, tick);
+    // Row numbers survive a change of height, which chat sees with every notice.
+    if (vp.surface == .chat) vp.selection.port.height = height;
+    if ((vp.selection.port.cols() != p.cols() or vp.selection.port.y != p.y or vp.selection.port.height != p.height) and (vp.selection.range != null or vp.selection.press != null)) {
+        // Copied text needs no notice when its highlight goes.
+        if (vp.surface == .chat and vp.selection.press == null) vp.selection.clear() else try cancelLayout(s, vp);
+    }
     vp.selection.place(p);
     s.ui.layout = .{ .key = vp.key(p.cols()), .count = blocks.len, .hint_until = until };
 }
@@ -382,7 +403,7 @@ pub fn prepareChat(s: *View, a: A, width: u16, height: u16, tick: i64) !void {
     if (height == 0) return s.forgetLayout();
     if (ready(s, vp) and p.width == width and p.height == height) {
         const last = s.ui.layout.?;
-        if (last.hint_until == null or tick < last.hint_until.?) return;
+        if (last.hint_until == null or tick < last.hint_until.?) return follow(vp, p, p.*, tick);
     }
     try layout(s, vp, a, width, height, 0, tick);
 }

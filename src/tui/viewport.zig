@@ -24,6 +24,8 @@ thinking: bool = true,
 laid_blocks: usize = 0,
 /// Serial of the call heading the group opened or closed last.
 focus: usize = 0,
+/// Serial of the cell pressed last. A double click stays on one.
+clicked: usize = 0,
 
 pub fn key(p: *const Viewport, width: u16) Layout {
     return .{ .surface = p.surface, .width = width, .fold = p.fold, .thinking = p.thinking };

@@ -241,3 +241,142 @@ test "inline Ctrl+O still opens the transcript viewer" {
     try c.app.decoder.feed(&c.app, "\x0f");
     try t.expect(c.app.overlay != null and c.app.overlay.? == .transcript);
 }
+
+fn copied(c: *Chat) ![]const u8 {
+    const bytes = c.tty.writer().buffered();
+    const start = std.mem.find(u8, bytes, "\x1b]52;c;") orelse return "";
+    const text = bytes[start + 7 ..];
+    const body = text[0..std.mem.findAny(u8, text, "\x07\x1b").?];
+    const out = try c.arena.allocator().alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(body));
+    try std.base64.standard.Decoder.decode(out, body);
+    return out;
+}
+
+/// Paint like the main loop, which writes pending records first.
+fn release(c: *Chat, x: u16, y: u16) ![]const u8 {
+    try c.app.decoder.feed(&c.app, try std.fmt.allocPrint(c.arena.allocator(), "\x1b[<0;{d};{d}m", .{ x + 1, y + 1 }));
+    c.tty.writer().end = 0;
+    try c.tty.writer().writeAll(c.app.view.pending.items);
+    c.app.view.pending.clearRetainingCapacity();
+    const text = try copied(c);
+    try c.paint();
+    return text;
+}
+
+fn selected(c: *Chat, x: u16, y: u16) bool {
+    return c.vx.window().readCell(x, y).?.style.bg.eql(c.app.view.palette().selection_bg);
+}
+
+fn fill(c: *Chat, n: usize) !void {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..n) |i| try text.print(c.arena.allocator(), "row {d:0>3} word\n", .{i});
+    try c.update(.{ .user = text.items });
+    try c.paint();
+}
+
+test "a drag selects chat text, copies on release and leaves the rows in place" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try fill(&c, 60);
+    const at = c.find("row 050").?;
+    try c.mouse(0, at.x, at.y, false);
+    try c.mouse(32, at.x + 6, at.y + 1, false);
+    try t.expectEqualStrings("row 050 word\nrow 051", try release(&c, at.x + 6, at.y + 1));
+    // The notice took a row, and the selection stayed under the pointer.
+    try t.expect(c.find("copied") != null);
+    try t.expectEqual(at.y, c.find("row 050").?.y);
+    try t.expect(selected(&c, at.x, at.y) and selected(&c, at.x + 6, at.y + 1) and !selected(&c, at.x + 7, at.y + 1));
+    try t.expect(c.find("End") == null);
+    // A key ends the selection, types as usual and follows the end again.
+    try c.send("x");
+    try t.expectEqualStrings("x", c.app.editor.bytes.items);
+    try t.expect(c.app.view.ui.chat.selection.range == null);
+    try t.expect(c.find("row 059") != null and c.find("copied") == null);
+}
+
+test "double and triple clicks select a word and a line, also after a notice" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try fill(&c, 60);
+    const at = c.find("050 word").?;
+    for (0..2) |_| {
+        try c.mouse(0, at.x, at.y, false);
+        try t.expectEqualStrings("", try release(&c, at.x, at.y));
+        try c.mouse(0, at.x, at.y, false);
+        try t.expectEqualStrings("050", try release(&c, at.x, at.y));
+        try c.mouse(0, at.x, at.y, false);
+        try t.expectEqualStrings("row 050 word", try release(&c, at.x, at.y));
+        // The next click is a first one again.
+        Chat.ms += 500;
+    }
+}
+
+test "a second click on text that replaced the first is not a double click" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.update(.{ .user = "request" });
+    try c.update(.{ .status = .{ .working = .{} } });
+    try c.update(.{ .text = "oldtext" });
+    try c.paint();
+    const at = c.find("oldtext").?;
+    try c.mouse(0, at.x, at.y, false);
+    try t.expectEqualStrings("", try release(&c, at.x, at.y));
+    try c.update(.rollback);
+    try c.update(.{ .text = "newtext" });
+    try c.paint();
+    try t.expectEqualDeep(at, c.find("newtext").?);
+    try c.mouse(0, at.x, at.y, false);
+    try t.expectEqualStrings("", try release(&c, at.x, at.y));
+    try c.mouse(0, at.x, at.y, false);
+    try t.expectEqualStrings("newtext", try release(&c, at.x, at.y));
+}
+
+test "a drag from a group line selects the text it reaches and never toggles" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.twoGroups();
+    const at = c.find("Ran 2 shell commands").?;
+    const text = c.find("Between the groups.").?;
+    try c.mouse(0, at.x, at.y, false);
+    try c.mouse(32, at.x + 1, at.y, false);
+    try c.mouse(32, text.x + 6, text.y, false);
+    try t.expectEqualStrings("Between", try release(&c, text.x + 6, text.y));
+    try t.expect(c.find("collapse") == null);
+    // Back on the pressed cell, it is still a drag.
+    try c.mouse(0, at.x, at.y, false);
+    try c.mouse(32, at.x + 1, at.y, false);
+    _ = try release(&c, at.x, at.y);
+    try t.expect(c.find("collapse") == null);
+}
+
+test "text in an open group copies without its indent" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.twoGroups();
+    try c.click("Ran 2 shell commands");
+    const from = c.find("echo one").?;
+    const to = c.find("two").?;
+    try c.mouse(0, from.x, from.y, false);
+    try c.mouse(32, to.x + 2, c.find("⎿  two").?.y, false);
+    try t.expectEqualStrings("echo one\none\necho two\ntwo", try release(&c, to.x + 2, c.find("⎿  two").?.y));
+}
+
+test "Ctrl+C keeps its meaning with chat text selected" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try fill(&c, 5);
+    try c.send("draft");
+    const at = c.find("row 001").?;
+    try c.mouse(0, at.x, at.y, false);
+    try c.mouse(32, at.x + 2, at.y, false);
+    try t.expectEqualStrings("row", try release(&c, at.x + 2, at.y));
+    try c.send("\x03");
+    try t.expectEqualStrings("", c.app.editor.bytes.items);
+    try t.expect(c.app.view.ui.chat.selection.range == null and !c.app.quitting);
+}

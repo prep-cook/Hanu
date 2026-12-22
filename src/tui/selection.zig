@@ -12,6 +12,7 @@ const Mouse = @import("decoder.zig").Mouse;
 const Selection = @This();
 
 const max_col = std.math.maxInt(u16);
+const click_ms = 400; // between the presses of a double click
 
 pub const Point = struct { row: usize, col: u16 };
 
@@ -337,6 +338,11 @@ pub fn touches(s: *const Selection, start: usize, stop: usize) bool {
     return if (s.press) |p| p.row >= start and p.row < stop else false;
 }
 
+/// Whether a repaint must leave the rows under the pointer in place.
+pub fn holds(s: *const Selection, ms: i64) bool {
+    return s.range != null or s.press != null or (s.click != null and ms - s.click.?.ms <= click_ms);
+}
+
 pub fn clear(s: *Selection) void {
     s.* = .{ .port = s.port };
 }
@@ -404,7 +410,7 @@ pub fn mouse(s: *Selection, src: anytype, m: Mouse, ms: i64, selectable: bool) A
             if (!selectable or m.row - p.y >= p.total - p.top) return clear_action;
             const at = p.point(m);
             s.press = at;
-            const count = if (old) |c| if (c.count < 3 and std.meta.eql(at, c.at) and ms - c.ms <= 400) c.count + 1 else 1 else 1;
+            const count = if (old) |c| if (c.count < 3 and std.meta.eql(at, c.at) and ms - c.ms <= click_ms) c.count + 1 else 1 else 1;
             s.click = .{ .at = at, .ms = ms, .count = count };
             if (count == 1) return clear_action;
             s.range = expand(src, at, count == 3);

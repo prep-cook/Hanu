@@ -507,7 +507,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     if (win.height >= 3 and space.squeezed != win.height - 1) {
         const p = s.ui.chat.selection.port;
         const unseen = p.total -| p.top -| p.height;
-        const right = if (s.ui.fullscreen and p.height != 0 and unseen != 0 and draft.len == 0 and editor.search == null) kit.hintsRight(pal, win, win.height - 1, &.{ try a.print("↑ {d}L", .{unseen}), "End ↓" }, 2, .default) else null;
+        const right = if (s.ui.fullscreen and p.height != 0 and s.ui.chat.anchor != null and unseen != 0 and draft.len == 0 and editor.search == null) kit.hintsRight(pal, win, win.height - 1, &.{ try a.print("↑ {d}L", .{unseen}), "End ↓" }, 2, .default) else null;
         try identity(s, a, if (right) |x| theme.strip(win, 0, x - 2) else win, cwd, model, editor, dock);
     }
     if (space.squeezed) |y| {

@@ -230,9 +230,15 @@ pub fn event(s: *App, e: framing.Event) !void {
                 const size = try term.size(s.tty);
                 if (map.width != size.cols or map.height != size.rows) hits.invalidate();
             }
+            const press = hits.press;
             switch (hits.mouse(e.mouse, s.view.now())) {
                 .pass => {},
                 .consume => {
+                    // A drag that leaves a chat control selects from where it began.
+                    if (s.overlay == null and e.mouse.kind == .drag) if (press) |start| {
+                        try Opener.mouseEvent(s, start);
+                        return Opener.mouseEvent(s, e.mouse);
+                    };
                     s.pointer = e.mouse;
                     return;
                 },
@@ -321,6 +327,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 s.view.clearFeedback();
                 // Dismiss transient hints with the next input, without an idle timer.
                 s.view.clearHint();
+                if (s.overlay == null) s.view.ui.chat.selection.clear();
                 opening = s.opened.load(.monotonic);
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
