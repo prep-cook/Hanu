@@ -112,6 +112,8 @@ region: Region,
 saved: @FieldType(@FieldType(v.Vaxis, "state"), "cursor") = .{},
 caret: ?[2]u16 = null,
 page_break: bool = false,
+/// `auto` was chosen before anyone asked for the background: the reply recolours.
+recolour: bool = false,
 /// The session to continue in a new process once this one has ended.
 next: ?relaunch.Next = null,
 /// Chosen here with /model or /effort, or before /tui reopened the session.
@@ -311,6 +313,10 @@ pub fn event(s: *App, e: framing.Event) !void {
             s.paste_overlay = null;
         },
         .cursor_position => |p| s.caret = .{ p.row, p.col },
+        .background => |light| {
+            theme.background = if (light) .light else .dark;
+            if (s.recolour) s.followBackground() catch return s.note(s.view.words().bad_theme);
+        },
         .query => {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -549,6 +555,10 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         s.view.cwd_dirty = false;
         std.process.setCurrentPath(s.io, s.view.cwd.items) catch |err| try s.view.note(@errorName(err));
     }
+    if (theme.background == null and !s.recolour and s.view.ui.active.name.auto()) {
+        s.recolour = true;
+        try w.writeAll(v.ctlseqs.osc11_query);
+    }
     if (s.view.pending.items.len != 0) {
         try w.writeAll(s.view.pending.items);
         try w.flush();
@@ -580,6 +590,16 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // followed output live while idle too.
     s.poll_wait = Worker.watching(s);
     return Worker.pollWait(s, -1);
+}
+
+/// `auto` again, now that the background is known.
+fn followBackground(s: *App) !void {
+    s.recolour = false;
+    if (!s.view.ui.active.name.auto()) return;
+    const active = try theme.load(s.a, s.io, s.config_dir, "auto");
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    s.view.ui.active = active;
 }
 
 /// Send `CSI 6n` and read input until the reply or the deadline. Keys that
@@ -765,6 +785,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         for (taken.items) |n| stderr.file_writer.interface.print("{s}\n", .{n.text}) catch {};
     };
     const set = symbols.resolve(base, prefs.symbols);
+    // Never ask the console: an old kernel prints an OSC it does not know.
+    if (symbols.console(base)) theme.background = .console;
     const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
@@ -894,11 +916,19 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     try vx.setBracketedPaste(tty.writer(), true);
     try tty.writer().writeAll("\x1b[?u");
     try tty.writer().flush();
-    if (!app.view.ui.fullscreen) {
-        const caret = try app.awaitCaret(500);
+    // Terminals answer in order, so the caret's reply also ends the wait for a
+    // colour that never comes. No answer in time counts as dark.
+    const ask = theme.background == null and active.name.auto();
+    if (ask) try tty.writer().writeAll(v.ctlseqs.osc11_query);
+    if (ask or !app.view.ui.fullscreen) {
+        const caret = try app.awaitCaret(if (app.view.ui.fullscreen) 200 else 500);
         if (app.quitting) return;
+        if (ask) {
+            theme.background = theme.background orelse .dark;
+            try app.followBackground();
+        }
         // After a Ctrl+Z read while waiting, the loop starts the region on `fg`.
-        if (app.held) try Terminal.startRegion(&app, try term.size(&tty), caret);
+        if (app.held and !app.view.ui.fullscreen) try Terminal.startRegion(&app, try term.size(&tty), caret);
     }
     started = true;
     if (prefs.started) |ready| ready.* = true;

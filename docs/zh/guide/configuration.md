@@ -196,7 +196,7 @@ Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采�
 
 ## 主题
 
-TUI 内置四套主题：`main`（默认）、`moon`、`dawn`（Rosé Pine）与浅色的 `mist`。可用 `hanu --theme dawn`、`HANU_THEME` 或 `"theme": "dawn"` 选择，自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json`，用 `/theme <name>` 热重载。
+默认值 `"theme": "auto"` 跟随终端背景：深色背景用 `main`，浅色背景用 `dawn`。终端不报告背景色时使用 `main`，Linux 控制台使用 16 色调色板。内置主题有深色的 `main` 和 `moon`，以及浅色的 `dawn`（以上均为 Rosé Pine）和 `mist`。可用 `hanu --theme dawn`、`HANU_THEME` 或 `"theme": "dawn"` 选择，自定义 JSON 色板放在 `~/.config/hanu/themes/<name>.json`，用 `/theme <name>` 热重载。`auto` 是保留名称。
 
 ## 符号
 

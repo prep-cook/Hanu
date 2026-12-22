@@ -97,7 +97,7 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     const none = try config.resolve(a, t.io, project, &env, &.{}, .run);
     try t.expect(none.session_root == null and none.home.len == 0 and none.config_dir == null);
     try t.expect(try none.openCacheDir(t.io) == null);
-    try t.expectEqualStrings("main", none.settings.theme);
+    try t.expectEqualStrings("auto", none.settings.theme);
     try env.put("XDG_CONFIG_HOME", try project.realPathFileAlloc(t.io, "custom", a));
     const cfg = try config.resolve(a, t.io, project, &env, &.{}, .run);
     try t.expect(cfg.session_root == null);
@@ -111,12 +111,12 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     defer cache.close(t.io);
     try t.expectEqualStrings(try a.print("{s}/new-cache/hanu", .{home}), try cache.realPathFileAlloc(t.io, ".", a));
     try t.expectEqual(0o700, (try cache.stat(t.io)).permissions.toMode() & 0o777);
-    try t.expectEqualStrings("main", data.settings.theme);
+    try t.expectEqualStrings("auto", data.settings.theme);
     try t.expect(data.config_dir == null);
     try t.expectEqualStrings(try a.print("{s}/data{s}", .{ home, suffix }), data.session_root.?);
 }
 
-test "theme: main by default, then user, project, HANU_THEME and CLI; names only" {
+test "theme: auto by default, then user, project, HANU_THEME and CLI; names only" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -124,7 +124,7 @@ test "theme: main by default, then user, project, HANU_THEME and CLI; names only
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
-    try t.expectEqualStrings("main", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.theme);
+    try t.expectEqualStrings("auto", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run)).settings.theme);
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"my-blue_2\"}" });
     try tmp.dir.createDirPath(t.io, ".hanu");

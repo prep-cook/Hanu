@@ -196,7 +196,7 @@ In Usage, press `[` or `]` to switch between Session and Agents. Session shows t
 
 ## Themes
 
-The TUI ships with four built-in themes: `main` (default), `moon`, `dawn` (Rosé Pine) and light `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Place custom JSON palettes at `~/.config/hanu/themes/<name>.json` and reload them live with `/theme <name>`.
+By default, `"theme": "auto"` follows the terminal's background: `main` on dark, `dawn` on light. A terminal that does not report its background gets `main`, and the Linux console gets a 16-colour palette. The built-in themes are dark `main` and `moon`, and light `dawn` (all Rosé Pine) and `mist`. Select one via `hanu --theme dawn`, `HANU_THEME`, or `"theme": "dawn"`. Place custom JSON palettes at `~/.config/hanu/themes/<name>.json` and reload them live with `/theme <name>`. The name `auto` is reserved.
 
 ## Symbols
 

@@ -59,7 +59,25 @@ pub const Event = union(enum) {
     query,
     /// The reply to `CSI 6n`, zero-based.
     cursor_position: struct { row: u16, col: u16 },
+    /// The reply to OSC 11: whether the terminal's background is light.
+    background: bool,
 };
+
+/// XParseColor's `rgb:` or `rgba:` with one to four hex digits per channel.
+fn lightReply(b: []const u8) ?bool {
+    const spec = mem.cutPrefix(u8, b, "\x1b]11;") orelse return null;
+    const kind, const channels = mem.cutScalar(u8, mem.trimEnd(u8, spec, "\x07\x1b\\"), ':') orelse return null;
+    if (!mem.eql(u8, kind, "rgb") and !mem.eql(u8, kind, "rgba")) return null;
+    var it = mem.splitScalar(u8, channels, '/');
+    var luma: f32 = 0;
+    for ([_]f32{ 0.2126, 0.7152, 0.0722 }) |weight| {
+        const hex = it.next() orelse return null;
+        if (hex.len > 4) return null;
+        const n = std.fmt.parseUnsigned(u16, hex, 16) catch return null;
+        luma += weight * @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt((@as(u32, 1) << @intCast(4 * hex.len)) - 1));
+    }
+    return luma > 0.5;
+}
 
 pub const Decoder = struct {
     buf: [512]u8 = undefined,
@@ -104,6 +122,7 @@ pub const Decoder = struct {
             return;
         }
         if (b.len < 3) return;
+        if (lightReply(b)) |light| return h.event(.{ .background = light });
         const last = b[b.len - 1];
         if (last == 'R' and b[1] == '[' and s.cpr_pending != 0) {
             var it = mem.splitScalar(u8, b[2 .. b.len - 1], ';');

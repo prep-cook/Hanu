@@ -209,7 +209,7 @@ pub const Settings = struct {
     flat_keys: [3]Text = @splat("HANU_API_KEY"),
 
     sources: [keys.len]Source = @splat(.default),
-    theme: []const u8 = "main",
+    theme: []const u8 = "auto",
     tui: Display = .default,
     symbols: Symbols = .auto,
     /// Unset: a run takes it from the locale (`localeLanguage`).

@@ -9,6 +9,9 @@ const A = mem.Allocator;
 
 pub const Builtin = enum { main, moon, dawn, mist };
 
+/// What `auto` follows, or null before anyone asked. Only the TTY thread uses it.
+pub var background: ?enum { dark, light, console } = null;
+
 pub const Palette = struct {
     text: v.Color,
     subtle: v.Color,
@@ -229,6 +232,32 @@ const palettes = std.enums.EnumArray(Builtin, Palette).init(.{
     },
 });
 
+/// `auto` on the Linux console, which rounds every colour to one of 16. These
+/// round to distinct ones; most of `main` would become white.
+const console_palette: Palette = .{
+    .text = rgb(0xffffff),
+    .subtle = rgb(0xaaaaaa),
+    .muted = rgb(0xaaaaaa),
+    .border = rgb(0x555555),
+    .accent = rgb(0xff55ff),
+    .tool_bg = .default,
+    .overlay_bg = .default,
+    .user_bg = .default,
+    .selection_bg = rgb(0x0000aa),
+    .composer_bg = .default,
+    .diff_add_bg = .default,
+    .diff_del_bg = .default,
+    .user_fg = rgb(0x55ffff),
+    .user_border = rgb(0x55ffff),
+    .focus = rgb(0x55ffff),
+    .link = rgb(0x55ffff),
+    .tool_cmd = rgb(0x55ffff),
+    .code = rgb(0x55ffff),
+    .success = rgb(0x55ff55),
+    .warning = rgb(0xffff55),
+    .@"error" = rgb(0xff5555),
+};
+
 /// Width of sanitized text. Unlike gwidth on a whole log line, cannot overflow u16.
 pub fn width(s: []const u8) u16 {
     var it = v.unicode.graphemeIterator(s);
@@ -307,6 +336,11 @@ const Name = struct {
     pub fn text(name: *const Name) []const u8 {
         return name.bytes[0..name.len];
     }
+
+    /// `auto` follows the terminal's background: `main` on dark, `dawn` on light.
+    pub fn auto(name: *const Name) bool {
+        return mem.eql(u8, name.text(), "auto");
+    }
 };
 
 pub const Active = struct {
@@ -349,8 +383,13 @@ fn loadUser(a: A, io: Io, config_dir: ?[]const u8, name: Name) !Palette {
 
 pub fn load(a: A, io: Io, config_dir: ?[]const u8, raw: []const u8) !Active {
     const name = Name.init(raw) orelse return error.InvalidTheme;
-    const colors = loadUser(a, io, config_dir, name) catch |err| switch (err) {
-        error.FileNotFound => palette(std.meta.stringToEnum(Builtin, raw) orelse return error.InvalidTheme).*,
+    const file = if (!name.auto()) name else switch (background orelse .dark) {
+        .dark => Name.init("main").?,
+        .light => Name.init("dawn").?,
+        .console => return .{ .name = name, .colors = console_palette },
+    };
+    const colors = loadUser(a, io, config_dir, file) catch |err| switch (err) {
+        error.FileNotFound => palette(std.meta.stringToEnum(Builtin, file.text()) orelse return error.InvalidTheme).*,
         error.Canceled, error.OutOfMemory => return err,
         else => return error.InvalidTheme,
     };
@@ -370,7 +409,8 @@ const Names = struct {
 };
 
 pub fn listNames(io: Io, config_dir: ?[]const u8) !Names {
-    var names: Names = .{};
+    var names: Names = .{ .len = 1 };
+    names.items[0] = Name.init("auto").?;
     for (std.enums.values(Builtin)) |b| {
         names.items[names.len] = Name.init(@tagName(b)).?;
         names.len += 1;
@@ -385,7 +425,7 @@ pub fn listNames(io: Io, config_dir: ?[]const u8) !Names {
     while (try it.next(io)) |entry| {
         const stem = mem.cutSuffix(u8, entry.name, ".json") orelse continue;
         const name = Name.init(stem) orelse continue;
-        if (std.meta.stringToEnum(Builtin, stem) != null) continue;
+        if (name.auto() or std.meta.stringToEnum(Builtin, stem) != null) continue;
         const kind = if (entry.kind == .unknown)
             (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind
         else
@@ -511,6 +551,30 @@ test "only missing files fall back to builtins; a bad shadow, oversized file or 
     try t.expectError(error.InvalidTheme, load(t.allocator, t.io, root, "main"));
 }
 
+test "auto takes the user's own main or dawn after the background, and is never a file" {
+    const t = std.testing;
+    defer background = null;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    for ([_]@TypeOf(background){ null, .dark, .light }, [_]Builtin{ .main, .main, .dawn }) |found, name| {
+        background = found;
+        const active = try load(t.allocator, t.io, root, "auto");
+        try t.expect(active.name.auto());
+        try t.expectEqualDeep(palette(name).*, active.colors);
+    }
+    try tmp.dir.createDir(t.io, "themes", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "themes/auto.json", .data = "{" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "themes/dawn.json", .data =
+        \\{"base":"dawn","colors":{"text":"#123456"}}
+    });
+    try t.expectEqual(rgb(0x123456), (try load(t.allocator, t.io, root, "auto")).colors.text);
+    background = .console;
+    try t.expectEqualDeep(console_palette, (try load(t.allocator, t.io, root, "auto")).colors);
+    try t.expectEqual(palette(.main).text, (try load(t.allocator, t.io, root, "main")).colors.text);
+}
+
 test "discovery keeps builtin order then sorted valid user stems, bounded independently of iteration order" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -520,18 +584,18 @@ test "discovery keeps builtin order then sorted valid user stems, bounded indepe
     const dir = try tmp.dir.createDirPathOpen(t.io, "themes", .{});
     defer dir.close(t.io);
     try dir.createDir(t.io, "dir.json", .default_dir);
-    for ([_][]const u8{ "z.json", "a-0_b.json", "main.json", "B.json", "3.json", "bad.a.json", "skip", "space y.json", ".json" }) |file|
+    for ([_][]const u8{ "z.json", "auto.json", "a-0_b.json", "main.json", "B.json", "3.json", "bad.a.json", "skip", "space y.json", ".json" }) |file|
         try dir.writeFile(t.io, .{ .sub_path = file, .data = "{}" });
     const names = try listNames(t.io, root);
-    try t.expectEqual(6, names.len);
-    for (names.items[0..names.len], [_][]const u8{ "main", "moon", "dawn", "mist", "a-0_b", "z" }) |*name, expected|
+    try t.expectEqual(7, names.len);
+    for (names.items[0..names.len], [_][]const u8{ "auto", "main", "moon", "dawn", "mist", "a-0_b", "z" }) |*name, expected|
         try t.expectEqualStrings(expected, name.text());
-    try t.expectEqualStrings("main", names.next("disappeared"));
+    try t.expectEqualStrings("auto", names.next("disappeared"));
     for (0..70) |i| {
         var buf: [32]u8 = undefined;
         try dir.writeFile(t.io, .{ .sub_path = try std.fmt.bufPrint(&buf, "b{d:0>2}.json", .{69 - i}), .data = "{}" });
     }
     const capped = try listNames(t.io, root);
     try t.expectEqual(64, capped.len);
-    try t.expectEqualStrings("b58", capped.items[63].text());
+    try t.expectEqualStrings("b57", capped.items[63].text());
 }

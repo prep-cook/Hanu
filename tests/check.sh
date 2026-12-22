@@ -208,6 +208,7 @@ else
     m3 "$tui" progress.py
     m3 "$tui" click.py
     m3 "$tui" language.py
+    m3 "$tui" look.py
     m3 "$tui" settings.py
     m3 "$tui" model_picker.py
     m3 "$tui" providers.py
