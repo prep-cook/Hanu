@@ -226,6 +226,8 @@ def handover():
         release.touch()
         term.until(at, [f'bg {task} · origin'.encode()])
         term.until(at, [b'Task complete'])
+        # The first Ctrl+C of a running turn only interrupts it.
+        term.until(at, [term.osc('done')])
         result, = events(lab.wires[2][1])
         assert result['id'] == task and result['exit_code'] == 0, result
         sd = locate(lab.wires[0][1]['prompt_cache_key'])
