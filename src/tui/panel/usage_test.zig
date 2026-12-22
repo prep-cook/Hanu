@@ -1493,7 +1493,7 @@ test "settings clicks: localized Stats range, copy and close fit as whole hints"
     var h: Hit = .{};
     for (std.enums.values(m.Language)) |lang| for ([_]u16{ 60, 120 }) |width| {
         const w = try testWindow(a, width, 20);
-        const words = @import("../i18n.zig").of(lang).settings;
+        const words = &@import("../i18n.zig").of(lang).settings;
         const map = h.begin(w, 1);
         try s.render(a, w, theme.palette(.main), .{ .lang = lang, .hits = map });
         const footer = try rowText(a, w, 19);

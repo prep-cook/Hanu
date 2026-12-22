@@ -5581,7 +5581,7 @@ test "settings clicks: localized tabs and scrollbars follow the painted viewport
     app.hits = &hits;
     for (std.enums.values(m.Language)) |lang| for ([_]u16{ 60, 120 }) |width| {
         app.view.lang = lang;
-        const words = i18n.of(lang).settings;
+        const words = &i18n.of(lang).settings;
         const p = try PanelClicks.init(&app, a, width, 8);
         app.overlay = .{ .settings = .{ .tab = .usage, .config = .{ .rows = &.{.{ .key = "model", .value = "", .source = "user" }} } } };
         defer app.closeOverlay();

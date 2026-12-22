@@ -129,8 +129,14 @@ def wire(mode):
             journal = locate(mode) / 'session.jsonl'
             t.submit('one')
             prefix = settled(journal, 1)
-            press(t, b'/effort\r', 'Reasoning effort')
-            press(t, b']s', SESSION)
+            lines = press(t, b'/effort\r', 'Reasoning effort')
+            if mode == 'ws':
+                y = next(i for i, row in enumerate(lines) if '[low]' in row and 'high' in row)
+                lines = press(t, click(lines, y, 'high'), '[high]')
+                press(t, click(lines, len(lines) - 1, 's session only'), SESSION)
+                assert not t.screen.mouse_modes
+            else:
+                press(t, b']s', SESSION)
             assert json.loads(USER.read_bytes()) == user and journal.read_bytes() == prefix
             t.submit('two')
             pick(t, DOWN * 2 + b's', SESSION)
