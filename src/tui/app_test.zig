@@ -4624,8 +4624,9 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     const t = std.testing;
     const Choice = App.ModelChoice;
     const Callback = struct {
-        fn load(_: *const anyopaque, a: A, live: rt.Selection) !Choice.Catalog {
+        fn load(_: *const anyopaque, a: A, live: rt.Selection, typed: ?[]const u8) !Choice.Catalog {
             try t.expectEqualStrings("m", live.model);
+            if (typed) |id| if (std.mem.eql(u8, id, "bad id")) return error.UnknownModel;
             const rows = try a.alloc(Choice.Row, 2);
             for (rows, [_][]const u8{ "B", "m" }) |*row, id| row.* = .{ .model = try a.dupe(u8, id), .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
             return .{ .rows = rows, .versions = @splat(null) };
@@ -4648,7 +4649,13 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     s.selection = .{ .ctx = &count, .load = Callback.load, .confirm = Callback.confirm };
     defer s.editor.deinit(s.a);
     defer s.closeOverlay();
-    try s.decoder.feed(&s, "/model arg\r/effort arg\r");
+    try s.decoder.feed(&s, "/model bad id\r");
+    try t.expectEqualStrings("/model bad id", s.editor.bytes.items);
+    try t.expectEqualStrings(i18n.of(.en).picker.args, s.view.hint.items);
+    try s.decoder.feed(&s, "\x15/model B\r");
+    try t.expectEqualStrings("B", s.overlay.?.model.form.row().model);
+    s.closeOverlay();
+    try s.decoder.feed(&s, "/effort arg\r");
     try t.expect(s.overlay == null and s.editor.history.items.len == 0 and s.editor.bytes.items.len == 0);
     try t.expectEqualStrings(i18n.of(.en).picker.args, s.view.hint.items);
     try s.decoder.feed(&s, "/m\t");
@@ -4656,7 +4663,7 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     try s.decoder.feed(&s, "\r\x1b[200~s\r");
     try t.expect(s.overlay.? == .model);
     s.closeOverlay();
-    try PanelIO.openModel(&s, .effort);
+    try t.expect(try PanelIO.openModel(&s, .effort, null));
     try s.decoder.feed(&s, "s\rq\x1b[201~");
     try t.expect(s.overlay.?.model.form.mode == .effort);
     try s.decoder.feed(&s, "\x03/m\r");
@@ -4709,6 +4716,92 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     try projection.update(&s.view, .{ .reasoning = "thinking" });
     try chrome.statusLine(&s.view, a, w, 0, s.view.began + 3000, .{}, .{});
     try t.expect(std.mem.find(u8, try screenRow(a, w, 0), "thinking with high effort") != null);
+}
+
+test "a model on another gateway reopens this session with the pick; a refusal keeps the picker" {
+    const t = std.testing;
+    const Choice = App.ModelChoice;
+    const Callback = struct {
+        saves: usize = 0,
+        key: bool = false,
+        fail: ?anyerror = null,
+        moved: bool = false,
+        fn load(ctx: *const anyopaque, a: A, _: rt.Selection, _: ?[]const u8) !Choice.Catalog {
+            const f: *const @This() = @ptrCast(@alignCast(ctx));
+            const rows = try a.alloc(Choice.Row, 2);
+            for (rows, [_][]const u8{ "gw/x", "m" }, [_]?[]const u8{ "gw", if (f.moved) "" else null }) |*row, id, gateway| row.* = .{ .model = id, .gateway = gateway, .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
+            return .{ .rows = rows, .versions = @splat(null), .unlisted = "gw" };
+        }
+        fn confirm(ctx: *const anyopaque, _: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
+            const f: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            if (f.fail) |err| return err;
+            if (!f.key) return .{ .install = null, .no_key = .{ .provider = "gw", .variable = "GW_KEY" } };
+            f.saves += 1;
+            return .{ .install = .{ .model = req.model.?, .effort = req.effort, .context_window = 0, .context_budget = 0 } };
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = edit_opts;
+    opts.session_id = "test";
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    defer s.closeOverlay();
+    var gateways: Callback = .{};
+    s.selection = .{ .ctx = &gateways, .load = Callback.load, .confirm = Callback.confirm };
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    const a = frame.allocator();
+    const words = i18n.of(.en);
+    // Effort keeps the levels of the live connection when the running ID names another gateway.
+    r.levels = .initOne(.low);
+    gateways.moved = true;
+    try s.decoder.feed(&s, "/effort\r");
+    try t.expect(s.overlay.?.model.form.row().levels.eql(r.levels));
+    s.closeOverlay();
+    gateways.moved = false;
+    try s.decoder.feed(&s, "/model\r");
+    const win = try Frame.sheet(a, 60, 12);
+    try s.overlay.?.render(&s.view, a, win, s.view.palette());
+    try t.expectEqualStrings("  No models listed for gw. Type /model gw/ID.", try screenRow(a, win, 8));
+    try s.decoder.feed(&s, "\x1b[A");
+    try s.overlay.?.render(&s.view, a, win, s.view.palette());
+    try t.expectEqualStrings("  Choosing it restarts Hanu. The conversation goes on.", try screenRow(a, win, 8));
+
+    const refuse = struct {
+        fn check(app: *App, arena: A, w: v.Window, why: []const u8) !void {
+            try app.decoder.feed(app, "s");
+            try t.expect(!app.quitting and app.next == null and app.overlay.? == .model);
+            try app.overlay.?.render(&app.view, arena, w, app.view.palette());
+            const row = try screenRow(arena, w, 9);
+            try t.expectEqualStrings(why, std.mem.trim(u8, row, " "));
+        }
+    }.check;
+    s.worker = .{ .any_future = null, .result = {} };
+    try refuse(&s, a, win, words.tui.turn);
+    s.worker = null;
+    try t.expect(try Worker.ctl(&s, .{ .steer = "later" }));
+    try refuse(&s, a, win, words.tui.queued);
+    r.clearInputs();
+    try refuse(&s, a, win, "gw has no key. Set GW_KEY and restart Hanu.");
+    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key }) |err, why| {
+        gateways.fail = err;
+        try refuse(&s, a, win, why);
+    }
+    gateways.fail = null;
+    try t.expectEqual(0, gateways.saves);
+    gateways.key = true;
+    try s.decoder.feed(&s, "]slost");
+    defer if (s.next) |n| n.free(s.a);
+    try t.expect(s.quitting and s.overlay == null and gateways.saves == 1);
+    try t.expectEqualStrings("test", s.next.?.id);
+    try t.expectEqualStrings("{\"model\":\"gw/x\",\"effort\":\"high\"}", s.next.?.choice.?);
+    // The running engine never switches gateways.
+    try t.expectEqualStrings(edit_opts.model, r.selection().model);
 }
 
 // Capture every writer byte, including OSC, synchronization, and mode changes.

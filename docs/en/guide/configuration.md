@@ -37,7 +37,11 @@ Run `hanu status` and check for `Provider: local` and `Key: env LOCAL_KEY`. Run 
 
 A project inherits the user’s gateway (`y` becomes `local/y` under `local/x`); Hanu rejects a different configured prefix.
 
-Use the same names in `models.json`. `local/gpt-6.3-astra` can reuse the API, effort levels and window of `gpt-6.3-astra`, but needs its own `price` for a hard cost limit. To change providers, start Hanu with `--model` rather than `/model`.
+Use the same names in `models.json`. `local/gpt-6.3-astra` can reuse the API, effort levels and window of `gpt-6.3-astra`, but needs its own `price` for a hard cost limit.
+
+`/model` lists the models of both gateways. Choosing one on the other gateway restarts Hanu into the same session. If a provider has no entry in `models.json`, type the model yourself, for example `/model local/gpt-6.3-astra`. Hanu then uses the Responses API unless the catalog has an entry for the ID after the prefix. For another API, add the model with `a` in the picker.
+
+To add a gateway without editing the file, open `/config`, choose User and open Add provider. Fill in the name, URL and key variable, then save as described [below](#check-the-gateway-key). To change a gateway, open its row. If you change the URL, a saved key stays with the old address. Choose Replace to save one for the new address.
 
 ## Check the gateway key
 
@@ -57,7 +61,7 @@ Hanu never repairs the file automatically. A valid environment key still works. 
 
 To store a key in `/config`, choose User:
 
-1. Open Provider. Use `[` and `]` to choose the provider and `↑` and `↓` to move between fields. Check `base_url` and `api_key_env`. You can clear extra headers when changing destinations.
+1. Open Provider, or the row of a named provider. For the flat gateway, use `[` and `]` to choose the provider and `↑` and `↓` to move between fields. Check `base_url` and `api_key_env`. You can clear extra headers when changing destinations.
 2. On API key, choose Save or Replace. Press `↓` and type or paste the key. Blank input never deletes a key. Choose Remove to delete the record. Use environment requires a nonempty variable. If you unset it later, Hanu still checks for a matching saved key.
 3. Press `Enter` to stage. If you changed providers, choose a model or press `a` to add one. Separate supported efforts with commas, for example `low,high`. Use `[` and `]` to choose the default effort. Press `e` to edit a model’s prices in USD per million tokens. `Ctrl+G` returns to the Config list.
 4. Press `Ctrl+S`. Check the destination, header names and key source before pressing `Enter`. Non-loopback HTTP requires a second confirmation. After saving, choose Later to keep the current connection or Restart now to reload settings and resume this session.

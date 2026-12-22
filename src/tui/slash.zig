@@ -32,7 +32,7 @@ pub const registry = [_]Command{
     .{ .name = "/segment", .group = .session },
     .{ .name = "/cancel", .group = .session },
     .{ .name = "/ack-effects", .group = .session },
-    .{ .name = "/model", .group = .settings },
+    .{ .name = "/model", .group = .settings, .args = .optional, .usage = "[ID]" },
     .{ .name = "/effort", .group = .settings },
     .{ .name = "/theme", .group = .settings, .args = .optional, .usage = "[NAME]" },
     .{ .name = "/retry", .group = .settings, .args = .optional, .usage = "[on|off|status]", .subs = &.{ "status", "on", "off" } },

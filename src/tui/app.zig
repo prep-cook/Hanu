@@ -148,7 +148,7 @@ pub fn notify(s: *App, key: View.Prompt) !void {
 }
 
 /// Take a copy while the TTY owns the view. A worker never changes selection.
-pub fn modelCatalog(s: *App, a: A) !ModelChoice.Catalog {
+pub fn modelCatalog(s: *App, a: A, typed: ?[]const u8) !ModelChoice.Catalog {
     const service = s.selection.?;
     const live = blk: {
         try s.view.mutex.lock(s.io);
@@ -157,7 +157,7 @@ pub fn modelCatalog(s: *App, a: A) !ModelChoice.Catalog {
         copy.model = try a.dupe(u8, copy.model);
         break :blk copy;
     };
-    return service.load(service.ctx, a, live);
+    return service.load(service.ctx, a, live, typed);
 }
 
 /// Synchronous on the TTY. Do not run endTurn (which can start another
@@ -168,16 +168,27 @@ pub fn confirmModel(s: *App, a: A, opening: u64, choice: ModelChoice.Choice) !Mo
     if (mail.work and !mail.commands) try s.engine.drainCommands();
     // Draining can replace or dismiss the picker. No worker remains
     // to change it between this check and the synchronous save.
-    {
+    const elsewhere = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
         if (s.opened.load(.monotonic) != opening or s.overlay == null or s.overlay.? != .model) return error.StaleOpening;
         try s.view.hint.ensureTotalCapacity(s.a, @import("panel/model.zig").outcome_capacity);
-    }
+        break :blk choice.model != null and s.overlay.?.model.form.row().gateway != null;
+    };
     try s.engine.checkSelection();
+    // Allocate before the save: nothing may fail between it and the restart.
+    var next = if (elsewhere) try s.same() else null;
+    defer if (next) |n| n.free(s.a);
+    if (next) |*n| n.choice = try std.json.Stringify.valueAlloc(s.a, .{ .model = choice.model, .effort = @tagName(choice.effort) }, .{});
     const service = s.selection.?;
     const result = try service.confirm(service.ctx, a, s.engine.selection(), choice);
-    if (result.install) |selected| {
+    if (result.install != null and next != null) {
+        if (result.dir_sync_failed) std.log.warn("model saved, but the directory sync failed", .{});
+        s.view.mutex.lockUncancelable(s.io);
+        defer s.view.mutex.unlock(s.io);
+        s.reopen(next.?);
+        next = null;
+    } else if (result.install) |selected| {
         s.view.mutex.lockUncancelable(s.io);
         defer s.view.mutex.unlock(s.io);
         s.engine.install(selected);
@@ -412,7 +423,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                     .model => |save| model_request = try o.model.request(kept.allocator(), save),
                     .config => |action| if (action == .restart) {
                         if (!s.busy()) {
-                            s.reopen(try s.same());
+                            var next = try s.same();
+                            errdefer next.free(s.a);
+                            next.choice = try Commands.choice(s);
+                            s.reopen(next);
                             break :blk .close;
                         }
                     } else {

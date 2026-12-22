@@ -78,6 +78,12 @@ pub const Store = struct {
         return store.providers.contains(recordName(&buf, provider_name, api));
     }
 
+    /// The API of the key saved under this name.
+    pub fn savedApi(store: Store, provider_name: Text) ?Api {
+        var buf: [33]u8 = undefined;
+        return recordApi(store.providers.get(recordName(&buf, provider_name, .responses)) orelse return null) catch null;
+    }
+
     pub fn matchingKey(store: Store, cfg: Config) ?Text {
         if (!std.meta.eql(cfg.trusted_api orelse return null, cfg.api)) return null;
         var buf: [33]u8 = undefined;

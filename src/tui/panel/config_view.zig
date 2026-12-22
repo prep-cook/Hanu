@@ -22,6 +22,7 @@ const list_top = 4;
 fn labelFor(w: *const Words, r: Config.Row) Text {
     if (r.is("provider")) return w.provider;
     if (r.is("api_key")) return w.key_action;
+    if (r.is(Config.Connection.add_row)) return w.add_provider;
     return r.key;
 }
 
@@ -74,7 +75,7 @@ fn footer(f: *kit.Footer, c: *const Config, words: *const i18n.Strings) void {
         .list => {
             if (!c.busy and !r.locked(c.scope)) {
                 f.key(v.Key.enter, w.edit);
-                if (!Config.Connection.special(r) and r.target != null) f.key('r', w.reset);
+                if (if (Config.Connection.gatewayRow(r)) r.pending() else !Config.Connection.special(r) and r.target != null) f.key('r', w.reset);
             }
             if (!c.busy and c.count() != 0) f.add(Config.review_key, w.check);
             f.tabHint(words.settings.switch_tab);
@@ -252,11 +253,17 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
     const end = pal.write(win, top, 0, labelFor(w, row), .{ .fg = pal.accent, .bold = true });
     _ = kit.flushRight(pal, win, top, timing, .{ .fg = pal.subtle }, end +| 1);
     if (height < 2) return;
-    if (Config.Connection.special(row)) {
-        const state = &c.net.state;
+    if (row.is(Config.Connection.add_row)) return;
+    const launch = &c.net.state;
+    // On a named provider these two rows show its values, not the file's flat ones.
+    if (Config.Connection.special(row) or (launch.name.len != 0 and Config.Connection.connectionRow(row))) {
+        const state = for (launch.gateways) |*g| {
+            if (Config.Connection.gatewayRow(row) and std.mem.eql(u8, g.name, row.key[0 .. row.key.len - 1])) break g;
+        } else launch;
         const key = row.is("api_key");
-        const names = if (key) [_]Text{ words.settings.source, w.variable, w.file } else [_]Text{ w.provider, "model", "base_url" };
-        const vals = if (key) [_]Text{ try connection.keySource(a, words, state), state.variable, "~/.config/hanu/credentials" } else [_]Text{ row.value, state.model, if (state.mask_url) "*****" else state.base };
+        const names = if (key) [_]Text{ words.settings.source, w.variable, w.file } else if (Config.Connection.gatewayRow(row)) [_]Text{ "base_url", w.variable, words.settings.source } else [_]Text{ w.provider, "model", "base_url" };
+        const base = if (state.mask_url) "*****" else state.base;
+        const vals = if (key) [_]Text{ try connection.keySource(a, words, state), state.variable, "~/.config/hanu/credentials" } else if (Config.Connection.gatewayRow(row)) [_]Text{ base, state.variable, try connection.keySource(a, words, state) } else [_]Text{ if (state.name.len != 0) state.name else state.provider.label(), state.model, base };
         var col: u16 = 0;
         for (names) |name| col = @max(col, theme.width(name) + 2);
         for (names, vals, 0..) |name, val, i| {

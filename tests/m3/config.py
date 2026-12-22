@@ -25,13 +25,13 @@ def main():
         term.submit('/config', None)
         see(term, 'Write to: User')
         user_before = user.read_bytes()
-        keys(DOWN * 12 + b'\r', 'Enter stage')  # inherited --effort
+        keys(DOWN * 13 + b'\r', 'Enter stage')  # inherited --effort
         see(term, 'Source     flag')
         keys(b'\r\x13', 'No pending changes')
         assert user.read_bytes() == user_before
         keys(END, 'Applies on next start')
         keys(HOME + b']', 'User only')
-        keys(b'\r' + DOWN * 7 + b'\r', 'Enter stage')
+        keys(b'\r' + DOWN * 8 + b'\r', 'Enter stage')
         keys(b']\r', 'Pending: 1')  # ws -> sse
         keys(b'[', 'Save or discard')
         keys(DOWN + b'\r \r', 'User only')  # store

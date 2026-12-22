@@ -62,42 +62,72 @@ pub fn PanelIO(comptime App: type) type {
             list.index.live(list.arena.allocator(), git.git_branch, git.git_common_dir) catch {};
         }
 
-        fn readModel(s: *App, mode: Model.Mode, draft: ?Choice.Choice) !Model {
+        /// Without an effort, start on the running one or on the default of model `id`.
+        fn readModel(s: *App, mode: Model.Mode, id: ?[]const u8, effort: ?m.Effort) !Model {
             var arena = std.heap.ArenaAllocator.init(s.a);
             errdefer arena.deinit();
-            const catalog = try s.modelCatalog(arena.allocator());
+            const catalog = try s.modelCatalog(arena.allocator(), id);
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             const live = s.view.model;
-            const id = if (draft) |d| d.model orelse live else live;
-            const effort = if (draft) |d| d.effort else std.meta.stringToEnum(m.Effort, s.view.effort);
-            const form = try Model.Form.init(catalog.rows, live, id, effort, mode);
-            return .{ .arena = arena, .versions = catalog.versions, .form = form };
+            // Effort stays on the live connection even if the ID now names another gateway.
+            if (mode == .effort) for (catalog.rows) |*r| {
+                if (r.gateway != null and std.mem.eql(u8, r.model, live)) r.levels = s.engine.selection().levels;
+            };
+            var form = try Model.Form.init(catalog.rows, live, id orelse live, effort orelse std.meta.stringToEnum(m.Effort, s.view.effort), mode);
+            if (effort == null and form.picker.selected != form.live) form.effort = form.row().effort;
+            return .{ .arena = arena, .versions = catalog.versions, .form = form, .unlisted = catalog.unlisted };
         }
 
-        pub fn openModel(s: *App, mode: Model.Mode) !void {
+        /// Whether the picker opened. `typed` starts on that model, listed or not.
+        pub fn openModel(s: *App, mode: Model.Mode, typed: ?[]const u8) !bool {
             const words = &i18n.of(s.view.lang).picker;
-            if (s.selection == null) return s.note(words.read);
+            if (s.selection == null) {
+                try s.note(words.read);
+                return false;
+            }
             const opening = s.opened.load(.monotonic);
-            var result = readModel(s, mode, null);
+            var result = readModel(s, mode, typed, null);
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
             if (s.opened.load(.monotonic) != opening or s.overlay != null) {
                 if (result) |*panel| panel.deinit() else |_| {}
-                return;
+                return false;
             }
-            const panel = result catch return s.view.note(words.read);
+            const panel = result catch |err| {
+                try s.view.note(if (err == error.UnknownModel) words.args else words.read);
+                return false;
+            };
             s.closeOverlay();
             s.overlay = .{ .model = panel };
+            return true;
+        }
+
+        /// Why a pick on another gateway cannot replace this process now, or null.
+        fn blocked(s: *App, req: Choice.Choice) !?[]const u8 {
+            {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                const o = if (s.overlay) |*o| o else return null;
+                if (o.* != .model or req.model == null or o.model.form.row().gateway == null) return null;
+            }
+            return @import("commands.zig").Commands(App).unsettled(s);
         }
 
         pub fn modelAction(s: *App, a: A, opening: u64, req: Choice.Choice) void {
+            const why = blocked(s, req) catch i18n.of(s.view.lang).picker.busy;
+            if (why) |text| {
+                s.view.mutex.lockUncancelable(s.io);
+                defer s.view.mutex.unlock(s.io);
+                if (s.opened.load(.monotonic) == opening and s.overlay != null and s.overlay.? == .model) s.overlay.?.model.notice = .{ .text = text };
+                return;
+            }
             const result = s.confirmModel(a, opening, req);
             // A masked save changed the User layer. Reload its versions and
             // model-bound settings so `s` can apply the draft without a write.
             var refreshed: ?Model = null;
             if (result) |done| {
-                if (done.project) refreshed = readModel(s, if (req.model == null) .effort else .model, req) catch null;
+                if (done.project) refreshed = readModel(s, if (req.model == null) .effort else .model, req.model, req.effort) catch null;
             } else |_| {}
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -113,12 +143,19 @@ pub fn PanelIO(comptime App: type) type {
                     error.Busy => .{ .text = words.busy },
                     error.FileChanged => .{ .text = words.stale },
                     error.RestartRequired => .{ .text = words.restart },
+                    error.ProviderBaseConflict => .{ .text = words.base_url },
                     error.UnsupportedEffort, error.EffortRequired => .{ .apply = words.invalid_effort },
-                    error.InvalidConfig => .{ .apply = words.invalid },
+                    error.InvalidConfig => if (req.save) .{ .apply = words.invalid } else .{ .text = words.budget },
+                    error.WorkerKey => .{ .text = words.worker_key },
                     else => if (req.save) .{ .apply = words.failed } else .{ .text = words.read },
                 };
                 return;
             };
+            if (done.no_key) |missing| {
+                const text = p.arena.allocator().print("{s}{s}{s}{s}", .{ missing.provider, words.no_key[0], missing.variable, words.no_key[1] });
+                p.notice = .{ .text = text catch words.read };
+                return;
+            }
             if (done.env) |name| {
                 p.notice = .{ .apply = std.fmt.bufPrint(&p.message, "{s} {s}", .{ name, words.locked }) catch words.failed };
                 return;
@@ -182,6 +219,9 @@ pub fn PanelIO(comptime App: type) type {
                     error.InvalidArguments => .bad_args,
                     error.MissingSecret => .reenter,
                     error.DuplicateEntry => .duplicate,
+                    error.InvalidName => .bad_name,
+                    error.ReservedVariable => .taken,
+                    error.Unsaved => .dirty,
                     error.FileChanged => .stale,
                     error.InvalidTheme => .bad_theme,
                     error.AccessDenied, error.PermissionDenied, error.UnsafeFile, error.UnsafeDirectory, error.MissingConfigHome => .failed,
