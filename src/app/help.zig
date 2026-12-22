@@ -27,6 +27,7 @@ pub fn help(topic: cli.Topic) Text {
             .agent => agent_help,
             .advisor => advisor_help,
             .probe => probe_help,
+            .setup => setup_help,
             .status => status_help,
             .task => task_help,
             .help => top_help,
@@ -160,6 +161,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  list and show print a table; -f json for scripts, -c COLUMN to pick columns
     \\
     \\Setup and checks
+    \\  hanu setup                           choose the look, provider, key and model
     \\  hanu status                          show the next launch and key source offline
     \\  hanu probe [--transport ws|sse]      test the gateway; exit 77 without a key
     \\
@@ -251,6 +253,16 @@ const advisor_help =
     \\Examples
     \\  hanu advisor
     \\  hanu advisor -p 'review the plan in PLAN.md'
+    \\
+;
+
+const setup_help =
+    \\Usage: hanu [-C DIR] setup
+    \\
+    \\Choose the look, provider, key and model on a terminal, then save them in
+    \\~/.config/hanu. It asks the provider for its models and sends no prompt.
+    \\Nothing is written before the last screen. The first plain 'hanu' without a
+    \\user config or a saved key starts the same way.
     \\
 ;
 

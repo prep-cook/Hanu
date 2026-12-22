@@ -177,7 +177,7 @@ pub fn gateway(gpa: A, arena: A, io: Io, base: Text, id: ?Text, auth: GatewayAut
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const tmp = ar.allocator();
-    const url = if (id) |name| try tmp.print("{s}/models/{f}", .{ base, std.fmt.alt(std.Uri.Component{ .raw = name }, .formatEscaped) }) else try tmp.print("{s}/models", .{base});
+    const url = if (id) |name| try tmp.print("{s}/models/{f}", .{ base, std.fmt.alt(std.Uri.Component{ .raw = name }, .formatEscaped) }) else try tmp.print("{s}/models{s}", .{ base, if (auth.api == .messages) "?limit=1000" else "" });
     const bytes = try bounded(gpa, tmp, io, .{
         .url = url,
         .limit = 2 * 1024 * 1024,

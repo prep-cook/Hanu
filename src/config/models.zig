@@ -461,6 +461,7 @@ pub const Selection = struct {
 
     catalogs: std.EnumArray(Source, ?Text) = .initFill(null),
     user: ?Directory = null,
+    project: bool = true,
 
     fn inherit(s: *const Selection, a: A, dir: *Directory) !void {
         if (s.providers.count() == 0) return;
@@ -491,9 +492,10 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
     var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic };
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
-        if (source == .project) {
-            if (trusted) |selection| try selection.capture(a, dir);
-        }
+        if (source == .project) if (trusted) |selection| {
+            try selection.capture(a, dir);
+            if (!selection.project) continue;
+        };
         d.source = source;
         const path = if (source == .user) user orelse continue else files.Path{ .relative = project_dir };
         const bytes = if (staged != null and staged.?.target == source) staged.?.bytes else null;

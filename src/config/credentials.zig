@@ -84,6 +84,11 @@ pub const Store = struct {
         return recordApi(store.providers.get(recordName(&buf, provider_name, .responses)) orelse return null) catch null;
     }
 
+    /// The URL the flat gateway's saved record for this API belongs to.
+    pub fn base(store: Store, api: Api) ?Text {
+        return (store.providers.get(flatName(api)) orelse return null).object.get("base").?.string;
+    }
+
     pub fn matchingKey(store: Store, cfg: Config) ?Text {
         if (!std.meta.eql(cfg.trusted_api orelse return null, cfg.api)) return null;
         var buf: [33]u8 = undefined;

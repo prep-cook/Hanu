@@ -17,14 +17,14 @@ const A = std.mem.Allocator;
 const Text = []const u8;
 const eql = std.mem.eql;
 
-fn api(p: Net.Provider) transport.Api {
+pub fn api(p: Net.Provider) transport.Api {
     return switch (p) {
         .responses => .responses,
         .messages => .messages,
         inline else => |v| .{ .chat_completions = @field(transport.Profile, @tagName(v)) },
     };
 }
-fn kind(p: transport.Api) Net.Provider {
+pub fn kind(p: transport.Api) Net.Provider {
     return switch (p) {
         .responses => .responses,
         .messages => .messages,
@@ -34,7 +34,7 @@ fn kind(p: transport.Api) Net.Provider {
     };
 }
 
-fn fields(a: A, id: Text, entry: models.Entry) !Net.Fields {
+pub fn fields(a: A, id: Text, entry: models.Entry) !Net.Fields {
     var out = Net.Fields.initFill("");
     out.set(.id, id);
     if (entry.context_window) |v| out.set(.context_window, try a.print("{d}", .{v}));
@@ -177,7 +177,7 @@ fn keyFor(ctx: *const Adapter, cfg: config.Config, store: config.credentials.Sto
 
 fn preview(ctx: *const Adapter, a: A, opts: config.ExplainOptions) !config.Inputs {
     var staged: schema.Preview = .{ .options = opts };
-    return config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .{ .purpose = .run, .preview = &staged }, true);
+    return config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .{ .purpose = .run, .project = ctx.in_project, .preview = &staged }, true);
 }
 
 // Compare decoded entries, not whitespace. Keep number strings exact.

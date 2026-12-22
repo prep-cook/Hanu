@@ -148,6 +148,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
                 args.action = .task;
                 args.flags = rest;
             },
+            .setup => args.action = .setup,
             .probe => args.action = .probe,
             .status => args.action = .status,
             .agent => args.role = .agent,
