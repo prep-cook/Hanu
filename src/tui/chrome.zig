@@ -428,7 +428,7 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
         used = kit.dim(pal, left, y, used, try a.print("{s} {d}", .{ chat.bg, known }));
     }
     if (hint.len > 0 and left.width -| used > 3) {
-        const action = if (s.feedback.items.len != 0) s.prompt == .copy_usage else s.prompt != null and s.prompt != .editor_limit;
+        const action = if (s.feedback.items.len != 0) s.prompt == .copy_usage else s.prompt != null and s.prompt != .editor_limit and s.prompt != .paste_limit;
         const space = left.width -| used -| @as(u16, if (used == 0) 0 else 3);
         if (!action or theme.width(hint) <= space) {
             if (used != 0) used = kit.separator(pal, left, y, used, .default);

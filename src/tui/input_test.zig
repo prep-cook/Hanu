@@ -14,6 +14,7 @@ const Capture = struct {
     a: A,
     e: Editor = .{},
     submits: usize = 0,
+    refused: usize = 0,
     pages: usize = 0,
     mouse: ?Mouse = null,
     queries: usize = 0,
@@ -35,7 +36,7 @@ const Capture = struct {
             .query => s.queries += 1,
             .keyboard => {},
             .paste_start => s.e.startPaste(),
-            .paste_end => try s.e.endPaste(s.a),
+            .paste_end => s.refused += @intFromBool(try s.e.endPaste(s.a) == .too_long),
             .invalid_text => {},
             .unbound => s.e.interrupt(),
             .cursor_position => |p| s.cursor = .{ p.row, p.col },
@@ -796,8 +797,85 @@ test "a paste inside a search query stays text; placeholders count toward the 64
     try pasteInto(&h, &dec, &big);
     try t.expectEqual(4, h.e.bytes.items.len);
     try pasteInto(&h, &dec, &@as([20]u8, @splat('z')));
+    try t.expectEqual(4, h.e.bytes.items.len);
+    try t.expectEqual(1, h.refused);
+    try pasteInto(&h, &dec, "zzzzzzzzzz");
     try t.expectEqual(4 + 10, h.e.bytes.items.len);
     try t.expectEqual(Action.too_long, try h.e.press(h.a, .{ .codepoint = 'q', .text = "qqqqqqqqqqq" }, false, false, 0));
+}
+
+test "a paste that does not fit whole is refused and leaves the draft" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    const full = @as([Editor.limit - 1]u8, @splat('y'));
+    try h.e.set(h.a, &full);
+    try pasteInto(&h, &dec, "好X");
+    try t.expectEqualStrings(&full, h.e.bytes.items);
+    h.e.clear(h.a);
+    try dec.feed(&h, "ab\x1b[D");
+    try pasteInto(&h, &dec, &@as([Editor.limit * 3]u8, @splat('z')));
+    try t.expectEqualStrings("ab", h.e.bytes.items);
+    try t.expect(h.e.cursor == 1 and h.refused == 2 and h.e.pastes.items.len == 0);
+}
+
+test "a paste goes in as one piece before text it could join" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try h.e.set(h.a, "🇺🇸");
+    h.e.cursor = 0;
+    try pasteInto(&h, &dec, "🇨🇦");
+    try t.expectEqualStrings("🇨🇦🇺🇸", h.e.bytes.items);
+    try t.expectEqual("🇨🇦".len, h.e.cursor);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings("🇺🇸", h.e.bytes.items);
+}
+
+test "a paste whose opener expired in pieces never submits" {
+    const t = std.testing;
+    const text = "\x1b[200~one\ntwo\x1b[201~";
+    // Bit `i` of `cuts`: the wait after byte `i` of the opener outlasts the deadline.
+    for (0..1 << 5) |cuts| {
+        var h: Capture = .{ .a = t.allocator };
+        defer h.e.deinit(h.a);
+        var dec: Decoder = .{};
+        for (text, 0..) |b, i| {
+            try dec.feed(&h, &.{b});
+            if (i < 5 and cuts >> @intCast(i) & 1 != 0) try dec.expire(&h);
+        }
+        try t.expect(h.submits == 0 and dec.late == 0);
+        try t.expectEqualStrings("one\ntwo", h.e.bytes.items);
+    }
+    // After Escape, `[` is text as soon as anything else follows.
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    try dec.feed(&h, "\x1b");
+    try dec.expire(&h);
+    try dec.feed(&h, "[");
+    try dec.expire(&h);
+    try t.expectEqual(0, h.e.bytes.items.len);
+    try dec.feed(&h, "x\x1b");
+    try dec.expire(&h);
+    try dec.feed(&h, "[2x");
+    try t.expectEqualStrings("[x[2x", h.e.bytes.items);
+}
+
+test "a terminal reply whose ESC expired is still a reply" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{ .cpr_pending = 1 };
+    for ([_][]const u8{ "]11;rgb:ffff/ffff/ffff\x07", "[24;80R" }) |rest| {
+        try dec.feed(&h, "\x1b");
+        try dec.expire(&h);
+        try dec.feed(&h, rest);
+    }
+    try t.expect(h.light.? and h.e.bytes.items.len == 0 and dec.cpr_pending == 0);
+    try t.expectEqual([2]u16{ 23, 79 }, h.cursor.?);
 }
 
 test "text recalled from history never aliases a live placeholder" {

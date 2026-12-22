@@ -316,7 +316,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                         if (s.overlay) |*o| if (o.* == .settings) o.settings.config.rejectHiddenInput();
                     }
                 }
-            } else try s.editor.endPaste(s.a);
+            } else if (try s.editor.endPaste(s.a) == .too_long) try s.notify(.paste_limit);
             s.paste_overlay = null;
         },
         .cursor_position => |p| {
@@ -676,15 +676,25 @@ pub fn awaitCaret(s: *App, ms: i64) !?[2]u16 {
     // A Ctrl+Z read meanwhile releases the terminal: stop reading it.
     // An earlier request's reply says nothing about now: wait for the last.
     while (s.decoder.cpr_pending != 0 and !s.quitting and s.held) {
-        const left = @max(0, deadline - Io.Clock.awake.now(s.io).toMilliseconds());
-        const ready = try term.waitReady(s.io, Terminal.ttyFd(s), s.wake_fds[0], @intCast(left));
-        if (ready.count == 0) {
+        const left: i32 = @intCast(@max(0, deadline - Io.Clock.awake.now(s.io).toMilliseconds()));
+        const ready = try term.waitReady(s.io, Terminal.ttyFd(s), s.wake_fds[0], @min(left, s.escapeWait() orelse left));
+        if (ready.count != 0) {
+            if (!try s.pump(ready)) break;
+        } else if (s.escapeWait() == 0) {
+            try s.decoder.expire(s);
+        } else if (left == 0) {
             s.caret = null;
             s.decoder.cpr_pending = 0;
-        } else if (!try s.pump(ready)) break;
+        }
     }
     s.repaint = true;
     return s.caret;
+}
+
+/// How long the decoder still holds a partial sequence, or null for none that expires.
+fn escapeWait(s: *App) ?i32 {
+    if (!s.decoder.expires()) return null;
+    return @intCast(std.math.clamp(s.esc_at - Io.Clock.awake.now(s.io).toMilliseconds(), 0, 1000));
 }
 
 /// Treat EOF and terminal read errors as SIGHUP, including during a caret wait.
@@ -756,15 +766,12 @@ pub fn loop(s: *App) !void {
             if (left == 0) s.editor.armed = null;
             timeout = if (timeout < 0) left else @min(left, timeout);
         }
-        if (s.decoder.len != 0 and !s.decoder.pasting) {
-            const left: i32 = @intCast(std.math.clamp(s.esc_at - Io.Clock.awake.now(s.io).toMilliseconds(), 0, 1000));
-            timeout = if (timeout < 0) left else @min(left, timeout);
-        }
+        if (s.escapeWait()) |left| timeout = if (timeout < 0) left else @min(left, timeout);
         // In the background, check for `fg` on each wake and every second.
         if (!s.held) timeout = 1000;
         var ready = try term.waitReady(s.io, Terminal.ttyFd(s), s.wake_fds[0], timeout);
         if (ready.count == 0) s.repaint = true;
-        if (ready.count == 0 and s.decoder.len != 0 and !s.decoder.pasting and Io.Clock.awake.now(s.io).toMilliseconds() >= s.esc_at) try s.decoder.expire(s);
+        if (ready.count == 0 and s.escapeWait() == 0) try s.decoder.expire(s);
         while (ready.count > 0 and !s.quitting) {
             if (!try s.pump(ready)) return;
             ready = try term.waitReady(s.io, Terminal.ttyFd(s), s.wake_fds[0], 0);

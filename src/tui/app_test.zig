@@ -2290,6 +2290,9 @@ test "keys read while waiting for the caret keep their Escape deadline" {
         try t.expect(try app.awaitCaret(200) != null);
         try t.expectEqual(1, app.decoder.len);
         try t.expect(app.esc_at > before);
+        // Without a report the wait outlasts that deadline: Escape was a key.
+        try t.expect(try app.awaitCaret(200) == null);
+        try t.expectEqual(0, app.decoder.len);
     } else return error.SkipZigTest;
 }
 

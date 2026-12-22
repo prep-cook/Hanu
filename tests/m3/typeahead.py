@@ -1,4 +1,4 @@
-"""Input that arrives before the first frame or after the key that quits."""
+"""Input that arrives before the first frame, in pieces, or after the key that quits."""
 import json, os, pathlib, signal, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, locate, setup, users, wait
@@ -84,6 +84,31 @@ def reopens():
     print('PASS typeahead: /tui before the first frame reopens the session', flush=True)
 
 
+def pastes():
+    """ESC acts as a key before the rest of the opener arrives; the text stays a paste."""
+    with Lab('paste', reply) as lab, Terminal('paste') as t:
+        for cut in (1, 2, 4):
+            opener = b'\x1b[200~'
+            os.write(t.fd, b'/')
+            shows(t, 'Esc close')
+            if cut == 1:
+                os.write(t.fd, opener[:1])
+                wait(lambda: t.pump(.02) or 'Esc close' not in '\n'.join(t.screen.lines()), 'Escape')
+            else:
+                os.write(t.fd, opener[:cut])
+                t.pump(.7)  # past the time a partial sequence may take
+            os.write(t.fd, opener[cut:] + b'one\ntwo')
+            os.write(t.fd, b'\x1b[201~!')
+            shows(t, 'two!')
+            assert '❯ /one' in '\n'.join(t.screen.lines()) and not lab.wires, (cut, t.screen.lines())
+            os.write(t.fd, b'\x03')
+            shows(t, 'Message Hanu')
+        os.write(t.fd, b'\x1b[200~' + b'x' * 70000 + b'\x1b[201~')
+        shows(t, 'Paste too long')
+        shows(t, 'Message Hanu')
+    print('PASS typeahead: a split paste opener, a paste over the limit', flush=True)
+
+
 def quits():
     """Nothing after the key that quits is carried out."""
     with Lab('quit', reply) as lab:
@@ -100,6 +125,6 @@ def quits():
 
 if __name__ == '__main__':
     setup()
-    cases = dict(forks=forks, prompts=prompts, quits=quits, reopens=reopens)
+    cases = dict(forks=forks, prompts=prompts, pastes=pastes, quits=quits, reopens=reopens)
     for name in sys.argv[1:] or cases:
         cases[name]()

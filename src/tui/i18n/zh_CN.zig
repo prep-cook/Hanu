@@ -76,6 +76,7 @@ pub const strings: Strings = .{
         .pasted_lines = "粘贴内容：",
         .exit_again = "1.5s 内再按一次 Ctrl+C 退出",
         .editor_limit = "输入上限：64 KiB",
+        .paste_limit = "粘贴的内容过长，输入上限：64 KiB",
         .api_warning = "警告：未确认 API，暂用 Responses",
         .no_call = "对话记录中没有 Bash 调用",
         .list_themes = "无法列出主题",

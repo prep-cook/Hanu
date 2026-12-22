@@ -94,7 +94,11 @@ pub const Decoder = struct {
     /// Outstanding `CSI 6n` requests. A reply looks like Shift+F3 in legacy
     /// encodings, so `CSI row;col R` is a position only while one is pending.
     cpr_pending: u8 = 0,
+    /// Bytes of `start` that expired before the rest arrived, as over a slow
+    /// link: the ESC became a key, and what follows may still open the paste.
+    late: usize = 0,
 
+    const start = "\x1b[200~";
     const end = "\x1b[201~";
 
     fn key(s: *Decoder, h: anytype, k: v.Key) !void {
@@ -104,7 +108,7 @@ pub const Decoder = struct {
     /// Only a bounded numeric keyboard CSI is delegated to the vaxis key parser. Mouse
     /// coordinates and unrecognized terminal replies never enter the text editor.
     fn seq(s: *Decoder, h: anytype, b: []const u8) !void {
-        if (mem.eql(u8, b, "\x1b[200~")) {
+        if (mem.eql(u8, b, start)) {
             try h.event(.paste_start);
             s.paste_changed = false;
             s.pasting = true;
@@ -166,6 +170,15 @@ pub const Decoder = struct {
                 }
             }
             return b.len;
+        }
+        if (s.late != 0) {
+            const rest = start[s.late..];
+            if (b.len < rest.len and mem.startsWith(u8, rest, b)) return 0;
+            s.late = 0;
+            if (mem.startsWith(u8, b, rest)) {
+                try s.seq(h, start);
+                return rest.len;
+            }
         }
         const ch = b[0];
         if (s.pasting) {
@@ -307,6 +320,12 @@ pub const Decoder = struct {
         defer std.crypto.secureZero(u8, s.buf[s.len..]);
         errdefer s.len = 0;
         const holding = holds(h);
+        // The ESC that expired while a query was out began its reply after all.
+        if (s.late == 1 and s.len == 0 and s.cpr_pending != 0 and bytes.len != 0 and (bytes[0] == '[' or bytes[0] == ']')) {
+            s.buf[0] = 27;
+            s.len = 1;
+            s.late = 0;
+        }
         var rest = bytes;
         while (rest.len != 0) {
             const n = @min(s.buf.len - s.len, rest.len);
@@ -334,11 +353,20 @@ pub const Decoder = struct {
         return if (comptime @hasField(@TypeOf(h.*), "held")) h.held else false;
     }
 
+    /// Whether the held bytes stop waiting for the rest of their sequence. What
+    /// may still continue `start` waits for the next byte, whenever it comes.
+    pub fn expires(s: *const Decoder) bool {
+        return s.len != 0 and !s.pasting and s.late == 0;
+    }
+
     pub fn expire(s: *Decoder, h: anytype) !void {
+        if (!s.expires()) return;
         defer std.crypto.secureZero(u8, &s.buf);
         s.discard_mouse = false;
-        if (!s.pasting and s.len != 0 and s.buf[0] >= 128) try h.event(.invalid_text);
-        if (!s.pasting and s.len == 1 and s.buf[0] == 27) try s.key(h, .{ .codepoint = v.Key.escape });
+        const b = s.buf[0..s.len];
         s.len = 0;
+        if (b[0] >= 128) try h.event(.invalid_text);
+        if (b.len == 1 and b[0] == 27) try s.key(h, .{ .codepoint = v.Key.escape });
+        if (mem.startsWith(u8, start, b)) s.late = b.len;
     }
 };

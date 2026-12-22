@@ -97,6 +97,7 @@ pub const Chat = struct {
     pasted_lines: []const u8,
     exit_again: []const u8,
     editor_limit: []const u8,
+    paste_limit: []const u8,
     api_warning: []const u8,
     no_call: []const u8,
     list_themes: []const u8,
