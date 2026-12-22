@@ -1,31 +1,134 @@
 # Commands and keys
 
-Run `hanu setup` to choose the [look, provider, key and model](configuration.md#set-up-a-provider).
+In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs or completes a command that needs an argument, `Esc` closes) or `/help` to see the keys.
 
-Run `hanu status` in the project directory to preview the model, provider, reasoning effort and key source for the next launch. Hanu reads the current files, environment and flags without opening a session or contacting the provider. It never shows the key.
+[Ask and interrupt](#ask-and-interrupt) · [Look at output](#look-at-output) · [Switch model or provider](#switch-model-or-provider) · [Sessions](#sessions) · [Background tasks](#background-tasks) · [Fullscreen and mouse](#fullscreen-and-mouse) · [Settings and usage](#settings-and-usage) · [From the shell](#from-the-shell)
 
-`hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill`, `mcp` and `config`; `hanu help mcp [ACTION]` lists the MCP commands or explains one action; `hanu help task` covers background tasks. Every `list` and `show` prints a table; `-f json` suits scripts, and repeatable `-c COLUMN` chooses columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.
+## Ask and interrupt
 
-In an empty composer, type `/` to browse commands or `/help` to see the keys. Chat shows `Message Hanu… (/ for commands, /help for keys)` when the line fits. The footer shows `Enter send` for a message and `Enter queue` during a turn. Hanu leaves out hints that do not fit.
-
-| Goal | In the TUI |
+| Key or command | Effect |
 |---|---|
-| Send or steer | `Enter` submits (queues as steering while busy); `Alt+Enter` / `Shift+Enter` inserts a newline; `Tab` completes; supports multiline navigation, word editing and input history. `Ctrl+Y` / `Alt+Y` yank text erased by `Ctrl+U/K/W`, `Ctrl+_` undoes, `Ctrl+R` searches input history (type to narrow, `Ctrl+R` or `↑` for older, `Enter` edits the match, `Esc` or `Ctrl+G` keeps the draft). Multi-line paste submits once on `Enter`; a paste of 20+ lines or 2 KiB shows as one `[pasted N lines]` or `[pasted N KiB]` token sent in full. |
-| Edit queued messages | With an empty editor, `Alt+↑` takes back the newest unsent message; `↑` still navigates history. Canceling pauses the queue; the next message sends paused inputs first, in order. Queued messages are not saved on exit. |
-| Choose a model | `/model` lists the catalog with context window and price: `↑`/`↓` select a model, `←`/`→` its reasoning effort. `Enter` saves the choice as your default and applies it from the next turn; `s` applies it to this session only. Choosing a model on another provider restarts Hanu into the same session. `/model name/ID` selects a model that is not listed. `/effort` changes only the effort and saves only while you are using your default model. |
-| Inspect context | Finished output stays in the terminal scrollback. `Ctrl+O` (or `PgUp`, or `Home` on an empty draft) opens a full-window transcript viewer with every cell expanded; inside it, `Ctrl+T` toggles Thinking. `/context` lists committed context rows largest first, with kind, turn, preview, size and share (`r` switches to file order, `Enter` opens a row, `i` shows the raw file, `y` copies the file). `/compact [focus]` asks the model to shorten its own context; Hanu sends only that request. `q` / `Esc` closes full-window views. |
-| Inspect progress | `Ctrl+T` opens Progress with `main` and the first 100 background tasks, its todo bar or state and elapsed time (`1`–`9` jump, `Enter` expands todo items, `o` follows live, `[` `]` switch lines). The model keeps the plan in `$HANU_TODO_FILE`; while busy, the status row shows `todo 3/6 ▸ <current item>`. |
-| Running Bash commands | The main view shows the command count and the latest command below the transcript. Press `Ctrl+O` to see live output. Failed calls keep their last lines in the main view. In Advisor on Responses, `Ctrl+B` moves the running command to the background. The status row shows the shortcut after 2 seconds. In tmux, press `Ctrl+B` twice. |
-| Bash logs | `Ctrl+P` opens Pager for a single call or `/logs` for multiple calls. In `/logs`, `f` filters failures/anomalies, `/` filters live, `↑`/`↓` selects, `Enter` opens, `c` views the full command and `b`/`Esc` returns. In Pager, `/` searches (smart case: lowercase matches either case) and `Home`/`End` jumps to the first/last 512 KiB. |
-| Click in full-window views | In `/help`, `/logs`, `/context`, `/rewind`, Bash command and log viewers, Progress and the `Ctrl+O` viewer, click a footer label to press its key. Click a list row to select it. Clicking the selected row acts like `Enter`, even on the initial selection. In `/rewind` this rewinds to that node. Narrow windows hide some labels, but the keys still work. |
-| Click in Settings | Click a tab, a view name or a footer hint. In Config, click a row to select it and click the selected row to edit it. Click a field to place the cursor. A click in a masked field only moves focus. Use the labelled actions to remove an entry, save or restart. |
-| Click in `/model` and `/effort` | Click a model or effort to change the draft. Click the `Enter` label to save or the `s` label to apply it for this session. While either panel is open, the wheel controls the picker and Hanu receives mouse events across the pane. To select text, drag while holding your terminal’s selection modifier (`Shift`, or `Option` in some macOS terminals). Close the panel to restore normal scrolling and selection. |
-| Click in `/resume` | Click a session to select it and click the selected one to resume it. Click a footer hint, or `Ctrl+A` on the scope line, to press its key. The wheel moves the list. While the list is open Hanu receives mouse events across the pane, as in `/model`. |
-| Copy and links | In the main view, mouse selection and `Cmd`/`Ctrl`-click on links are the terminal's own. In full-window views, left-drag, double-click or triple-click copies via OSC 52 on release, and `y` copies the selection or loaded text; `/copy`, `/copy code` and `/copy bash` copy the latest answer, code fence or full Bash output. `Ctrl`+click opens links (`open` on macOS, `xdg-open` on Linux, falling back to OSC 52 copy over SSH/headless). |
-| Branch and recover | `/rewind` opens the boundary picker (`Enter` confirms), `/rewind ID` jumps directly, `/branch NAME [ID]` creates or switches branches, `/clear` returns to root and `/ack-effects` unlocks pending crash effects once you have checked them; it never reruns a command. |
-| Advisor background tasks | In interactive `hanu advisor` on Responses, the model stages `hanu task watch --timeout-s N -- '<cmd>'` (1–86400 seconds) and `hanu task cancel ID` in Bash. Auto-wake allows 6 requests per human cycle. The TUI shows `N tasks`, the first rows in slot order and `+N` for hidden tasks. `/bg ls` lists the first 100 tasks. Use `/bg cancel ID` or `/bg cancel all` to stop tasks and `/pager bg-…` to read an archive. Only on the flat gateway can you supply a separate worker key. Set `worker_api_key_env` or `HANU_WORKER_API_KEY_ENV` to its variable name. Bash can read that key, the parent key never reaches Bash, and workers do not pass it on. |
-| Switch the display mode | `/tui fullscreen` moves the conversation to its own full screen; `/tui default` returns it to the terminal scrollback. Both save the setting and restart Hanu in the same session, so finish the turn, queued messages and background tasks first. `/tui` shows the current mode. While `HANU_TUI` is set, the command cannot switch. |
-| Fullscreen chat keys | These work only after `/tui fullscreen`. `Ctrl+O` or a click opens and closes a group of commands in place. `Ctrl+F` finds text in the conversation: type the query and press `Enter`, use `n` and `N` for the next and previous match, and press `Esc` to return. The wheel, `PgUp` and `PgDn` scroll. On an empty draft, `Home` goes to the start and `End` follows new output again. |
-| Control, themes and help | `/retry` checks status, `/retry on` / `/retry off` toggles automatic retries and `/segment` resets the connection segment. While busy, `Esc` / `Ctrl+C` or `/cancel` cancels (an open `/` popup takes `Esc` first); when idle, `Ctrl+C` clears the draft, and double `Ctrl+C` within 1.5 s on an empty prompt or `/exit` exits. `Ctrl+Z` suspends Hanu as a shell job (`fg` brings it back); SIGTERM and SIGHUP exit like `/exit`, handing the terminal back first; after SIGHUP or in the background, Hanu's last terminal write is that handback's mode reset (best effort after SIGHUP): the exit line is dropped and `/resume` does not relaunch. `/theme` cycles built-in and user themes, or `/theme NAME` selects/reloads directly (local redraw only, works while busy). `/image PATH` previews a local image without writing it to model context; local Markdown images in assistant replies render automatically. `/` opens the grouped command popup (`Tab` completes, `Enter` runs, `Esc` closes); `/skill NAME` requests an indexed Skill; `/help` shows shortcuts. |
+| `Enter` | Send. During a turn, queue the message to steer it |
+| `Alt+Enter`, `Shift+Enter` | New line |
+| `Alt+↑` on an empty draft | Take back the newest queued message |
+| `Esc`, `Ctrl+C`, `/cancel` | Cancel the turn and pause the queue. The next message sends the paused ones first |
+| `Ctrl+C` when idle | Clear the draft. Twice within 1.5 s on an empty draft exits |
+| `/exit` | Exit. Queued messages are not saved |
+| `Ctrl+Z` | Suspend; `fg` returns |
+| `Ctrl+R` | Search input history: type, `Ctrl+R` or `↑` for older, `Enter` edits, `Esc` keeps your draft |
+| `Ctrl+A` / `Ctrl+E`, `Alt+B` / `Alt+F` | Line start or end; move by word |
+| `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | Erase to line start, to line end, or a word |
+| `Ctrl+Y` / `Alt+Y`, `Ctrl+_` | Paste erased or older text; undo |
+| `/skill NAME` | Run a [Skill](configuration.md#skills-and-mcp) |
 
-The model can run `hanu task ls` in Bash to look up tasks and notices omitted from a request. The JSON reports live processes (`running`) and slots in use (`occupied`), including reservations and tasks awaiting settlement. Each page holds up to 100 rows. Pass `next_cursor` to `hanu task ls --cursor N` until it returns `null`.
+A paste of 20 lines or 2 KiB or more shows as one `[pasted …]` token and is sent in full; over 64 KiB, the paste is refused.
+
+## Look at output
+
+In inline mode, finished output stays in the terminal scrollback.
+
+| Key or command | Effect |
+|---|---|
+| `Ctrl+O`, `PgUp`, `Home` on an empty draft | Full transcript with everything expanded; `Ctrl+T` there shows or hides thinking |
+| `Ctrl+P`, `/logs` | Bash logs (`Ctrl+P` opens a single log directly). `↑`/`↓` select, `Enter` opens, `c` shows the command, `f` filters failures, `/` filters |
+| In a log | `/` searches (lowercase ignores case), `Home`/`End` jump to the first or last 512 KiB, `b` returns to the list |
+| `/pager [bg-ID]` | Open a Bash log or a background task's output |
+| `Ctrl+T` | Progress: todo list and background tasks. `1`–`9` jump, `Enter` expands todos, `o` follows live |
+| `/context` | What the model sees, largest first. `r` file order, `Enter` open, `i` raw file, `y` copy |
+| `/compact [FOCUS]` | Ask the model to shorten its context |
+| `/copy`, `/copy code`, `/copy bash` | Copy the last answer, its code block or the last Bash output |
+| `/image PATH` | Preview a local image without sending it to the model |
+| `q`, `Esc` | Close a full-window view |
+
+## Switch model or provider
+
+| Command | Effect |
+|---|---|
+| `/model` | Pick a model from any provider: `↑`/`↓` model, `←`/`→` effort, `Enter` save as default, `s` this session only. `a` adds and `e` edits a model |
+| `/model [PROVIDER/]ID` | Use a model that is not listed |
+| `/effort` | Change reasoning effort only. `Enter` saves only while you use your default model; `s` this session only |
+
+A choice applies from the next turn. Choosing a model on another provider restarts Hanu into the same session. If project config overrides your new default, the running session does not change. To add a provider, see [Providers](configuration.md#providers).
+
+## Sessions
+
+| Command | Effect |
+|---|---|
+| `/resume` | Switch to another session |
+| `/rename [NAME]` | Name this session, or show its name |
+| `/rewind [ID]` | Return to an earlier turn; without an ID, pick one |
+| `/branch NAME [ID]` | Create or switch to a conversation branch |
+| `/clear` | Rewind to an empty history; other branches stay |
+| `/ack-effects` | After a crash, unlock once you have checked what ran |
+| `/segment` | Start a fresh provider connection segment |
+
+The `ID`s for `/rewind` and `/branch` are those in the `/rewind` list.
+
+## Background tasks
+
+Background tasks need `hanu advisor` on the Responses API. The model starts them.
+
+| Key or command | Effect |
+|---|---|
+| `Ctrl+B` | Move the running Bash command to the background (press twice in tmux) |
+| `/bg`, `/bg ls` | List tasks |
+| `/bg cancel ID`, `/bg cancel all` | Stop tasks |
+| `/pager bg-ID` | Read a task's output |
+
+To limit them, see [Limits and prices](configuration.md#limits-and-prices).
+
+## Fullscreen and mouse
+
+| Command or key | Effect |
+|---|---|
+| `/tui fullscreen`, `/tui default` | Use a full screen, or return to inline mode. Saves the setting and restarts into the same session |
+| `/tui` | Show the current mode |
+
+`/tui` cannot switch during a turn, with queued messages or unfinished background tasks, or while `HANU_TUI` is set.
+
+In fullscreen:
+
+| Key or mouse | Effect |
+|---|---|
+| Wheel, `PgUp`, `PgDn` | Scroll; on an empty draft `Home` goes to the start and `End` follows new output |
+| `Ctrl+O`, click a command group | Open or close the group |
+| `Ctrl+F` | Find: `Enter` goes to a match, `n`/`N` next or previous, `Esc` returns. `Ctrl+T` there shows or hides thinking |
+| Click a key hint | Same as pressing the key |
+| Click a command in the `/` list | Complete it without running it |
+| Click a background task's row | Open its log, once it has one |
+
+**What can be clicked elsewhere.** Inline chat leaves the mouse to the terminal. `/model`, `/effort`, `/resume`, full-window views and fullscreen capture it:
+
+- Click a footer label to press its key.
+- Click a row or option to select it, and click a row again to act like `Enter` (in `/rewind`, this rewinds). In `/model` and `/effort`, clicking only selects.
+- In settings, click a tab or field. Double-clicking never approves HTTP, saves a key or restarts. The `/ack-effects` and `/bg cancel` hints and the exit reminder ignore clicks.
+
+**Selecting text.** In inline chat, select and `Cmd`/`Ctrl`-click links as usual. In fullscreen chat and full-window views other than Progress and settings, drag, double-click or triple-click to copy on release (OSC 52). In those views `y` also copies the selection; in chat it types a letter. `Ctrl`+click opens a link (over SSH it copies the link). For the terminal's own selection, including in `/model` and `/resume`, hold your terminal's bypass key while dragging: usually `Shift`, or `Option` in some macOS terminals.
+
+## Settings and usage
+
+| Command | Effect |
+|---|---|
+| `/status` | Running session, model and key source |
+| `/config` | [Edit settings](configuration.md#setup-and-config) |
+| `/usage`, `/cost` | Cost and tokens. `Tab`/`←`/`→` switch tabs, `[` `]` switch views, `r` refreshes or changes the range |
+| `/theme [NAME]` | Cycle themes, or choose one |
+| `/retry [on\|off\|status]` | Set or show automatic retry for this session |
+| `/help` | Keys and commands |
+
+## From the shell
+
+| Command | Effect |
+|---|---|
+| `hanu 'fix the failing test'` | Start the TUI with a first message |
+| `hanu advisor` | Advisor role: adds `~/.config/hanu/advisor.md` and background tasks |
+| `hanu setup` | Choose look, provider, key and model |
+| `hanu status` | Preview the next launch's model, provider, effort and key source, without contacting anyone |
+| `hanu probe` | Test the gateway with one request per transport. Exits `77` without a key, `1` on failure |
+| `hanu model list`, `hanu model show ID` | Models; `--refresh` queries the gateway |
+| `hanu skill list`, `hanu skill show NAME` | Local Skills |
+| `hanu mcp ls`, `show`, `call` | [MCP tools](configuration.md#skills-and-mcp) |
+| `hanu config show`, `get`, `set` | Settings; `set --project` writes `.hanu/config.json` |
+| `hanu session list` | [Sessions](sessions.md#manage-sessions) of this directory |
+
+`-C DIR`, placed first, acts as if Hanu started in `DIR`. `hanu help COMMAND` or `--help` lists options. `list` and `show` accept `-f json` and `-c COLUMN`.

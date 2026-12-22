@@ -1,32 +1,57 @@
 # Sessions and resume
 
-From the original launch directory, `hanu --resume <sid>` resumes a session and `hanu -c` continues the newest one there. `-C DIR` (placed first) acts as if Hanu started in `DIR`. An explicit role must match the session. `-c` skips sessions with no messages, name or additional branch. If Hanu skips an unreadable session, it reports the ID and the reason. `-n NAME` names a new session and `--session-id ID` picks its ID.
+Sessions belong to the directory Hanu was started in. Run these there, or put `-C DIR` first.
 
-Resume and fork use the model and effort from the last turn on the selected branch. Use `--effort high` to change the effort or `--model local/gpt-6.3-astra` to choose another model. Hanu reads the provider’s current settings, not a saved URL or key from the session. If you removed the provider, the TUI names the default model it will use instead. Scripts must pass `--model` in that case.
+| To | Use | Keeps | Workspace files |
+|---|---|---|---|
+| Resume | `hanu -c` (newest), `hanu --resume [SID]`, `/resume` | The same session and history | Not changed |
+| Fork | `hanu --resume SID --fork`, `hanu -c --fork` | A copy of the history in a new session; the original stays | Not changed; both sessions edit the same files |
+| Branch | `/branch NAME [ID]` | A named conversation branch in this session, from the current or given turn | Not changed |
+| Rewind | `/rewind [ID]`, `/clear` | History up to that turn, with its context, working directory and exported variables | Not changed |
 
-You can resume or fork after changing `PATH`, `HOME` or other variables. Hanu uses the current environment, then applies the exports and unsets saved at the selected turn. If the launch environment differs from the previous run, Hanu tells you once and informs the model with your next message. Terminal and connection changes such as `TERM` or `SSH_CONNECTION` don't count. If you move `HOME`, keep `XDG_DATA_HOME` pointing to the original data directory so Hanu can find the session.
+Rewinding is not `git reset`: file edits, Git refs and other side effects stay.
 
-Commands don't inherit current or recorded key variables, even after you change `api_key_env`.
+`-n NAME` names a new session and `--session-id ID` picks its ID. `-c` skips sessions with no messages, name or extra branch. A role given on the command line must match the session's.
 
-To try another approach without changing the original conversation, run `hanu --resume <sid> --fork` or `hanu -c --fork`. The new session starts from the published history, even if the original is still open. **Both sessions edit the same files.** Pending foreground commands or unsettled background tasks block the fork. The new session gets private copies of settled archives from every branch.
+## What carries over
 
-After a crash, `EffectsUnknown` blocks sending, changing heads and rerunning commands. With `--json-events`, `start.unknown_bg` lists every background task whose outcome is unknown. Check external processes and the workspace before running `/ack-effects`. It clears both foreground and background warnings without undoing or rerunning commands.
+- **Model and effort** come from the last turn on the branch; `--model` and `--effort` override them. If that provider is gone, the TUI names the default it uses instead, and scripts must pass `--model`.
+- **Environment** is your current one plus the exports and unsets saved at that turn. Hanu says once if the launch environment changed. Key variables are not passed to commands.
+- If you move `HOME`, keep `XDG_DATA_HOME` pointing at the original data directory.
 
-`hanu usage --agents [SID]` lists worker runs and totals in micro-USD. Omit `SID` inside Hanu Bash. `--max-cost` includes reported worker costs.
-
-`hanu session list` shows this directory's sessions, newest activity first; `session show <sid>` shows one. `session log <sid>` scans and verifies the published lineage up to `head` read-only and outputs JSONL without loading model/retry config or credentials. `session export <sid> [-f json|md]` reports executed commands with exit codes, usage and the last answer without a model call, marking any journal line that fails verification as incomplete. `session rm <sid>` and `session prune --older 30d` never delete a running or starting session. Sessions are stored at `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`; relative `XDG_DATA_HOME` is ignored, and without an absolute `HOME` persistence is unavailable.
-
-`hanu session export <sid> -f json` includes `changed_files` for turns on the selected history. Each entry reports net worktree changes, including concurrent edits, by session `head`. Hanu skips ignored untracked files at the start of a turn. Adding a file to `.gitignore` during the turn does not count as deleting it. If `truncated` is false, `ok` with an empty `files` list means Hanu detected no changes. `unavailable` and `not_git` explain why there is no list. A missing entry means Hanu has no record for that turn. Export reads the journal without running Git. It includes paths and line counts, not patches. Markdown and run-wide handoffs keep their own formats.
+`--fork` copies all branches and their logs. A fork is blocked while a foreground command is pending or a background task is unfinished.
 
 ## Pick a session
 
-Open `/resume` in the TUI or run `hanu --resume` without an ID. Under the title, check the folder and session count. If there's only one session here, the arrows have nowhere to move. Press `Ctrl+A` to include other projects. Press it again to return to this folder.
+`/resume`, or `hanu --resume` without an ID:
 
-- Type to search by name, ID or first message. `Esc` clears the search, then closes the picker.
-- `Ctrl+B` filters by the current Git branch. `Ctrl+W` includes this repository's other worktrees.
-- Use `↑` and `↓` to select any row. Dim rows include the current session, sessions in use and sessions Hanu can't read. Press `Enter` on a dim row to see why. Your session stays open.
-- `Space` previews a conversation. `Enter` switches to the selected session in its launch folder, keeping your command-line settings. `Ctrl+R` renames it. Outside the picker, use `/rename NAME` for the current session.
+| Key | Effect |
+|---|---|
+| Type | Search by name, ID or first message; `Esc` clears, then closes |
+| `↑`/`↓`, `Enter` | Select and resume. `Enter` on a dim row says why it cannot open |
+| `Space` | Preview |
+| `Ctrl+R` | Rename (`/rename NAME` for the current session) |
+| `Ctrl+A` | All projects, or this folder |
+| `Ctrl+B` | Current Git branch only |
+| `Ctrl+W` | Include this repository's other worktrees |
 
-The picker and `-c` include sessions with a name or an extra branch even before the first message. `hanu session list` also includes empty sessions. If you open the TUI and leave without starting a turn, Hanu removes the untouched session, even when you switch to another one. Giving it a name or explicit ID keeps it.
+## After a crash
 
-`/rewind` is not `git reset`: it moves the session head, restores closed context and committed Bash `cwd`/exported environment, and resets the WS prefix. Modified workspace files, Git refs and other external side effects are never reverted.
+`EffectsUnknown` means commands may or may not have run, and blocks sending until you act. Check processes and the workspace, then run `/ack-effects`. It never reruns or undoes anything.
+
+## Manage sessions
+
+| Command | Effect |
+|---|---|
+| `hanu session list` | This directory's sessions, newest first |
+| `hanu session show SID` | One session's details |
+| `hanu session export SID [-f json\|md]` | Commands, exit codes, usage and last answer, without a model call |
+| `hanu session log SID` | Verified history as JSONL |
+| `hanu session rm SID`, `hanu session prune --older 30d` | Delete; running sessions are kept |
+| `hanu usage --agents [SID]` | Worker usage in micro-USD |
+
+Sessions are stored under `${XDG_DATA_HOME:-~/.local/share}/hanu/sessions/`.
+
+The JSON export also lists `changed_files` per turn: paths and line counts of the net worktree changes, concurrent edits included ([format](../design/5.1-config.md#sessions)).
+
+If you leave the TUI without starting a turn, the new session is removed on exit unless you named it, chose its ID or ran `/clear`, `/rewind`, `/branch` or `/segment`.

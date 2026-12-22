@@ -1,32 +1,60 @@
 # Headless 模式
 
-`hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。
+`hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。加 `-c` 或 `--resume SID` 可接续会话。
 
-`--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/retry off"}`。可用 `-p PROMPT` 启动首轮。事件流以一条 schema 2 的 `start` 记录开头（启动失败时为 `start_error`），每轮输出一条带 `stop_reason` 的 `result`；控制命令不产生 `result`。读到 EOF 后，Hanu 完成当前轮并处理完队列再退出。管道或文件的 JSON 输入读取到 EOF；终端 stdin 被忽略，因此 `-p PROMPT --json-events` 在首轮结束后退出。
+## JSON 事件
 
-Hanu 收到 SIGHUP（`129`）、SIGINT（`130`）、SIGQUIT（`131`）或 SIGTERM（`143`）后取消当前轮次，终止前台 Bash 进程组，再退出。清理进程期间收到的信号不会中断清理。如果启动时已忽略 SIGHUP（例如通过 `nohup` 启动），Hanu 会继续忽略它。
+`--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/retry off"}`。
 
-清理完成后，Hanu 最多用 5 秒导出交接记录并记录本轮文件变更。时间用尽时，Hanu 跳过未完成的工作，仍会写入结果。输出单独计时：只有连续 500 毫秒未能写入任何字节，Hanu 才会放弃写入。下游停止读取时，最后一条记录可能不完整或缺失。
+- 可用的控制命令是 `/retry`、`/bg`、`/branch`、`/rewind ID`、`/clear`、`/segment`、`/cancel` 和 `/ack-effects`，它们不产生 `result`。
+- 事件流以一条 schema 2 的 `start` 记录开头（启动失败时为 `start_error`），每轮输出一条带 `stop_reason` 的 `result`。
+- 读到 EOF 后，完成当前轮和队列中的输入再退出。
+- 终端 stdin 被忽略，因此 `-p PROMPT --json-events` 运行一轮后退出。
 
-默认退出码由第一个信号决定。清理完成后若再次收到信号，Hanu 会立即退出，退出码由新信号决定。
+事件格式见[终端协议与 headless 事件](../design/5.3-herdr.md)。
 
-使用 `-p` 或 `--json-events` 时，可设置进程级上限，例如 `--max-turns 10 --max-cost 0.50 --timeout 30m`。轮数只计已完成的模型响应，失败请求的最终用量也计费，耗时包含空闲时间。默认在下一批工具回执中提醒模型，由模型决定是否继续；加上 `--hard-limits` 后，达到轮数或费用上限会阻止下一次请求（退出码 `3`），超时则取消（退出码 `124`）。已发出的请求仍可能超支，严格限额请在网关设置预算。`stop_reason` 取值为 `done`、`cancelled`、`error`、`stream_dropped_after_tool`、`turn_limit`、`cost_limit` 或 `timeout`。上限原因也可能表示模型收到软限制提醒后完成了本轮。
+## 上限
 
-设置 `--max-cost` 时，请在模型目录中配置 `price.input` 和 `price.output`。Kimi 和 Messages 还需要 `price.cache_write`。缺少必需的单价时，软限制会警告且费用未知；`--hard-limits` 会在发送请求前报 `CostUnenforceable` 并退出（退出码 `2`）。运行中费用变为未知时，硬限制会阻止下一次请求或重试。
+配合 `-p` 或 `--json-events` 使用：
 
-`--heartbeat 30s` 在当前轮次连续 30 秒没有输出时报告活跃状态（间隔可设为 `1s` 到 `1h`）。心跳写入 JSON 事件流，纯文本 `-p` 模式下写入 stderr；输出流忙时跳过。
+| 参数 | 作用 |
+|---|---|
+| `--max-turns N` | 已完成的模型响应数，1–10000 |
+| `--max-cost USD` | 需要 `price.input` 和 `price.output`（[价格](configuration.md#限额与价格)）；Kimi 和 Messages 还需 `price.cache_write`。计入 worker 上报的费用 |
+| `--timeout DURATION` | 进程运行时间（含空闲），如 `30m` |
+| `--hard-limits` | 阻止下一次请求（退出码 `3`），超时则取消（`124`） |
+| `--heartbeat DURATION` | 报告长时间无输出的轮次，`1s` 到 `1h`；写入 JSON 事件流，`-p` 下写入 stderr |
 
-`stop_reason` 不为 `done` 时，Hanu 不调用模型，向会话的 `handoff/` 目录导出 JSON 和 Markdown 交接记录，`result.handoff` 给出两个路径。用 `--handoff DIR` 更改目录，或用 `--no-handoff` 关闭导出。`--handoff-note` 默认关闭，开启后软限制提醒会请模型把进度和下一步写入 `$HANU_NOTE_FILE`；硬限制下不请求交接说明，也不增加轮次。
+上限默认是软性的：模型在下一次工具结果中收到提醒，可以继续，所以 `*_limit` 停止原因也可能出现在本轮已完成时。硬限制也无法中止已发出的请求；需要严格限额时，请在网关设置预算。设了硬性费用上限但缺少单价时，Hanu 不发送请求就退出（`CostUnenforceable`，退出码 `2`）。
+
+`stop_reason` 取值为 `done`、`cancelled`、`error`、`stream_dropped_after_tool`、`turn_limit`、`cost_limit` 或 `timeout`。
+
+## 交接记录
+
+`stop_reason` 不为 `done` 时，Hanu 不调用模型，向会话的 `handoff/` 目录写入 JSON 和 Markdown 交接记录，`result.handoff` 给出路径。`--handoff DIR` 更改目录，`--no-handoff` 关闭。`--handoff-note` 让模型在软限制时把进度和下一步写入 `$HANU_NOTE_FILE`，不能与 `--hard-limits` 同用。
+
+## 退出码与信号
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 成功 |
+| `1` | 失败 |
+| `2` | 用法错误 |
+| `3` | 触发硬限制 |
+| `4` | 执行结果未知（[崩溃之后](sessions.md#崩溃之后)） |
+| `77` | 没有 API 密钥 |
+| `124` | 硬超时 |
+| `129`、`130`、`131`、`143` | SIGHUP、SIGINT 或取消、SIGQUIT、SIGTERM |
+
+收到信号后，Hanu 取消当前轮次，终止前台 Bash 进程组，最多用 5 秒写交接记录，然后写出结果。输出连续 500 毫秒写不进任何字节时放弃。清理完成后再收到信号，立即以该信号的退出码退出。在 `nohup` 下保持忽略 SIGHUP。
 
 <a id="provider-deadlines-and-billing"></a>
 ## 服务商超时与计费
 
-SSE 和 WebSocket 都遵守以下规则：
+SSE 和 WebSocket 都适用：
 
-1. DNS 解析、建立连接、TLS 握手和 WebSocket 升级共用 20 秒。此后，若连续 300 秒上传没有进展、未收到响应头或响应流没有活动，Hanu 就断开连接。上传进度以写入操作返回为准。
-2. Hanu 将整个请求交给连接后，若未收到终止事件就断连，服务商可能已计费，即使服务端只收到了部分请求。Hanu 提示本次费用未知。默认允许重试。将 `retry.retry_on_midstream_drop` 设为 `false` 可禁止这类重试。
-3. 发完请求后，若连续 30 分钟未收到文本、推理、拒答或工具数据，Hanu 就停止等待，不再重试。服务商已为本次生成计费。保活信号和状态事件只能重置空闲计时。
+1. 建立连接（含 TLS 和 WebSocket 升级）限时 20 秒。此后连续 300 秒没有上传进展、响应头或响应流活动就断开。
+2. 整个请求交给连接后，若在终止事件前断连，服务商仍可能计费，Hanu 报告费用未知。默认会重试；`retry.retry_on_midstream_drop: false` 禁止这类重试。
+3. 连续 30 分钟没有文本、推理、拒答或工具数据时停止，不重试。本次生成会计费。
 
-重试不会重复执行此前的工具调用。如果本轮已执行过工具，后续响应因断连最终未能完成，`result` 和交接记录中的 `stop_reason` 均为 `stream_dropped_after_tool`。
-
-启用 `retry.respect_retry_after` 后，Hanu 只接受用整数秒或 IMF-fixdate 格式的日期表示的 `Retry-After`。等待时间不超过 `retry.max_delay_ms`。
+重试不会重复执行此前的工具调用。本轮执行过工具、且连接中断或关闭后只留下部分响应时，结果为 `stream_dropped_after_tool`。启用 `retry.respect_retry_after` 时遵循 `Retry-After`（秒数或 HTTP 日期），等待不超过 `retry.max_delay_ms`。
