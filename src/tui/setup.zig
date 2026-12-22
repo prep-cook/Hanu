@@ -290,7 +290,7 @@ fn loop(s: *Setup) !Outcome {
             s.cancel();
             continue;
         }
-        const lone = s.decoder.len != 0 and !s.decoder.pasting;
+        const lone = s.decoder.expires();
         // In the background, look for `fg` every second.
         var timeout: i64 = if (!s.held) 1000 else if (lone) @max(0, s.esc_at - s.now()) else -1;
         const reply = if (hold != 0) hold else s.unanswered(answer_ms);

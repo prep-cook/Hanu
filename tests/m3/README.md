@@ -90,6 +90,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `w4_budget.py` | full edits, cache accounting, soft budgets, warning colors and PTY restores |
 | `language.py` (fast, TUI) | `HANU_LANGUAGE` and the `language` key over the locale: translated popup lines and `/help` title |
 | `look.py` (fast, TUI) | `auto` theme against terminals that answer OSC 11, answer late or never, or answer while a key is typed; symbols on the Linux console, by name and with Nerd Font |
+| `typeahead.py` (fast, TUI) | input before the first frame with a fork, an initial prompt and `/tui`; a split paste opener, an oversized paste, input after `/exit` and double `Ctrl+C` |
 | `settings.py` (fast, TUI) | CLI and running Status, credential sources, Config sources, Usage and lazy Stats, resize, suspend and busy Esc |
 | `providers.py` (fast, TUI) | Two gateways, key and header isolation, catalog, limits, resume, workers and background tasks |
 | `model_picker.py` (fast, TUI) | Inline model and effort choices, busy refusals, config precedence, WS and SSE replay, resume, fork, costs and headless slash handling |

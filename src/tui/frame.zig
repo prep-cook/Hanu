@@ -163,10 +163,10 @@ pub fn Frame(comptime App: type) type {
                 }
                 _ = syncPointer(s);
                 try symbols.render(s.region.symbols, vx, w);
-                if (modal or bottom or chat) if (s.hits) |hits| {
+                if (s.hits) |hits| {
                     try w.flush();
                     hits.publish();
-                };
+                }
                 return;
             }
             if (vx.state.alt_screen) try leaveOverlay(s, w, rows, cols);

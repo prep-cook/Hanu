@@ -76,6 +76,7 @@ pub const strings: Strings = .{
         .pasted_lines = "pasted",
         .exit_again = "Ctrl+C again within 1.5s to exit",
         .editor_limit = "editor limit: 64 KiB",
+        .paste_limit = "Paste too long; editor limit: 64 KiB",
         .api_warning = "warning: API unconfirmed; assuming Responses",
         .no_call = "No Bash card in this history",
         .list_themes = "Cannot list themes",

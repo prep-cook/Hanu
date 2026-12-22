@@ -90,7 +90,7 @@ fullscreen_build() {
     mkdir "$work/full"
     cp -R "$PWD/src" "$PWD/build.zig" "$PWD/build.zig.zon" "$work/full/"
     sed -i '
-        /try app.loop(initial);/i\
+        /try app.loop();/i\
     if (base.get("TEST_EARLY_EXIT") != null) return;
         /app.shutdown();/i\
         if (resuming or next.* != null) {\
@@ -209,6 +209,7 @@ else
     m3 "$tui" click.py
     m3 "$tui" language.py
     m3 "$tui" look.py
+    m3 "$tui" typeahead.py
     m3 "$tui" settings.py
     m3 "$tui" model_picker.py
     m3 "$tui" providers.py

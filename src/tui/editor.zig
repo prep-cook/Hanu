@@ -24,7 +24,7 @@ pub const Editor = struct {
     const paste_budget = 1024 * 1024;
 
     /// Edit kinds that may coalesce into the previous undo step.
-    const Chain = enum { none, word, blank, paste, yank };
+    const Chain = enum { none, word, blank, yank };
 
     pub const Search = struct {
         buf: [256]u8 = undefined,
@@ -55,12 +55,13 @@ pub const Editor = struct {
     pasted_bytes: usize = 0,
     /// Bytes the placeholders in the draft add once expanded.
     extra: usize = 0,
-    /// Cursor and text length when the current bracketed paste began.
-    paste: ?struct { start: usize, len: usize } = null,
+    /// The bracketed paste being read; `endPaste` inserts it whole or not at all.
+    paste: ?std.ArrayList(u8) = null,
     search: ?Search = null,
 
     pub fn deinit(e: *Editor, a: A) void {
         e.clear(a);
+        if (e.paste) |*text| text.deinit(a);
         e.undo.deinit(a);
         e.pastes.deinit(a);
         for (e.kills.items) |text| a.free(text);
@@ -99,7 +100,6 @@ pub const Editor = struct {
         e.pastes.clearRetainingCapacity();
         e.pasted_bytes = 0;
         e.extra = 0;
-        e.paste = null;
         e.search = null;
     }
 
@@ -327,18 +327,33 @@ pub const Editor = struct {
         return if (e.token(glyph, 0)) |slot| e.label(&buf, slot, .en).len else v.gwidth.gwidth(glyph, .unicode);
     }
 
-    /// Marks where a bracketed paste begins; `endPaste` may fold it.
+    /// Collects a bracketed paste, unless a history search takes its text.
     pub fn startPaste(e: *Editor) void {
         e.interrupt();
-        e.paste = if (e.search == null) .{ .start = e.cursor, .len = e.bytes.items.len } else null;
+        if (e.search == null) e.paste = .empty;
     }
 
-    /// Replaces a large paste that was inserted in one piece with a placeholder.
-    pub fn endPaste(e: *Editor, a: A) !void {
-        const p = e.paste orelse return;
+    /// Inserts the paste in one step, a large one as a placeholder.
+    pub fn endPaste(e: *Editor, a: A) !Action {
+        var text = e.paste orelse return .none;
         e.paste = null;
-        if (e.bytes.items.len < p.len or e.cursor != p.start + (e.bytes.items.len - p.len)) return;
-        const text = e.bytes.items[p.start..e.cursor];
+        defer text.deinit(a);
+        if (text.items.len == 0) return .none;
+        e.armed = null;
+        if (!e.fits(text.items.len, 0)) return .too_long;
+        try e.record(a, .none, .none);
+        e.detach(a);
+        const start = e.cursor;
+        try e.bytes.insertSlice(a, start, text.items);
+        e.cursor = e.own(start, start + text.items.len);
+        try e.fold(a, start);
+        e.snap();
+        return .none;
+    }
+
+    /// Replaces a large paste, from `start` to the cursor, with a placeholder.
+    fn fold(e: *Editor, a: A, start: usize) !void {
+        const text = e.bytes.items[start..e.cursor];
         if (lines(text) < fold_lines and text.len < fold_bytes) return;
         if (e.pastes.items.len == token_slots or e.pasted_bytes + text.len > paste_budget) return;
         try e.pastes.ensureUnusedCapacity(a, 1);
@@ -347,9 +362,8 @@ pub const Editor = struct {
         e.extra += text.len - 4;
         var b: [4]u8 = undefined;
         _ = std.unicode.utf8Encode(token_base + @as(u21, @intCast(e.pastes.items.len - 1)), &b) catch unreachable;
-        e.bytes.replaceRangeAssumeCapacity(p.start, text.len, &b);
-        e.cursor = p.start + b.len;
-        e.snap();
+        e.bytes.replaceRangeAssumeCapacity(start, text.len, &b);
+        e.cursor = start + b.len;
     }
 
     fn lineStart(prefix: []const u8) usize {
@@ -420,13 +434,12 @@ pub const Editor = struct {
         e.cursor = g.start + g.len;
     }
 
-    // Typing coalesces per word (a blank joins the word before it); a paste is one step.
+    // Typing coalesces per word (a blank joins the word before it).
     fn record(e: *Editor, a: A, prev: Chain, next: Chain) !void {
         defer e.chain = next;
         const joined = switch (next) {
             .word => prev == .word,
             .blank => prev == .word or prev == .blank,
-            .paste => prev == .paste,
             .none, .yank => false,
         };
         if (joined) return;
@@ -491,8 +504,8 @@ pub const Editor = struct {
         return e.insert(a, s);
     }
 
-    fn kind(s: []const u8, pasted: bool) Chain {
-        return if (pasted) .paste else if (m.isBlank(s)) .blank else .word;
+    fn kind(s: []const u8) Chain {
+        return if (m.isBlank(s)) .blank else .word;
     }
 
     // Alt+Y swaps the text of the last yank for the next older kill.
@@ -560,9 +573,13 @@ pub const Editor = struct {
     pub fn press(e: *Editor, a: A, k: v.Key, pasted: bool, busy: bool, now: i64) !Action {
         const prev = e.chain;
         e.chain = .none;
-        if (!pasted) e.paste = null;
         if (e.search != null) if (try e.searchKey(a, k, pasted, busy)) |action| return action;
-        const cmd = if (pasted) null else command(k);
+        if (pasted) {
+            // One byte past the limit is enough for `endPaste` to refuse it.
+            if (e.paste) |*text| if (text.items.len <= limit) try text.appendSlice(a, if (k.codepoint == v.Key.enter) "\n" else k.text orelse "");
+            return .none;
+        }
+        const cmd = command(k);
         if (cmd == .recall) return .recall;
         if (cmd == .vertical) {
             e.armed = null;
@@ -572,7 +589,7 @@ pub const Editor = struct {
         e.goal = null;
         if (k.codepoint == v.Key.enter) {
             e.armed = null;
-            if (pasted or k.mods.alt or k.mods.shift) return e.typed(a, "\n", prev, if (pasted) .paste else .none);
+            if (k.mods.alt or k.mods.shift) return e.typed(a, "\n", prev, .none);
             if (e.bytes.items.len + e.extra > limit) return .too_long;
             return if (m.isBlank(e.bytes.items)) .none else .submit;
         }
@@ -646,12 +663,12 @@ pub const Editor = struct {
         if (k.mods.ctrl or k.mods.alt or k.mods.super) return .none;
         if (k.text) |txt| {
             if (!std.unicode.utf8ValidateSlice(txt) or mem.findAny(u8, txt, "\r\n\x1b\x00") != null) return .none;
-            return e.typed(a, txt, prev, kind(txt, pasted));
+            return e.typed(a, txt, prev, kind(txt));
         }
         if (k.codepoint >= 32 and (k.codepoint < 57344 or k.codepoint > 63743)) {
             var b: [4]u8 = undefined;
             const n = std.unicode.utf8Encode(k.codepoint, &b) catch return .none;
-            return e.typed(a, b[0..n], prev, kind(b[0..n], pasted));
+            return e.typed(a, b[0..n], prev, kind(b[0..n]));
         }
         return .none;
     }

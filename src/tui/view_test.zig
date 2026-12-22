@@ -351,7 +351,7 @@ test "composer draws a paste placeholder as its label" {
         _ = try editor.press(a, .{ .codepoint = 'x', .text = "log 界" }, true, false, 0);
         _ = try editor.press(a, .{ .codepoint = v.Key.enter }, true, false, 0);
     }
-    try editor.endPaste(a);
+    _ = try editor.endPaste(a);
     _ = try editor.press(a, .{ .codepoint = '!' }, false, false, 0);
     try chrome.render(&view, a, w, &editor);
     try t.expectEqualStrings("❯ why? [pasted 120 lines]!", try rowText(a, w, 9));

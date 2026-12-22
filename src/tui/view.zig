@@ -22,7 +22,7 @@ const View = @This();
 
 /// A held log line, worded as std.log words it.
 pub const Notice = struct { level: std.log.Level, text: []const u8, kind: enum { text, api_unconfirmed } = .text };
-pub const Prompt = enum { exit_again, editor_limit, verify, invalid, no_name, skill_hint, pager_usage, image_usage, copy_usage };
+pub const Prompt = enum { exit_again, editor_limit, paste_limit, verify, invalid, no_name, skill_hint, pager_usage, image_usage, copy_usage };
 pub const frame_ms = @import("ui.zig").frame_ms;
 const Bytes = std.ArrayList(u8);
 

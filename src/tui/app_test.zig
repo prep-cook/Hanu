@@ -2290,6 +2290,9 @@ test "keys read while waiting for the caret keep their Escape deadline" {
         try t.expect(try app.awaitCaret(200) != null);
         try t.expectEqual(1, app.decoder.len);
         try t.expect(app.esc_at > before);
+        // Without a report the wait outlasts that deadline: Escape was a key.
+        try t.expect(try app.awaitCaret(200) == null);
+        try t.expectEqual(0, app.decoder.len);
     } else return error.SkipZigTest;
 }
 
@@ -2482,7 +2485,7 @@ test "SIGTERM ends the caret wait and the main loop before any join or terminal 
     _ = std.os.linux.close(tty.pipe_write);
     tty.pipe_write = -1;
     try posix.raise(.HUP);
-    try s.loop(null);
+    try s.loop();
     try t.expect(s.quitting and !Signals.exit.load(.acquire));
 }
 
@@ -2622,7 +2625,7 @@ test "SIGTERM pending when the job comes back wins over a join, the reacquisitio
     s.finished.store(true, .release);
     try posix.raise(.TERM);
     var from = w.end;
-    try s.loop(null);
+    try s.loop();
     try t.expect(s.quitting and s.worker != null and !s.held);
     try t.expectEqual(from, w.end);
     // Arriving during fg's caret query: the old region is not painted.
@@ -2638,7 +2641,7 @@ test "SIGTERM pending when the job comes back wins over a join, the reacquisitio
     var late = try t.io.concurrent(Late.run, .{t.io});
     defer late.await(t.io);
     from = w.end;
-    try s.loop(null);
+    try s.loop();
     try t.expect(s.quitting);
     const bytes = w.buffered()[from..];
     try t.expect(std.mem.find(u8, bytes, v.ctlseqs.cursor_position_request) != null);
@@ -2696,7 +2699,7 @@ test "resized while stopped, then SIGTERM during fg's caret query: teardown rest
     var late = try t.io.concurrent(Late.run, .{t.io});
     defer late.await(t.io);
     // fg: the caret query gets no reply before SIGTERM.
-    try s.loop(null);
+    try s.loop();
     try t.expect(s.quitting and s.held);
     const from = w.end;
     Terminal.release(&s);
