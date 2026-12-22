@@ -284,7 +284,6 @@ pub const strings: Strings = .{
         .running = "使用中：",
         .context = "上下文",
         .prices = "每 1M 輸入／輸出",
-        .missing = "沒有說明",
         .replay = "切換模型後，會重新讀取一次上下文。",
         .save = "Enter 儲存為預設值",
         .session = "s 僅限這次",
