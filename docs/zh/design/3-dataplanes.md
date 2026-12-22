@@ -217,7 +217,7 @@ Linux 后台 Bash 在运行命令前尝试将 `oom_score_adj` 设为当前值与
 <a id="34-mcp-over-stdio-hanu_mcp"></a>
 ## 3.4 通过 stdio 调用 MCP（`hanu_mcp`）
 
-只有 L3 的 `hanu mcp` 命令使用此模块。`Command.list` 和 `Command.call` 每次都各自以用户身份在独立进程组中启动一个服务，没有沙箱。在 `/` 下不经过 shell 直接执行程序。找不到可执行文件时，Linux 和 macOS 都返回 `SpawnFailed`。只传递 `PATH`、`HOME` 和显式绑定。丢弃 stderr，每行交换一条 UTF-8 JSON-RPC 2.0 消息。
+只有 L3 的 `hanu mcp` 命令使用此模块。`Command.list` 和 `Command.call` 每次都各自以用户身份在独立会话中启动一个服务，没有控制终端，也没有沙箱。在 `/` 下不经过 shell 直接执行程序。找不到可执行文件时，Linux 和 macOS 都返回 `SpawnFailed`。只传递 `PATH`、`HOME` 和显式绑定。丢弃 stderr，每行交换一条 UTF-8 JSON-RPC 2.0 消息。
 
 - 发送带 `2026-07-28` 元数据的 `server/discover`。收到非新版专用 RPC 错误时，向同一子进程发送一次 `initialize`。若 `3 s` 后仍在等待，先处理已缓冲的行，再发送 `initialize`，并保留发现请求。随时响应 `ping`。以先到的有效结果为准，即使发现结果迟到。新版错误 `-32020` 至 `-32022` 终止协商。
 - 要求服务声明工具能力。协商结果为 `2025-03-26`、`2025-06-18` 或 `2025-11-25` 时，先发送 `notifications/initialized` 再使用工具。

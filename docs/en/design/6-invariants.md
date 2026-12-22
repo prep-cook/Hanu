@@ -65,7 +65,7 @@ Check external processes and the workspace before `/ack-effects`. Acknowledgment
 - Only the parent writes the archive. Never hold the mailbox lock during pipe or disk I/O. Never wait for another task to release space.
 - Keep at most one Stats snapshot per open settings panel. Derive both views from it. Limit the Models chart to three series of 52 days and Stats clipboard text to 1 MiB before base64 encoding. Destroy results for a closed or replaced panel, even if another settings panel has opened.
 - Publish Stats only in the private cache directory. Write a `0600` temporary file, sync it, rename it over the cache and sync the directory. On failure or cancellation before rename, remove the temporary file and keep the old cache. Cache failures do not invalidate totals. Propagate cancellation.
-- Bash calls never share the controlling terminal of Hanu. Each starts in [its own session](3-dataplanes.md#shell-transaction).
+- Bash calls and MCP servers never share the controlling terminal of Hanu. Each starts in [its own session](3-dataplanes.md#shell-transaction).
 - V0 allows autonomous background daemons. If a child leaves the PGID explicitly, for example via `setsid` or `set -m`, reap only descendants still in the group, never unrelated host processes.
 - Rewind only `EventTree`, `working/context.jsonl`, `ShellSnapshot` and the WS chain. Warn in the picker that Git and workspace files stay unchanged.
 - A `cook-router` restart or `store: false` cache eviction cannot erase the local `WorkingSnapshot` or `blobs/`. [Full replay](3-dataplanes.md#replay-and-segment-boundaries) requires valid private references.

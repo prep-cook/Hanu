@@ -74,19 +74,26 @@ fn spawnLinux(argv: Strings, env: Strings, fds: [3]posix.fd_t, exec_status: *?po
     const status = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer closeFd(status[1]);
     errdefer closeFd(status[0]);
+    // The inherited handlers of `hanu mcp` must not consume a signal in the child.
+    var mask: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &linux.sigfillset(), &mask);
     const pid = linux.fork();
+    if (pid != 0) _ = linux.sigprocmask(linux.SIG.SETMASK, &mask, null);
     if (linux.errno(pid) != .SUCCESS) return error.SpawnFailed;
     if (pid != 0) {
         exec_status.* = status[0];
         return @intCast(pid);
     }
-    if (linux.setpgid(0, 0) != 0 or linux.chdir("/") != 0) spawnFailed(status[1]);
+    if (linux.errno(linux.setsid()) != .SUCCESS or linux.chdir("/") != 0) spawnFailed(status[1]);
     for (fds, 0..) |fd, i| {
         if (fd == i) {
             if (linux.fcntl(fd, posix.F.SETFD, 0) != 0) spawnFailed(status[1]);
         } else if (linux.dup2(fd, @intCast(i)) != i) spawnFailed(status[1]);
     }
     if (linux.close_range(3, std.math.maxInt(i32), .{ .UNSHARE = false, .CLOEXEC = true }) != 0) spawnFailed(status[1]);
+    const default: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    for ([_]linux.SIG{ .INT, .TERM }) |sig| _ = linux.sigaction(sig, &default, null);
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &mask, null);
     _ = linux.execve(argv[0].?, argv, env);
     spawnFailed(status[1]);
 }
@@ -107,8 +114,7 @@ fn spawnDarwin(argv: Strings, env: Strings, fds: [3]posix.fd_t) !posix.pid_t {
     var attr: c.posix_spawnattr_t = undefined;
     if (c.posix_spawnattr_init(&attr) != 0) return error.SpawnFailed;
     defer _ = c.posix_spawnattr_destroy(&attr);
-    if (c.posix_spawnattr_setpgroup(&attr, 0) != 0 or
-        c.posix_spawnattr_setflags(&attr, .{ .SETPGROUP = true, .CLOEXEC_DEFAULT = true }) != 0) return error.SpawnFailed;
+    if (c.posix_spawnattr_setflags(&attr, .{ .SETSID = true, .CLOEXEC_DEFAULT = true }) != 0) return error.SpawnFailed;
     var pid: posix.pid_t = undefined;
     if (c.posix_spawn(&pid, argv[0].?, &actions, &attr, argv, env) != 0) return error.SpawnFailed;
     return pid;
@@ -165,7 +171,7 @@ pub const Connection = struct {
         }
         // The unreaped leader pins the PGID even if only descendants are running.
         posix.kill(-pid, .KILL) catch {};
-        // Shutdown can race setpgid before exec on Linux.
+        // Shutdown can race setsid before exec on Linux.
         if (!exited) posix.kill(pid, .KILL) catch {};
         _ = self.child.wait(io) catch {};
     }

@@ -70,7 +70,7 @@
 - 只有父进程写归档。读管道或写磁盘时不持有邮箱锁，也不等待其他任务释放空间。
 - 设置面板每次打开后最多持有一份 Stats 快照，两个视图共用这份快照。模型图最多显示三个模型各 52 天的用量。统计报告在 Base64 编码前不得超过 1 MiB。面板关闭或被替换后，即使重新打开，也要销毁旧面板的读取结果。
 - 仅在私有缓存目录中写入 Stats 缓存。写入权限为 `0600` 的临时文件并同步，重命名以替换旧缓存，再同步目录。重命名前出错或取消时，删除临时文件并保留旧缓存。缓存失败不影响统计结果。取消请求继续向上传递。
-- Bash 调用绝不与 Hanu 共用控制终端，各自在[独立会话](3-dataplanes.md#shell-transaction)中启动。
+- Bash 调用和 MCP 服务绝不与 Hanu 共用控制终端，各自在[独立会话](3-dataplanes.md#shell-transaction)中启动。
 - V0 允许自主后台守护进程。若子进程显式脱离 PGID（例如通过 `setsid` 或 `set -m`），只回收仍在组内的后代，绝不回收无关的宿主机进程。
 - 只回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 和 WS 链。在选择器中警告 Git 和工作区文件保持不变。
 - `cook-router` 重启或 `store: false` 缓存驱逐不能清除本地 `WorkingSnapshot` 或 `blobs/`。[全量重放](3-dataplanes.md#replay-and-segment-boundaries)要求有效的私有引用。
