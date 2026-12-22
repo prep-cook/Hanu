@@ -104,6 +104,7 @@ test "Responses server_error cannot override HTTP 402 or 409" {
         try t.expect(b.failed(.{}, .{ .kind = .http, .status = status, .code = code }, false, 0) == .stop);
     }
     try t.expect(b.failed(.{}, .{ .kind = .remote, .code = code }, false, 0) == .retry);
+    try t.expect(b.failed(.{}, .{ .kind = .remote, .code = code, .partial = true }, false, 0) == .incomplete);
 }
 
 test "default retry budget allows ten capped waits after the first attempt" {
