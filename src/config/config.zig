@@ -110,7 +110,7 @@ pub fn bind(s: *schema.Settings, layers: Layers, entry: models.Entry, probe: boo
     if (entry.context_budget != null) s.sources[comptime keyIndex("context_budget")] = .@"models.json";
     var effort: ?[]const u8 = null;
     if (entry.default_effort != null) s.sources[comptime keyIndex("reasoning_effort")] = .@"models.json";
-    for ([_]schema.Source{ .user, .project, .env, .flag }) |source| {
+    for ([_]schema.Source{ .user, .project, .env, .session, .flag }) |source| {
         const layer = layers.get(source);
         if (!mem.eql(u8, layer.id, s.model)) continue;
         if (layer.window) |v| s.assign("context_window", source, v);
@@ -238,6 +238,20 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     s.flat_keys = .{ user_key_env, environment(env, "api_key_env") orelse user_key_env, s.api_key_env };
     if (auth.nested(env) and env.contains("HANU_WORKER_KEY"))
         s.worker_base = env.get("HANU_BASE_URL") orelse return error.InvalidConfig;
+    if (options.last) |last| {
+        const explicit = s.sources[comptime keyIndex("model")] == .flag;
+        const prefix = s.providerOf(last.model);
+        if (!mem.eql(u8, prefix orelse "", last.provider orelse "")) {
+            if (!explicit) {
+                if (!options.interactive) return error.ProviderRemoved;
+                if (!models.validId(last.model) or !models.validId(s.model)) return error.InvalidConfig;
+                std.log.warn("provider for {s} changed or was removed; using default model {s}", .{ last.model, s.model });
+            }
+        } else if (!explicit or mem.eql(u8, s.model, last.model)) {
+            if (!explicit) s.assign("model", .session, last.model);
+            layers.set(.session, .{ .id = last.model, .effort = @tagName(last.effort) });
+        }
+    }
     const from_project = s.sources[comptime keyIndex("model")] == .project;
     cli.id = s.model;
     const staged = if (options.preview) |p| p.options else ExplainOptions{};

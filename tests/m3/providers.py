@@ -253,3 +253,39 @@ touch $1.ok
     del os.environ['HANU_WORKER_API_KEY_ENV'], os.environ['SOURCE']
     red.reply = reply
     print('PASS only flat parents delegate a worker key, and only to the flat gateway', flush=True)
+
+    def send(*args, provider='local', effort='high', lab=blue, **env):
+        n = len(lab.wires)
+        raw = cli(*args, '-p', 'resume', '--json-events', **env)
+        start = json.loads(raw.splitlines()[0])['start']
+        assert (start['model'], start['effort']) == (provider + '/x', effort), start
+        assert len(lab.wires) == n + 1 and lab.wires[-1][1]['reasoning']['effort'] == effort
+        return start['session_id']
+
+    send('--resume', 'first', HANU_MODEL='other/x', HANU_REASONING_EFFORT='low')
+    assert send('-c') == 'first'
+    fork = send('--resume', 'first', '--fork', '--effort', 'low', effort='low')
+    send('--resume', fork, effort='low')
+    send('--resume', fork, '--model', 'other/x', provider='other', effort='low', lab=red)
+    send('--resume', fork, provider='other', effort='low', lab=red)
+    turns = [row['kind']['model_turn'] for row in blue.cli('session', 'log', 'first') if 'model_turn' in row['kind']]
+    assert all(t['model'] == 'local/x' and t['effort'] == 'high' for t in turns)
+    before = len(red.seen), len(blue.seen)
+    config.write_text(json.dumps(dict(cfg, providers=dict(providers, local=alias))))
+    assert 'BLUE_KEY' in cli('--resume', 'first', '-p', 'no', BLUE_KEY='', code=77)
+    assert before == (len(red.seen), len(blue.seen))
+    config.write_text(json.dumps(dict(cfg, providers=dict(providers, local=providers['other']))))
+    send('--resume', 'first', '--fork', lab=red)
+    assert len(blue.seen) == before[1]
+    before = len(red.seen), len(blue.seen)
+    config.write_text(json.dumps(dict(cfg, model='other/x', providers=dict(other=providers['other']))))
+    for flags in [(), ('--fork',), ('--effort', 'low')]:
+        error = cli('--resume', 'first', *flags, '-p', 'no', '--json-events', code=1)
+        assert '--model' in error and 'local' in error
+    assert before == (len(red.seen), len(blue.seen))
+    with Terminal('removed', ['--resume', 'first']) as t:
+        assert b'local' in t.raw and b'other/x' in t.raw
+        t.submit('fallback')
+    assert len(red.seen) == before[0] + 1 and len(blue.seen) == before[1]
+    send('--resume', 'first', '--model', 'other/x', provider='other', effort='low', lab=red)
+    print('PASS last model and effort on continue, resume, fork, explicit switches and removal', flush=True)

@@ -150,7 +150,7 @@ const Patch = struct {
 };
 
 /// `locale`: no layer set `language`, so the run read LC_ALL, LC_MESSAGES or LANG.
-pub const Source = enum { default, @"models.json", user, project, env, flag, locale };
+pub const Source = enum { default, @"models.json", user, project, env, session, flag, locale };
 
 pub fn keyIndex(comptime name: []const u8) usize {
     for (keys, 0..) |key, i| if (mem.eql(u8, key.name, name)) return i;
@@ -338,8 +338,9 @@ pub const Settings = struct {
         return s.providerForVariable(name) != null or @import("hanu_model").reservedEnv(name, &s.keyNames());
     }
 
-    pub fn credentialNames(s: *const Settings, a: Allocator) ![]const Text {
+    pub fn credentialNames(s: *const Settings, a: Allocator, prior: []const Text) ![]const Text {
         var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (prior) |name| try names.put(a, name, {});
         for (s.keyNames()) |key| try names.put(a, key, {});
         if (s.worker_api_key_env) |key| try names.put(a, key, {});
         if (s.providers.count() != 0) try names.put(a, "HANU_API_KEY", {});
@@ -458,6 +459,8 @@ pub const Preview = struct {
 };
 
 pub const ResolveOptions = struct {
+    last: ?@import("hanu_model").ModelTurn.Selection = null,
+    interactive: bool = false,
     preview: ?*Preview = null,
     purpose: Purpose,
     catalog_id: ?[]const u8 = null,

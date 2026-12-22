@@ -10,7 +10,7 @@
 |---|---|
 | `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、排除的密钥变量名（仅新会话）、模型名和系统提示词哈希 |
 | `user_message` | 文本及来源 `prompt` 或 `steer` |
-| `model_turn` | `model`（用于计费的请求模型）、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
+| `model_turn` | `model`（用于计费的模型全名）、`provider`（指定服务商时）、`effort`、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` |
 | `bash_handover` | 不进入投影的闭合回执：调用 ID、任务 ID（含 epoch 和调用序号）、槽号、分支、命令哈希、超时、字节数、交接时的输出和 `handed_to_background` |
 | `tool_exec` | `call_id`、命令、可选 `description`、有效 cwd、退出、超时或取消状态，转入后台时改记 `task_id`、头尾文本、字节数、归档路径/完整性、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线 `snapshot_blob`（也是编辑后的哈希） |

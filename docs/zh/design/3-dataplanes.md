@@ -59,6 +59,8 @@
 
 持有日志锁时，比较过滤后的启动环境指纹与 `meta.json` 中的 `launch_hash`。旧会话缺少该字段时，使用 `session_init.base_env_hash`。最新指纹与 Git 字段一同发布。指纹不同时，启动时提示一次，并设置 `environment_notice`，随下一条用户消息告知模型。指纹差异不妨碍恢复会话。分叉与直接来源会话比较，只更新副本。
 
+恢复或分叉前，`inspectLaunch` 读取角色和私有变量名，校验通往已发布 head 的谱系。使用该谱系最后一条 `model_turn`，不使用根节点的模型或其他分支上较新的轮次。旧轮次计算校验和时仍省略 `effort` 和 `provider`，恢复时采用启动默认值。使用记录的选择前，在恢复锁内再次核对 head。不一致时返回 `SessionChanged`。
+
 `session_init.key_names` 记录顶层网关、所有命名服务商、worker 和 AA 的密钥变量名，去重后受配置和日志大小限制。恢复会话时，`meta.json` 的 `private_env` 保存已记录和当前使用的密钥变量名。计算指纹和应用 shell 增量时均排除这些变量。不记录密钥值。
 
 两个前端每次启动时都在启动目录探测一次 Git，包括 `-c`、`--resume` 和 `/resume` 重启。`meta.json` 只保留这些最新值。轮次和目录变化从不刷新它们：
@@ -72,7 +74,7 @@
 
 将运行中的 Bash 转入后台时，单独写入带校验和的 `bash_handover` 批次。日志同步后，原子替换一次元数据，同时推进 `head`、分支头和 `record_tip`，仅将本次调用的 intent 换成以交接节点为来源的 `pending_bg` 项。Guard 的基准 head 随之推进，epoch、草稿和投影不变。`bg-<epoch>-<ordinal>-17` 必须与交接节点完全匹配。操作 1–16 仍须来自成功登记的 watch。交接期间保留前台和后台两条可能的归档路径。
 
-- `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复和分叉时，下一轮模型由启动配置决定，不取自根节点或上一轮。恢复流程先校验日志和已发布边界，再截断半行，并为所选谱系重建投影和遥测。
+- `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复流程先校验日志和已发布边界，再截断半行，并为所选谱系重建投影和遥测。
 - 提交时检查新的私有 blob，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复时不读取 blob，因此即使 blob 损坏或缺失，也能回退到引用它之前。
 - 修改日志前，按 §6.1 检查编码后的字节数。创建、读写和恢复都采用相同的结构上限。修复日志尾部前，先为 ID、分支祖先、来源批次和已结算结果建立索引，校验角色、epoch、超时、命令哈希、槽号唯一性及对应的祖先节点。保留校验和、`record_tip` 和未发布记录的排除规则。规范编码省略缺失的可选字段，旧记录通过校验即可直接读取。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
 - 只有独占恢复通过校验后才清理孤立归档。先标记所有分支已发布的引用，保留待结算 ID 和未决 intent 可能产生的文件。通过已固定且不跟随符号链接的目录句柄，只删除可识别且无引用的普通文件。无法确定时跳过，执行 `/ack-effects` 后再试。检查或复制会话时不清理原会话。

@@ -8,7 +8,7 @@
 |---|---|
 | `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, excluded key variable names (new sessions only), model name, and system prompt hash |
 | `user_message` | Text plus source `prompt` or `steer` |
-| `model_turn` | `model` (the request model used for pricing), assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
+| `model_turn` | `model` (the full reference used for pricing), `provider` when named, `effort`, assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
 | `bash_handover` | Closed, non-projecting receipt: call ID, task ID (epoch and ordinal), slot, branch, command hash, timeout, byte count, frozen output and `handed_to_background` |
 | `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status or `task_id` on handover, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
 | `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |

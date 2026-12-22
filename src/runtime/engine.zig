@@ -27,8 +27,7 @@ pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
 pub const openArchiveAt = Store.openArchiveAt;
 pub const Identity = Store.Identity;
-pub const inspectIdentity = Store.inspectIdentity;
-pub const inspectKeyNames = Store.inspectKeyNames;
+pub const inspectLaunch = Store.inspectLaunch;
 pub const environment_notice = m.feedback.environment_notice;
 pub const ForkFailure = Store.ForkFailure;
 pub const fork = Store.fork;
@@ -53,6 +52,7 @@ pub const Options = struct {
     live_steering: bool = false,
     defer_navigation: bool = false,
     identity: Identity = .{},
+    expected_head: ?m.NodeId = null,
     private_env: []const []const u8 = &.{},
     worker_env: []const m.EnvEntry = &.{},
     parent_ledger: ?[]const u8 = null,
@@ -313,7 +313,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     const git = exec.gitLaunch(ar.allocator(), io, base, cwd) catch m.GitLaunch{};
     var session: Store = undefined;
     const prompt = if (resuming) recovered: {
-        session = try Store.recover(a, io, dir, .{ .git = git, .private_env = opts.private_env }, hash, opts.identity);
+        session = try Store.recover(a, io, dir, .{ .git = git, .expected_head = opts.expected_head, .private_env = opts.private_env }, hash, opts.identity);
         errdefer session.close();
         const root = (try session.tree().get(.root)).kind.session_init;
         break :recovered try opts.instructions(a, io, root.initial_shell.cwd);

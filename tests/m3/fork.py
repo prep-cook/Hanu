@@ -101,8 +101,8 @@ def main():
         fork = lab.wires[-1][1]
         assert users(fork) == ['FIRST', 'SEPARATE'] and fork['prompt_cache_key'] == 'copy'
         assert 'previous_response_id' not in fork
-        assert (start['model'], start['effort']) == ('fixture', 'low')
-        assert (fork['model'], fork['reasoning']['effort']) == ('fixture', 'low')
+        assert (start['model'], start['effort']) == ('variant', 'high')
+        assert (fork['model'], fork['reasoning']['effort']) == ('variant', 'high')
         assert lab.snapshot(source, 'after') == original
         assert os.waitpid(term.pid, os.WNOHANG) == (0, 0)
         term.submit('NEXT')

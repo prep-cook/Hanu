@@ -137,12 +137,39 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const json = parsed.json;
     const interactive = runsTui(parsed, tty);
     const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
-    const gateway = try config.gateway(arena, init.io, project, init.environ_map, parsed.flags, .{ .purpose = .run, .diagnostic = config_diagnostic }, interactive or json or (prompt != null and control == null));
-    const cfg = gateway.cfg;
-    if (!sameProject(parsed.resume_project, cfg.session_root)) {
+    const session_root = if (session != null) try config.sessionRoot(arena, init.io, project, init.environ_map) else null;
+    if (!sameProject(parsed.resume_project, session_root)) {
         const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
         return reportFailure(json, out, error.ProjectMoved, try sourceMessage(arena, parsed, session, msg));
     }
+    const has_tui = @import("features").tui;
+    const cwd = try project.realPathFileAlloc(init.io, ".", arena);
+    const resumed = if (session) |sid| dir: {
+        const path = try std.Io.Dir.path.join(arena, &.{ session_root orelse return error.MissingDataHome, sid });
+        break :dir std.Io.Dir.openDirAbsolute(init.io, path, .{ .follow_symlinks = false }) catch |err| {
+            if (err != error.FileNotFound) return err;
+            const msg = try arena.print("no session {s} in this project ({f}); sessions are stored per project, so resume from the directory the session ran in", .{ sid, output.safe(cwd) });
+            try err_writer.print("hanu: {s}\n", .{msg});
+            try err_writer.flush();
+            if (json) try headless.writeStartMessage(out, error.SessionNotFound, msg);
+            return headless.startCode(error.SessionNotFound);
+        };
+    } else null;
+    defer if (resumed) |d| d.close(init.io);
+    const prior = if (resumed) |d| try runtime.inspectLaunch(init.gpa, arena, init.io, d, parsed.role) else null;
+    const identity: runtime.Identity = if (prior) |r| r.identity else .{ .role = parsed.role orelse .agent };
+    const last = if (prior) |r| r.last else null;
+    const gateway = config.gateway(arena, init.io, project, init.environ_map, parsed.flags, .{
+        .purpose = .run,
+        .diagnostic = config_diagnostic,
+        .last = last,
+        .interactive = interactive,
+    }, interactive or json or (prompt != null and control == null)) catch |err| {
+        if (err != error.ProviderRemoved) return err;
+        const msg = try arena.print("session {s}: provider for {f} changed or was removed; choose a model with --model", .{ session.?, output.safe(last.?.model) });
+        return reportFailure(json, out, err, msg);
+    };
+    const cfg = gateway.cfg;
     const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch |err| {
         if (err == error.BudgetExhausted) return err;
         const msg = try arena.print("invalid value for {s}", .{@errorName(err)});
@@ -154,22 +181,6 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         const msg = try arena.print("{t}: set {s} for this model in models.json", .{ err, field });
         return reportFailure(json, out, err, msg);
     };
-    const has_tui = @import("features").tui;
-    const cwd = try project.realPathFileAlloc(init.io, ".", arena);
-    const resumed = if (session) |sid| dir: {
-        const path = try std.Io.Dir.path.join(arena, &.{ cfg.session_root orelse return error.MissingDataHome, sid });
-        break :dir std.Io.Dir.openDirAbsolute(init.io, path, .{ .follow_symlinks = false }) catch |err| {
-            if (err != error.FileNotFound) return err;
-            const msg = try arena.print("no session {s} in this project ({f}); sessions are stored per project, so resume from the directory the session ran in", .{ sid, output.safe(cwd) });
-            try err_writer.print("hanu: {s}\n", .{msg});
-            try err_writer.flush();
-            if (json) try headless.writeStartMessage(out, error.SessionNotFound, msg);
-            return headless.startCode(error.SessionNotFound);
-        };
-    } else null;
-    defer if (resumed) |d| d.close(init.io);
-    const identity: runtime.Identity = if (resumed) |d| try runtime.inspectIdentity(init.gpa, init.io, d) else .{ .role = parsed.role orelse .agent };
-    if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
     const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
     const credential = gateway.credential;
     const key = credential.key;
@@ -191,8 +202,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         if (json) try headless.writeStartMessage(out, error.InvalidConfig, msg);
         return 1;
     };
-    const current = try cfg.settings.credentialNames(arena);
-    const private = if (resumed) |d| try runtime.inspectKeyNames(init.gpa, arena, init.io, d, current) else current;
+    const private = try cfg.settings.credentialNames(arena, if (prior) |r| r.names else &.{});
     var base = try runtime.baseEnvironment(arena, init.environ_map, private);
     if (entry.api == null or entry.api == .unknown) startup.apiUnconfirmed();
     const creating = session == null or parsed.fork;
@@ -260,6 +270,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .store = cfg.settings.store,
         .skills = lines,
         .identity = identity,
+        .expected_head = if (prior) |r| r.head else null,
         .private_env = private,
         .worker_env = switch (worker) {
             .none => &.{},

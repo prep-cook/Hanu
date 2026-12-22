@@ -178,7 +178,7 @@ def wire(mode):
             assert journal.read_bytes() == prefix and PROJECT.read_bytes() == project_bytes
         for args in [('--resume', mode), ('-c',), ('--resume', mode, '--fork')]:
             start = lab.cli(*args, '--json-events')[0]['start']
-            assert start['resumed'] and (start['model'], start['effort']) == ('second', 'low'), start
+            assert start['resumed'] and (start['model'], start['effort']) == ('second', 'high'), start
             assert start['forked_from'] == (mode if '--fork' in args else None)
             turns = [n['kind']['model_turn'] for n in lab.cli('session', 'log', start['session_id']) if 'model_turn' in n['kind']]
             assert [(v['model'], v['usage']['cost_microusd']) for v in turns] == [('fixture', 13)] * 3 + [('second', 26)] * 2
@@ -292,8 +292,8 @@ def relaunch():
             last = lab.wires[-1][1]
             assert users(last) == ['original', 'after'] and last['prompt_cache_key'] == target
             assert last['model'] == 'fixture' and last['reasoning']['effort'] == 'high'
-        assert lab.cli('--resume', target, '--json-events')[0]['start']['model'] == 'second'
-    print('PASS /resume retains CLI overrides; independent restart uses saved model')
+        assert lab.cli('--resume', target, '--json-events')[0]['start']['model'] == 'fixture'
+    print('PASS /resume retains CLI overrides; independent restart uses last turn')
 
 
 def busy():

@@ -297,7 +297,7 @@ def private_history():
                 assert switched['model'] == ('other' if case == 'model' else 'fixture')
                 assert [x.get('type') for x in switched['input']] == [None, 'function_call', 'function_call_output', None]
                 assert secret not in str(switched)
-                lab.cli(*resume, '-p', 'back')
+                lab.cli(*resume, '--model', 'fixture', '-p', 'back')
                 back = lab.wires[-1][1]
                 assert lab.posts == 3 and users(back) == ['seed', 'switch', 'back']
                 assert [x for x in back['input'] if x.get('type') == 'reasoning'] == [item]

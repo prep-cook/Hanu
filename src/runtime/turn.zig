@@ -91,6 +91,8 @@ pub fn Turn(comptime Runtime: type) type {
                     .failed => |*f| &f.partial,
                 };
                 turn.model = r.opts.model;
+                turn.provider = r.opts.provider_name;
+                turn.effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?;
                 if (out.* != .complete) break :blk null;
                 turn.usage = usage.?;
                 break :blk out.complete.served_model;
