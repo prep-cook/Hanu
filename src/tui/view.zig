@@ -135,6 +135,8 @@ stopping: std.AutoHashMapUnmanaged(m.task.Id, void) = .empty,
 // an unpublished /resume preview has its own private View until handoff.
 changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close: ?Viewport.Surface = null } = .{},
 ui: struct {
+    /// Borrowed only while painting the real alternate window.
+    hits: ?*@import("hit.zig").Map = null,
     active: theme.Active = .{},
     link_pool: Doc.LinkPool = .{},
     /// Another view's pool to intern links in, one that outlives this view's
