@@ -375,7 +375,7 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
         accent = pal.@"error";
         break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ if (s.status == .blocked) i18n.of(s.lang).viewer.blocked else i18n.of(s.lang).viewer.error_state, try Doc.single(a, s.problem.items) });
     } else if (s.status == .working) blk: {
-        accent = pal.accent;
+        accent = pal.warning;
         if (s.running) |i| {
             if (try runningLabel(s, a, &s.blocks.items[i])) |label| break :blk try a.print("{s} {s}", .{ spinner, label });
         }

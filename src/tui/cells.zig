@@ -562,7 +562,10 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
             if (k == 0) _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
             b.doc.paint(pal, out, y, row, .{ .fg = pal.muted }, c.links);
         },
-        .summary => b.doc.paint(pal, out, y, row, .{ .fg = pal.muted }, c.links),
+        .summary => {
+            b.doc.paint(pal, out, y, row, .{ .fg = pal.muted }, c.links);
+            if (k == 0 and mem.startsWith(u8, b.doc.text.items, kit.glyph.served)) _ = pal.write(w, y, 0, kit.glyph.served, .{ .fg = pal.warning });
+        },
         .thought => {
             _ = pal.write(w, y, 2, kit.glyph.gutter, .{ .fg = pal.border });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle, .italic = true }, c.links);

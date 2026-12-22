@@ -51,11 +51,15 @@ pub const glyph = struct {
     pub const search = "⌕";
     /// The selected row of every list: pickers, the `/` popup, Ctrl+R matches.
     pub const select = prompt;
-    pub const still = "◈";
-    pub const spinner = [_][]const u8{ pending, "∘", queued, "◎", "◉", call, "◉", "◎", queued, "∘" };
+    /// A full bowl: the turn has ended.
+    pub const served = "◒";
+    /// The working mark without motion.
+    pub const still = "≋";
+    /// Rising steam.
+    pub const spinner = [_][]const u8{ "∼", "≈", "≋", "≈" };
 };
 
-pub const frame_ms = 120;
+pub const frame_ms = 150;
 
 /// The working spinner frame at `ms`.
 pub fn spin(ms: i64) []const u8 {
@@ -552,8 +556,8 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         glyph.newest, glyph.more,       glyph.rule,     glyph.scrollbar,  glyph.select,
         glyph.bar,    glyph.edge,       glyph.minus,    glyph.still,      glyph.axis,
         glyph.tick,   glyph.rise_start, glyph.rise_end, glyph.fall_start, glyph.fall_end,
-        glyph.effort,
-    } ++ glyph.spinner[1..].*;
+        glyph.effort, glyph.served,
+    } ++ glyph.spinner;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
         .{ "app.zig", @embedFile("app.zig") },

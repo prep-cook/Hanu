@@ -446,7 +446,7 @@ fn turnSummary(s: *View) !void {
     const elapsed = try Turn.duration(a, @intCast(@max(0, s.now() - s.began)), words);
     const now = @divFloor(std.Io.Clock.real.now(s.io).toMilliseconds(), 1000);
     const time = try Turn.clock(a, Turn.localTime(s.zone, now), s.twelve_hour, words);
-    try text.print(a, kit.glyph.assistant ++ " {s} · {s} · {s}", .{
+    try text.print(a, kit.glyph.served ++ " {s} · {s} · {s}", .{
         try Turn.substitute(a, words.past[s.turn.verb], elapsed),
         try Turn.substitute(a, words.done, time),
         try s.turn.tokens(a, words),

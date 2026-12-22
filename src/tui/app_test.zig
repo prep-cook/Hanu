@@ -626,7 +626,7 @@ test "draw schedules frames only for visible work and keeps the separate Progres
     app.wake_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
     defer for (app.wake_fds) |fd| Io.Threaded.closeFd(fd);
     var poll = [_]posix.pollfd{.{ .fd = app.wake_fds[0], .events = posix.POLL.IN }};
-    try t.expectEqual(120, View.frame_ms);
+    try t.expectEqual(150, View.frame_ms);
     for (0..2) |pass| {
         app.view.reduced_motion = pass != 0;
         if (pass != 0) {
