@@ -214,7 +214,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings(draft, s.editor.bytes.items);
     try t.expectEqual(@as(usize, "排队".len), s.editor.cursor);
-    try t.expectEqualStrings("input queue full; not sent", s.view.hint.items);
+    try t.expectEqualStrings("Input queue full; try again", s.view.hint.items);
     try t.expectEqual(1, s.editor.history.items.len);
     try t.expectEqualStrings("/skill sample", s.editor.history.items[0]);
     try s.editor.set(s.a, "/help");
@@ -5198,4 +5198,33 @@ test "chat command labels match Enter completion, /help and the open transcript"
         try t.expect(s.overlay.? == .transcript);
         try s.decoder.feed(&s, "q");
     }
+}
+
+test "Chinese chat notices localize only UI text, never a command or a reply" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| for ([_]u16{ 60, 120 }) |cols| {
+        var s = testApp(undefined);
+        s.view.lang = lang;
+        defer s.view.deinit();
+        defer s.editor.deinit(s.a);
+        var screen = try v.Screen.init(a, .{ .cols = cols, .rows = 20, .x_pixel = 0, .y_pixel = 0 });
+        const w: v.Window = .{ .screen = &screen, .width = cols, .height = 20, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+        try s.decoder.feed(&s, "\x03");
+        try chrome.render(&s.view, a, w, &s.editor);
+        const exit = try screenRow(a, w, 15);
+        try t.expect(std.mem.find(u8, exit, "Ctrl+C") != null and std.mem.find(u8, exit, "again") == null);
+        try s.decoder.feed(&s, "/copy\r");
+        try t.expect(std.mem.find(u8, s.view.feedback.items, "answer") == null);
+        try s.decoder.feed(&s, "/logs\r");
+        s.editor.clear(s.a);
+        try t.expect(std.mem.find(u8, s.view.hint.items, "history") == null);
+        const data = "Message Hanu… (ctrl+o to expand)";
+        try projection.update(&s.view, .{ .answer = data });
+        try t.expectEqualStrings(data, s.view.blocks.items[0].doc.text.items);
+        try s.decoder.feed(&s, "/copy\r");
+        try t.expect(std.mem.find(u8, s.view.feedback.items, "copied") == null);
+    };
 }

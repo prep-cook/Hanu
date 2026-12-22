@@ -349,25 +349,26 @@ pub fn Tasks(comptime Runtime: type) type {
             const a = ar.allocator();
             if (op == .list) {
                 const view = r.taskWindow(0);
-                var list: std.ArrayList(u8) = .empty;
-                try list.print(a, "bg {d} tasks · {s}", .{ view.total, r.session.meta.branch });
-                if (r.opts.background.max_tasks != 0) try list.print(a, " · background.max_tasks={d}", .{r.opts.background.max_tasks});
-                try list.print(a, " · running: {d}", .{view.running + view.cancel_requested});
-                for (view.rows) |v| {
-                    const id = try v.id.text(a);
-                    if (v.state == .unknown) {
-                        try list.print(a, "\n{s}", .{try m.feedback.unknownBackground(a, id)});
-                        continue;
-                    }
+                const rows = try a.alloc(Runtime.BgAnswer.Row, view.rows.len);
+                const now = Io.Clock.awake.now(r.io).toMilliseconds();
+                for (view.rows, rows) |v, *row| {
+                    row.* = .{ .slot = v.slot, .id = v.id, .state = v.state, .progress = v.progress };
+                    if (v.state == .unknown) continue;
                     const s = r.slots.get(v.slot).?;
-                    const staged = v.state == .staged;
-                    const elapsed = if (staged) 0 else @max(0, Io.Clock.awake.now(r.io).toMilliseconds() - s.start_ms);
-                    try list.print(a, "\nslot {d} {s} {t} · origin #{d} · {d}ms · {s}", .{ v.slot, id, v.state, @backingInt(if (staged) r.session.meta.head else s.token.origin_head), elapsed, if (v.progress) |p| try m.feedback.archiveStatus(a, p) else "archive pending" });
-                    if (v.progress) |p| try list.print(a, " · {s}", .{if (p.hasArchive()) s.path else "no archive"});
+                    row.origin = if (v.state == .staged) r.session.meta.head else s.token.origin_head;
+                    if (v.start_ms) |start| row.elapsed_ms = @max(0, now - start);
+                    if (v.progress) |p| if (p.hasArchive()) {
+                        row.archive = s.path;
+                    };
                 }
-                if (view.next != null) try list.print(a, "\n+{d}", .{view.total - view.rows.len});
-                for (try r.recent(a)) |res| try list.print(a, "\n{s}", .{try m.feedback.background(a, res)});
-                return r.report(.{ .bg_list = .{ .text = list.items } });
+                return r.report(.{ .bg_list = .{ .list = .{
+                    .branch = r.session.meta.branch,
+                    .max_tasks = r.opts.background.max_tasks,
+                    .total = view.total,
+                    .running = view.running + view.cancel_requested,
+                    .rows = rows,
+                    .recent = try r.recent(a),
+                } } });
             }
             if (r.session.unknown()) return error.EffectsUnknown;
             const one = if (op == .cancel) r.slots.ids.get(op.cancel) orelse return r.report(.{ .bg_list = .{ .kind = .not_found } }) else null;

@@ -2567,21 +2567,21 @@ test "a notice closes the group before it, so both commit in order while the tur
     try runCall(&view, "a", "true", 0, "");
     try runCall(&view, "b", "true", 0, "");
     try projection.update(&view, .{ .published = @fromBackingInt(1) });
-    try projection.update(&view, .{ .bg_list = .{ .text = "bg 1/4 · main\nslot 0 bg-1-1-1 ready" } });
+    try projection.update(&view, .{ .bg_list = .{ .list = .{ .branch = "main", .total = 1 } } });
     const rows = try committedRows(a, &view, 60);
     try t.expectEqualStrings("● Ran 2 shell commands (Ctrl+O to expand)", rows[0]);
-    try t.expectEqualStrings("▸ bg 1/4 · main", rows[2]);
+    try t.expectEqualStrings("▸ bg 1 tasks · main · running: 0", rows[2]);
     // A call still running keeps its group open: the line is not final yet.
     try runCall(&view, "c", "true", 0, "");
     try projection.update(&view, .{ .tool_call = .{ .call_id = "d", .args = .{ .command = "sleep 1" } } });
     try projection.update(&view, .{ .tool_started = "d" });
     try projection.update(&view, .{ .published = @fromBackingInt(2) });
-    try projection.update(&view, .{ .bg_list = .{ .text = "bg 1/4 · main" } });
+    try projection.update(&view, .{ .bg_list = .{ .list = .{ .branch = "main", .total = 1 } } });
     try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
     try projection.update(&view, .{ .tool_summary = .{ .id = "d", .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
     const after = try committedRows(a, &view, 60);
     try t.expectEqualStrings("● Ran 2 shell commands (Ctrl+O to expand)", after[0]);
-    try t.expectEqualStrings("▸ bg 1/4 · main", after[2]);
+    try t.expectEqualStrings("▸ bg 1 tasks · main · running: 0", after[2]);
 }
 
 test "an open group stays two rows from the first call through thinking, output and silence at 60x12" {
@@ -2710,8 +2710,8 @@ test "stop-task cells: a staged task revoked, one already finished or not found,
     try t.expectEqualStrings("  ⎿  make watch · cancel failed", (try committedRows(a, &view, 60))[1]);
     // A listing answers a listing, not a cancel.
     try view.asked.append(view.a, .list);
-    try projection.update(&view, .{ .bg_list = .{ .text = "bg 2/4 · main" } });
-    try t.expect(mem.startsWith(u8, (try committedRows(a, &view, 60))[0], "▸ bg 2/4"));
+    try projection.update(&view, .{ .bg_list = .{ .list = .{ .branch = "main", .total = 2 } } });
+    try t.expect(mem.startsWith(u8, (try committedRows(a, &view, 60))[0], "▸ bg 2 tasks"));
     // An accepted cancel revokes the staged task: it leaves its slot, and that is its stop.
     try view.asked.append(view.a, .{ .cancel = staged });
     try task_view.setTasks(&view, .{ .rows = tasks[0..1], .total = 1 });
@@ -3494,5 +3494,88 @@ test "silent tasks reserve no archive row or pager hint but keep failures" {
             const lines = try @import("panel/progress.zig").lines(a, &view, 3000);
             try t.expectEqual(failed, lines.list[0].facts != null);
         }
+    }
+}
+
+test "Chinese host notices translate facts without touching identifiers or shell data" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| for ([_]u16{ 60, 120 }) |width| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        try view.logLine(.{ .level = .warn, .kind = .api_unconfirmed, .text = "new wording" });
+        try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .calls = &.{.{ .call_id = "ab", .state = .cancelled, .command = "echo keep" }} } });
+        try projection.update(&view, .{ .background_result = cancelledResult("bg-1-2-3") });
+        try projection.update(&view, .{ .effects_unknown = .{ .intents = 0, .bg_id = "bg-1-2-4" } });
+        const all = try mem.join(a, "\n", try committedRows(a, &view, width));
+        for ([_][]const u8{ "echo keep", "bg-1-2-3", "bg-1-2-4", "Responses", "/ack-effects" }) |kept| try t.expect(mem.find(u8, all, kept) != null);
+        for ([_][]const u8{ "warning:", "assuming", "Interrupted", "while running", "not started", "cancelled", "no exit code", "running:", "origin #", "saved ", "no archive", "memory:", "may have run" }) |en| try t.expect(mem.find(u8, all, en) == null);
+    };
+}
+
+test "keyed notices and status actions are never clipped or advertised late" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for (std.enums.values(m.Language)) |lang| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        var editor: Editor = .{};
+        const keys = view.words();
+        _ = try chatText(a, &view, &editor, 120);
+        const idle_top = view.ui.live_top;
+        try view.notify(.exit_again);
+        editor.armed = view.now();
+        try t.expect(mem.find(u8, try chatText(a, &view, &editor, 60), keys.exit_again) != null);
+        try t.expect(mem.find(u8, try chatText(a, &view, &editor, 16), "Ctrl+C") == null);
+        editor.armed = view.now() - 1600;
+        try t.expect(mem.find(u8, try chatText(a, &view, &editor, 120), "Ctrl+C") == null);
+        try t.expectEqual(idle_top, view.ui.live_top);
+        try view.notify(.exit_again);
+        view.status = .blocked;
+        const blocked = try chatText(a, &view, &editor, 120);
+        try t.expect(mem.find(u8, blocked, @import("i18n.zig").of(lang).viewer.blocked) != null);
+        try t.expectEqual(idle_top - 1, view.ui.live_top);
+        const words = @import("i18n.zig").of(lang);
+        view.status = .working;
+        for (5..55) |width| {
+            const row = try chatText(a, &view, &editor, @intCast(width));
+            if (mem.find(u8, row, "Esc") != null) try t.expect(mem.find(u8, row, words.turn.interrupt) != null);
+        }
+    }
+}
+
+test "only tagged notices are translated, not arbitrary text with identical wording" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = .@"zh-TW" };
+    const en = &@import("i18n.zig").of(.en).chat;
+    try view.note(en.editor_limit);
+    try t.expectEqualStrings(en.editor_limit, view.hint.items);
+    try view.logLine(.{ .level = .warn, .text = en.api_warning });
+    try t.expectEqualStrings(en.api_warning, view.blocks.items[0].doc.text.items);
+}
+
+test "Chinese /bg receipts use the answer kind and keep task data" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        for ([_]rt.BgAnswer{ .{ .kind = .requested }, .{ .kind = .not_found }, .{ .kind = .finished }, .{ .kind = .discarded } }) |answer| {
+            try projection.update(&view, .{ .bg_list = answer });
+            const message = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
+            const en = try @import("notices.zig").bgAnswer(a, .en, answer);
+            try t.expect(message.len != 0 and !mem.eql(u8, message, en));
+        }
+        const row: rt.BgAnswer.Row = .{ .id = fourTasks()[0].?.id, .state = .running, .slot = 9, .progress = .{ .observed_bytes = 7, .saved_bytes = 7 }, .archive = "archive/ready" };
+        try projection.update(&view, .{ .bg_list = .{ .list = .{ .branch = "running: main", .running = 1, .total = 1, .max_tasks = 4, .rows = &.{row}, .recent = &.{cancelledResult("bg-2-1-4")} } } });
+        const text = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
+        for ([_][]const u8{ "running: main", "archive/ready", "background.max_tasks=4", "bg-12-3-1", "bg-2-1-4", "7/7 B" }) |data| try t.expect(mem.find(u8, text, data) != null);
+        for ([_][]const u8{ " tasks", "slot ", "origin #", "saved ", "cancelled", "memory:" }) |english| try t.expect(mem.find(u8, text, english) == null);
     }
 }

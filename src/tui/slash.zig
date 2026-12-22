@@ -204,6 +204,12 @@ pub const Popup = struct {
         var hints = words.popup_keys;
         if (selected.args == .required and !exact) hints[2] = words.chat.complete;
         const start: usize = if (count(draft) > 1) 0 else if (exact and selected.args == .none) 2 else 1;
+        // Enter submits an exact name; without a required argument this
+        // only yields a usage error. Tab still supplies the space.
+        if (exact and selected.args == .required) {
+            _ = kit.hintsRight(pal, w, y, &.{ hints[1], hints[3] }, first.end + 2, first.bg);
+            return;
+        }
         _ = kit.hintsRight(pal, w, y, hints[start..], first.end + 2, first.bg);
     }
 };

@@ -337,7 +337,8 @@ const Input = struct { searching: bool = false, popup: bool = false };
 pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, input: Input) !void {
     const chat = &i18n.of(s.lang).chat;
     const pal = s.palette();
-    const hint = try Doc.single(a, if (s.feedback.items.len != 0) s.feedback.items else s.hint.items);
+    const notice = if (s.feedback.items.len != 0) s.feedback.items else s.hint.items;
+    const hint = try Doc.single(a, notice);
     var accent = pal.focus;
     const spinner = if (s.reduced_motion) kit.glyph.still else kit.spin(tick - s.began);
     const unknown_bg = @max(s.unknown_bg, dock.unknown);
@@ -406,8 +407,12 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
         used = kit.dim(pal, left, y, used, try a.print("{s} {d}", .{ chat.bg, known }));
     }
     if (hint.len > 0 and left.width -| used > 3) {
-        if (used != 0) used = kit.separator(pal, left, y, used, .default);
-        used = pal.write(left, y, used, hint, .{ .fg = pal.focus });
+        const action = if (s.feedback.items.len != 0) s.prompt == .copy_usage else s.prompt != null and s.prompt != .editor_limit;
+        const space = left.width -| used -| @as(u16, if (used == 0) 0 else 3);
+        if (!action or theme.width(hint) <= space) {
+            if (used != 0) used = kit.separator(pal, left, y, used, .default);
+            used = pal.write(left, y, used, hint, .{ .fg = if (action) pal.muted else pal.focus });
+        }
     }
     // The plan while busy, after everything above: errors, retries and
     // pending effects replace the busy state and with it this segment.
@@ -432,6 +437,8 @@ const Layout = struct {
 };
 
 fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
+    // Release the row before measuring the dock and transcript, not just at paint.
+    if (s.prompt == .exit_again and (s.status == .working or editor.exitWait(s.now()) == 0)) s.clearHint();
     // The popup sits on the composer's top rule, capped at rows - 6.
     const draft = editor.bytes.items;
     const active = s.ui.slash.active(draft, editor.search != null);
@@ -500,7 +507,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     if (win.height >= 3 and space.squeezed != win.height - 1) {
         const p = s.ui.chat.selection.port;
         const unseen = p.total -| p.top -| p.height;
-        const right = if (s.ui.fullscreen and p.height != 0 and unseen != 0) kit.hintsRight(pal, win, win.height - 1, &.{ try a.print("↑ {d}L", .{unseen}), "End ↓" }, 2, .default) else null;
+        const right = if (s.ui.fullscreen and p.height != 0 and unseen != 0 and draft.len == 0 and editor.search == null) kit.hintsRight(pal, win, win.height - 1, &.{ try a.print("↑ {d}L", .{unseen}), "End ↓" }, 2, .default) else null;
         try identity(s, a, if (right) |x| theme.strip(win, 0, x - 2) else win, cwd, model, editor, dock);
     }
     if (space.squeezed) |y| {

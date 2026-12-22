@@ -110,7 +110,7 @@ test "the held HTTP key warning fits a 4096-byte destination" {
     try t.expectEqual(4096, urls.http.len);
 
     var h: Held = .{ .on = true };
-    try t.expect(h.keep(.warn, .default, "HTTP sends the gateway key unencrypted to {s}", .{urls.http}));
+    try t.expect(h.keep(.text, .warn, .default, "HTTP sends the gateway key unencrypted to {s}", .{urls.http}));
     const line = &h.lines[0];
     try t.expect(std.mem.endsWith(u8, line.text[0..line.len], urls.http));
 }
@@ -120,36 +120,36 @@ test "an interactive start keeps warnings for the TUI, bounded, and counts the r
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const Notice = struct { level: std.log.Level, text: []const u8 };
+    const Notice = struct { kind: enum { text, api_unconfirmed } = .text, level: std.log.Level, text: []const u8 };
     var h: Held = .{ .on = true };
-    try t.expect(h.keep(.warn, .default, "API unconfirmed; assuming {s}", .{"Responses"}));
+    try t.expect(h.keep(.api_unconfirmed, .warn, .default, "API unconfirmed; assuming {s}", .{"Responses"}));
     const long: [Held.line_limit + 1]u8 = @splat('x');
-    try t.expect(h.keep(.err, .vaxis, "{s}", .{&long}));
-    for (0..16) |i| try t.expect(h.keep(.warn, .default, "line {d}", .{i}));
+    try t.expect(h.keep(.text, .err, .vaxis, "{s}", .{&long}));
+    for (0..16) |i| try t.expect(h.keep(.text, .warn, .default, "line {d}", .{i}));
     const lines = try h.take(Notice, a);
     try t.expectEqual(17, lines.len);
-    try t.expectEqualDeep(Notice{ .level = .warn, .text = "warning: API unconfirmed; assuming Responses" }, lines[0]);
+    try t.expectEqualDeep(Notice{ .kind = .api_unconfirmed, .level = .warn, .text = "warning: API unconfirmed; assuming Responses" }, lines[0]);
     try t.expectEqual(.err, lines[1].level);
     try t.expectEqualStrings("error(vaxis): " ++ long[0 .. Held.line_limit - "error(vaxis): ".len], lines[1].text);
     try t.expectEqualStrings("warning: line 13", lines[15].text);
     try t.expectEqualDeep(Notice{ .level = .warn, .text = "warning: 2 more log lines dropped" }, lines[16]);
     // Holding goes on: a line logged after this take shows in the next.
     try t.expectEqual(0, (try h.take(Notice, a)).len);
-    try t.expect(h.keep(.warn, .vaxis, "late", .{}));
+    try t.expect(h.keep(.text, .warn, .vaxis, "late", .{}));
     try t.expectEqualStrings("warning(vaxis): late", (try h.take(Notice, a))[0].text);
 }
 
 test "an exit before the TUI starts writes the kept lines to stderr in order" {
     const t = std.testing;
     var h: Held = .{ .on = true };
-    try t.expect(h.keep(.warn, .default, "API unconfirmed; assuming Responses", .{}));
-    try t.expect(h.keep(.err, .default, "no session to continue in this directory", .{}));
+    try t.expect(h.keep(.text, .warn, .default, "API unconfirmed; assuming Responses", .{}));
+    try t.expect(h.keep(.text, .err, .default, "no session to continue in this directory", .{}));
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     h.flush(&w);
     try t.expectEqualStrings("warning: API unconfirmed; assuming Responses\nerror: no session to continue in this directory\n", w.buffered());
     // Anything later, such as a returned error, goes straight to stderr.
-    try t.expect(!h.on and !h.keep(.err, .default, "late", .{}));
+    try t.expect(!h.on and !h.keep(.text, .err, .default, "late", .{}));
 }
 
 test "headless runs, other commands and a redirected stderr log straight to stderr" {
@@ -171,7 +171,7 @@ test "headless runs, other commands and a redirected stderr log straight to stde
         try t.expectEqual(case.holds, agent.holdsLog(parsed, case.tty, case.stderr_tty));
     }
     var h: Held = .{};
-    try t.expect(!h.keep(.warn, .default, "API unconfirmed; assuming Responses", .{}));
+    try t.expect(!h.keep(.text, .warn, .default, "API unconfirmed; assuming Responses", .{}));
 }
 
 test "app assembles the headless frontend and runtime" {

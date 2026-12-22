@@ -9,6 +9,7 @@ const mem = std.mem;
 pub const Action = enum { none, submit, recall, cancel, exit, hint, complete, page_up, page_down, home, end, thinking, card, too_long };
 
 pub const Editor = struct {
+    pub const exit_ms = 1500;
     pub const limit = 64 * 1024;
     pub const undo_depth = 64;
     pub const undo_budget = 1024 * 1024;
@@ -551,6 +552,11 @@ pub const Editor = struct {
         };
     }
 
+    pub fn exitWait(e: *const Editor, now: i64) i32 {
+        const elapsed = now - (e.armed orelse return 0);
+        return if (elapsed < 0 or elapsed > exit_ms) 0 else @intCast(exit_ms + 1 - elapsed);
+    }
+
     pub fn press(e: *Editor, a: A, k: v.Key, pasted: bool, busy: bool, now: i64) !Action {
         const prev = e.chain;
         e.chain = .none;
@@ -579,7 +585,7 @@ pub const Editor = struct {
                 e.clear(a);
                 return .none;
             }
-            if (e.armed) |ms| if (now - ms >= 0 and now - ms <= 1500) return .exit;
+            if (e.exitWait(now) != 0) return .exit;
             e.armed = now;
             return .hint;
         }

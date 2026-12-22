@@ -16,6 +16,7 @@ const A = std.mem.Allocator;
 const mem = std.mem;
 const View = @import("view.zig");
 const put = View.put;
+const notices = @import("notices.zig");
 const tasks = @import("tasks_view.zig");
 
 fn findCall(s: *const View, id: []const u8) ?usize {
@@ -220,19 +221,22 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.unknown_effects = lost.intents;
             s.unknown_bg += 1;
             s.bg_count -|= 1;
-            const text = try m.feedback.unknownBackground(s.a, lost.bg_id);
+            const text = if (s.lang == .en) try m.feedback.unknownBackground(s.a, lost.bg_id) else try Turn.substitute(s.a, s.words().lost, lost.bg_id);
             defer s.a.free(text);
             _ = try s.block(.effects, text, false);
         },
         .bg_count => |n| s.bg_count = n,
         .bg_list => |answer| {
-            if (!try tasks.bgAnswer(s, answer)) _ = try s.block(.background, answer.message(), false);
+            if (try tasks.bgAnswer(s, answer)) return;
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            defer ar.deinit();
+            _ = try s.block(.background, try notices.bgAnswer(ar.allocator(), s.lang, answer), false);
         },
         .background_result => |result| {
             try tasks.stopEnded(s, result);
             var ar = std.heap.ArenaAllocator.init(s.a);
             defer ar.deinit();
-            const i = try s.block(.background, try m.feedback.background(ar.allocator(), result), false);
+            const i = try s.block(.background, try notices.background(ar.allocator(), s.lang, result), false);
             const b = &s.blocks.items[i];
             b.id = try s.a.dupe(u8, result.id);
             if (result.archive) |path| b.archive = try s.a.dupe(u8, path);
@@ -246,10 +250,12 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.published_upto = s.blocks.items.len; // reported after its batch's commit
         },
         .interrupted => |event| {
-            const text = try m.feedback.interrupted(s.a, event);
+            const text = try notices.interrupted(s, event);
             defer s.a.free(text);
             _ = try s.block(.interruption, text, false);
-            try s.note("Turn interrupted · " ++ m.feedback.workspace);
+            const notice = try s.a.print("{s} · {s}", .{ s.words().interrupted, s.words().workspace });
+            defer s.a.free(notice);
+            try s.note(notice);
         },
         .diagnostic => |text| {
             // A command the worker refuses reports its error name; only `/bg` raises this one.
@@ -261,7 +267,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.status = st;
             if (prev != s.status) {
                 s.clearFeedback();
-                if (st != .idle) s.hint.clearRetainingCapacity();
+                if (st != .idle) s.clearHint();
             }
             s.problem.clearRetainingCapacity();
             s.done_msg.clearRetainingCapacity();
@@ -397,9 +403,10 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.batch_start = s.calls.items.len;
         },
         .context_edited => |edit| {
-            const summary = try m.feedback.editSummary(s.a, edit);
+            const summary = try notices.edit(s, edit);
             defer s.a.free(summary);
-            if (m.feedback.editWarning(edit)) |warning| {
+            if (m.feedback.editWarning(edit) != null) {
+                const warning = s.words().check_context;
                 const message = try s.a.print(kit.glyph.warn ++ " {s} · {s}", .{ warning, summary });
                 defer s.a.free(message);
                 const i = try s.block(.divider, message, false);
@@ -411,7 +418,7 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .link_state => |l| {
             if (s.seq != 0 and (l.seq != s.seq or !mem.eql(u8, l.name, s.wire))) {
-                const msg = try s.a.print("{s} segment #{d}", .{ l.name, l.seq });
+                const msg = try s.a.print("{s} {s} #{d}", .{ l.name, s.words().segment, l.seq });
                 defer s.a.free(msg);
                 _ = try s.block(.divider, msg, false);
             }
@@ -419,8 +426,8 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.seq = l.seq;
         },
         .steering_count => |n| s.queued = n,
-        .steering_full => try s.note("Steering queue full (16)"),
-        .retry_enabled => |on| try s.note(if (on) "auto-retry on" else "auto-retry off"),
+        .steering_full => try s.note(s.words().steering_full),
+        .retry_enabled => |on| try s.note(if (on) s.words().retry_on else s.words().retry_off),
         .retrying => |r| {
             s.retry_at = s.now() + r.wait_ms;
             s.retry_n = r.attempt;
@@ -592,7 +599,7 @@ pub fn restore(s: *View, r: *rt) !void {
         for (s.notices) |n| try s.logLine(n);
         s.notices = &.{};
     } else {
-        const line = try std.fmt.allocPrint(s.a, "branch {s} · #{d}", .{ pos.branch, @backingInt(pos.head) });
+        const line = try std.fmt.allocPrint(s.a, "{s} {s} · #{d}", .{ s.words().branch, pos.branch, @backingInt(pos.head) });
         defer s.a.free(line);
         _ = try s.block(.divider, line, false);
     }
@@ -627,8 +634,11 @@ pub fn restore(s: *View, r: *rt) !void {
     const intents = effects.intents;
     for (effects.missing) |p| try update(s, .{ .effects_unknown = .{ .intents = intents.len, .bg_id = p.id } });
     if (intents.len != 0) {
-        const i = try s.block(.effects, try m.feedback.pendingEffects(a, intents), false);
-        if (r.readiness().unpublished) try s.blocks.items[i].doc.append(s.a, "\nUnpublished journal batches were not adopted as head.");
+        const i = try s.block(.effects, try notices.pending(a, s.lang, intents), false);
+        if (r.readiness().unpublished) {
+            try s.blocks.items[i].doc.append(s.a, "\n");
+            try s.blocks.items[i].doc.append(s.a, s.words().unpublished);
+        }
     }
     s.published_upto = s.blocks.items.len;
 }

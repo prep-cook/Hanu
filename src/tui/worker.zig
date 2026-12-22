@@ -93,9 +93,9 @@ pub fn Worker(comptime App: type) type {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 if (s.overlay != null or s.loan != null) return;
-                if (s.editor.bytes.items.len != 0 or s.editor.draft != null) return s.view.note("Empty the editor to recall queued input");
+                if (s.editor.bytes.items.len != 0 or s.editor.draft != null) return s.view.note(s.view.words().empty_editor);
                 const tail = s.engine.mail().tail;
-                if (tail == 0) return s.view.note("No queued input");
+                if (tail == 0) return s.view.note(s.view.words().not_queued);
                 try s.editor.bytes.ensureTotalCapacity(s.a, Editor.limit);
                 s.request = try std.math.add(u64, s.request, 1);
                 s.loan = s.editor.bytes.allocatedSlice();
@@ -108,7 +108,7 @@ pub fn Worker(comptime App: type) type {
             receiveEdit(s);
             _ = accepted catch |err| {
                 s.loan = null;
-                if (err == error.QueueFull) return s.view.note("Input queue full; not recalled");
+                if (err == error.QueueFull) return s.view.note(s.view.words().queue_full);
                 return err;
             };
         }
@@ -150,10 +150,10 @@ pub fn Worker(comptime App: type) type {
                         };
                         if (e == .effects_resolved) {
                             const ack = e.effects_resolved;
-                            const receipt = try s.a.print("Unlocked {s} #{d} · acknowledged {d} · " ++ m.feedback.workspace, .{ ack.branch, @backingInt(ack.head), ack.cleared });
+                            const receipt = try s.a.print("{s} {s} #{d} · {s} {d} · {s}", .{ s.view.words().unlocked, ack.branch, @backingInt(ack.head), s.view.words().acknowledged, ack.cleared, s.view.words().workspace });
                             defer s.a.free(receipt);
                             try s.view.note(receipt);
-                        } else try s.view.note(m.feedback.workspace);
+                        } else try s.view.note(s.view.words().workspace);
                     },
                     else => {
                         const serial = if (s.overlay) |*o| o.focusedCall(&s.view) else null;
@@ -189,8 +189,9 @@ pub fn Worker(comptime App: type) type {
             if (should_wake) s.wake();
         }
 
-        fn refusal(err: anyerror) []const u8 {
-            return if (err == error.EffectsUnknown) "EffectsUnknown: verify before /ack-effects" else @errorName(err);
+        fn refusal(target: anytype, err: anyerror) !void {
+            if (err == error.EffectsUnknown) return target.notify(.verify);
+            return target.note(@errorName(err));
         }
 
         fn turn(s: *App, origin: rt.Origin, msg: ?[]const u8) void {
@@ -203,7 +204,7 @@ pub fn Worker(comptime App: type) type {
                 if (err != error.Canceled and err != error.ProviderFailed and err != error.MissingCredential) {
                     s.view.mutex.lockUncancelable(s.io);
                     defer s.view.mutex.unlock(s.io);
-                    s.view.note(refusal(err)) catch {};
+                    refusal(&s.view, err) catch {};
                 }
             };
         }
@@ -262,14 +263,14 @@ pub fn Worker(comptime App: type) type {
             while (true) {
                 s.engine.drainCommands() catch |err| switch (err) {
                     error.NotCommittedBoundary, error.TaskUnavailable => {
-                        try s.note(refusal(err));
+                        try s.note(@errorName(err));
                         // With the worker joined, only the TTY posts commands. A
                         // refusal before the last command is not its admission result.
                         if (s.engine.mail().commands) continue;
                         return false;
                     },
                     error.EffectsUnknown, error.ReopenRequired => {
-                        try s.note(refusal(err));
+                        try refusal(s, err);
                         if (s.engine.mail().work) s.wake();
                         return false;
                     },
@@ -290,7 +291,7 @@ pub fn Worker(comptime App: type) type {
             } else if (c == .move_to_background) {
                 s.engine.moveToBackground(c.move_to_background) catch |err| {
                     if (err != error.QueueFull) return err;
-                    try s.note("Input queue full; try again");
+                    try s.note(s.view.words().queue_full);
                     return false;
                 };
             } else try s.engine.post(c);

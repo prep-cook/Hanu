@@ -129,7 +129,7 @@ fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8,
         return 77;
     }
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
-    if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
+    if (entry.api == null or entry.api == .unknown) startup.apiUnconfirmed();
     var failed = false;
     for ([_]provider.Wire{ .ws, .sse }) |wire| {
         if ((cfg.settings.transport == .ws and wire == .sse) or (cfg.settings.transport == .sse and wire == .ws)) continue;

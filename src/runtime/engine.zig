@@ -186,19 +186,28 @@ pub const TaskViews = struct {
 /// outside the current window. Revoked reservations will have no result.
 pub const BgAnswer = struct {
     kind: enum { list, requested, finished, not_found, discarded } = .list,
-    text: []const u8 = "",
+    list: List = .{},
     waiting: []const m.task.Id = &.{},
     revoked: []const m.task.Id = &.{},
 
-    pub fn message(answer: BgAnswer) []const u8 {
-        return switch (answer.kind) {
-            .list => answer.text,
-            .requested => "bg cancellation requested",
-            .finished => "AlreadyFinished",
-            .not_found => "TaskNotFound: not registered",
-            .discarded => "Unpublished task operations discarded on interruption",
-        };
-    }
+    /// Borrowed for one report. Keep display text out of the task ledger.
+    pub const List = struct {
+        branch: []const u8 = "",
+        max_tasks: u32 = 0,
+        total: usize = 0,
+        running: usize = 0,
+        rows: []const Row = &.{},
+        recent: []const m.BackgroundResult = &.{},
+    };
+    pub const Row = struct {
+        slot: u32,
+        id: m.task.Id,
+        state: @FieldType(TaskView, "state"),
+        origin: m.NodeId = .root,
+        elapsed_ms: i64 = 0,
+        progress: ?m.task.Progress = null,
+        archive: ?[]const u8 = null,
+    };
 };
 
 pub const SteeringView = struct {

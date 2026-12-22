@@ -233,7 +233,7 @@ pub fn mouse(s: *View, vp: *Viewport, m_event: @import("decoder.zig").Mouse) !bo
     if (s.selectionChanged(vp)) {
         vp.selection.port.top = prior;
         vp.selection.clear();
-        try s.showFeedback("Selection cancelled: output changed");
+        try s.showFeedback(s.words().selection_changed);
         return true;
     }
     switch (action) {
@@ -277,7 +277,7 @@ fn trailingGap(blocks: []const Block, vp: *const Viewport, height: u16) usize {
 
 fn cancelLayout(s: *View, vp: *Viewport) !void {
     vp.selection.clear();
-    try s.showFeedback("Selection cancelled: layout changed");
+    try s.showFeedback(s.words().layout_changed);
 }
 
 fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: i64) !void {
