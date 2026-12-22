@@ -32,7 +32,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
     while (count > 0 and kit.hintWidth(hints[0..count]) + 2 + theme.width(words.settings.close) > body.width) count -= 1;
     kit.footer(pal, win, bottom, hints[0..count], &.{words.settings.close});
     if (bottom < 2) return;
-    const note = if (c.busy) w.busy else switch (c.notice) {
+    const note = if (c.busy) (if (c.mode == .restart) w.restart_busy else w.busy) else switch (c.notice) {
         .none, .saved => "",
         inline else => |notice| @field(w, @tagName(notice)),
     };

@@ -296,15 +296,15 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
         if (List.delta(cp, n.scroll.page)) |by| n.scroll.scroll(by) else if (cp == v.Key.home) n.scroll.top = 0 else if (cp == v.Key.end) n.scroll.top = std.math.maxInt(u32);
         return .none;
     }
-    if (c.busy) return .none;
     if (c.mode == .restart) {
         if (plain and (cp == v.Key.up or cp == v.Key.home)) n.restart = false;
         if (plain and (cp == v.Key.down or cp == v.Key.end)) n.restart = true;
         if (change) n.restart = !n.restart;
-        if (enter and n.restart and n.visible) return .restart;
+        if (enter and n.restart) return if (n.visible and !c.busy) .restart else .none;
         if (enter) c.mode = .list;
         return .none;
     }
+    if (c.busy) return .none;
     if (n.choosing and enter and n.op.paste() and c.hidden.line.len == 0) {
         c.notice = .reenter;
         return .none;

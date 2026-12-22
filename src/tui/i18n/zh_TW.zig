@@ -139,6 +139,7 @@ pub const strings: Strings = .{
         .choose_model = "選擇模型",
         .restart_title = "已儲存。要重新啟動這個工作階段嗎？",
         .restart_choices = .{ "稍後", "立即重新啟動" },
+        .restart_busy = "這一輪結束後即可重新啟動。",
         .restart_hint = "選擇「稍後」會沿用目前的連線。",
         .partial_title = "儲存中斷。請重新開啟設定，檢查檔案。",
         .written = "已寫入",

@@ -1382,3 +1382,26 @@ test "connection cells keep both margins, mask replacements and wrap the reviewe
         }
     }
 }
+
+test "Restart now during a turn explains the wait and keeps the selection until idle" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var panel: Settings = .{ .tab = .config };
+    defer panel.deinit();
+    const c = &panel.config;
+    c.rows = &.{.{ .key = "provider", .value = "Responses", .source = "models.json" }};
+    c.mode = .restart;
+    c.busy = true;
+    const win = try testWindow(a, 60, 20);
+    _ = c.key(.{ .codepoint = v.Key.down }, false);
+    try panel.render(a, win, theme.palette(.main), .{});
+    try testing.expect(has(try screenText(a, win), "You can restart when the turn ends."));
+    const enter = v.Key{ .codepoint = v.Key.enter };
+    try testing.expectEqual(.none, c.key(enter, false));
+    try testing.expect(c.mode == .restart and c.net.restart);
+    c.busy = false;
+    try panel.render(a, win, theme.palette(.main), .{});
+    try testing.expect(!has(try screenText(a, win), "when the turn ends"));
+    try testing.expectEqual(.restart, c.key(enter, false));
+}

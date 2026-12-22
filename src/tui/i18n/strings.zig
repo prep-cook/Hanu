@@ -275,6 +275,7 @@ pub const Config = struct {
     choose_model: []const u8,
     restart_title: []const u8,
     restart_choices: [2][]const u8,
+    restart_busy: []const u8,
     restart_hint: []const u8,
     partial_title: []const u8,
     written: []const u8,

@@ -139,6 +139,7 @@ pub const strings: Strings = .{
         .choose_model = "Choose a model",
         .restart_title = "Saved. Choose when to restart",
         .restart_choices = .{ "Later", "Restart now" },
+        .restart_busy = "You can restart when the turn ends.",
         .restart_hint = "Later keeps the current connection.",
         .partial_title = "Save interrupted. Reopen Config to check the files.",
         .written = "Files replaced",
