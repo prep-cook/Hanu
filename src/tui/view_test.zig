@@ -940,7 +940,8 @@ test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and 
     try t.expectEqualStrings("◆ done.", try rowText(a, w, 4));
     try t.expectEqual(pal.accent, w.readCell(0, 4).?.style.fg);
     const summary = try rowText(a, w, 6);
-    try t.expect(mem.startsWith(u8, summary, "◆ ") and mem.endsWith(u8, summary, " · 126 tokens"));
+    try t.expect(mem.startsWith(u8, summary, "◒ ") and mem.endsWith(u8, summary, " · 126 tokens"));
+    try t.expectEqual(pal.warning, w.readCell(0, 6).?.style.fg);
     try t.expectEqual(pal.muted, w.readCell(2, 6).?.style.fg);
     view.ui.chat.fold = .expanded;
     pal.canvas(w);

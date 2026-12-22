@@ -750,7 +750,7 @@ def selftest():
     check((s.lines(), s.y, s.x), (['p', ''], 0, 1), 'primary grid resized while hidden')
     # The Zig frame test compares every byte. Replay those same bytes through
     # both screens here, including the cursor saved across each panel.
-    for rows, cols, expected in ((40, 120, '8e36718397763df464f2826cde3aa2c1441d1188fa7cd570c09a9c18a834553b'), (20, 60, '4bc15c19b6419602d0e21b2a4201c922298c84f1cf3c5b89cb2f1c1176d3c982')):
+    for rows, cols, expected in ((40, 120, '513ab7ea360a107a9344b8f589a17dbbbee8353aba526c03b0179f35cb17a424'), (20, 60, '9c9ba64bef869dafd0bb10445bca9910c0377a7fc8c820fec5e40a39dc85fde4')):
         data = (P(__file__).resolve().parents[2] / f'src/tui/fixtures/inline-{cols}x{rows}.vt').read_bytes()
         screen = Screen(rows, cols)
         screen.y = 2

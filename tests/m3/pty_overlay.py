@@ -594,7 +594,7 @@ def check_hierarchy():
         # transcript short of the screen, so the region sits below blank rows.
         a = finished.index('◆ ' + answer_text)
         assert finished[c].startswith('❯ Message Hanu…') and not finished[a+1] and not any(finished[a+3:c-1])
-        assert re.fullmatch(r'◆ \w+ for [\d.]+s · done \d{1,2}:\d\d(?: [AP]M)? · 12 tokens · 70 calls · 1 exit≠0', finished[a+2]), finished[a+2]
+        assert re.fullmatch(r'◒ \w+ for [\d.]+s · done \d{1,2}:\d\d(?: [AP]M)? · 12 tokens · 70 calls · 1 exit≠0', finished[a+2]), finished[a+2]
         # Commit once: the 70 calls are one line and the failure's tail, exactly once.
         h = history()
         assert h.count('● Ran 70 shell commands · 1 failed (Ctrl+O to expand)') == 1, '\n'.join(h)
@@ -647,7 +647,7 @@ def check_hierarchy():
         _, after = inline()
         c = composer(after)
         a = after.index('◆ QUEUE DONE')
-        assert re.fullmatch(r'◆ \w+ for [\d.]+s · done \d{1,2}:\d\d(?: [AP]M)? · 6 tokens · 102 calls · 1 no exit', after[a+2]) and not any(after[a+3:c-1]), after
+        assert re.fullmatch(r'◒ \w+ for [\d.]+s · done \d{1,2}:\d\d(?: [AP]M)? · 6 tokens · 102 calls · 1 no exit', after[a+2]) and not any(after[a+3:c-1]), after
         assert len(lab.wires) == 6
         print('102 ready: hard and running compact rows, two queued rows and a count; f lists only #41 and #71', flush=True)
 
@@ -676,7 +676,7 @@ def check_reflow():
             text = '\n'.join(h)
             # Every committed row once, scrollback plus screen.
             # At 40 columns both summaries can wrap just the word 'tokens'.
-            joined = re.sub(r'(?m)^(◆ \w+ for .* · done .* · \d+)\ntokens$', r'\1 tokens', text)
+            joined = re.sub(r'(?m)^(◒ \w+ for .* · done .* · \d+)\ntokens$', r'\1 tokens', text)
             rows_ = [row for row in joined.splitlines() if row.strip(' ─')]
             assert len(rows_) == len(set(rows_)), ('repeated rows', rows, cols, text)
             tokens = [f'a{n:02d}' for n in range(48)] + ['OUT-1', 'OUT-2', 'OUT-3', '❯ first', 'FIRST']

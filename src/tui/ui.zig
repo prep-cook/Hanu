@@ -51,6 +51,8 @@ pub const glyph = struct {
     pub const search = "⌕";
     /// The selected row of every list: pickers, the `/` popup, Ctrl+R matches.
     pub const select = prompt;
+    /// A full bowl: the turn has ended.
+    pub const served = "◒";
     /// The working mark without motion.
     pub const still = "≋";
     /// Rising steam.
@@ -532,7 +534,7 @@ test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
         glyph.newest, glyph.more,       glyph.rule,     glyph.scrollbar,  glyph.select,
         glyph.bar,    glyph.edge,       glyph.minus,    glyph.still,      glyph.axis,
         glyph.tick,   glyph.rise_start, glyph.rise_end, glyph.fall_start, glyph.fall_end,
-        glyph.effort,
+        glyph.effort, glyph.served,
     } ++ glyph.spinner;
     const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
     const files = .{
