@@ -1,0 +1,105 @@
+"""Input that arrives before the first frame or after the key that quits."""
+import json, os, pathlib, signal, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from fixture import Lab, Terminal, answer, complete, locate, setup, users, wait
+from pty_overlay import reaped
+
+ASKED, REPLY = b'\x1b[6n', b'\x1b[2;1R'
+
+
+def reply(body, i, conn):
+    return [complete(str(i), answer('SAW ' + users(body)[-1]))], False
+
+
+def sent(lab):
+    """Every message in order; a steered one may share a request with the first."""
+    return [text for _, body in lab.wires for text in users(body)]
+
+
+def shows(t, text):
+    wait(lambda: t.pump(.02) or text in '\n'.join(t.screen.lines()), text)
+
+
+def left(t):
+    wait(lambda: t.pump(.02) or t.closed, 'exit')
+    assert reaped(t.pid) == 0
+    t.exited = True
+
+
+def early(name, *args):
+    """Hanu waiting for the caret at startup; the test sends the reply."""
+    return Terminal('early-' + name, args, silent=True, ready=ASKED)
+
+
+def forks():
+    """A fork that holds a message survives leaving during the caret wait."""
+    with Lab('early-fork', reply) as lab:
+        lab.cli('--session-id', 'source', '-p', 'old', '--json-events')
+        for how in ('exit', 'term'):
+            with early(how, '--resume', 'source', '--fork', '--session-id', how) as t:
+                journal = locate(how) / 'session.jsonl'
+                os.write(t.fd, b'KEEP-ME\r')
+                wait(lambda: 'KEEP-ME' in journal.read_text(), 'message')
+                if how == 'exit':
+                    os.write(t.fd, b'/exit\r')
+                else:
+                    os.kill(t.pid, signal.SIGTERM)
+                left(t)
+                assert 'KEEP-ME' in journal.read_text()
+    print('PASS typeahead: a fork with a message outlives its startup', flush=True)
+
+
+def prompts():
+    """The initial prompt goes first; keys typed meanwhile keep their order."""
+    with Lab('early-text', reply) as lab, early('text', 'first') as t:
+        os.write(t.fd, b'abc' + REPLY + b'def')
+        t.silent = False
+        shows(t, 'SAW first')
+        shows(t, '❯ abcdef')
+        os.write(t.fd, b'\r')
+        shows(t, 'SAW abcdef')
+        assert sent(lab) == ['first', 'abcdef']
+    with Lab('early-enter', reply) as lab, early('enter', 'first') as t:
+        os.write(t.fd, b'second\r' + REPLY)
+        t.silent = False
+        shows(t, 'SAW second')
+        assert sent(lab) == ['first', 'second']
+    with Lab('early-idle', reply) as lab, early('idle', 'first') as t:
+        os.write(t.fd, REPLY)
+        t.silent = False
+        shows(t, 'SAW first')
+        # Without early keys the first frame is still the idle one.
+        assert t.raw.index(b'Message Hanu') < t.raw.index(t.osc('idle')) < t.raw.index(t.osc('working'))
+    print('PASS typeahead: the initial prompt, then early keys', flush=True)
+
+
+def reopens():
+    with Lab('early-tui', reply), early('tui') as t:
+        os.write(t.fd, b'/tui fullscreen\r' + REPLY)
+        t.silent = False
+        shows(t, 'Message Hanu')
+        assert t.screen.primary and json.loads((pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/config.json').read_text())['tui'] == 'fullscreen'
+        os.write(t.fd, b'\x03\x03')
+        left(t)
+    print('PASS typeahead: /tui before the first frame reopens the session', flush=True)
+
+
+def quits():
+    """Nothing after the key that quits is carried out."""
+    with Lab('quit', reply) as lab:
+        lab.cli('--session-id', 'kept', '-p', 'old', '--json-events')
+        before = lab.cli('session', 'log', 'kept')
+        for keys in (b'/exit\r/clear\r', b'\x03\x03/clear\r', b'/exit\rlate\r'):
+            with Terminal('quit', ['--resume', 'kept']) as t:
+                os.write(t.fd, keys)
+                left(t)
+            assert lab.cli('session', 'log', 'kept') == before, keys
+        assert sent(lab) == ['old']
+    print('PASS typeahead: no command after the exit', flush=True)
+
+
+if __name__ == '__main__':
+    setup()
+    cases = dict(forks=forks, prompts=prompts, quits=quits, reopens=reopens)
+    for name in sys.argv[1:] or cases:
+        cases[name]()

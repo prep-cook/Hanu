@@ -117,6 +117,8 @@ page_break: bool = false,
 follow: bool = false,
 /// When the background query without an answer yet was sent.
 asked: ?i64 = null,
+/// The prompt Hanu was started with, until it is submitted.
+initial: ?[]const u8 = null,
 /// The session to continue in a new process once this one has ended.
 next: ?relaunch.Next = null,
 /// Chosen here with /model or /effort, or before /tui reopened the session.
@@ -253,9 +255,11 @@ fn toggleGroup(s: *App, serial: ?usize) !void {
 }
 
 pub fn event(s: *App, e: framing.Event) !void {
-    // Input read together with the Enter that switched sessions belongs to
-    // neither: this session has ended, and the next one has not started.
-    if (s.next != null) return;
+    // The prompt Hanu was started with goes before keys that beat the first frame.
+    if (e == .key or e == .paste_start) try s.submitInitial();
+    // Input read together with the key that quit or switched sessions belongs
+    // to neither this session nor the next.
+    if (s.quitting) return;
     var click: ?Hit.Entry = null;
     if (e == .mouse) {
         if (s.hits) |hits| {
@@ -708,10 +712,16 @@ fn pump(s: *App, ready: term.Ready) !bool {
     return true;
 }
 
-pub fn loop(s: *App, initial: ?[]const u8) !void {
+/// Submit the prompt Hanu was started with, by exactly the editor's grammar.
+fn submitInitial(s: *App) !void {
+    const msg = s.initial orelse return;
+    s.initial = null;
+    try Commands.submit(s, msg);
+}
+
+pub fn loop(s: *App) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
-    var first = initial;
     var interval: i32 = -1;
     while (!s.quitting) {
         // A signal that arrived while the job was stopped, or between waits.
@@ -730,11 +740,9 @@ pub fn loop(s: *App, initial: ?[]const u8) !void {
         // Keys read while the frame waited for the caret may have quit.
         if (s.quitting) break;
         var timeout = Worker.pollWait(s, interval);
-        if (first) |msg| {
-            first = null;
-            // The first submitted line uses exactly the editor grammar, after
-            // the initial idle frame. Local controls may not wake a worker.
-            try Commands.submit(s, msg);
+        if (s.initial != null) {
+            // After the initial idle frame. Local controls may not wake a worker.
+            try s.submitInitial();
             if (s.worker == null) {
                 s.repaint = true;
                 continue;
@@ -923,6 +931,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         .held = true, // raw since term.open
         .region = .{ .a = gpa, .symbols = set },
         .chosen = prefs.chosen,
+        .initial = initial,
     };
     defer app.view.deinit();
     defer shown = app.drawn;
@@ -979,6 +988,10 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     try vx.setBracketedPaste(tty.writer(), true);
     try tty.writer().writeAll("\x1b[?u");
     try tty.writer().flush();
+    // From here on input is handled: a session may hold a message or be left for another.
+    started = true;
+    if (prefs.started) |ready| ready.* = true;
+    defer next.* = app.next;
     if (!app.view.ui.fullscreen) {
         if (theme.background == null and active.name.auto()) try app.askBackground();
         const caret = try app.awaitCaret(answer_ms);
@@ -986,15 +999,12 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         // After a Ctrl+Z read while waiting, the loop starts the region on `fg`.
         if (app.held) try Terminal.startRegion(&app, try term.size(&tty), caret);
     }
-    started = true;
-    if (prefs.started) |ready| ready.* = true;
     // Lines logged since, as during the caret wait, follow the restored history.
     const late = try prefs.take_log(logs.allocator());
     try taken.appendSlice(logs.allocator(), late);
     for (late) |n| try app.view.logLine(n);
-    defer next.* = app.next;
     if (prefs.pick) try PanelIO.openSessions(&app);
-    try app.loop(initial);
+    try app.loop();
 }
 
 test {
