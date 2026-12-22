@@ -324,7 +324,8 @@ pub const Editor = struct {
     // Each translation takes the same columns as the ASCII label (input_test).
     fn cells(e: *const Editor, glyph: []const u8) usize {
         var buf: [32]u8 = undefined;
-        return if (e.token(glyph, 0)) |slot| e.label(&buf, slot, .en).len else v.gwidth.gwidth(glyph, .unicode);
+        if (e.token(glyph, 0)) |slot| return e.label(&buf, slot, .en).len;
+        return if (glyph[0] == '\t') 4 else v.gwidth.gwidth(glyph, .unicode); // as render_text draws it
     }
 
     /// Collects a bracketed paste, unless a history search takes its text.

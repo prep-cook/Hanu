@@ -896,3 +896,35 @@ test "text recalled from history never aliases a live placeholder" {
     _ = try h.e.insert(h.a, "\u{100000}");
     try t.expectEqualStrings("\u{100000}\u{fffd}", h.e.bytes.items);
 }
+
+test "a pasted tab stays one character four columns wide through moves, undo, history and search" {
+    const t = std.testing;
+    var h: Capture = .{ .a = t.allocator };
+    defer h.e.deinit(h.a);
+    var dec: Decoder = .{};
+    const code = "\tx\n12345\n\ta";
+    try pasteInto(&h, &dec, code);
+    try t.expectEqualStrings(code, h.e.bytes.items);
+    try dec.feed(&h, "\x1b[A"); // column 5
+    try t.expectEqual("\tx\n12345".len, h.e.cursor);
+    try dec.feed(&h, "\x1b[D\x1b[A"); // column 4
+    try t.expectEqual(1, h.e.cursor);
+    try dec.feed(&h, "\x1b[D");
+    try t.expectEqual(0, h.e.cursor);
+    try dec.feed(&h, "\x1b[C\x7f");
+    try t.expectEqualStrings(code[1..], h.e.bytes.items);
+    try dec.feed(&h, "\x1f");
+    try t.expectEqualStrings(code, h.e.bytes.items);
+    try h.e.remember(h.a, code);
+    h.e.clear(h.a);
+    try dec.feed(&h, "\x12");
+    try pasteInto(&h, &dec, "\ta");
+    try dec.feed(&h, "\r");
+    try t.expectEqualStrings(code, h.e.bytes.items);
+    h.e.clear(h.a);
+    const log = comptime rep("\ta\n", 20);
+    try pasteInto(&h, &dec, log);
+    const sent = (try h.e.expand(h.a)).?;
+    defer h.a.free(sent);
+    try t.expectEqualStrings(log, sent);
+}

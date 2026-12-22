@@ -202,7 +202,7 @@ pub const Decoder = struct {
             }
             s.cr = false;
             if (ch == '\t') {
-                try s.key(h, .{ .codepoint = ' ', .text = "    " });
+                try s.key(h, .{ .codepoint = ' ', .text = "\t" }); // text, never the Tab key
                 return 1;
             }
             if (ch < 32 or ch == 127) return 1;

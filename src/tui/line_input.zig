@@ -110,7 +110,8 @@ pub fn LineInput(comptime capacity: usize) type {
         }
 
         pub fn keyText(k: v.Key, one: *[4]u8) ?[]const u8 {
-            if (k.text) |bytes| return bytes;
+            // A pasted tab: one line has no use for it.
+            if (k.text) |bytes| return if (std.mem.eql(u8, bytes, "\t")) "    " else bytes;
             const cp = k.codepoint;
             if (cp < 32 or (cp >= 127 and cp < 160) or (cp >= 57344 and cp <= 63743)) return null;
             return one[0..(std.unicode.utf8Encode(cp, one) catch return null)];
@@ -149,4 +150,11 @@ test "pan and edit at whole grapheme boundaries" {
     try t.expectEqualStrings("字語", l.visible(3));
     l.remove(false);
     try t.expectEqualStrings("漢文字", l.text());
+}
+
+test "a pasted tab enters a one-line field as spaces" {
+    const t = std.testing;
+    var l: LineInput(8) = .{};
+    try t.expect(l.typeKey(.{ .codepoint = ' ', .text = "\t" }, false));
+    try t.expectEqualStrings("    ", l.text());
 }

@@ -61,6 +61,23 @@ test "a completed /skill command resolves to its advertised absolute path" {
     defer t.allocator.free(selected);
     try t.expectEqualStrings("Use skill sample (/mnt/project/sample/SKILL.md): verify", selected);
     try t.expect(try Commands.skillPrompt(t.allocator, &skills, "/skill missing") == null);
+    const pasted = (try Commands.skillPrompt(t.allocator, &skills, "/skill\tsample")).?;
+    defer t.allocator.free(pasted);
+    try t.expectEqualStrings(selected, pasted);
+}
+
+test "a pasted tab neither completes a command nor moves focus" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    try s.decoder.feed(&s, "/the\x1b[200~\t\x1b[201~");
+    try t.expectEqualStrings("/the\t", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    s.overlay = .{ .settings = .{ .tab = .status } };
+    defer s.closeOverlay();
+    try s.decoder.feed(&s, "\x1b[200~\t\x1b[201~");
+    try t.expectEqual(Settings.Tab.status, s.overlay.?.settings.tab);
 }
 
 fn testApp(engine: *rt) App {
