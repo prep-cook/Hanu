@@ -54,12 +54,12 @@ test "a single Bash call hides output until done, then shows five lines and a fo
     try projection.update(&view, .{ .tool_preview = .{ .id = "k", .text = lines.items, .total = lines.items.len } });
     const w = try testWindow(a, 60, 24);
     try transcript.paint(&view, &view.ui.chat, a, w, 0);
-    const running = [_][]const u8{ "● Running 1 shell command… (ctrl+o to expand)", "  ⎿  $ test", "", "○ Bash(true)" };
+    const running = [_][]const u8{ "● Running 1 shell command… (Ctrl+O to expand)", "  ⎿  $ test", "", "○ Bash(true)" };
     for (running, 0..) |want, y| try t.expectEqualStrings(want, try rowText(a, w, @intCast(y)));
     try projection.update(&view, .{ .tool_summary = .{ .id = "k", .output = lines.items, .code = 0, .failed = false, .bytes = lines.items.len, .ms = 180 } });
     view.palette().canvas(w);
     try transcript.paint(&view, &view.ui.chat, a, w, 0);
-    const done = [_][]const u8{ "● Bash(test)", "  ⎿  row-1", "     row-2", "     row-3", "     row-4", "     row-5", "     … +25 lines (ctrl+o to expand)", "", "○ Bash(true)" };
+    const done = [_][]const u8{ "● Bash(test)", "  ⎿  row-1", "     row-2", "     row-3", "     row-4", "     row-5", "     … +25 lines (Ctrl+O to expand)", "", "○ Bash(true)" };
     for (done, 0..) |want, y| try t.expectEqualStrings(want, try rowText(a, w, @intCast(y)));
     // An expanded call shows all of its lines.
     view.ui.chat.fold = .expanded;
@@ -78,7 +78,7 @@ test "queued calls show the next two and fold the rest into one row" {
     try projection.update(&view, .{ .tool_started = "a" });
     const w = try testWindow(a, 40, 16);
     try chrome.render(&view, a, w, &.{});
-    const want = [_][]const u8{ "● Running 1 shell command…", "  ⎿  $ a", "", "○ Bash(b)", "○ Bash(c)", "  +3 queued" };
+    const want = [_][]const u8{ "● Running 1 shell command…", "  ⎿  $ a", "", "○ Bash(b)", "○ Bash(c)", "  +3 queued (Ctrl+O to expand)" };
     for (want, 0..) |line, y| try t.expectEqualStrings(line, try rowText(a, w, @intCast(y)));
     try t.expectEqual(want.len, view.ui.live_rows);
 }
@@ -491,7 +491,7 @@ test "under six rows the status row takes a rule's place, then the footer's" {
         try t.expectEqual(y, w.screen.cursor.row);
         try t.expectEqualStrings("X", w.readCell(2, y).?.char.grapheme);
         const status: u16 = if (rows == 5) 1 else 2;
-        try t.expect(mem.find(u8, try rowText(a, w, status), " · esc to interrupt") != null);
+        try t.expect(mem.find(u8, try rowText(a, w, status), " · Esc to interrupt") != null);
         if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
         if (rows == 5) try expectRule(w, rows - 2);
     }
@@ -790,7 +790,7 @@ test "clock boundaries and steering fallback stay on the status row without inpu
     for ([_]u64{ 4999, 5000, 59000, 60000, 65000, 1408000 }, [_][]const u8{ "", "5s · ", "59s · ", "1m 0s · ", "1m 5s · ", "23m 28s · " }) |tick, expected| {
         view.palette().canvas(w);
         try chrome.statusLine(&view, a, w, 4, @intCast(tick), .{});
-        try t.expect(mem.find(u8, try rowText(a, w, 4), try a.print("… ({s}↓ 0 tokens) · esc to interrupt · steer 2", .{expected})) != null);
+        try t.expect(mem.find(u8, try rowText(a, w, 4), try a.print("… ({s}↓ 0 tokens) · Esc to interrupt · steer 2", .{expected})) != null);
     }
 }
 
@@ -932,7 +932,7 @@ test "cells: ❯ user bar, ◆ answer without a caption, ◇ folded thought and 
     try transcript.paint(&view, &view.ui.chat, a, w, 0);
     try t.expectEqualStrings("❯ list the files", try rowText(a, w, 0));
     try t.expectEqual(pal.user_bg, w.readCell(59, 0).?.style.bg);
-    try t.expectEqualStrings("◇ Thought · 3 B (ctrl+o)", try rowText(a, w, 2));
+    try t.expectEqualStrings("◇ Thought · 3 B (Ctrl+O to expand)", try rowText(a, w, 2));
     try t.expectEqual(pal.muted, w.readCell(0, 2).?.style.fg);
     try t.expectEqualStrings("◆ done.", try rowText(a, w, 4));
     try t.expectEqual(pal.accent, w.readCell(0, 4).?.style.fg);
@@ -960,18 +960,26 @@ test "status row: busy shows the running command or cooking verb, idle with no f
     try t.expectEqualStrings("❯ Message Hanu…", try rowText(a, w, 6));
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try chrome.render(&view, a, w, &editor);
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), "… (↓ 0 tokens) · esc to interrupt"));
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), "… (↓ 0 tokens) · Esc to interrupt"));
     try t.expectEqualStrings("❯ Queue another message…", try rowText(a, w, 6));
     try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "zig build test --summary all" } } });
     try projection.update(&view, .{ .tool_started = "x" });
     try chrome.render(&view, a, w, &editor);
     const row = try rowText(a, w, 4);
-    try t.expect(mem.endsWith(u8, row, "… (↓ 0 tokens) · esc to interrupt"));
+    try t.expect(mem.endsWith(u8, row, "… (↓ 0 tokens) · Esc to interrupt"));
     for ([_][]const u8{ "^O", "^P", "/context", "↑", "End" }) |bad| try t.expect(mem.find(u8, row, bad) == null);
     // A short inline window has room only for the lines-above marker.
     const short = try testWindow(a, 80, 7);
     try chrome.render(&view, a, short, &editor);
     try t.expect(mem.find(u8, try rowText(a, short, 0), "lines above") != null);
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| {
+        view.lang = lang;
+        try chrome.render(&view, a, short, &editor);
+        const marker = try rowText(a, short, 0);
+        try t.expect(mem.find(u8, marker, "上方") != null and mem.find(u8, marker, "lines above") == null);
+    }
+    view.lang = .en;
+    try chrome.render(&view, a, short, &editor);
     try t.expect(mem.find(u8, try rowText(a, short, 2), " zig build test (↓ ") != null);
     try projection.update(&view, .{ .status = .{ .done = .{} } });
     try projection.update(&view, .{ .status = .idle });
@@ -1026,7 +1034,7 @@ test "status row: a plan adds todo n/m and the current item while busy; errors, 
     try projection.update(&view, .{ .tool_started = "x" });
     try chrome.render(&view, a, w, &editor);
     const row = try rowText(a, w, 4);
-    try t.expect(mem.endsWith(u8, row, " · esc to interrupt · todo 1/3 ▸ write exporter tests"));
+    try t.expect(mem.endsWith(u8, row, " · Esc to interrupt · todo 1/3 ▸ write exporter tests"));
     const at: u16 = @intCast(theme.width(row) - theme.width("write exporter tests"));
     try t.expectEqual(view.palette().text, w.readCell(at, 4).?.style.fg);
     try t.expectEqual(view.palette().focus, w.readCell(at - 2, 4).?.style.fg);
@@ -1101,7 +1109,7 @@ test "narrow status drops the timer then counters before hints" {
     const tick = view.began + 12000;
     try chrome.statusLine(&view, a, w, 0, tick, .{});
     const wide = try rowText(a, w, 0);
-    const tail = "↓ ~1.2k tokens · thinking with high effort) · esc to interrupt";
+    const tail = "↓ ~1.2k tokens · thinking with high effort) · Esc to interrupt";
     try t.expect(mem.endsWith(u8, wide, "… (12s · " ++ tail));
     const short = theme.strip(w, 0, theme.width(wide) - 1);
     try chrome.statusLine(&view, a, short, 1, tick, .{});
@@ -1109,7 +1117,7 @@ test "narrow status drops the timer then counters before hints" {
     const narrow = theme.strip(w, 0, 60);
     try chrome.statusLine(&view, a, narrow, 2, tick, .{});
     const cut = try rowText(a, narrow, 2);
-    try t.expect(mem.endsWith(u8, cut, "… · esc to interrupt"));
+    try t.expect(mem.endsWith(u8, cut, "… · Esc to interrupt"));
     try projection.update(&view, .{ .text = "ok" });
     try chrome.statusLine(&view, a, w, 3, tick, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 3), "thought for ") != null);
@@ -1142,7 +1150,7 @@ test "live estimates yield to each measured response, without carrying usage int
     try t.expect(mem.endsWith(u8, summary, " · 1.2k tokens · 2 tasks still running"));
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try chrome.statusLine(&view, a, w, 2, view.began, .{});
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 2), "… (↓ 0 tokens) · esc to interrupt"));
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 2), "… (↓ 0 tokens) · Esc to interrupt"));
 }
 
 test "unmeasured Chat output stays estimated across commits, even with measured siblings" {
@@ -2048,9 +2056,9 @@ test "turn files follow the summary once: five files of five rows, then Ctrl+O s
     try t.expectEqualStrings("      keep", rows[first + 2]);
     try t.expectEqualStrings("     +line 0", rows[first + 3]);
     try t.expectEqualStrings("     +line 2", rows[first + 5]);
-    try t.expectEqualStrings("     … +6 lines (ctrl+o to expand)", rows[first + 6]);
+    try t.expectEqualStrings("     … +6 lines (Ctrl+O to expand)", rows[first + 6]);
     try t.expectEqualStrings("  src/b.zig  +8 −1", rows[first + 7]);
-    try t.expectEqualStrings("  +1 file", rows[first + 5 * 7]);
+    try t.expectEqualStrings("  +1 file (Ctrl+O to expand)", rows[first + 5 * 7]);
     try t.expectEqualStrings("", rows[first + 5 * 7 + 1]);
     try t.expectEqual(first + 5 * 7 + 2, rows.len);
     var count: usize = 0;
@@ -2083,7 +2091,7 @@ test "turn files follow the summary once: five files of five rows, then Ctrl+O s
     try t.expectEqual(6, mem.count(u8, all.items, "     -gone\n"));
     try t.expectEqual(6, mem.count(u8, all.items, "     +line 7\n"));
     try t.expect(mem.find(u8, all.items, "+1 file") == null);
-    try t.expect(mem.find(u8, all.items, "lines (ctrl+o to expand)") == null);
+    try t.expect(mem.find(u8, all.items, "lines (Ctrl+O to expand)") == null);
 }
 
 test "turn files: unavailable scans and files, size limits, truncation, clean turns and directories outside Git" {
@@ -2215,7 +2223,7 @@ test "turn files: a resumed session shows the journal's headers without hunks, a
     const answer = rowOf(rows, "Edited.").?;
     try t.expectEqualStrings("  src/0.zig  +2 −1", rows[answer + 2]);
     try t.expectEqualStrings("  src/1.zig  +2 −1", rows[answer + 3]);
-    try t.expectEqualStrings("  +1 file", rows[answer + 7]);
+    try t.expectEqualStrings("  +1 file (Ctrl+O to expand)", rows[answer + 7]);
     try t.expect(rowOf(rows, "⎿") == null and rowOf(rows, "@@") == null);
 
     // The owner's delivery reaches this view once, and only on its lineage.
@@ -2420,7 +2428,7 @@ test "a folded group keeps the hint and the last output with one handover ID on 
     view.movable = .{ .token = .{ .key = .{ .epoch = .initial, .attempt = 1 }, .ordinal = 2 }, .start_ms = 0 };
     const w = try testWindow(a, 60, 12);
     try chrome.render(&view, a, w, &.{});
-    try t.expect(mem.find(u8, try rowText(a, w, 7), "ctrl+b to run in background") != null);
+    try t.expect(mem.find(u8, try rowText(a, w, 7), "Ctrl+B to run in background") != null);
     const tool: m.ToolExec = .{
         .call_id = "b",
         .task_id = "bg-2-2-17",
@@ -2432,7 +2440,7 @@ test "a folded group keeps the hint and the last output with one handover ID on 
     const moved = "moved to background as task bg-2-2-17";
     const row = rowOf(live, moved) orelse return error.MissingReceipt;
     try t.expectEqualStrings("     6", live[row - 1]);
-    try t.expect(rowOf(live, "ctrl+b") == null);
+    try t.expect(rowOf(live, "Ctrl+B") == null);
     var restored: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     var sealed = tool;
     const notice = "\n[context edit rejected: UnclosedCalls]";
@@ -2456,8 +2464,8 @@ test "Bash chains report only the whole call's exit status" {
     try projection.update(&view, .{ .published = @fromBackingInt(1) });
     try projection.update(&view, .{ .status = .idle });
     const rows = try committedRows(ar.allocator(), &view, 100);
-    try t.expectEqualStrings("● Ran 3 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
-    try t.expectEqualStrings("  ⎿  $ pytest && false · exit 1", rows[1]);
+    try t.expectEqualStrings("● Ran 3 shell commands · 1 failed (Ctrl+O to expand)", rows[0]);
+    try t.expectEqualStrings("  ⎿  $ pytest && false · exit 1 (Ctrl+P logs)", rows[1]);
 }
 
 test "calls with no text between them fold into one line; thinking stays inside, text and a user message flush it" {
@@ -2483,9 +2491,9 @@ test "calls with no text between them fold into one line; thinking stays inside,
     try projection.update(&view, .{ .text = "Built with one error." });
     const rows = try committedRows(a, &view, 100);
     const want = [_][]const u8{
-        "● Searched 1 time, ran 2 shell commands · 1 failed (ctrl+o to expand)",
-        "  ⎿  $ make · exit 2",
-        "     … +2 earlier lines (ctrl+o to expand)",
+        "● Searched 1 time, ran 2 shell commands · 1 failed (Ctrl+O to expand)",
+        "  ⎿  $ make · exit 2 (Ctrl+P logs)",
+        "     … +2 earlier lines (Ctrl+O to expand)",
         "     e3",
         "     e4",
         "     e5",
@@ -2537,8 +2545,8 @@ test "the end of a turn closes its group; the next turn's calls start another" {
         // An auto turn needs no user message: a background result passes through.
         try projection.update(&view, .{ .status = .idle });
         const rows = try committedRows(a, &view, 60);
-        try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
-        try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
+        try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (Ctrl+O to expand)", rows[0]);
+        try t.expectEqualStrings("  ⎿  $ false · exit 1 (Ctrl+P logs)", rows[1]);
         try t.expectEqualStrings("     no", rows[2]);
         try t.expectEqual(4, rows.len);
     }
@@ -2557,7 +2565,7 @@ test "a notice closes the group before it, so both commit in order while the tur
     try projection.update(&view, .{ .published = @fromBackingInt(1) });
     try projection.update(&view, .{ .bg_list = .{ .text = "bg 1/4 · main\nslot 0 bg-1-1-1 ready" } });
     const rows = try committedRows(a, &view, 60);
-    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("● Ran 2 shell commands (Ctrl+O to expand)", rows[0]);
     try t.expectEqualStrings("▸ bg 1/4 · main", rows[2]);
     // A call still running keeps its group open: the line is not final yet.
     try runCall(&view, "c", "true", 0, "");
@@ -2568,7 +2576,7 @@ test "a notice closes the group before it, so both commit in order while the tur
     try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
     try projection.update(&view, .{ .tool_summary = .{ .id = "d", .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
     const after = try committedRows(a, &view, 60);
-    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", after[0]);
+    try t.expectEqualStrings("● Ran 2 shell commands (Ctrl+O to expand)", after[0]);
     try t.expectEqualStrings("▸ bg 1/4 · main", after[2]);
 }
 
@@ -2587,7 +2595,7 @@ test "an open group stays two rows from the first call through thinking, output 
         try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
         try projection.update(&view, .{ .tool_started = id });
         const want: []const []const u8 = &.{
-            if (i == 1) "● Running 1 shell command… (ctrl+o to expand)" else try a.print("● Running {d} shell commands… (ctrl+o to expand)", .{i}),
+            if (i == 1) "● Running 1 shell command… (Ctrl+O to expand)" else try a.print("● Running {d} shell commands… (Ctrl+O to expand)", .{i}),
             try a.print("  ⎿  $ {s}", .{cmd}),
             "",
         };
@@ -2608,7 +2616,7 @@ test "an open group stays two rows from the first call through thinking, output 
     }
     try projection.update(&view, .{ .text = "Done." });
     const closed = try liveRows(a, &view, w, 12000);
-    try t.expectEqualStrings("● Ran 8 shell commands (ctrl+o to expand)", closed[0]);
+    try t.expectEqualStrings("● Ran 8 shell commands (Ctrl+O to expand)", closed[0]);
     try t.expectEqualStrings("◆ Done.", closed[2]);
 }
 
@@ -2626,7 +2634,7 @@ test "an open group holds the latest command for 700 ms above a failure" {
     try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "one\ntwo\nthree\nfour\n", .total = 19 } });
     const w = try testWindow(a, 60, 8);
     const first = try liveRows(a, &view, w, 1000);
-    const want = [_][]const u8{ "● Running 2 shell commands… (ctrl+o to expand)", "  ⎿  $ zig build test", "" };
+    const want = [_][]const u8{ "● Running 2 shell commands… (Ctrl+O to expand)", "  ⎿  $ zig build test", "" };
     try t.expectEqual(want.len, first.len);
     for (want, first) |line, got| try t.expectEqualStrings(line, got);
     const narrow = try liveRows(a, &view, try testWindow(a, 45, 8), 1000);
@@ -2635,15 +2643,15 @@ test "an open group holds the latest command for 700 ms above a failure" {
     try projection.update(&view, .{ .tool_summary = .{ .id = "b", .output = "", .code = 1, .failed = true, .bytes = 0, .ms = 5 } });
     const failed = try liveRows(a, &view, w, 1100);
     try t.expectEqualStrings("  ⎿  $ zig build test", failed[1]);
-    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", failed[2]);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1 (Ctrl+P logs)", failed[2]);
     // A quick call later the hint still holds `zig build test`, in the same place.
     try runCall(&view, "c", "git status", 0, "");
     const held = try liveRows(a, &view, w, 1500);
-    try t.expectEqualStrings("● Running 3 shell commands… · 1 failed (ctrl+o to expand)", held[0]);
+    try t.expectEqualStrings("● Running 3 shell commands… · 1 failed (Ctrl+O to expand)", held[0]);
     try t.expectEqualStrings(failed[1], held[1]);
     try t.expectEqualStrings(failed[2], held[2]);
     const moved = try liveRows(a, &view, w, 1700);
-    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", moved[2]);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1 (Ctrl+P logs)", moved[2]);
     try t.expectEqualStrings("  ⎿  $ git status", moved[1]);
     try t.expectEqual(4, moved.len);
 
@@ -2749,7 +2757,7 @@ test "unpublished Bash group counts the same relative path in two explicit worki
     }
     try projection.update(&view, .{ .text = "Done." });
     const rows = try liveRows(a, &view, try testWindow(a, 60, 8), 1000);
-    try t.expectEqualStrings("● Read 2 files (ctrl+o to expand)", rows[0]);
+    try t.expectEqualStrings("● Read 2 files (Ctrl+O to expand)", rows[0]);
     try t.expectEqualStrings("/repo/one", view.callAt(0).base);
     try t.expectEqualStrings("/two", view.callAt(1).base);
 }
@@ -2772,8 +2780,8 @@ test "a lone call waits for a boundary, so a call in the next batch joins its gr
     try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
     try projection.update(&view, .{ .text = "Done." });
     const rows = try committedRows(a, &view, 60);
-    try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (ctrl+o to expand)", rows[0]);
-    try t.expectEqualStrings("  ⎿  $ false · exit 1", rows[1]);
+    try t.expectEqualStrings("● Ran 2 shell commands · 1 failed (Ctrl+O to expand)", rows[0]);
+    try t.expectEqualStrings("  ⎿  $ false · exit 1 (Ctrl+P logs)", rows[1]);
     try t.expectEqualStrings("     no", rows[2]);
     try t.expect(rowOf(rows, "Bash(") == null);
 }
@@ -2794,7 +2802,7 @@ test "an open group keeps each failed call's label and tail while the next call 
     try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "tick\n", .total = 5 } });
     const got = try liveRows(a, &view, w, 1000);
     try t.expectEqualDeep(failed[2..], got[2..]);
-    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed (ctrl+o to expand)", "  ⎿  $ sleep 60", "  ⎿  $ make · exit 2", "     e1", "     e2", "" };
+    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed (Ctrl+O to expand)", "  ⎿  $ sleep 60", "  ⎿  $ make · exit 2 (Ctrl+P logs)", "     e1", "     e2", "" };
     try t.expectEqual(want.len, got.len);
     for (want, got) |line, row| try t.expectEqualStrings(line, row);
 }
@@ -3269,9 +3277,9 @@ test "only the final group reports edits from a complete turn files record" {
         try projection.update(&view, .{ .status = .{ .done = .{} } });
         try projection.appendFiles(&view, .{ .head = @fromBackingInt(n), .truncated = truncated, .files = &.{.{ .path = "main", .status = .M }} });
         const rows = try committedRows(a, &view, 100);
-        try t.expectEqualStrings("● Read 1 file (ctrl+o to expand)", rows[0]);
+        try t.expectEqualStrings("● Read 1 file (Ctrl+O to expand)", rows[0]);
         const last = rowOf(rows, "ran 1 shell command") orelse return error.MissingGroup;
-        try t.expectEqualStrings(if (truncated) "● Ran tests, ran 1 shell command (ctrl+o to expand)" else "● Edited 1 file, ran tests, ran 1 shell command (ctrl+o to expand)", rows[last]);
+        try t.expectEqualStrings(if (truncated) "● Ran tests, ran 1 shell command (Ctrl+O to expand)" else "● Edited 1 file, ran tests, ran 1 shell command (Ctrl+O to expand)", rows[last]);
     }
 }
 

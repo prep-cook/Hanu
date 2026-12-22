@@ -38,7 +38,7 @@ def steady_groups(fullscreen=None):
                     lines = [line.removesuffix('▕').rstrip() for line in lines]
                 for y, line in enumerate(lines):
                     if line.startswith(('● Running 1 shell', '● Running 2 shell')):
-                        assert line.endswith(' (ctrl+o to expand)'), line
+                        assert line.endswith(' (Ctrl+O to expand)'), line
                         positions.append(y)
                         assert y == lines.index(f'❯ check commands {turn}') + 2, lines
                         assert lines[y+1].startswith('  ⎿  $ seq 101 104') and not lines[y+2], lines
@@ -73,7 +73,7 @@ def steady_groups(fullscreen=None):
             prompt = f'❯ check commands {turn}'
             assert history.count(prompt) == 1
             y = history.index(prompt)
-            assert history[y+1:y+5] == ['', '● Ran 2 shell commands (ctrl+o to expand)', '', '◆ Finished'], history[y:y+6]
+            assert history[y+1:y+5] == ['', '● Ran 2 shell commands (Ctrl+O to expand)', '', '◆ Finished'], history[y:y+6]
         assert sum(line.startswith('● Ran 2 shell commands') for line in history) == 2
         assert not any(line.startswith('● Running ') for line in history)
 
@@ -102,9 +102,9 @@ def main():
         wait(lambda: term.pump(.05) or any('GROUP DONE' in row for row in term.screen.history()), 'answer committed', 10)
         rows = term.screen.history()
         heads = [row for row in rows if row.startswith('● ')]
-        assert heads == ['● Searched 1 time, ran 2 shell commands · 1 failed (ctrl+o to expand)'], '\n'.join(rows)
+        assert heads == ['● Searched 1 time, ran 2 shell commands · 1 failed (Ctrl+O to expand)'], '\n'.join(rows)
         failing = rows.index(heads[0]) + 1
-        assert rows[failing] == '  ⎿  $ echo GROUP-TWO; exit 3 · exit 3', rows[failing]
+        assert rows[failing] == '  ⎿  $ echo GROUP-TWO; exit 3 · exit 3 (Ctrl+P logs)', rows[failing]
         assert rows[failing + 1] == '     GROUP-TWO', rows[failing + 1]
         assert not any('GROUP-ONE' in row or 'GROUP-THREE' in row for row in rows), '\n'.join(rows)
         assert len(lab.wires) == 2

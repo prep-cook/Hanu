@@ -3,6 +3,7 @@
 const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
+const i18n = @import("i18n.zig");
 const Doc = @import("render_text.zig");
 const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
@@ -32,6 +33,7 @@ pub const Files = struct {
         shown: Bytes = .empty,
         counts: bool = true,
         cols: ?u16 = null,
+        lang: m.Language = .en,
 
         fn deinit(f: *File, a: A) void {
             a.free(f.path);
@@ -190,10 +192,20 @@ pub fn Diff(comptime C: type) type {
             return if (k == 0 and f.truncated) .truncated else .none;
         }
 
+        fn reason(lang: m.Language, raw: []const u8) []const u8 {
+            // The journal retains the original reason. Leave unfamiliar values alone.
+            const words = &i18n.of(lang).chat;
+            if (mem.eql(u8, raw, "unknown")) return i18n.of(lang).viewer.unknown;
+            inline for (.{ "binary", "large", "size_limit", "conversion", "timeout", "paths", "large_diff", "scan", "snapshot" }) |key| {
+                if (mem.eql(u8, raw, @field(i18n.of(.en).chat, key))) return @field(words.*, key);
+            }
+            return raw;
+        }
+
         /// `+3 −1`, or why a file has no counts.
         fn countsText(a: A, f: *const Files.File) ![]const u8 {
             if (f.added) |n| return a.print("+{d} " ++ kit.glyph.minus ++ "{d}", .{ n, f.deleted orelse 0 });
-            return a.print("unavailable ({s})", .{f.reason orelse "unknown"});
+            return a.print("{s} ({s})", .{ i18n.of(f.lang).chat.missing, reason(f.lang, f.reason orelse "unknown") });
         }
 
         const header_gap = 2;
@@ -230,7 +242,10 @@ pub fn Diff(comptime C: type) type {
         pub fn layout(f: *Files, c: Ctx, width: u16, x: u16) !void {
             for (f.list.items) |*file| {
                 try file.doc.layout(c.gpa, width -| C.body_x);
-                if (file.cols != width -| x) try fitHeader(file, c.gpa, c.a, width -| x);
+                if (file.cols != width -| x or file.lang != c.lang) {
+                    file.lang = c.lang;
+                    try fitHeader(file, c.gpa, c.a, width -| x);
+                }
             }
         }
 
@@ -244,11 +259,15 @@ pub fn Diff(comptime C: type) type {
 
         pub fn paint(f: *const Files, c: Ctx, w: v.Window, y: u16, x: u16, j: usize) !void {
             const pal = c.pal;
+            const words = &i18n.of(c.lang).chat;
             switch (spot(f, c, j)) {
                 .none => {},
-                .unavailable => |why| _ = pal.write(w, y, x, try c.a.print("Diff unavailable ({s})", .{why}), .{ .fg = pal.warning }),
-                .more => |n| _ = kit.dim(pal, w, y, x, try c.a.print("+{d} {s}", .{ n, if (n == 1) "file" else "files" })),
-                .truncated => _ = pal.write(w, y, x, "File list truncated", .{ .fg = pal.warning }),
+                .unavailable => |why| _ = pal.write(w, y, x, try c.a.print("{s} ({s})", .{ words.diff_missing, reason(c.lang, why) }), .{ .fg = pal.warning }),
+                .more => |n| {
+                    const end = kit.dim(pal, w, y, x, try c.a.print("+{d} {s}", .{ n, if (n == 1) words.file else words.files }));
+                    _ = C.action(c, w, y, end, i18n.of(c.lang).activity.expand);
+                },
+                .truncated => _ = pal.write(w, y, x, words.truncated, .{ .fg = pal.warning }),
                 .header => |file| {
                     var end = pal.write(w, y, x, file.shown.items, .{ .fg = pal.text });
                     if (!file.counts) return;
@@ -260,8 +279,8 @@ pub fn Diff(comptime C: type) type {
                 },
                 .body => |at| {
                     var p = at.p;
-                    if (p.label) |*label| label.text = try c.a.print("patch unavailable ({s})", .{at.file.reason.?});
-                    if (p.fold) |*more| more.text = try C.expand(c.a, C.docLines(&at.file.doc) - p.head, false, "");
+                    if (p.label) |*label| label.text = try c.a.print("{s} ({s})", .{ words.patch_missing, reason(c.lang, at.file.reason.?) });
+                    if (p.fold) |*more| more.* = try C.expand(c, C.docLines(&at.file.doc) - p.head, false, "");
                     C.paintBody(c, w, y, &at.file.doc, p, at.k);
                 },
             }

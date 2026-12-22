@@ -67,14 +67,14 @@ test "a finished call folds to five lines, archived output names its size, short
     try t.expectEqualStrings("● Bash(zig build test)", long[0]);
     try t.expectEqualStrings("  ⎿  row-1", long[1]);
     try t.expectEqualStrings("     row-5", long[5]);
-    try t.expectEqualStrings("     … +25 lines (ctrl+o to expand)", long[6]);
+    try t.expectEqualStrings("     … +25 lines (Ctrl+O to expand)", long[6]);
     try t.expectEqualStrings("", long[7]);
     b.archive = try a.dupe(u8, "x.log");
     b.total = 90000;
     b.preview_cols = null;
-    try t.expectEqualStrings("     … +25 lines · 87.9 KiB (ctrl+o to expand)", (try render(a, &b, c, 60))[6]);
+    try t.expectEqualStrings("     … +25 lines · 87.9 KiB (Ctrl+O to expand)", (try render(a, &b, c, 60))[6]);
     try b.doc.replace(a, "short\n");
-    try t.expectEqualStrings("     … 87.9 KiB (ctrl+o to expand)", (try render(a, &b, c, 60))[2]);
+    try t.expectEqualStrings("     … 87.9 KiB (Ctrl+O to expand)", (try render(a, &b, c, 60))[2]);
     b.archive = null;
     var short = try testBash(a, "ls", .ok, 3);
     const whole = try render(a, &short, c, 60);
@@ -101,9 +101,9 @@ test "failures keep the last six lines in red under the exit code; hard outcomes
     b.code = 1;
     const rows_ = try render(a, &b, c, 60);
     try t.expectEqual(10, rows_.len);
-    try t.expectEqualStrings("● Bash(zig build test)", rows_[0]);
+    try t.expectEqualStrings("● Bash(zig build test) (Ctrl+P logs)", rows_[0]);
     try t.expectEqualStrings("  ⎿  exit 1", rows_[1]);
-    try t.expectEqualStrings("     … +38 earlier lines (ctrl+o to expand)", rows_[2]);
+    try t.expectEqualStrings("     … +38 earlier lines (Ctrl+O to expand)", rows_[2]);
     try t.expectEqualStrings("     row-39", rows_[3]);
     try t.expectEqualStrings("     row-44", rows_[8]);
     const w = try testWindow(a, 60, 10);
@@ -127,7 +127,7 @@ test "failures keep the last six lines in red under the exit code; hard outcomes
         const lines_ = try render(a, &hard, c, 60);
         try t.expectEqual(1 + 1 + 1 + 4 + 1, lines_.len);
         try t.expectEqualStrings(case[3], lines_[1]["  ⎿  ".len..]);
-        try t.expectEqualStrings("     … +6 earlier lines (ctrl+o to expand)", lines_[2]);
+        try t.expectEqualStrings("     … +6 earlier lines (Ctrl+O to expand)", lines_[2]);
         try t.expectEqualStrings("     row-7", lines_[3]);
     }
 }
@@ -142,7 +142,7 @@ test "a cancelled call is muted with three lines; running hides output; queued a
     var cancelled = try testBash(a, "sleep 9", .cancelled, 5);
     const stopped = try render(a, &cancelled, c, 60);
     try t.expectEqualStrings("  ⎿  cancelled after 1.2s · partial output", stopped[1]);
-    try t.expectEqualStrings("     … +2 earlier lines (ctrl+o to expand)", stopped[2]);
+    try t.expectEqualStrings("     … +2 earlier lines (Ctrl+O to expand)", stopped[2]);
     try t.expectEqualStrings("     row-5", stopped[5]);
     try t.expectEqual(7, stopped.len);
     var running = try testBash(a, "make e2e", .running, 10);
@@ -173,7 +173,7 @@ test "the command is cut to one line and the elbow keeps wide and combining glyp
     const a = ar.allocator();
     const c: Ctx = .{ .gpa = a, .a = a, .pal = theme.palette(.main) };
     var multi = try testBash(a, "echo one\necho two", .ok, 1);
-    try t.expectEqualStrings("● Bash(echo one…)", (try render(a, &multi, c, 40))[0]);
+    try t.expectEqualStrings("● Bash(echo one…) (Ctrl+O to expand)", (try render(a, &multi, c, 40))[0]);
     var long = try testBash(a, "printf '%s\\n' alpha beta gamma delta epsilon zeta eta theta", .ok, 1);
     const head = (try render(a, &long, c, 30))[0];
     try t.expectEqual(30, theme.width(head));
@@ -206,7 +206,7 @@ test "a described call shows its description, then `$ cmd` cut at three lines, t
     var b = try testBash(a, "cd src\nls\nwc -l *.zig\nsort -n\nhead", .ok, 2);
     b.description = try a.dupe(u8, "Count the lines of each source file");
     const cell = try render(a, &b, c, 60);
-    const want = [_][]const u8{ "● Count the lines of each source file", "  ⎿  $ cd src", "       ls", "       wc -l *.zig…", "     row-1", "     row-2", "" };
+    const want = [_][]const u8{ "● Count the lines of each source file (Ctrl+O to expand)", "  ⎿  $ cd src", "       ls", "       wc -l *.zig…", "     row-1", "     row-2", "" };
     try t.expectEqual(want.len, cell.len);
     for (want, cell) |line, got| try t.expectEqualStrings(line, got);
     try t.expectEqualStrings("Count the lines of each source file", (try selectable(&b, c, 60, 0)).?.text);
@@ -229,7 +229,7 @@ test "a described call shows its description, then `$ cmd` cut at three lines, t
     fail.code = 1;
     fail.description = try a.dupe(u8, "Run the tests");
     const failed = try render(a, &fail, c, 60);
-    for ([_][]const u8{ "● Run the tests", "  ⎿  $ zig build test", "     exit 1", "     … +2 earlier lines (ctrl+o to expand)", "     row-3" }, failed[0..5]) |line, got| try t.expectEqualStrings(line, got);
+    for ([_][]const u8{ "● Run the tests (Ctrl+P logs)", "  ⎿  $ zig build test", "     exit 1", "     … +2 earlier lines (Ctrl+O to expand)", "     row-3" }, failed[0..5]) |line, got| try t.expectEqualStrings(line, got);
     // Closed calls keep their description and body. Queued calls take one row.
     b.preview_cols = null;
     try t.expectEqualDeep(cell, try render(a, &b, .{ .gpa = a, .a = a, .pal = pal, .fold = .live }, 60));
@@ -264,9 +264,9 @@ test "a group counts failed calls: a non-zero exit, no exit code, a timeout and 
     try t.expectEqual(4, blocks[0].group.failed);
     try t.expect(!blocks[0].group.open and blocks[6].group.last and blocks[6].sealed);
     var c: Ctx = .{ .blocks = blocks, .gpa = a, .a = a, .pal = theme.palette(.main) };
-    try t.expectEqualStrings("● Ran 7 shell commands · 4 failed (ctrl+o to expand)", (try render(a, &blocks[0], c, 60))[0]);
+    try t.expectEqualStrings("● Ran 7 shell commands · 4 failed (Ctrl+O to expand)", (try render(a, &blocks[0], c, 60))[0]);
     // Each failure, and the cancel, keeps its tail under a label naming the call.
-    const labels = [_]?[]const u8{ null, "$ step 2 · exit 1", "$ step 3 · no exit code", "$ step 4 · timed out after 30s", "$ step 5 · outcome unknown", "$ step 6 · cancelled after 1.2s · partial output", null };
+    const labels = [_]?[]const u8{ null, "$ step 2 · exit 1 (Ctrl+P logs)", "$ step 3 · no exit code (Ctrl+P logs)", "$ step 4 · timed out after 30s (Ctrl+P logs)", "$ step 5 · outcome unknown (Ctrl+P logs)", "$ step 6 · cancelled after 1.2s · partial output", null };
     for (blocks, labels) |*b, label| {
         const cell = try render(a, b, c, 60);
         const first = if (b.group.role == .head) cell[1..] else cell;
@@ -277,7 +277,7 @@ test "a group counts failed calls: a non-zero exit, no exit code, a timeout and 
     foldGroups(clean, false, .committed);
     c.blocks = clean;
     const lines = try render(a, &clean[0], c, 60);
-    try t.expectEqualStrings("● Ran 2 shell commands (ctrl+o to expand)", lines[0]);
+    try t.expectEqualStrings("● Ran 2 shell commands (Ctrl+O to expand)", lines[0]);
     try t.expectEqual(1, lines.len);
     try t.expectEqual(1, (try render(a, &clean[1], c, 60)).len);
 }
@@ -344,7 +344,10 @@ test "the group line fits 60 and 120 columns in every language" {
         try t.expect(mem.startsWith(u8, line, "● "));
         try t.expect(mem.find(u8, line, words) != null and mem.find(u8, line, try counted(a, text.failed, 1)) != null);
         try t.expect(theme.width(line) <= cols);
-        try t.expect(mem.endsWith(u8, line, try a.print(" ({s})", .{text.expand})));
+        const logs = i18n.of(lang).viewer.logs;
+        try t.expect(mem.find(u8, line, logs) == null);
+        try t.expect(mem.find(u8, (try render(a, &blocks[1], c, cols))[0], logs) != null);
+        try t.expect(mem.find(u8, line, try a.print(" ({s})", .{text.expand})) != null);
     };
 }
 
@@ -396,7 +399,7 @@ test "the Ctrl+O view shows the literal command under a title that cuts or rewri
     try t.expectEqualStrings("  ⎿  row-1", (try render(a, &plain, expanded, 60))[1]);
 }
 
-test "the Ctrl+O view ends a spilled log with a row that points at /logs" {
+test "the Ctrl+O view shows archive size without repeating the footer shortcut" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -406,7 +409,7 @@ test "the Ctrl+O view ends a spilled log with a row that points at /logs" {
     var b = try testBash(a, "ls", .ok, 1);
     b.archive = try a.dupe(u8, "artifacts/1.log");
     b.total = 2048;
-    const want = [_][]const u8{ "● Bash(ls)", "  ⎿  row-1", "     … full log · 2.0 KiB (ctrl+p for logs)", "" };
+    const want = [_][]const u8{ "● Bash(ls)", "  ⎿  row-1", "     … full log · 2.0 KiB", "" };
     const cell = try render(a, &b, expanded, 60);
     try t.expectEqual(want.len, cell.len);
     for (want, cell) |line, got| try t.expectEqualStrings(line, got);
@@ -417,5 +420,55 @@ test "the Ctrl+O view ends a spilled log with a row that points at /logs" {
     failed.total = 2048;
     const fail = try render(a, &failed, expanded, 60);
     try t.expectEqualStrings("  ⎿  exit 2", fail[1]);
-    try t.expectEqualStrings("     … full log · 2.0 KiB (ctrl+p for logs)", fail[3]);
+    try t.expectEqualStrings("     … full log · 2.0 KiB", fail[3]);
+}
+
+test "chat cell actions never leak to Progress or lose part of a key" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var c: Ctx = .{ .gpa = a, .a = a, .pal = theme.palette(.main) };
+    var b = try testBash(a, "make", .failed, 30);
+    for ([_]u16{ 60, 120 }) |width| {
+        c.surface = .chat;
+        const chat = try mem.join(a, "\n", try render(a, &b, c, width));
+        try t.expect(mem.find(u8, chat, "Ctrl+P logs") != null and mem.find(u8, chat, "Ctrl+O to expand") != null);
+        c.surface = .progress;
+        try t.expect(mem.find(u8, try mem.join(a, "\n", try render(a, &b, c, width)), "Ctrl+") == null);
+    }
+    c.surface = .chat;
+    for (12..60) |cols| for (try render(a, &b, c, @intCast(cols))) |line| {
+        if (mem.find(u8, line, " (C")) |_| try t.expect(mem.endsWith(u8, line, "(Ctrl+O to expand)") or mem.endsWith(u8, line, "(Ctrl+P logs)"));
+    };
+}
+
+test "every chat cell kind uses the Chinese interface without translating data" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| for ([_]u16{ 60, 120 }) |width| {
+        var c: Ctx = .{ .gpa = a, .a = a, .pal = theme.palette(.main), .lang = lang };
+        var text: Bytes = .empty;
+        for (std.enums.values(cells.Kind)) |kind| {
+            var b: Block = .{ .kind = kind, .cmd = "printf ORIGINAL" };
+            try b.doc.replace(a, "ORIGINAL");
+            for (try render(a, &b, c, width)) |row| try text.appendSlice(a, row);
+        }
+        var files: Block = .{ .kind = .summary, .files = try cells.Files.copy(a, .{ .head = @fromBackingInt(1), .truncated = true, .files = &(@as([6]m.TurnFiles.File, @splat(.{ .path = "ORIGINAL.txt", .status = .M, .reason = "binary" }))) }) };
+        for (try render(a, &files, c, width)) |row| try text.appendSlice(a, row);
+        try t.expect(mem.find(u8, text.items, "ORIGINAL.txt") != null);
+        try t.expect(mem.find(u8, text.items, i18n.of(lang).activity.expand) != null);
+        for (std.enums.values(m.CallState)) |state| {
+            var b = try testBash(a, "make ORIGINAL", state, 30);
+            b.archive = "log";
+            for ([_]cells.Fold{ .committed, .expanded }) |fold| {
+                c.fold = fold;
+                for (try render(a, &b, c, width)) |row| try text.appendSlice(a, row);
+            }
+        }
+        try t.expect(mem.find(u8, text.items, "make ORIGINAL") != null);
+        for ([_][]const u8{ "Thought", " to expand", " for logs", "earlier", "lines", "full log", "no output", "not started", "no exit", "timed out", "cancelled", "partial output", "outcome unknown", "effort", " file", "File list truncated", "unavailable", "binary" }) |en| try t.expect(mem.find(u8, text.items, en) == null);
+    };
 }

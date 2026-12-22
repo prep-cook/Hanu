@@ -55,12 +55,12 @@ def main():
             assert lines[at] == '    SECOND' and lines[at + 1].startswith('    now · ') and lines[at + 1].endswith('current'), lines[at:at + 2]
             at = next(i for i, line in enumerate(lines) if line.strip(' ❯') == 'alpha')
             assert lines[at] == '  ❯ alpha' and lines[at + 1].startswith('    now · '), lines[at:at + 2]
-            assert lines[-2:] == ['  space to preview · enter to resume · ctrl+a to show all projects · ctrl+b to only show current branch',
-                                  '  ctrl+w to show all worktrees · ctrl+r to rename · esc to close'], lines[-2:]
+            assert lines[-2:] == ['  Space to preview · Enter to resume · Ctrl+A to show all projects · Ctrl+B to only show current branch',
+                                  '  Ctrl+W to show all worktrees · Ctrl+R to rename · Esc to close'], lines[-2:]
             print('picker:\n' + '\n'.join(lines[:10]), flush=True)
             # Space previews the transcript in the main view's cells; Esc goes back.
             _, lines = key(b' ', 'answer to FIRST')
-            assert any('FIRST' in line and 'answer' not in line for line in lines) and lines[-1] == '  ↑/↓ to scroll · enter to resume · esc to go back', lines
+            assert any('FIRST' in line and 'answer' not in line for line in lines) and lines[-1] == '  ↑/↓ to scroll · Enter to resume · Esc to go back', lines
             _, lines = key(b'\x1b', 'type to search')
             panel(lines)
             key(b'\x1b', 'Message Hanu')
@@ -85,7 +85,7 @@ def main():
             panel(lines)
             # A search with no match says so; Esc clears it first.
             _, lines = key(b'zzz', 'No sessions match')
-            assert '  No sessions match "zzz".' in lines and lines[-1] == '  esc to clear', lines
+            assert '  No sessions match "zzz".' in lines and lines[-1] == '  Esc to clear', lines
             _, lines = key(b'\x1b', 'type to search')
             _, lines = key(b'alp', '⌕ alp')
             assert not any('SECOND' in line for line in lines) and any(line == '  ❯ alpha' for line in lines), lines

@@ -269,7 +269,7 @@ fn busyKeys(s: *const View, a: A, tick: i64, available: u16) ![]const u8 {
     const info = s.movable orelse return esc;
     if (tick - info.start_ms <= 2000) return esc;
     const move = if (s.tmux) words.activity.move_hint_tmux else words.activity.move_hint;
-    const short = if (s.tmux) "ctrl+b ctrl+b" else "ctrl+b";
+    const short = if (s.tmux) "Ctrl+B Ctrl+B" else "Ctrl+B";
     const fits = theme.width(move) + theme.width(esc) + 4 <= available;
     return a.print(kit.glyph.sep ++ "{s}{s}", .{ if (fits) move else short, esc });
 }

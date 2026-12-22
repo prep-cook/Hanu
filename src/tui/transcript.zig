@@ -110,7 +110,8 @@ pub fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     const above = if (total > shown) total - shown + 1 else 0;
     var y: u16 = 0;
     if (above != 0) {
-        _ = kit.dim(s.palette(), w, y, 2, try a.print(kit.glyph.ellipsis ++ " {d} lines above", .{above}));
+        const marker = try @import("turn_status.zig").counted(a, @import("i18n.zig").of(s.lang).chat.above, above);
+        _ = kit.dim(s.palette(), w, y, 2, try a.print(kit.glyph.ellipsis ++ " {s}", .{marker}));
         y += 1;
     }
     var r: usize = 0;

@@ -457,11 +457,11 @@ test "components: hints drop pairs to fit flush right, columns align, rules carr
     try t.expect(std.mem.endsWith(u8, try rowText(a, w, 3), "─ Esc close"));
     // Wrapped hints break between pairs, never inside one.
     const tall = try testWindow(a, 34, 3);
-    const items = [_][]const u8{ "space to preview", "enter to resume", "esc to close" };
+    const items = [_][]const u8{ "Space to preview", "Enter to resume", "Esc to close" };
     try t.expectEqual(2, hintRows(&items, item_x, 34));
     try t.expectEqual(2, wrapHints(pal, tall, 0, item_x, &items));
-    try t.expectEqualStrings("  space to preview", try rowText(a, tall, 0));
-    try t.expectEqualStrings("  enter to resume · esc to close", try rowText(a, tall, 1));
+    try t.expectEqualStrings("  Space to preview", try rowText(a, tall, 0));
+    try t.expectEqualStrings("  Enter to resume · Esc to close", try rowText(a, tall, 1));
     try t.expectEqual(1, hintRows(&items, item_x, 80));
     try t.expectEqualStrings(glyph.warn, mark(pal, .unknown).glyph);
     try t.expectEqual(pal.@"error", mark(pal, .unknown).color);

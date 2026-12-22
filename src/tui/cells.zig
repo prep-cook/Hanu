@@ -213,7 +213,7 @@ pub const Ctx = struct {
     links: ?Doc.Links = null,
     tick: i64 = 0,
     fold: Fold = .committed,
-    running_expand: bool = true, // Progress follow does not bind Ctrl+O.
+    surface: @import("viewport.zig").Surface = .chat,
     thinking: bool = true, // the viewer's Ctrl+T
     home: []const u8 = "",
     head: Head = .{},
@@ -272,7 +272,7 @@ pub fn secs(a: A, ms: u64) ![]const u8 {
 pub const elbow_x = 2;
 pub const body_x = 5;
 pub const ok_lines = 5;
-pub const Label = struct { text: []const u8, style: v.Style };
+pub const Label = struct { text: []const u8, style: v.Style, hint: ?[]const u8 = null };
 
 /// Output rows below a Bash header. Rows are document rows: the first `head`,
 /// then the fold line, then the last `tail`. A label takes the elbow row.
@@ -304,7 +304,8 @@ pub fn paintBody(c: Ctx, w: v.Window, y: u16, d: *const Doc, p: Body, row: usize
         if (k == 0) {
             var x: u16 = 0;
             if (p.step) |step| x = kit.separator(pal, out, y, pal.write(out, y, 0, step.text, step.style), .default);
-            _ = pal.write(out, y, x, label.text, label.style);
+            x = pal.write(out, y, x, label.text, label.style);
+            if (label.hint) |key| _ = action(c, out, y, x, key);
             return;
         }
         k -= 1;
@@ -313,7 +314,8 @@ pub fn paintBody(c: Ctx, w: v.Window, y: u16, d: *const Doc, p: Body, row: usize
     k -= p.head;
     if (p.fold) |fold| {
         if (k == 0) {
-            _ = pal.write(out, y, 0, fold.text, fold.style);
+            const x = pal.write(out, y, 0, fold.text, fold.style);
+            if (fold.hint) |key| _ = action(c, out, y, x, key);
             return;
         }
         k -= 1;
@@ -371,8 +373,27 @@ pub fn selectBody(d: *const Doc, p: Body, row_: usize, width: u16) ?Selection.Ro
     return if (content.x < content.limit) content else null;
 }
 
-pub fn expand(a: A, n: usize, earlier: bool, size: []const u8) ![]const u8 {
-    return a.print(kit.glyph.ellipsis ++ " +{d} {s}{s}{s} (ctrl+o to expand)", .{ n, if (earlier) "earlier " else "", if (n == 1) "line" else "lines", size });
+/// A cell action is separate from the label: never clip it or wrap the row.
+pub fn action(c: Ctx, w: v.Window, y: u16, x: u16, key: []const u8) u16 {
+    if (c.surface == .progress or w.width -| x < theme.width(key) + 3) return x;
+    const start = kit.dim(c.pal, w, y, x, " (");
+    const end = kit.dim(c.pal, w, y, start, key);
+    return kit.dim(c.pal, w, y, end, ")");
+}
+
+pub fn folded(c: Ctx, text: []const u8) Label {
+    return .{ .text = text, .style = .{ .fg = c.pal.muted }, .hint = i18n.of(c.lang).activity.expand };
+}
+
+pub fn expand(c: Ctx, n: usize, earlier: bool, size: []const u8) !Label {
+    const words = &i18n.of(c.lang).chat;
+    const unit = if (earlier) (if (n == 1) words.earlier else words.earlier_many) else if (n == 1) words.line else words.lines;
+    return folded(c, try c.a.print(kit.glyph.ellipsis ++ " +{d} {s}{s}", .{ n, unit, size }));
+}
+
+fn incomplete(c: Ctx, reason: m.StopReason) []const u8 {
+    const words = &i18n.of(c.lang).chat;
+    return if (reason == .stream_dropped_after_tool) words.stream_cut else words.incomplete;
 }
 
 /// Column where a cell's document starts. Glyphs sit at column 0 (or the
@@ -477,7 +498,7 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
     if (k >= mtr.lines + mtr.trailer) return; // breathing room
     if (k >= mtr.lines) {
         // The assistant's incomplete marker.
-        _ = kit.dim(pal, w, y, 2, m.feedback.incomplete(b.incomplete.?));
+        _ = kit.dim(pal, w, y, 2, incomplete(c, b.incomplete.?));
         return;
     }
     const row = b.doc.rows.items[k];
@@ -529,10 +550,15 @@ pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
 
 fn caption(c: Ctx, w: v.Window, y: u16, b: *const Block) !void {
     const pal = c.pal;
-    const key: []const u8 = if (c.fold == .expanded) "ctrl+t" else "ctrl+o";
-    const label = if (thoughtOpen(c)) kit.glyph.thought ++ " Thought" else try c.a.print(kit.glyph.thought ++ " Thought · {s} ({s})", .{ try bytes(c.a, b.doc.text.items.len), key });
-    const x = kit.dim(pal, w, y, 0, label);
-    if (b.incomplete) |reason| _ = kit.dim(pal, w, y, kit.separator(pal, w, y, x, .default), m.feedback.incomplete(reason));
+    const words = i18n.of(c.lang);
+    var x = kit.dim(pal, w, y, 0, kit.glyph.thought ++ " ");
+    x = kit.dim(pal, w, y, x, words.chat.thought);
+    if (!thoughtOpen(c)) {
+        x = kit.separator(pal, w, y, x, .default);
+        x = kit.dim(pal, w, y, x, try bytes(c.a, b.doc.text.items.len));
+        x = action(c, w, y, x, if (c.fold == .expanded) words.chat.show else words.activity.expand);
+    }
+    if (b.incomplete) |reason| _ = kit.dim(pal, w, y, kit.separator(pal, w, y, x, .default), incomplete(c, reason));
 }
 
 /// The session header: the chick and three lines at 40 columns or more, one line below.
@@ -556,7 +582,7 @@ fn paintHeader(c: Ctx, w: v.Window, y: u16, j: usize) !void {
             const x = pal.write(text, y, 0, name, .{ .fg = pal.text, .bold = true });
             _ = pal.write(text, y, x, try c.a.print(" {s}", .{h.version}), .{ .fg = pal.muted });
         },
-        1 => _ = pal.write(text, y, 0, try c.a.print("{s} · {s} effort", .{ h.model, h.effort }), .{ .fg = pal.subtle }),
+        1 => _ = pal.write(text, y, 0, try c.a.print("{s} · {s}", .{ h.model, try @import("turn_status.zig").substitute(c.a, i18n.of(c.lang).chat.effort, h.effort) }), .{ .fg = pal.subtle }),
         else => _ = pal.write(text, y, 0, place, .{ .fg = pal.subtle }),
     }
 }
