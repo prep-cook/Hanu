@@ -379,13 +379,17 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     try testing.expect(tv.current(&tv.ui.transcript));
     try testing.expect(tv.ui.transcript.fold == .expanded and tv.ui.chat.laid_blocks == 0);
     _ = try press(&s, v.Key.home);
-    try testing.expect(tv.ui.transcript.anchor != null and tv.ui.chat.anchor == null);
+    try testing.expect(tv.ui.transcript.anchor == null and tv.ui.chat.anchor == null);
     const text = try screenText(a, w);
     try testing.expect(mem.find(u8, text, "split the billing module") != null);
     try testing.expect(mem.find(u8, text, "All 48 tests pass.") != null);
     try testing.expectEqualStrings(kit.glyph.rule, w.readCell(0, 17).?.char.grapheme);
     try testing.expectEqualStrings("  5h ago · 4 messages", try rowText(a, w, 18));
     try testing.expectEqualStrings("  ↑/↓ to scroll · enter to resume · esc to go back", try rowText(a, w, 19));
+    try s.render(a, try testWindow(a, 80, 6), pal, "");
+    try testing.expect(tv.ui.transcript.selection.port.top > 0);
+    _ = try press(&s, v.Key.home);
+    try testing.expect(tv.ui.transcript.anchor != null and tv.ui.chat.anchor == null);
     // Typing does not reach the search; Esc returns to the list and drops the transcript.
     _ = try press(&s, 'x');
     try testing.expectEqualStrings("bill", s.query.text());

@@ -85,15 +85,23 @@ tbuild() {
         zig build "$@" --system "$PKG_DIR"
 }
 # Only this disposable source tree starts fullscreen. Exercise the real panic
-# hook after a hidden-cursor frame and log during the run, not on startup.
+# hook after a hidden-cursor frame and both paths for held diagnostics.
 fullscreen_build() {
     mkdir "$work/full"
     cp -R "$PWD/src" "$PWD/build.zig" "$PWD/build.zig.zon" "$work/full/"
     sed -i '
-        s/\.ui = \.{ \.active = active }/.ui = .{ .active = active, .fullscreen = true }/
+        s/const fullscreen = false;/const fullscreen = true;/
+        /try app.loop(initial);/i\
+    if (base.get("TEST_EARLY_EXIT") != null) return;
+        /app.shutdown();/i\
+        if (resuming or next.id != null) {\
+            std.log.warn("held during fullscreen", .{});\
+            std.log.err("background shutdown", .{});\
+        }
         /try Frame.paint(s, frame.allocator(), w,/a\
-    if (!s.drawn) std.log.warn("held during fullscreen", .{});\
+    if (!s.drawn) std.log.info("routine notice", .{});\
     if (std.mem.eql(u8, s.editor.bytes.items, if (s.overlay == null) "panic-chat" else "panic-panel")) {\
+        std.log.warn("held during fullscreen", .{});\
         try w.writeAll(v.ctlseqs.hide_cursor);\
         try w.flush();\
         @panic("test fullscreen panic");\

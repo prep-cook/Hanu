@@ -464,7 +464,7 @@ class Terminal:
     process group, and pid is the shell's."""
     prompt = b'M3-SHELL$ '
 
-    def __init__(self, name, args=(), shell=False, *, nofile=None, sentinel=None):
+    def __init__(self, name, args=(), shell=False, *, nofile=None, sentinel=None, ready=None):
         self.raw = bytearray()
         self.miss_caret = False
         self.screen = Screen(32, 110)
@@ -495,7 +495,7 @@ class Terminal:
             if shell:
                 self.until(0, [self.prompt])
                 os.write(self.fd, ' '.join([exe, *args]).encode() + b'\r')
-            self.until(0, [self.osc('idle')])
+            self.until(0, [ready or self.osc('idle')])
             self.pump(.08)
         except BaseException:
             self._close()

@@ -1,5 +1,6 @@
 """Only tests/check.sh's disposable executable enters fullscreen."""
 import os, pathlib, shutil, signal, sys, threading, time
+from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Screen, Terminal, answer, complete, exe, project, setup, tool, users, wait
 from pty_overlay import BP_RESET, CLEAR, check_hangup, check_tmux, cooked, reaped
@@ -10,6 +11,7 @@ ON, OFF = b'\x1b[?1002;1003;1004;1006h', b'\x1b[?1002;1003;1004;1006;1016l'
 HIDE, SHOW = b'\x1b[?25l', b'\x1b[?25h'
 END = b'\x1b[F'
 SECRET = 'TRANSCRIPT-ONLY'
+HELD = b'warning: held during fullscreen\r\nerror: background shutdown\r\n'
 
 
 def sessions():
@@ -17,10 +19,13 @@ def sessions():
 
 
 class Full(Terminal):
-    def __init__(self, name, *, shell=False, resume=None):
+    def __init__(self, name, *, shell=False, resume=None, early=False):
         old = sessions()
-        super().__init__('full-' + name, ['--resume', resume] if resume else (), shell, sentinel=PRIMARY)
+        super().__init__('full-' + name, ['--resume', resume] if resume else (), shell, sentinel=PRIMARY, ready=CLEAR if early else None)
         self.sid = resume or (sessions() - old).pop()
+        if early:
+            assert b'Message Hanu' not in self.raw
+            return
         assert self.screen.primary and self.screen.mouse_modes and not cooked(self.fd)
         first = self.raw[:self.raw.index(self.osc('idle'))]
         assert first.index(PRIMARY) < first.index(ENTER) < first.index(ON) < first.index(b'Message Hanu')
@@ -123,6 +128,11 @@ def stream():
         t.finish(0)
 
 
+def early():
+    with patch.dict(os.environ, TEST_EARLY_EXIT='1'), Lab('early', reply), Full('early', early=True) as t:
+        t.finish(0, extra=b'warning: API unconfirmed; assuming Responses\r\n')
+
+
 def exits():
     with Lab('exits', reply) as lab:
         sid = lab.cli('-n', 'alpha', '-p', 'old', '--json-events')[0]['start']['session_id']
@@ -134,7 +144,7 @@ def exits():
                 t.key(command + b'\r', label)
                 t.key(b'\x1b', 'Message Hanu')
             os.write(t.fd, b'/exit\r')
-            t.finish(2)
+            t.finish(2, extra=HELD)
         with Full('interrupt') as t:
             os.write(t.fd, b'\x1b[?1u')
             t.submit('private')
@@ -170,7 +180,7 @@ def exits():
             try:
                 os.unlink(exe)
                 os.write(t.fd, b'\r')
-                t.finish(0, 1, f'could not relaunch: FileNotFound · hanu --resume {sid}\r\n'.encode())
+                t.finish(0, 1, HELD + f'could not relaunch: FileNotFound · hanu --resume {sid}\r\n'.encode())
             finally:
                 os.replace(keep, exe)
 
@@ -185,6 +195,7 @@ def panic():
                 t.until(0, [b'test fullscreen panic'])
                 before = bytes(t.raw).split(b'held during fullscreen')[0].split(b'test fullscreen panic')[0]
                 assert before.rindex(HIDE) < before.index(OFF) < before.index(LEAVE) < before.rindex(SHOW)
+                assert BP_RESET + b'\x1b[?2026l\x1b[m\x1b]22;default\x1b\\' + LEAVE + SHOW in before
                 assert (b'Transcript' in before) == (where == 'panel')
                 screen = Screen(32, 110)
                 screen.feed(before)
@@ -240,7 +251,7 @@ def suspend():
 
 if __name__ == '__main__':
     setup()
-    cases = dict(stream=stream, exits=exits, panic=panic, suspend=suspend, hangup=lambda: check_hangup(PRIMARY))
+    cases = dict(stream=stream, exits=exits, early=early, panic=panic, suspend=suspend, hangup=lambda: check_hangup(PRIMARY))
     if sys.argv[1:] == ['tmux']:
         cases = dict(tmux=lambda: check_tmux(fullscreen=True))
     for name in sys.argv[1:] or cases:

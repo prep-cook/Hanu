@@ -350,10 +350,8 @@ pub fn prepareChat(s: *View, a: A, width: u16, height: u16, tick: i64) !void {
     try s.syncUi();
     const vp = &s.ui.chat;
     const p = &vp.selection.port;
-    if (height == 0) {
-        p.height = 0;
-        return;
-    }
+    // Invalidate hidden rows but keep the last visible height for top().
+    if (height == 0) return s.forgetLayout();
     if (ready(s, vp) and p.width == width and p.height == height) {
         const last = s.ui.layout.?;
         if (last.move_hint == (moveHint(s, vp, tick) != null) and (last.hint_until == null or tick < last.hint_until.?)) return;
@@ -398,11 +396,7 @@ pub fn viewer(s: *View, vp: *Viewport, a: A, win: v.Window) !void {
     pal.canvas(win);
     defer theme.wrapLinks(win);
     win.hideCursor();
-    if (win.height < 4 or win.width == 0) {
-        s.forgetLayout();
-        vp.selection = .{};
-        return;
-    }
+    if (win.height < 4 or win.width == 0) return s.forgetLayout();
     kit.header(pal, win, 0, "Transcript", &.{});
     kit.rule(pal, win, 1, pal.border, &.{});
     // Expanded until the viewer closes: selection and scrolling between frames

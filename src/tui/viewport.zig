@@ -37,6 +37,8 @@ pub fn end(p: *Viewport) void {
 }
 
 pub fn home(p: *Viewport) void {
+    const port = p.selection.port;
+    if (port.height != 0 and port.total <= port.height) return p.end();
     p.selection.port.top = 0;
     p.anchor = .{ .block = 0 };
 }

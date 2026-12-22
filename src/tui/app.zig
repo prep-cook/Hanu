@@ -556,7 +556,6 @@ pub const Preferences = struct {
     take_log: *const fn (A) error{OutOfMemory}![]const Notice = nothing,
     /// Writes log lines held during the run to stderr before a /resume relaunch replaces this process.
     flush_log: *const fn () void = noop,
-    discard_log: *const fn () void = noop,
 };
 
 fn nothing(_: A) error{OutOfMemory}![]const Notice {
@@ -632,7 +631,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     defer launch_dir.close(io);
     defer std.process.setCurrentDir(io, launch_dir) catch {};
     var ttybuf: [16384]u8 = undefined;
-    var tty = try term.open(io, &ttybuf);
+    const fullscreen = false;
+    var tty = try term.open(io, &ttybuf, fullscreen);
     // Whether Hanu still owned the terminal once shutdown had joined everything.
     var owned = false;
     var tokens: ?Tokens = null;
@@ -653,7 +653,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .a = gpa,
             .io = io,
             .host = host,
-            .ui = .{ .active = active },
+            .ui = .{ .active = active, .fullscreen = fullscreen },
             .lang = prefs.language,
             .tmux = base.get("TMUX") != null,
             .zone = if (zone) |*z| z else null,
@@ -680,7 +680,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         .region = .{ .a = gpa },
     };
     defer app.view.deinit();
-    defer shown = app.drawn or (started and app.view.ui.fullscreen);
+    defer shown = app.drawn;
     defer app.region.deinit();
     // Every way out, an early error included; shutdown has usually done it.
     defer Terminal.release(&app);
@@ -694,7 +694,6 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         if (started and app.view.ui.fullscreen) {
             const usage = app.view.budget.usage;
             tokens = .{ .input = usage.input, .output = usage.output };
-            prefs.discard_log();
         }
         // No /resume relaunch starts a TUI without the terminal.
         if (!owned) {

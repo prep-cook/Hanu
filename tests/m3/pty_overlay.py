@@ -931,6 +931,7 @@ def check_panic():
             term.until(at, [b'test panel panic'])
             before = bytes(term.raw[at:]).split(b'test panel panic')[0]
             assert before.index(b'Transcript') < before.index(b'\x1b[?1002;1003;1004;1006;1016l') < before.index(b'\x1b[?1049l')
+            assert BP_RESET + b'\x1b[?1049l\x1b[?25h' in before
             assert cooked(term.fd)
             assert term.screen.primary is None and 'PRIMARY-SENTINEL' in '\n'.join(term.screen.history())
             wait(lambda: term.pump(.05) or term.closed, 'panic diagnostics and exit')

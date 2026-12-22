@@ -16,9 +16,10 @@ pub fn recover() void {
     if (v.tty.global_tty) |*tty| {
         Handback.recovered = true;
         const w = tty.writer();
-        w.writeAll(v.ctlseqs.csi_u_pop ++ v.ctlseqs.mouse_reset ++ v.ctlseqs.bp_reset ++
-            v.ctlseqs.sync_reset ++ v.ctlseqs.sgr_reset ++ "\x1b]22;default\x1b\\" ++
-            v.ctlseqs.rmcup ++ v.ctlseqs.show_cursor) catch {};
+        w.writeAll(v.ctlseqs.csi_u_pop ++ v.ctlseqs.mouse_reset ++ v.ctlseqs.bp_reset) catch {};
+        if (Handback.fullscreen) w.writeAll(v.ctlseqs.sync_reset ++ v.ctlseqs.sgr_reset ++ "\x1b]22;default\x1b\\") catch {};
+        // Inline reprints also hide the cursor before painting.
+        w.writeAll(v.ctlseqs.rmcup ++ v.ctlseqs.show_cursor) catch {};
         w.flush() catch {};
         if (comptime @hasField(v.Tty, "termios")) posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
     }
@@ -31,6 +32,7 @@ pub const Handback = struct {
     var owner: std.atomic.Value(std.Thread.Id) = .init(0);
     /// A panic handed the terminal back; `release` leaves it alone.
     pub var recovered = false;
+    var fullscreen = false;
 
     pub fn lock() void {
         const me = std.Thread.getCurrentId();
@@ -151,7 +153,7 @@ pub fn waitReady(io: Io, tty_fd: posix.fd_t, wake_fd: posix.fd_t, timeout_ms: i3
     }
 }
 
-pub fn open(io: Io, ttybuf: []u8) !v.tty.PosixTty {
+pub fn open(io: Io, ttybuf: []u8, fullscreen: bool) !v.tty.PosixTty {
     // Bypass PosixTty.init: its SIGWINCH thread would reset the discipline
     // again after release, even from the background. Signals wakes us instead.
     const tty: v.tty.PosixTty = tty: {
@@ -159,6 +161,7 @@ pub fn open(io: Io, ttybuf: []u8) !v.tty.PosixTty {
         errdefer f.close(io);
         break :tty .{ .io = io, .fd = f, .termios = try v.tty.PosixTty.makeRaw(f.handle), .tty_writer = f.writerStreaming(io, ttybuf) };
     };
+    Handback.fullscreen = fullscreen;
     v.tty.global_tty = tty;
     return tty;
 }

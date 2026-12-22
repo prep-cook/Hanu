@@ -110,6 +110,56 @@ fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
     };
 }
 
+test "fullscreen chat follows the tail after resizing through one row" {
+    try checkFollowAfterResize(true);
+}
+
+test "Ctrl+O follows the tail after resizing through one row" {
+    try checkFollowAfterResize(false);
+}
+
+fn checkFollowAfterResize(chat: bool) !void {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    defer view.deinit();
+    view.ui.fullscreen = chat;
+    const vp = if (chat) &view.ui.chat else &view.ui.transcript;
+    var lines: Bytes = .empty;
+    for (0..100) |i| try lines.print(a, "row {d}\n", .{i});
+    try projection.update(&view, .{ .user = lines.items });
+    for ([_]u16{ 40, 1, 90 }) |rows| {
+        const w = try testWindow(a, 80, rows);
+        if (chat) try chrome.render(&view, a, w, &.{}) else try transcript.viewer(&view, vp, a, w);
+        if (rows == 40) {
+            transcript.navigate(&view, vp, v.Key.page_up);
+            try t.expect(vp.anchor != null);
+        }
+    }
+    try t.expect(vp.anchor == null);
+    const p = vp.selection.port;
+    try t.expectEqual(p.total, p.top + p.height);
+}
+
+test "Home on a fitting transcript keeps following new output" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    defer view.deinit();
+    const w = try testWindow(a, 80, 10);
+    try projection.update(&view, .{ .user = "short" });
+    try transcript.chat(&view, a, w, 0);
+    transcript.navigate(&view, &view.ui.chat, v.Key.home);
+    try projection.update(&view, .{ .text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nLAST" });
+    try transcript.chat(&view, a, w, 0);
+    try t.expect(mem.find(u8, try rowText(a, w, 9), "LAST") != null);
+    try t.expect(view.ui.chat.anchor == null);
+}
+
 /// A hard line after soft wraps must stay at the top of the actual Ctrl+O
 /// viewport, not just at the same row index within the previous layout.
 fn checkViewerAnchor(kind: Kind) !void {

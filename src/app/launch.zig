@@ -285,7 +285,6 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .pick = parsed.pick,
             .take_log = startup.takeLog,
             .flush_log = startup.flushLog,
-            .discard_log = startup.discardLog,
         }, out, .{ .moved = parsed.cwd != null, .flags = parsed.flags });
         try out.flush();
         return code;

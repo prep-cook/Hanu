@@ -4933,7 +4933,7 @@ fn onePage(full: bool) !void {
     s.view.ui.fullscreen = full;
     if (!full) try s.region.start(&vx, w, 40, 80, 0);
     var text: std.ArrayList(u8) = .empty;
-    for (0..100) |n| try text.print(a, "row {d}\n", .{n});
+    for (0..100) |n| try text.print(a, "row {d}{s}\n", .{ n, if (n < 10) " wraps only at the narrower width" else "" });
     try projection.update(&s.view, .{ .user = text.items });
     const start = w.buffered().len;
     try s.decoder.feed(&s, "\x1b[5~");
@@ -4943,9 +4943,13 @@ fn onePage(full: bool) !void {
     const vp = &s.view.ui.chat;
     const port = &vp.selection.port;
     try t.expectEqual(port.height - 1, port.total - port.top - port.height);
+    const top = port.top;
+    try t.expectEqualStrings("  row 29", try screenRow(a, vx.window(), 0));
     const anchor = vp.anchor.?;
     try projection.update(&s.view, .{ .text = "another line" });
     try Frame.paint(&s, a, w, 20, 16, null);
+    try t.expectEqualStrings("  row 29", try screenRow(a, vx.window(), 0));
+    try t.expect(port.top > top);
     try t.expectEqualDeep(anchor, vp.anchor.?);
     try t.expectEqual(1, std.mem.count(u8, w.buffered(), v.ctlseqs.smcup));
     try t.expectEqual(0, std.mem.count(u8, w.buffered(), v.ctlseqs.rmcup));
