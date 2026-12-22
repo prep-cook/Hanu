@@ -90,6 +90,8 @@ pub const Options = struct {
     }
 };
 
+// With an EXIT trap, Bash 3.2 can report zero on a fatal expansion error.
+// Read BASH_COMMAND before capture. A completed eval takes the builtin exit path.
 const wrapper =
     \\readonly __h_command=$1 __h_fd=$2 __h_env=$3
     \\shift 3
@@ -100,8 +102,15 @@ const wrapper =
     \\  }
     \\) >/dev/null 2>&1 || { builtin printf 'NoExecutable: env -0 required\n' >&2; builtin exit 126; }
     \\builtin trap '
-    \\  __h_rc=$?
+    \\  builtin declare +i __h_rc="$?" __h_last="$BASH_COMMAND"
     \\  builtin trap - EXIT
+    \\  if [[ $__h_rc == 0 && $- == *e* ]] && (( BASH_VERSINFO[0] < 4 )); then
+    \\    case $__h_last in
+    \\      exit|exit\ *|\\exit|\\exit\ *|"builtin exit"*|"command exit"*) ;;
+    \\      *) __h_rc=1 ;;
+    \\    esac
+    \\  fi
+    \\  builtin export -n __h_rc __h_last
     \\  { builtin pwd -P && builtin printf "\0" && "$__h_env" -0 && builtin printf "\0HANU_END\0"; } 2>/dev/null >&"$__h_fd" || :
     \\  builtin exit "$__h_rc"
     \\' EXIT

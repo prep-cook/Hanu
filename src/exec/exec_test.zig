@@ -1457,3 +1457,97 @@ test "handover keeps foreground capture when the archive reader cannot start" {
     try t.expect(transfer.paused.isSet() and transfer.boundary == null);
     try t.expectEqualStrings("foreground", result.head_tail_output);
 }
+
+test "Bash wrapper preserves exit status with the default Bash" {
+    try wrapperStatuses(null);
+}
+
+test "real Bash 3.2: fatal expansions, errexit, explicit exits and allexport (/bin/bash on macOS or HANU_BASH32)" {
+    const path = if (@import("builtin").os.tag == .macos) "/bin/bash" else t.environ.getPosix("HANU_BASH32") orelse return error.SkipZigTest;
+    try wrapperStatuses(path);
+}
+
+fn wrapperStatuses(path: ?[]const u8) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    if (path) |exe| {
+        try tmp.dir.symLink(t.io, exe, "bash", .{});
+        try env.put("PATH", try a.print("{s}:{s}", .{ shell.cwd, env.get("PATH").? }));
+    }
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const opts = options(tmp.dir, &w, &stop);
+    const version = try bash.run(a, t.io, &env, shell, .{ .command = "printf %s $BASH_VERSION" }, opts);
+    const legacy = mem.startsWith(u8, version.head_tail_output, "3.2.");
+    if (path != null) try t.expect(legacy);
+    for ([_]struct { u8, []const u8 }{
+        .{ 1, "set -euo pipefail; : \"$nope\"; echo after" },
+        .{ 1, "set -e; : ${nope:?gone}" },
+        .{ 1, "set -euo pipefail; f() { echo $nope; }; f" },
+        .{ 1, "set -eu; x=$(echo $nope); echo after" },
+        .{ 1, "set -eu; x=$nope; echo after" },
+        .{ 1, "set -eu; for i in $nope; do :; done; echo after" },
+        .{ 1, "set -eu; [ \"$nope\" = 1 ] && echo; echo after" },
+        .{ 1, "set -eu; if [[ $nope ]]; then :; fi; echo after" },
+        .{ 0, "exit 0" },
+        .{ 0, "true; exit" },
+        .{ 1, "false; exit" },
+        .{ 7, "exit 7" },
+        .{ 0, "f() { exit; }; true; f" },
+        .{ 0, "set -e; exit 0" },
+        .{ 0, "set -e; \\exit 0" },
+        .{ 0, "set -e; true; \\exit" },
+        .{ 1, "set -e; false" },
+        .{ 0, "true" },
+        .{ 1, "false" },
+        .{ 5, "(exit 5)" },
+        .{ 0, "(exit 0)" },
+        .{ 0, "set -eu; (exit 0); echo ok" },
+        .{ 0, "exec true" },
+        .{ 1, "exec false" },
+        .{ 0, "if true; then exit 0; fi" },
+        .{ 3, "set -e; x=$(exit 3); echo no" },
+        .{ 0, "trap \"echo mine\" EXIT; exit 0" },
+        .{ 0, "set -e; cd /; export A=1" },
+        .{ 1, "exit -- 1" },
+        .{ 1, "false; exit --" },
+        .{ 0, "builtin exit 0" },
+        .{ 0, "command exit 0" },
+        .{ 0, "set -e; builtin exit 0" },
+        .{ 0, "set -e; command exit 0" },
+        .{ 0, "set -o posix; exit 0" },
+        .{ 0, "set -e; set -o posix; exit 0" },
+        .{ 0, "unset -f exit; exit 0" },
+        .{ 0, "exit() { builtin exit 0; }; exit 3" },
+        .{ 0, "set -e; exit() { builtin exit 0; }; exit 3" },
+        .{ 0, "set -e; f() { exit 0; }; f" },
+        .{ 0, "set -e; { exit 0; }" },
+        .{ 0, "set -e; true && exit 0" },
+        .{ 0, "set -eu; echo a | cat" },
+        .{ 0, "set -e; eval \"exit 0\"" },
+        .{ 0, "set -e; . /dev/stdin <<< \"exit 0\"" },
+        .{ 0, "set -e; exit $((1-1))" },
+        .{ if (legacy) 1 else 0, "set -e; X=1 exit 0" },
+        .{ 1, "set -e; ! true; exit" },
+        .{ 0, "set -E; set -e; trap \":\" ERR; exit 0" },
+        .{ 0, "set -e; case a in a) exit 0;; esac" },
+        .{ 0, "set -e; echo hi; exit 0 >/dev/null" },
+    }) |case| {
+        const r = try bash.run(a, t.io, &env, shell, .{ .command = case[1] }, opts);
+        errdefer std.debug.print("{s}: {s}\n", .{ case[1], r.head_tail_output });
+        try t.expectEqual(@as(?u8, case[0]), r.exit_code);
+    }
+    const integer = try bash.run(a, t.io, &env, shell, .{ .command = "declare -i __h_last; true" }, opts);
+    try t.expectEqual(@as(?u8, 0), integer.exit_code);
+    try t.expect(integer.next_shell != null);
+    const r = try bash.run(a, t.io, &env, shell, .{ .command = "set -a; declare -F exit; type -t exit; exit" }, opts);
+    try t.expectEqualStrings("builtin\n", r.head_tail_output);
+    for (r.next_shell.?.env_delta) |entry| {
+        try t.expect(!mem.eql(u8, entry.key, "r") and !mem.eql(u8, entry.key, "c"));
+    }
+}
