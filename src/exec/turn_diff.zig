@@ -14,6 +14,19 @@ const LargeFile = struct {
     mtime: Io.Timestamp,
     executable: bool,
     unchanged: bool = false,
+    reason: Str,
+};
+const Baseline = struct {
+    stat: Io.File.Stat,
+    mode: Str,
+    oid: Str = "",
+
+    fn matches(b: Baseline, st: Io.File.Stat) bool {
+        const old = b.stat;
+        return old.inode == st.inode and old.kind == st.kind and old.size == st.size and
+            old.permissions.toMode() == st.permissions.toMode() and
+            old.mtime.compare(.eq, st.mtime) and old.ctime.compare(.eq, st.ctime);
+    }
 };
 const Sample = struct {
     crlf: bool = false,
@@ -50,7 +63,7 @@ parent: Io.Dir,
 dir: Io.Dir,
 tree: Str = "",
 oversized: std.StringArrayHashMapUnmanaged(LargeFile) = .empty,
-baseline: std.StringArrayHashMapUnmanaged(void) = .empty,
+baseline: std.StringArrayHashMapUnmanaged(Baseline) = .empty,
 samples: std.StringArrayHashMapUnmanaged(Sample) = .empty,
 autocrlf: bool = false,
 
@@ -331,7 +344,7 @@ const Scan = struct {
         return s.run(d.path, args, .{ .stdin = file });
     }
 
-    const Entry = struct { path: Str, mode: Str };
+    const Entry = struct { path: Str, file: Baseline };
 
     fn openParent(io: Io, root: Io.Dir, path: Str) !Io.Dir {
         var parent = root;
@@ -356,7 +369,12 @@ const Scan = struct {
             (st.permissions.toMode() & 0o100 != 0) == before.executable;
     }
 
-    fn stage(s: *Scan, d: *Diff, root: Io.Dir, path: Str, name: Str, total: *u64, sample: ?*Sample) !?Str {
+    const Budget = struct {
+        remaining: u64 = max_data,
+        recheck: bool = false,
+    };
+
+    fn stage(s: *Scan, d: *Diff, root: Io.Dir, path: Str, name: Str, budget: *Budget, sample: ?*Sample) !?Baseline {
         const io = s.io;
         const parent = openParent(io, root, path) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.SymLinkLoop => return error.PathAbsent,
@@ -370,12 +388,21 @@ const Scan = struct {
         };
         if (st.kind == .directory) return error.PathAbsent;
         if (st.kind != .sym_link and st.kind != .file) return error.UnsafeFile;
-        if (st.size > max_file) {
-            try d.oversized.put(s.a, path, .{ .size = st.size, .mtime = st.mtime, .executable = st.permissions.toMode() & 0o100 != 0 });
+        if (d.baseline.get(path)) |before| {
+            if (before.matches(st)) return before;
+        }
+        if (st.size > max_file or st.size > budget.remaining) {
+            // A recheck can run out of space only if the file grew.
+            if (st.size <= max_file and !budget.recheck) return error.TooMuchData;
+            try d.oversized.put(s.a, path, .{
+                .size = st.size,
+                .mtime = st.mtime,
+                .executable = st.permissions.toMode() & 0o100 != 0,
+                .reason = if (st.size > max_file) "file too large" else "size limit",
+            });
             return null;
         }
-        total.* += st.size;
-        if (total.* > max_data) return error.TooMuchData;
+        budget.remaining -= st.size;
         const dst = try d.dir.createFile(io, name, .{ .exclusive = true });
         defer dst.close(io);
         if (st.kind == .sym_link) {
@@ -383,13 +410,13 @@ const Scan = struct {
             const len = try parent.readLink(io, leaf, &buf);
             if (len != st.size) return error.FileChanged;
             try dst.writeStreamingAll(io, buf[0..len]);
-            return "120000";
+            return .{ .stat = st, .mode = "120000" };
         }
         const src = try openRegular(io, parent, leaf);
         defer src.close(io);
         if ((try src.stat(io)).inode != st.inode) return error.FileChanged;
         try s.copy(src, st, dst, sample);
-        return if (st.permissions.toMode() & 0o100 != 0) "100755" else "100644";
+        return .{ .stat = st, .mode = if (st.permissions.toMode() & 0o100 != 0) "100755" else "100644" };
     }
 
     fn snapshot(s: *Scan, d: *Diff, name: Str) !Str {
@@ -399,7 +426,7 @@ const Scan = struct {
         if (rows.len != 0 and rows[rows.len - 1] != 0) return error.InvalidGitOutput;
         try s.env.put("GIT_INDEX_FILE", try s.a.print("{s}/{s}", .{ d.path, name }));
         _ = try s.run(d.path, &.{ "read-tree", s.head orelse "--empty" }, .{});
-        var dirty: std.StringArrayHashMapUnmanaged(enum { present, probe }) = .empty;
+        var dirty: std.StringArrayHashMapUnmanaged(enum { present, probe, recheck }) = .empty;
         var it = std.mem.tokenizeScalar(u8, rows, 0);
         while (it.next()) |row| {
             if (row.len < 4 or row[2] != ' ') return error.InvalidGitOutput;
@@ -423,13 +450,18 @@ const Scan = struct {
         }
         // An index refresh or a new ignore rule can hide a baseline path
         // from status. Compare its bytes and mode even without a status row.
-        for (d.baseline.keys()) |path| {
-            if (!dirty.contains(path)) try dirty.put(s.a, path, .probe);
+        // Reserve each recheck's original size so a growing file cannot
+        // crowd out later comparisons or consume the dirty data allowance.
+        var rechecks: Budget = .{ .recheck = true };
+        for (d.baseline.keys(), d.baseline.values()) |path, before| {
+            if (dirty.contains(path)) continue;
+            try dirty.put(s.a, path, .recheck);
+            rechecks.remaining -= before.stat.size;
         }
         var updates: Io.Writer.Allocating = .init(s.a);
         const zeroes: [64]u8 = @splat('0');
         var entries: std.ArrayList(Entry) = .empty;
-        var total: u64 = 0;
+        var current: Budget = .{};
         for (dirty.keys(), dirty.values()) |path, status_hint| {
             try s.check();
             if (d.oversized.contains(path)) continue;
@@ -437,15 +469,21 @@ const Scan = struct {
             // Check conversions only when the baseline came from Git.
             const check_conversion = !start_scan and !d.baseline.contains(path);
             var sample: Sample = .{};
-            const mode = (s.stage(d, root, path, number, &total, if (check_conversion) &sample else null) catch |err| {
+            const budget = if (status_hint == .recheck) blk: {
+                rechecks.remaining += d.baseline.get(path).?.stat.size;
+                break :blk &rechecks;
+            } else &current;
+            const file = (s.stage(d, root, path, number, budget, if (check_conversion) &sample else null) catch |err| {
                 if (err != error.PathAbsent or status_hint == .present) return err;
                 try updates.writer.print("0 {s}\t{s}\x00", .{ zeroes[0..s.oidLen()], path });
                 continue;
             }) orelse continue;
-            if (entries.items.len == max_dirty) return error.TooManyPaths;
-            if (start_scan) try d.baseline.put(s.a, path, {});
-            if (check_conversion and !eq(u8, mode, "120000")) try d.samples.put(s.a, path, sample);
-            try entries.append(s.a, .{ .path = path, .mode = mode });
+            if (file.oid.len != 0) {
+                try updates.writer.print("{s} {s}\t{s}\x00", .{ file.mode, file.oid, path });
+                continue;
+            }
+            if (check_conversion and !eq(u8, file.mode, "120000")) try d.samples.put(s.a, path, sample);
+            try entries.append(s.a, .{ .path = path, .file = file });
         }
         var offset: usize = 0;
         while (offset < entries.items.len) : (offset += 512) {
@@ -457,7 +495,9 @@ const Scan = struct {
             for (batch, 0..) |entry, i| {
                 const oid = lines.next() orelse return error.InvalidGitOutput;
                 if (oid.len != s.oidLen()) return error.InvalidGitOutput;
-                try updates.writer.print("{s} {s}\t{s}\x00", .{ entry.mode, oid, entry.path });
+                const file = entry.file;
+                if (start_scan) try d.baseline.put(s.a, entry.path, .{ .stat = file.stat, .mode = file.mode, .oid = oid });
+                try updates.writer.print("{s} {s}\t{s}\x00", .{ file.mode, oid, entry.path });
                 try d.dir.deleteFile(s.io, try s.a.print("{d}", .{offset + i}));
             }
             if (lines.next() != null) return error.InvalidGitOutput;
@@ -536,7 +576,7 @@ const Scan = struct {
                 truncated = true;
                 break;
             }
-            try files.append(s.a, .{ .path = path, .status = .unknown, .reason = "file too large" });
+            try files.append(s.a, .{ .path = path, .status = .unknown, .reason = large.reason });
         }
         std.mem.sort(Files.File, files.items, {}, less);
         // Count escaped metadata, not transient hunks. Leave room for a full-width

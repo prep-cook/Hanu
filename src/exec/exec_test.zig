@@ -1029,6 +1029,60 @@ test "turn diff bounds dirty paths, status and aggregate dirty bytes" {
     try r.expectFailure("dirty data over 16 MiB");
 }
 
+test "turn diff gives newly dirty paths their own limit after a commit" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("mkdir old; touch old/{1..1000}");
+    const result = try r.change("git add old; git commit -qm old; touch new{1..30}");
+    try t.expectEqual(30, result.files.len);
+    for (result.files) |file| try t.expectEqual(.A, file.status);
+}
+
+test "turn diff gives newly dirty bytes their own limit after a commit" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("for i in {1..11}; do head -c 1048576 /dev/zero > old$i; done");
+    const result = try r.change("git add .; git commit -qm old; for i in {1..7}; do head -c 1048576 /dev/zero > new$i; done");
+    try t.expectEqual(7, result.files.len);
+    for (result.files) |file| try t.expectEqual(.A, file.status);
+}
+
+test "turn diff keeps changed paths even when committed files outgrow the recheck budget" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("touch f{1..17}");
+    const result = try r.change(
+        \\for i in {1..17}; do head -c 1048576 /dev/zero > f$i; done
+        \\git add .; git commit -qm grown
+    );
+    try t.expectEqual(17, result.files.len);
+    var limited: usize = 0;
+    for (result.files) |file| {
+        if (file.status == .unknown) {
+            try t.expectEqualStrings("size limit", file.reason.?);
+            limited += 1;
+        } else try t.expectEqual(.M, file.status);
+    }
+    try t.expectEqual(1, limited);
+}
+
+test "turn diff rechecks changed stats outside the newly dirty path limit" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("touch z{1..1023}; echo before > f; touch -t 200001010000 f");
+    const result = try r.change(
+        \\echo edited > f; touch -t 200001010000 f; git add .; git commit -qm changed
+        \\touch z*; echo added > new
+    );
+    try t.expectEqual(2, result.files.len);
+    try expectTextEdit(result.files[0], "f");
+    try t.expectEqualStrings("new", result.files[1].path);
+}
+
 test "turn diff keeps counts beyond per-patch and total limits" {
     var r: Repo = undefined;
     try r.init();
