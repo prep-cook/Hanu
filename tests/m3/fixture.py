@@ -202,6 +202,13 @@ def locate(sid=None):
     matches=list(P('/tmp/data/hanu/sessions').glob('*/'+(sid or '*')+'/meta.json'));assert len(matches)==1,matches;return matches[0].parent
 
 
+def click(rows, y, label):
+    """One-based SGR press and release on the first cell of a painted label."""
+    x = sum(map(_width, rows[y][:rows[y].index(label)]))
+    report = f'\x1b[<0;{x + 1};{y + 1}'.encode()
+    return report + b'M' + report + b'm'
+
+
 def _width(ch):
     if unicodedata.combining(ch) or unicodedata.category(ch) in ('Mn', 'Me', 'Cf'):
         return 0
