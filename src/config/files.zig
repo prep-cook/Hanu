@@ -9,18 +9,74 @@ pub const private = owner.private_file;
 pub const syncDir = owner.syncDir;
 pub const owned = owner.owned;
 
-pub fn readSettings(arena: A, io: Io, dir: Io.Dir, path: Text, limit: usize) !?[]const u8 {
-    // Nonblocking open avoids hanging on a FIFO before stat checks the file kind,
-    // while preserving symlinked dotfiles (e.g. NixOS or GNU Stow).
-    const fd = std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
+/// Open a regular file through any links (e.g. NixOS or GNU Stow).
+pub fn follow(io: Io, dir: Io.Dir, path: Text) !Io.File {
+    // Nonblocking open avoids hanging on a FIFO before stat checks the file kind.
+    const fd = try posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0);
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.UnsafeFile;
+    return file;
+}
+
+pub fn readProject(arena: A, io: Io, project: Io.Dir, path: Text, limit: usize) !?[]const u8 {
+    const file = follow(io, project, path) catch |err| return if (err == error.FileNotFound) null else err;
     defer file.close(io);
-    const st = try file.stat(io);
-    if (st.kind != .file) return error.UnsafeFile;
-    if (st.size > limit) return error.FileTooLarge;
+    return try contents(arena, io, file, limit);
+}
+
+/// The user's file chooses where the key goes and what runs. Links may lead
+/// anywhere, but nobody else may be able to change what they lead to.
+pub fn readUser(arena: A, io: Io, base: Io.Dir, path: Path, dest: Destination, limit: usize, hint: Hint) !?[]const u8 {
+    var dir = base.openDir(io, path.root, .{}) catch |err| return if (err == error.FileNotFound) null else err;
+    defer dir.close(io);
+    var it = std.mem.tokenizeScalar(u8, path.relative, '/');
+    while (it.next()) |part| {
+        const place: Place = if (it.peek() != null) .config else .of(path);
+        const next = dir.openDir(io, part, .{}) catch |err| {
+            switch (err) {
+                error.FileNotFound => return null,
+                error.NotDir => place.explain(hint, .not_dir),
+                error.AccessDenied => place.explain(hint, .denied),
+                else => {},
+            }
+            return err;
+        };
+        dir.close(io);
+        dir = next;
+        if (exposure(owner.stat(dir.handle), owner.euid())) |cause| {
+            place.explain(hint, cause);
+            return error.UnsafeDirectory;
+        }
+    }
+    const file = follow(io, dir, @tagName(dest)) catch |err| return if (err == error.FileNotFound) null else err;
+    defer file.close(io);
+    if (exposure(owner.stat(file.handle), owner.euid())) |cause| {
+        explainFile(dest, .of(path), hint, if (cause == .owner) .owner else .writable);
+        return error.UnsafeFile;
+    }
+    return try contents(arena, io, file, limit);
+}
+
+/// How someone other than `user` and root can change an entry. A group with
+/// the user's own ID is private to the user, as with umask 002 on Debian.
+fn exposure(entry: ?owner.Stat, user: u32) ?Cause {
+    const st = entry orelse return .owner;
+    if (st.uid != user and st.uid != 0) return .owner;
+    return writable(if (st.gid == user) st.mode & 0o002 else st.mode);
+}
+
+fn writable(mode: u32) ?Cause {
+    return switch (mode & 0o022) {
+        0 => null,
+        0o020 => .group,
+        0o002 => .other,
+        else => .both,
+    };
+}
+
+fn contents(arena: A, io: Io, file: Io.File, limit: usize) ![]const u8 {
+    if ((try file.stat(io)).size > limit) return error.FileTooLarge;
     var reader = file.reader(io, &.{});
     return reader.interface.allocRemaining(arena, .limited(limit + 1)) catch |err| switch (err) {
         error.ReadFailed => return reader.err.?,
@@ -35,6 +91,7 @@ pub const Path = struct { root: []const u8 = ".", relative: []const u8 };
 
 // Only static paths and repair instructions cross into the settings UI.
 pub const Hint = ?*?Text;
+const Cause = enum { symlink, not_dir, owner, group, other, both, denied };
 const Place = enum {
     home,
     config,
@@ -58,7 +115,7 @@ const Place = enum {
         return .user;
     }
 
-    fn explain(place: Place, hint: Hint, cause: enum { symlink, not_dir, owner, group, other, both, denied }) void {
+    fn explain(place: Place, hint: Hint, cause: Cause) void {
         const out = hint orelse return;
         out.* = switch (place) {
             inline else => |p| switch (cause) {
@@ -156,13 +213,9 @@ fn checkAt(io: Io, dir: Io.Dir, access: Access, reason: Hint, place: ?Place) !vo
         if (place) |p| p.explain(reason, .owner);
         return error.UnsafeDirectory;
     }
-    if (mode & 0o022 != 0) {
+    if (writable(mode)) |cause| {
         const p = place orelse return reject(reason, "directory is writable by other users", error.UnsafeDirectory);
-        p.explain(reason, switch (mode & 0o022) {
-            0o020 => .group,
-            0o002 => .other,
-            else => .both,
-        });
+        p.explain(reason, cause);
         return error.UnsafeDirectory;
     }
     if (access == .cache and mode & 0o777 != owner.private_dir.toMode()) return error.UnsafeDirectory;
@@ -246,13 +299,22 @@ pub fn snapshot(a: A, io: Io, dir: Io.Dir, dest: Destination, access: Access, li
         };
         if (err == error.UnsafeFile and access != .credentials) {
             const st = dir.statFile(io, @tagName(dest), .{ .follow_symlinks = false }) catch return err;
-            if (st.kind == .file and st.permissions.toMode() & 0o022 != 0) out.* = switch (Place.of(path)) {
-                inline else => |p| switch (dest) {
-                    inline else => |d| @tagName(d) ++ " is writable by others; run chmod go-w " ++ p.label() ++ "/" ++ @tagName(d),
-                },
-            };
+            if (st.kind != .file or st.nlink != 1) return err;
+            explainFile(dest, .of(path), hint, if (writable(st.permissions.toMode()) != null) .writable else .owner);
         }
         return err;
+    };
+}
+
+fn explainFile(dest: Destination, place: Place, hint: Hint, cause: enum { owner, writable }) void {
+    const out = hint orelse return;
+    out.* = switch (place) {
+        inline else => |p| switch (dest) {
+            inline else => |d| switch (cause) {
+                .owner => p.label() ++ "/" ++ @tagName(d) ++ " is not yours; use a file you own",
+                .writable => @tagName(d) ++ " is writable by others; run chmod go-w " ++ p.label() ++ "/" ++ @tagName(d),
+            },
+        },
     };
 }
 
@@ -316,6 +378,21 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         if (@import("builtin").is_test and fail_sync_at_for_test == dest) return error.DirectorySyncFailed;
         try syncDir(p.dir);
     }
+}
+
+test "exposure trusts the user, root and a group with the user's own ID" {
+    const t = std.testing;
+    const Case = struct { u32, u32, u32, ?Cause };
+    for ([_]Case{
+        .{ 501, 20, 0o755, null },   .{ 0, 0, 0o755, null },       .{ 0, 501, 0o775, null },
+        .{ 501, 501, 0o775, null },  .{ 501, 501, 0o664, null },   .{ 501, 20, 0o775, .group },
+        .{ 0, 0, 0o775, .group },    .{ 501, 501, 0o777, .other }, .{ 501, 20, 0o707, .other },
+        .{ 501, 20, 0o1777, .both }, .{ 502, 501, 0o700, .owner }, .{ 502, 20, 0o777, .owner },
+    }) |case| {
+        const uid, const gid, const mode, const want = case;
+        try t.expectEqual(want, exposure(.{ .uid = uid, .gid = gid, .mode = mode }, 501));
+    }
+    try t.expectEqual(Cause.owner, exposure(null, 501).?);
 }
 
 test "credentialDirectory accepts symlinks at HOME and above it" {

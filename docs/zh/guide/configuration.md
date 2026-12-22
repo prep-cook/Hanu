@@ -1,6 +1,6 @@
 # 配置
 
-优先级为 **命令行参数 > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 默认值**。用户配置是 `~/.config/hanu/config.json`（`XDG_CONFIG_HOME` 设为绝对路径时为 `$XDG_CONFIG_HOME/hanu/config.json`）。常用变量包括 `HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW` 和 `HANU_CONTEXT_BUDGET`。`hanu config show` 列出每项的生效值和来源。
+优先级为 **命令行参数 > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 默认值**。用户配置是 `~/.config/hanu/config.json`（`XDG_CONFIG_HOME` 设为绝对路径时为 `$XDG_CONFIG_HOME/hanu/config.json`）。常用变量包括 `HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW` 和 `HANU_CONTEXT_BUDGET`。`hanu config show` 列出每项的生效值和来源。如果[其他用户可以修改你的用户配置](../design/5.1-config.md)，Hanu 不会启动，并提示修复方法。
 
 ## 设置向导与 /config
 

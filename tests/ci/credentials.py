@@ -13,6 +13,10 @@ import unittest
 exe = Path(sys.argv.pop(1)).resolve()
 saved, live, header = 'saved-fixture-291', 'live-fixture-837', 'proxy-fixture-417'
 repair = b'chmod 600 "$HOME/.config/hanu/credentials"'
+uid = os.geteuid()
+groups = {os.getegid(), *os.getgroups()} | ({1} if uid == 0 else set())
+private = uid if uid in groups or uid == 0 else None
+shared = next((g for g in sorted(groups) if g != uid), None)
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -88,6 +92,90 @@ class Credentials(unittest.TestCase):
         self.assertIn(b'Key: ' + label.encode(), result.stdout)
         return result.stderr
 
+    def test_user_files(self):
+        """Refuse what others can change, through any link, and name the repair."""
+        models = '{"version":1,"models":{"m":{"api":"responses"}}}'
+        files = {'config.json': '{}', 'models.json': models}
+        everyone = 'others; run chmod o-w' if private is not None else 'everyone; run chmod go-w'
+        changes = [  # mode, group, owner, words for a directory, whether a file is refused
+            (None, None, None, None, False),
+            (0o775, private, None, None, False),
+            (0o775, shared, None, 'is writable by its group; run chmod g-w ', True),
+            (0o777, private, None, f'is writable by {everyone} ', True),
+            (0o777, shared, None, 'is writable by everyone; run chmod go-w ', True),
+            (0o755, None, 65534, 'is not yours; use a directory you own', True),
+        ]
+        case = 0
+        for explicit in (False, True):
+            label = '"$XDG_CONFIG_HOME/hanu"' if explicit else '~/.config/hanu'
+            for level in ('hanu', 'file') if explicit else ('.config', 'hanu', 'file'):
+                for link in (False, True):
+                    for mode, group, owner, words, refused in changes:
+                        if group is None and mode in (0o775, 0o777) or owner and uid:
+                            continue
+                        for names in ([], ['config.json'], ['models.json'], list(files)):
+                            if level == 'file' and not names:
+                                continue
+                            case += 1
+                            home = self.root / f'home{case}'
+                            hanu = home / ('xdg/hanu' if explicit else '.config/hanu')
+                            hanu.mkdir(parents=True)
+                            for name in names:
+                                (hanu / name).write_text(files[name])
+                            if explicit:
+                                hanu.parent.chmod(0o777)
+                            target = {'.config': hanu.parent, 'hanu': hanu}.get(level) or hanu / names[-1]
+                            if link:
+                                real = home / 'dotfiles'
+                                target.rename(real)
+                                target.symlink_to(real)
+                            if group is not None:
+                                os.chown(target, -1, group)
+                            if owner:
+                                os.chown(target, owner, -1)
+                            if mode:
+                                target.chmod(mode & 0o666 if level == 'file' else mode)
+                            want = None
+                            if refused and level == 'file':
+                                path = f'{label}/{names[-1]}'
+                                want = f'{path} is not yours' if owner else f'{names[-1]} is writable by others; run chmod go-w {path}'
+                            elif refused:
+                                place = '~/.config' if level == '.config' else label
+                                want = f'{place} {words}' + ('' if owner else place)
+                            with self.subTest(explicit=explicit, level=level, link=link, mode=mode and oct(mode),
+                                              group=group, owner=owner, names=names):
+                                start = self.invoke('--json-events', HOME=str(home), HANU_API_KEY=live,
+                                                    XDG_CONFIG_HOME=str(home / 'xdg') if explicit else '')
+                                if want is None:
+                                    self.assertEqual(start.returncode, 0, start.stderr)
+                                    self.assertIn(b'"start":', start.stdout)
+                                else:
+                                    self.assertEqual(start.returncode, 1, start.stderr)
+                                    self.assertIn(want.encode(), start.stderr)
+                                    self.assertIn(want, json.loads(start.stdout)['start_error']['message'])
+
+    def test_planted_config(self):
+        """Another user who can write ~/.config must not choose where the key goes."""
+        for name in ('HANU_BASE_URL', 'HANU_MODEL', 'XDG_CONFIG_HOME'):
+            del self.env[name]
+        config = self.path.with_name('config.json')
+        config.write_text(json.dumps(dict(base_url=self.base, model='m')))
+        for args in [('-p', 'test'), ('probe',)]:
+            self.server.received.clear()
+            self.invoke(*args, HANU_API_KEY=live)
+            self.assertTrue(set(self.server.received) == {'Bearer ' + live}, 'the control must reach the server')
+        self.server.received.clear()
+        for path in (config.parent.parent, config.parent, config):
+            mode = path.stat().st_mode & 0o777
+            path.chmod(mode | 0o022)
+            for args in [('-p', 'test'), ('probe',), ('status',), ('config', 'show'), ('model', 'list'), ('skill', 'list'), ('mcp', 'ls')]:
+                with self.subTest(path=path.name, args=args):
+                    result = self.invoke(*args, HANU_API_KEY=live)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(b'; run chmod ', result.stderr)
+                    self.assertFalse(self.server.received)
+            path.chmod(mode)
+
     def test_home_layouts(self):
         self.env.update(XDG_CONFIG_HOME='', XDG_DATA_HOME=str(self.root / 'data'))
         for directory in [self.path.parent.parent, self.path.parent]:
@@ -98,6 +186,9 @@ class Credentials(unittest.TestCase):
                     directory.symlink_to(self.root / 'dotfiles')
                     hint = name + ' is a symbolic link'
                 else:
+                    if private is None:
+                        continue
+                    os.chown(directory, -1, private)
                     directory.chmod(0o775)
                     hint = f'{name} is writable by its group; run chmod g-w {name}'
                 catalog = self.path.with_name('models.json')
@@ -105,7 +196,6 @@ class Credentials(unittest.TestCase):
                     with self.subTest(path=name, link=link, catalog=present):
                         if present:
                             catalog.write_text('{"version":1,"models":{"m":{"api":"responses"}}}')
-                            catalog.chmod(0o664)
                         start = self.invoke('--json-events', HANU_API_KEY=live)
                         self.assertEqual(start.returncode, 0, start.stderr)
                         self.assertIn(b'"start":', start.stdout)

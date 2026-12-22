@@ -334,16 +334,13 @@ const project_file = project_dir ++ "/" ++ filename;
 pub const file_limit = 256 * 1024;
 
 fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
-    if (d.source == .user) {
-        const file = try Io.Dir.path.join(d.a, &.{ path.root, path.relative, filename });
-        return (files.readSettings(d.a, io, project, file, file_limit) catch |err| return d.readFailure(err, switch (err) {
-            error.AccessDenied => "permission denied reading file",
-            error.UnsafeFile => "not a regular file",
-            error.FileTooLarge => "file exceeds 256 KiB",
-            else => null,
-        })) orelse error.FileNotFound;
-    }
     var reason: ?Text = null;
+    if (d.source == .user) return (files.readUser(d.a, io, project, path, .@"models.json", file_limit, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
+        error.AccessDenied => "permission denied reading file",
+        error.UnsafeFile => "not a regular file",
+        error.FileTooLarge => "file exceeds 256 KiB",
+        else => null,
+    })) orelse error.FileNotFound;
     const dir = files.directory(io, project, path, false, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
         error.AccessDenied => "permission denied opening catalog directory",
         error.SymLinkLoop => "catalog directory must not be a symbolic link",

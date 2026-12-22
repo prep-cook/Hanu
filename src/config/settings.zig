@@ -303,10 +303,14 @@ pub const Settings = struct {
         return patch;
     }
 
-    pub fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, layer: *Layer, target: Target, options: ResolveOptions) !void {
+    pub fn read(s: *Settings, arena: Allocator, io: Io, project: Io.Dir, user: ?files.Path, layer: *Layer, options: ResolveOptions, hint: files.Hint) !void {
+        const target: Target = if (user != null) .user else .project;
         const preview = if (options.preview != null and options.preview.?.options.target == target) options.preview else null;
         const staged = if (preview) |p| p.options.config_json else null;
-        const bytes = staged orelse (try files.readSettings(arena, io, dir, path, max_file)) orelse return;
+        const bytes = staged orelse (if (user) |path|
+            try files.readUser(arena, io, project, path, .@"config.json", max_file, hint)
+        else
+            try files.readProject(arena, io, project, ".hanu/config.json", max_file)) orelse return;
         if (bytes.len > max_file) return error.InvalidConfig;
         if (preview) |p| p.raw = bytes;
         try s.apply(arena, bytes, layer, target == .user, options.purpose);
@@ -446,7 +450,7 @@ pub const ResolveOptions = struct {
     preview: ?*Preview = null,
     purpose: Purpose,
     catalog_id: ?[]const u8 = null,
-    /// On InvalidModelsCatalog, receives raw and escaped text owned by the resolve arena.
+    /// On InvalidModelsCatalog or a refused user file, receives raw and escaped text owned by the resolve arena.
     diagnostic: ?*?local.CatalogDiagnostic = null,
     /// Without it, the launch is one outside any project.
     project: bool = true,

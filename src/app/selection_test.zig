@@ -159,7 +159,8 @@ test "selection session: read-only User, no writes, current effort keeps live te
     try t.expectEqualStrings(original, try f.bytes(user));
     try t.expectError(error.FileNotFound, f.bytes(user ++ ".lock"));
     // A file the interactive writer cannot even stage still permits a session change.
-    try file.setPermissions(t.io, .fromMode(0o666));
+    try file.setPermissions(t.io, .fromMode(0o600));
+    try f.tmp.dir.hardLink(user, f.tmp.dir, "second", t.io, .{});
     try t.expectError(error.UnsafeFile, f.choose(null, .high, true));
     _ = try f.choose(null, .high, false);
 }

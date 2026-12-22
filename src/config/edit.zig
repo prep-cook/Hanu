@@ -148,7 +148,7 @@ pub fn Edit(comptime config: type) type {
                 var user: schema.Settings = .{};
                 if (schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu")) |dir| {
                     var defaults: schema.Layer = .{};
-                    try user.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir.root, dir.relative, "config.json" }), &defaults, .user, .models);
+                    try user.read(arena, io, project, dir, &defaults, .models, hint);
                     _ = try user.projectModel(arena, s.model);
                 }
             }
