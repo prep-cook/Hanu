@@ -617,6 +617,7 @@ pub const strings: Strings = .{
         .running_many = "正在执行 N 条 shell 命令",
         .failed = "N 条失败",
         .expand = "Ctrl+O 展开",
+        .collapse = "Ctrl+O 收起",
         .move_hint = "Ctrl+B 转到后台执行",
         .move_hint_tmux = "Ctrl+B Ctrl+B 转到后台执行",
         .move_unsupported = "后台任务需要使用 Advisor 和 Responses。",

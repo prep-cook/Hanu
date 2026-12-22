@@ -12,7 +12,7 @@ pub const Target = struct {
     control: Control = .key,
     arg: u32 = 0,
 
-    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option };
+    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option, group };
 
     /// Qualify controls with public identities, not labels or screen positions.
     pub fn scoped(t: Target, identity: anytype) Target {
@@ -37,6 +37,7 @@ pub const Entry = struct {
     row: u16,
     cp: u21, // zero selects a list item directly
     ctrl: bool,
+    alt: bool = false,
 
     fn sameTarget(old: Entry, candidate: ?Entry) bool {
         const e = candidate orelse return false;
@@ -47,7 +48,7 @@ pub const Entry = struct {
     }
 
     pub fn key(e: Entry) v.Key {
-        return .{ .codepoint = e.cp, .mods = .{ .ctrl = e.ctrl } };
+        return .{ .codepoint = e.cp, .mods = .{ .ctrl = e.ctrl, .alt = e.alt } };
     }
 };
 comptime {
@@ -73,7 +74,7 @@ pub const Map = struct {
             map.overflow = true;
             return;
         }
-        map.entries[map.len] = .{ .left = @intCast(x), .right = @intCast(end), .row = @intCast(row), .cp = key.codepoint, .ctrl = key.mods.ctrl, .target = target };
+        map.entries[map.len] = .{ .left = @intCast(x), .right = @intCast(end), .row = @intCast(row), .cp = key.codepoint, .ctrl = key.mods.ctrl, .alt = key.mods.alt, .target = target };
         map.len += 1;
     }
 

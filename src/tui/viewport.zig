@@ -22,6 +22,8 @@ selection: Selection = .{},
 fold: cells.Fold = .committed,
 thinking: bool = true,
 laid_blocks: usize = 0,
+/// Serial of the call heading the group opened or closed last.
+focus: usize = 0,
 
 pub fn key(p: *const Viewport, width: u16) Layout {
     return .{ .surface = p.surface, .width = width, .fold = p.fold, .thinking = p.thinking };

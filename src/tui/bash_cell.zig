@@ -27,6 +27,8 @@ pub fn Bash(comptime C: type) type {
         const hard_lines = 4;
         const cancel_lines = 3;
         pub const queued_shown = 2;
+        /// How far an open group's calls sit in from its line.
+        pub const inset = 2;
 
         /// Show the first two queued calls of a run; fold the rest into one row.
         /// The Ctrl+O view shows them all.
@@ -120,7 +122,8 @@ pub fn Bash(comptime C: type) type {
 
         fn collapse(start: usize, run: []Block, calls: usize, open: bool, fold: Fold) void {
             if (fold == .expanded) return;
-            if (calls == 1 and !open and run[0].state != .running) return;
+            // A group the reader opened stays one until it is closed.
+            if (calls == 1 and !open and run[0].state != .running and !run[0].opened) return;
             var failed: usize = 0;
             var running = false;
 
@@ -140,6 +143,27 @@ pub fn Bash(comptime C: type) type {
             run[0].group = .{ .role = .head, .start = start, .len = run.len, .calls = calls, .failed = failed, .open = open or running };
             run[run.len - 1].group.last = true;
             if (open or running) run[0].group.hint = start + run.len - 1;
+        }
+
+        /// Show the calls of each group the reader opened, for fullscreen chat only.
+        pub fn openGroups(blocks: []Block) void {
+            for (blocks, 0..) |*head, start| {
+                if (head.group.role != .head or !head.opened) continue;
+                head.group.hint = null;
+                for (blocks[start..][0..head.group.len]) |*b| {
+                    if (b.group.role == .head or b.group.role == .member) b.group.expanded = true;
+                }
+            }
+        }
+
+        fn full(c: Ctx) Ctx {
+            var inner = c;
+            inner.fold = .expanded;
+            return inner;
+        }
+
+        fn groupHead(b: *const Block, c: Ctx) *const Block {
+            return if (b.group.role == .head) b else &c.blocks[b.group.start];
         }
 
         fn bashBody(b: *const Block, c: Ctx) !C.Body {
@@ -202,11 +226,16 @@ pub fn Bash(comptime C: type) type {
 
         /// A group keeps handover receipts and labelled failure tails.
         fn stepBody(b: *const Block, c: Ctx) !C.Body {
-            if (b.state == .handed_to_background) return outputBody(b, c);
+            if (b.state == .handed_to_background) {
+                var receipt = try outputBody(b, c);
+                if (receipt.fold) |*fold| fold.hint = .{ .group = groupHead(b, c) };
+                return receipt;
+            }
             if (!b.exceptional()) return .{};
             var p = try bashBody(b, c);
+            if (p.fold) |*fold| fold.hint = .{ .group = groupHead(b, c) };
             const label = p.label orelse return p;
-            if (b.failure()) p.label.?.hint = i18n.of(c.lang).viewer.logs;
+            if (b.failure()) p.label.?.hint = .logs;
             const room = b.width -| C.body_x -| theme.width(kit.glyph.sep) -| theme.width(label.text);
             if (room < 8) return p;
             const name = if (b.description.len != 0)
@@ -228,7 +257,8 @@ pub fn Bash(comptime C: type) type {
             };
         }
 
-        pub fn layout(b: *Block, c: Ctx, width: u16) !void {
+        pub fn layout(b: *Block, ctx: Ctx, width: u16) !void {
+            const c = if (b.group.expanded) full(ctx) else ctx;
             // A described title starts at column 2; `Bash(cmd)` leaves room for `)`.
             const cols = if (b.description.len != 0) width -| 2 else width -| head_x -| 1;
             if (b.preview_cols != cols) {
@@ -263,9 +293,16 @@ pub fn Bash(comptime C: type) type {
         pub fn rows(b: *const Block, c: Ctx, header: usize) !usize {
             return switch (b.group.role) {
                 .hidden => 0,
-                .head, .member => groupTop(b) + (try stepBody(b, c)).count() + @intFromBool(b.group.last),
-                .none => if (b.state == .queued and c.fold != .expanded) 1 else header + commandRows(b, c) + (try bashBody(b, c)).count() + 1,
+                .head, .member => if (b.group.expanded)
+                    groupTop(b) + try callRows(b, full(c), header)
+                else
+                    groupTop(b) + (try stepBody(b, c)).count() + @intFromBool(b.group.last),
+                .none => if (b.state == .queued and c.fold != .expanded) 1 else try callRows(b, c, header),
             };
+        }
+
+        fn callRows(b: *const Block, c: Ctx, header: usize) !usize {
+            return header + commandRows(b, c) + (try bashBody(b, c)).count() + 1;
         }
 
         /// Rows before a grouped call's body: the head's line, then the hint.
@@ -277,10 +314,20 @@ pub fn Bash(comptime C: type) type {
             const pal = c.pal;
             if (b.more != 0) {
                 const x = kit.dim(pal, w, y, 2, try c.a.print("+{d} {s}", .{ b.more, i18n.of(c.lang).chat.queued }));
-                _ = C.action(c, w, y, x, i18n.of(c.lang).activity.expand);
+                _ = C.action(c, w, y, x, .fold);
                 return;
             }
+            if (b.group.expanded) {
+                const top_rows = groupTop(b);
+                if (j < top_rows) return groupLine(b, c, w, y);
+                return paintCall(b, full(c), theme.strip(w, inset, w.width), y, j - top_rows);
+            }
             if (b.group.role != .none) return paintGroup(b, c, w, y, j);
+            return paintCall(b, c, w, y, j);
+        }
+
+        fn paintCall(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
+            const pal = c.pal;
             if (j == 0) {
                 const dot = kit.mark(pal, status(b));
                 const color = dot.color;
@@ -296,10 +343,9 @@ pub fn Bash(comptime C: type) type {
                     x = pal.write(w, y, x, ")", .{ .fg = pal.muted });
                 }
                 if (c.fold != .expanded and !live) {
-                    const words = i18n.of(c.lang);
                     if (C.docLines(&b.cmd_doc) > cmd_lines or (b.description.len == 0 and !mem.eql(u8, b.preview.items, b.cmd)))
-                        x = C.action(c, w, y, x, words.activity.expand);
-                    if (b.failure()) _ = C.action(c, w, y, x, words.viewer.logs);
+                        x = C.action(c, w, y, x, .fold);
+                    if (b.failure()) _ = C.action(c, w, y, x, .logs);
                 }
                 return;
             }
@@ -364,7 +410,9 @@ pub fn Bash(comptime C: type) type {
                 x = kit.separator(pal, w, y, x, .default);
                 x = pal.write(w, y, x, failure, .{ .fg = pal.@"error" });
             }
-            _ = C.action(c, w, y, x, text.expand);
+            // The whole line is the control. Its hint only names the key.
+            if (c.hits) |hits| hits.add(w, y, 0, w.width, .{ .codepoint = 'o', .mods = .{ .ctrl = true } }, .{ .control = .group, .id = b.serial });
+            _ = C.action(c, w, y, x, .{ .group = b });
         }
 
         /// `● Stop task`, then the task's command and what became of it.
@@ -397,9 +445,18 @@ pub fn Bash(comptime C: type) type {
             if (b.group.role != .none) {
                 const top_rows = groupTop(b);
                 if (j < top_rows) return null;
+                if (b.group.expanded) {
+                    var row = try selectCall(b, full(c), width -| inset, j - top_rows) orelse return null;
+                    row.x += inset;
+                    row.limit += inset;
+                    return row;
+                }
                 return C.selectBody(&b.doc, try stepBody(b, c), j - top_rows, width);
             }
+            return selectCall(b, c, width, j);
+        }
 
+        fn selectCall(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row {
             if (j == 0) {
                 if (b.preview.items.len == 0) return null;
                 return .{ .text = b.preview.items, .x = if (b.description.len != 0) 2 else head_x, .limit = width };

@@ -208,6 +208,16 @@ pub fn closeOverlay(s: *App) void {
     s.view.task_cursor = 0;
 }
 
+/// Under view.mutex, in fullscreen chat.
+fn toggleGroup(s: *App, serial: ?usize) !void {
+    const chat = &s.view.ui.chat;
+    try Frame.ensureTranscript(s);
+    if (!history.toggleGroup(&s.view, chat, serial)) return;
+    // Leave no blank rows below the end, and follow it again there.
+    try Frame.ensureTranscript(s);
+    history.scroll(&s.view, chat, 0);
+}
+
 pub fn event(s: *App, e: framing.Event) !void {
     // Input read together with the Enter that switched sessions belongs to
     // neither: this session has ended, and the next one has not started.
@@ -301,8 +311,8 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (click) |entry| {
                     const hits = s.hits.?;
                     hits.invalidate(); // no second activation before a new paint
-                    if (s.overlay == null or hits.current().opening != s.opened.load(.monotonic)) return;
-                    if (!try s.overlay.?.resolve(&s.view, entry)) return;
+                    if (hits.current().opening != s.opened.load(.monotonic)) return;
+                    if (s.overlay) |*o| if (!try o.resolve(&s.view, entry)) return;
                     hits.last = .{ .entry = entry, .cell = e.mouse, .opening = hits.current().opening, .until = s.view.now() + 500 };
                 }
                 Worker.receiveEdit(s);
@@ -314,6 +324,8 @@ pub fn event(s: *App, e: framing.Event) !void {
                 opening = s.opened.load(.monotonic);
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
+                    // Not through the editor: a history search keeps its state.
+                    if (click != null and click.?.target.control == .group) return toggleGroup(s, click.?.target.id);
                     // Default tmux consumes the first Ctrl+B and forwards the second.
                     if (!k.pasted and s.editor.search == null and k.k.matches('b', .{ .ctrl = true })) {
                         const info = s.view.movable orelse {
@@ -423,7 +435,9 @@ pub fn event(s: *App, e: framing.Event) !void {
                             _ = try s.overlay.?.key(&s.view, k.k, false);
                         },
                         .thinking => s.overlay = overlays.progressView(&s.view),
-                        .card => s.overlay = overlays.transcript(&s.view),
+                        .card => if (s.view.ui.fullscreen) try toggleGroup(s, null) else {
+                            s.overlay = overlays.transcript(&s.view);
+                        },
                         else => unreachable,
                     }
                 },

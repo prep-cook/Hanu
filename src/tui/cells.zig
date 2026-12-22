@@ -8,6 +8,7 @@ const Doc = @import("render_text.zig");
 const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
+const Hit = @import("hit.zig");
 const i18n = @import("i18n.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
@@ -40,6 +41,8 @@ pub const Group = struct {
     open: bool = false,
     /// Block index of the command shown under the open group head.
     hint: ?usize = null,
+    /// Its calls show in full under the group line.
+    expanded: bool = false,
 };
 
 pub const Issue = enum {
@@ -69,6 +72,8 @@ pub const Block = struct {
     /// The command under a described title, filled when first shown.
     cmd_doc: Doc = .{},
     group: Group = .{},
+    /// The reader opened the group this call heads, in fullscreen chat.
+    opened: bool = false,
     /// Ends its group: the turn that ran it has ended.
     sealed: bool = false,
     /// Complete turn-file count on the turn's last call only.
@@ -213,6 +218,8 @@ pub const Ctx = struct {
     links: ?Doc.Links = null,
     tick: i64 = 0,
     fold: Fold = .committed,
+    /// Where fullscreen chat records its controls.
+    hits: ?*Hit.Map = null,
     surface: @import("viewport.zig").Surface = .chat,
     thinking: bool = true, // the viewer's Ctrl+T
     home: []const u8 = "",
@@ -272,7 +279,10 @@ pub fn secs(a: A, ms: u64) ![]const u8 {
 pub const elbow_x = 2;
 pub const body_x = 5;
 pub const ok_lines = 5;
-pub const Label = struct { text: []const u8, style: v.Style, hint: ?[]const u8 = null };
+pub const Label = struct { text: []const u8, style: v.Style, hint: ?Hint = null };
+
+/// A key hint after a cell's text. `group` names the group's head call.
+pub const Hint = union(enum) { fold, logs, thinking, group: *const Block };
 
 /// Output rows below a Bash header. Rows are document rows: the first `head`,
 /// then the fold line, then the last `tail`. A label takes the elbow row.
@@ -305,7 +315,7 @@ pub fn paintBody(c: Ctx, w: v.Window, y: u16, d: *const Doc, p: Body, row: usize
             var x: u16 = 0;
             if (p.step) |step| x = kit.separator(pal, out, y, pal.write(out, y, 0, step.text, step.style), .default);
             x = pal.write(out, y, x, label.text, label.style);
-            if (label.hint) |key| _ = action(c, out, y, x, key);
+            if (label.hint) |hint| _ = action(c, out, y, x, hint);
             return;
         }
         k -= 1;
@@ -315,7 +325,7 @@ pub fn paintBody(c: Ctx, w: v.Window, y: u16, d: *const Doc, p: Body, row: usize
     if (p.fold) |fold| {
         if (k == 0) {
             const x = pal.write(out, y, 0, fold.text, fold.style);
-            if (fold.hint) |key| _ = action(c, out, y, x, key);
+            if (fold.hint) |hint| _ = action(c, out, y, x, hint);
             return;
         }
         k -= 1;
@@ -374,15 +384,23 @@ pub fn selectBody(d: *const Doc, p: Body, row_: usize, width: u16) ?Selection.Ro
 }
 
 /// A cell action is separate from the label: never clip it or wrap the row.
-pub fn action(c: Ctx, w: v.Window, y: u16, x: u16, key: []const u8) u16 {
+pub fn action(c: Ctx, w: v.Window, y: u16, x: u16, hint: Hint) u16 {
+    const words = i18n.of(c.lang);
+    const key: []const u8, const cp: u21 = switch (hint) {
+        .group => |head| .{ if (head.group.expanded) words.activity.collapse else words.activity.expand, 'o' },
+        .fold => .{ words.activity.expand, 'o' },
+        .logs => .{ words.viewer.logs, 'p' },
+        .thinking => .{ words.chat.show, 't' },
+    };
     if (c.surface == .progress or w.width -| x < theme.width(key) + 3) return x;
     const start = kit.dim(c.pal, w, y, x, " (");
     const end = kit.dim(c.pal, w, y, start, key);
+    if (c.hits) |hits| if (hint != .fold) hits.add(w, y, start, end, .{ .codepoint = cp, .mods = .{ .ctrl = true } }, if (hint == .group) .{ .control = .group, .id = hint.group.serial } else .{});
     return kit.dim(c.pal, w, y, end, ")");
 }
 
 pub fn folded(c: Ctx, text: []const u8) Label {
-    return .{ .text = text, .style = .{ .fg = c.pal.muted }, .hint = i18n.of(c.lang).activity.expand };
+    return .{ .text = text, .style = .{ .fg = c.pal.muted }, .hint = .fold };
 }
 
 pub fn expand(c: Ctx, n: usize, earlier: bool, size: []const u8) !Label {
@@ -410,14 +428,14 @@ fn indent(b: *const Block) u16 {
 
 /// Lay out the document and the Bash command preview for `width`.
 pub fn layout(b: *Block, c: Ctx, width: u16, cwd: []const u8) !void {
-    b.width = width;
+    b.width = if (b.group.expanded) width -| Bash.inset else width;
     if (b.kind == .header) return;
     if (b.kind != .thought or thoughtOpen(c)) {
         b.doc.media_cache.cwd = cwd;
-        try b.doc.layout(c.gpa, width -| indent(b));
+        try b.doc.layout(c.gpa, b.width -| indent(b));
     }
     if (b.files) |*f| try Diff.layout(f, c, width, indent(b));
-    if (b.kind == .bash) try Bash.layout(b, c, width);
+    if (b.kind == .bash) try Bash.layout(b, c, b.width);
 }
 
 fn thoughtOpen(c: Ctx) bool {
@@ -556,7 +574,7 @@ fn caption(c: Ctx, w: v.Window, y: u16, b: *const Block) !void {
     if (!thoughtOpen(c)) {
         x = kit.separator(pal, w, y, x, .default);
         x = kit.dim(pal, w, y, x, try bytes(c.a, b.doc.text.items.len));
-        x = action(c, w, y, x, if (c.fold == .expanded) words.chat.show else words.activity.expand);
+        x = action(c, w, y, x, if (c.fold == .expanded) .thinking else .fold);
     }
     if (b.incomplete) |reason| _ = kit.dim(pal, w, y, kit.separator(pal, w, y, x, .default), incomplete(c, reason));
 }

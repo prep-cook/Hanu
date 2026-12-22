@@ -617,6 +617,7 @@ pub const strings: Strings = .{
         .running_many = "Running N shell commands",
         .failed = "N failed",
         .expand = "Ctrl+O to expand",
+        .collapse = "Ctrl+O to collapse",
         .move_hint = "Ctrl+B to run in background",
         .move_hint_tmux = "Ctrl+B Ctrl+B to run in background",
         .move_unsupported = "Background tasks require Advisor with Responses.",

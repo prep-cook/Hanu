@@ -112,10 +112,7 @@ def stream():
             t.key(b'\x1b[<64;2;2M', '↑ 3L')
             t.key(b'\x1b[5~', '↑ 27L')
             t.key(b'\x1b[H', 'EARLY-ROW')
-            t.key(b'draft\x0f', 'Transcript')
-            t.key(b'q', 'draft')
-            t.see('EARLY-ROW')
-            t.key(b'\x14', 'Progress')
+            t.key(b'draft\x14', 'Progress')
             t.key(b'q', 'draft')
             print(f'1,500 streamed lines, resize and panels: {time.monotonic()-start:.3f}s', flush=True)
         finally:
@@ -160,7 +157,7 @@ def exits():
             with Full(sig.name) as t:
                 t.submit('private')
                 t.see(SECRET)
-                t.key(b'\x0f', 'Transcript')
+                t.key(b'\x14', 'Progress')
                 os.kill(t.pid, sig)
                 t.finish(1 if sig == signal.SIGTERM else None)
         for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -195,12 +192,12 @@ def panic():
             with Full('panic-' + where) as t:
                 t.submit('private')
                 t.see(SECRET)
-                os.write(t.fd, b'panic-chat' if where == 'chat' else b'panic-panel\x0f')
+                os.write(t.fd, b'panic-chat' if where == 'chat' else b'panic-panel\x14')
                 t.until(0, [b'test fullscreen panic'])
                 before = bytes(t.raw).split(b'held during fullscreen')[0].split(b'test fullscreen panic')[0]
                 assert before.rindex(HIDE) < before.index(OFF) < before.index(LEAVE) < before.rindex(SHOW)
                 assert BP_RESET + b'\x1b[?2026l\x1b[m\x1b]22;default\x1b\\' + LEAVE + SHOW in before
-                assert (b'Transcript' in before) == (where == 'panel')
+                assert (b'Progress' in before) == (where == 'panel')
                 screen = Screen(32, 110)
                 screen.feed(before)
                 assert screen.primary is None and screen.cursor_visible and not screen.mouse_modes
@@ -220,7 +217,7 @@ def suspend():
             t.see(SECRET)
             for n in (1, 2, 3):
                 if n == 2:
-                    t.key(b'\x0f', 'Transcript')
+                    t.key(b'\x14', 'Progress')
                 at = len(t.raw)
                 os.write(t.fd, b'\x1a')
                 t.until(at, [b'Stopped'])
@@ -240,7 +237,7 @@ def suspend():
                     break
                 os.write(t.fd, b'fg\r')
                 t.until(at, [t.osc('done')])
-                t.see('Transcript' if n == 2 else SECRET)
+                t.see('Progress' if n == 2 else SECRET)
                 assert not cooked(t.fd)
                 if n == 2:
                     t.key(b'q', 'Message Hanu')

@@ -224,6 +224,35 @@ fn moveTo(s: *View, vp: *Viewport, offset: usize, bottom: usize) void {
     vp.anchor.?.serial = b.serial;
 }
 
+/// Open or close a group of the last measured rows in place: the one `serial`
+/// heads, else the focused one, else the last on screen. False without one.
+pub fn toggleGroup(s: *View, vp: *Viewport, serial: ?usize) bool {
+    if (!ready(s, vp)) return false;
+    const p = vp.selection.port;
+    const blocks = s.blocks.items;
+    var found: ?usize = null;
+    for (blocks, 0..) |*b, i| {
+        if (b.group.role != .head) continue;
+        const last = &blocks[i + b.group.len - 1];
+        if (b.first_row >= p.top + p.height or last.first_row + last.published.height <= p.top) continue;
+        if (b.serial == serial orelse vp.focus) {
+            found = i;
+            break;
+        }
+        if (serial == null) found = i;
+    }
+    const i = found orelse return false;
+    const b = &blocks[i];
+    // Only rows below the header move, unless it is above the viewport.
+    if (b.first_row < p.top) {
+        vp.anchor = .{ .block = i, .serial = b.serial };
+    } else moveTo(s, vp, p.top, p.total);
+    vp.focus = b.serial;
+    b.opened = !b.opened;
+    s.invalidate(i);
+    return true;
+}
+
 pub fn mouse(s: *View, vp: *Viewport, m_event: @import("decoder.zig").Mouse) !bool {
     if (!s.current(vp) or vp.selection.port.height == 0) return false;
     // Hit-test the last painted rows. Remeasuring a growing tail here would
@@ -291,6 +320,7 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
     s.ui.layout = null;
     var p: Selection.Viewport = .{ .width = width, .y = y, .height = height };
     regroup(s, vp.fold);
+    if (vp.surface == .chat) cells.Bash.openGroups(s.blocks.items);
     cells.Bash.foldQueued(s.blocks.items, vp.fold);
     const until = if (vp.surface == .chat) holdHint(s, tick) else null;
     // Measure at the width an overflowing transcript is painted at, so a long
