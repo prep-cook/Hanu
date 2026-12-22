@@ -202,6 +202,7 @@ const Fault = struct {
             else => "",
         } else "";
         for ([_][]const u8{ code, f.type orelse "" }) |name| {
+            if (common.contextCode(name)) return .context_length_exceeded;
             if (eq(u8, name, "rate_limit_exceeded") or eq(u8, name, "rate_limit_reached_error") or eq(u8, name, "1302")) return .rate_limit_exceeded;
             if (eq(u8, name, "engine_overloaded_error") or eq(u8, name, "1305")) return .overloaded;
             if (eq(u8, name, "server_error")) return .server_error;
@@ -352,6 +353,7 @@ pub const Stream = struct {
         if (s.refused) return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } };
         switch (s.finish orelse return error.InvalidFinish) {
             .stop, .tool_calls => {},
+            .model_context_window_exceeded => return .{ .failed = .{ .incomplete = true, .code = .context_length_exceeded, .status = 0 } },
             .network_error => return .{ .failed = .{ .incomplete = false, .code = .server_error, .status = 0 } },
             .insufficient_system_resource => return .{ .failed = .{ .incomplete = false, .code = .overloaded, .status = 0 } },
             else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },

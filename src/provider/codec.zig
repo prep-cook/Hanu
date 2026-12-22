@@ -177,6 +177,7 @@ const Response = struct {
     id: ?[]const u8 = null,
     status: ?[]const u8 = null,
     output: ?[]const Item = null,
+    incomplete_details: std.json.Value = .null,
     usage: ?ResponseUsage = null,
     store: ?bool = null,
     @"error": std.json.Value = .null,
@@ -199,6 +200,7 @@ const Packet = struct {
 fn strCode(name: []const u8) common.FailureCode {
     // Only a Messages stop reason can signal refusal, not a Responses error code.
     if (eq(u8, name, "refusal")) return .unknown;
+    if (common.contextCode(name)) return .context_length_exceeded;
     if (std.meta.stringToEnum(common.FailureCode, name)) |c| return c;
     if (eq(u8, name, "RESOURCE_EXHAUSTED") or eq(u8, name, "rate_limit_error")) return .rate_limit_exceeded;
     if (eq(u8, name, "UNAVAILABLE")) return .overloaded;
@@ -423,7 +425,10 @@ pub const Stream = struct {
             if (p.response) |r| if (r.usage) |u| s.recordUsage(u.normalized());
             const fault = if (p.@"error" != .null) p.@"error" else if (p.response) |r| r.@"error" else .null;
             return .{ .failed = .{
-                .code = faultCode(fault, p.code),
+                .code = if (incomplete and p.response != null and valueCode(common.field(p.response.?.incomplete_details, "reason")) == .context_length_exceeded)
+                    .context_length_exceeded
+                else
+                    faultCode(fault, p.code),
                 .status = faultStatus(p.status, fault),
                 .incomplete = incomplete,
                 .retry_after = retryAfterHeader(p.headers),

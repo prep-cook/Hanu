@@ -208,10 +208,6 @@ pub const Session = struct {
                 .failed => if (err == error.Timeout) return res,
                 .ok => |o| o.close(s.client.allocator),
             } else |_| {}
-            if (err == error.Timeout and x.phase == .sent) return .{ .failed = .{
-                .kind = .drop,
-                .excerpt = .fromText("response headers timed out", .{}),
-            } };
             return err;
         };
         return task.await(io);
@@ -255,7 +251,7 @@ pub const Session = struct {
             .deadline = .{ .io = io, .idle_ms = s.opts.idle_timeout_ms, .silence_ms = s.opts.silence_timeout_ms },
         };
         if (wire == .sse or s.link == null) {
-            const res: OpenResult = s.open(wire, request.body, t, &x) catch |err| .{ .failed = seg.classify(err, wire == .ws) };
+            const res: OpenResult = s.open(wire, request.body, t, &x) catch |err| .{ .failed = seg.openFailure(err, wire == .ws, x.phase, s.opts.url, s.opts.secrets()) };
             switch (res) {
                 .failed => |f| {
                     x.fail(f);

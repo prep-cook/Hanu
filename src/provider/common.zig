@@ -73,6 +73,7 @@ pub const Input = struct {
 pub const FailureCode = enum {
     unknown,
     refusal,
+    context_length_exceeded,
     rate_limit_exceeded,
     server_error,
     overloaded,
@@ -80,6 +81,10 @@ pub const FailureCode = enum {
     websocket_connection_limit_reached,
     previous_response_not_found,
 };
+
+pub fn contextCode(name: []const u8) bool {
+    return eq(u8, name, "context_length_exceeded") or eq(u8, name, "model_context_window_exceeded") or eq(u8, name, "context_window_exceeded");
+}
 
 /// Borrowed only for the lifetime of a request. Never copy these into Failure.
 pub const Secrets = struct {

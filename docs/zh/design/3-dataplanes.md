@@ -160,6 +160,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 - WS 升级失败时，只要收到 HTTP 响应头，Hanu 就显示 `http N`，即使读取错误响应体超时。若两次 WS 连接都在收到首个数据帧前断开，且允许重试，`auto` 会改用 SSE 完成本次请求的剩余尝试。Ping 和 Pong 不算数据帧。
 - 对 HTTP POST，普通 `400` 和 `401/403/404/422` 立即失败，不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
 - 报告 HTTP 和流式请求错误时，附上[限制长度的错误消息](6-invariants.md#61-resource-limits)。HTTP 错误响应体最多读取 `64 KiB`。对于 `401/403/404/422`，只在响应体已随响应头完整到达时提取错误消息。错误消息不影响重试判断。流式错误帧容忍数值型 `code`/`status` 和字符串形式的 `error`；协议错误在摘要中附带经脱敏与限长的阶段名和错误名。
+- 连接被拒绝、打开连接超时、DNS 解析失败或 TLS 出错时，显示失败阶段和脱敏后的网关 URL。上下文超限时，提示用 `/rewind` 回到较早的轮次或用 `/branch` 从该轮创建分支，因为 `/compact` 也要发送完整历史。Messages 因 `max_tokens` 停止时，提示调高该模型的 `max_tokens`。
 - SSE 和 WS 共用[超时与计费规则](../guide/headless.md#provider-deadlines-and-billing)。取消立即生效。请求间的 `ws_idle_ttl_s` 不影响正在进行的请求。
 - [Anthropic Messages 的 `ping`](https://platform.claude.com/docs/en/build-with-claude/streaming#ping-events)、[SSE 注释（如 DeepSeek 的 `: keep-alive`）](https://api-docs.deepseek.com/quick_start/rate_limit)和收到的 [WS Ping 帧](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2)都会重置空闲计时，空行和 WS Pong 不会。
 - 可重试的错误包括断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）和 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误码不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。

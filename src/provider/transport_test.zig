@@ -412,3 +412,97 @@ test "private, refusal and custom tool deltas reset the silence deadline without
     try t.expectEqual(0, x.stream.responses.partial().assistant_text.len);
     try t.expectEqual(0, x.stream.responses.partial().reasoning_summary.len);
 }
+
+test "connection diagnostics name the redacted gateway and preserve retry classification" {
+    const t = std.testing;
+    const Io = std.Io;
+    const net = Io.net;
+    const Mock = struct {
+        fn lookup(_: ?*anyopaque, host: net.HostName, q: *Io.Queue(net.HostName.LookupResult), opts: net.HostName.LookupOptions) net.HostName.LookupError!void {
+            defer q.close(t.io);
+            if (std.mem.eql(u8, host.bytes, "missing.invalid")) return error.UnknownHostName;
+            q.putOne(t.io, .{ .address = .{ .ip4 = .loopback(opts.port) } }) catch unreachable;
+        }
+        fn connect(_: ?*anyopaque, addr: *const net.IpAddress, _: net.IpAddress.ConnectOptions) net.IpAddress.ConnectError!net.Socket {
+            if (addr.getPort() == 8318) try t.io.sleep(.fromSeconds(2), .awake);
+            return error.ConnectionRefused;
+        }
+    };
+    var io = t.io;
+    var table = io.vtable.*;
+    table.netLookup = Mock.lookup;
+    table.netConnectIp = Mock.connect;
+    io.vtable = &table;
+    for ([_][]const u8{ "127.0.0.1:8317", "127.0.0.1:8318", "missing.invalid" }, [_][]const u8{ "connection refused", "connection timed out", "DNS lookup failed" }) |host, expected| {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var s = try Session.init(t.allocator, io, .{
+            .url = try a.print("http://{s}/secret/proxy-key/v1/responses", .{host}),
+            .key = "secret",
+            .headers = &.{.{ .name = "X-Proxy", .value = "proxy-key" }},
+            .open_timeout_ms = 300,
+            .mode = .sse,
+        });
+        defer s.deinit();
+        var fence: tr.Fence = .{};
+        var b = try s.budget(true, "test");
+        try b.issue(.{});
+        const req = try s.prepare(a, b, .{ .model = "test" });
+        const f = (try s.attempt(req, fence.issue(), .{})).failed.why;
+        try t.expect(s.afterFailure(&b, f, false) == .retry);
+        var buf: [seg.Failure.description_limit]u8 = undefined;
+        const detail = try f.describe(&buf, false);
+        try t.expect(std.mem.find(u8, detail, try a.print("http://{s}/[redacted]/[redacted]/v1: {s}", .{ host, expected })) != null);
+        try t.expect(std.mem.find(u8, detail, "base_url") != null);
+    }
+}
+
+test "context overflow diagnostics work with a code or a provider message and never authorize retries" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    try x.feedResponses(
+        \\{"type":"response.failed","response":{"error":{"code":"context_length_exceeded"}}}
+    );
+    var incomplete: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    try incomplete.feedResponses(
+        \\{"type":"response.incomplete","response":{"incomplete_details":{"reason":"context_length_exceeded"}}}
+    );
+    const body = "{\"error\":{\"code\":\"context_length_exceeded\"}}";
+    for ([_]seg.Failure{
+        x.result.?.failed.why,
+        incomplete.result.?.failed.why,
+        .{ .kind = .http, .status = 400, .code = @import("messages.zig").httpError(a, body) },
+        .{ .kind = .http, .status = 400, .code = @import("codec.zig").httpError(a, body) },
+        .{ .kind = .http, .status = 400, .code = @import("chat.zig").httpError(a, body) },
+        .{ .kind = .http, .status = 400, .excerpt = .fromText("prompt is too long: 12000 tokens", .{}) },
+    }) |f| {
+        var b = seg.Budget.init(.sse);
+        try b.issue(.{});
+        const decision = b.failed(.{}, f, false, 0);
+        try t.expect(decision == .stop or decision == .incomplete);
+        var buf: [seg.Failure.description_limit]u8 = undefined;
+        const detail = try f.describe(&buf, false);
+        for ([_][]const u8{ "/rewind", "/branch", "earlier turn", "/compact", "full history" }) |word| try t.expect(std.mem.find(u8, detail, word) != null);
+    }
+}
+
+test "Messages stop diagnostics name the model setting or the context recovery commands" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "max_tokens", "model_context_window_exceeded" }, [_][]const u8{ "max_tokens", "/rewind" }) |reason, hint| {
+        const req = try @import("messages.zig").encode(a, "https://example.org/v1/messages", .{ .model = "m" });
+        var x: Exchange = .{ .stream = .{ .messages = req.stream }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedSse(.{ .event = null, .data = "{\"type\":\"message_start\",\"message\":{}}" });
+        try x.feedSse(.{ .event = null, .data = try std.json.Stringify.valueAlloc(a, .{ .type = "message_delta", .delta = .{ .stop_reason = reason } }, .{}) });
+        try x.feedSse(.{ .event = null, .data = "{\"type\":\"message_stop\"}" });
+        var buf: [seg.Failure.description_limit]u8 = undefined;
+        const detail = try x.result.?.failed.why.describe(&buf, false);
+        try t.expect(std.mem.find(u8, detail, hint) != null);
+    }
+}

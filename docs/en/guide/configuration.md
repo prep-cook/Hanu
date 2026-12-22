@@ -6,6 +6,10 @@ Run `hanu config show` in the project directory to see each effective value and 
 
 Override the gateway, model, reasoning effort, context window or soft budget via `HANU_BASE_URL`, `HANU_MODEL`, `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW`, `HANU_CONTEXT_BUDGET`, or CLI flags.
 
+If the gateway refuses the connection, start it at the reported address or correct `base_url` in your user config. For DNS errors, check the hostname. For TLS failures, check the URL scheme and the gateway certificate.
+
+If the history exceeds the model’s context window, use `/rewind` to select an earlier turn or `/branch NAME ID` to start a branch there. `/compact` needs the full history too.
+
 Trust boundary: Hanu loads `.hanu/config.json` from the launch directory without a trust prompt. Project configuration can never set `base_url`, `api_key_env`, `extra_headers`, `worker_api_key_env`, `mcp_servers`, `tui` or `aa_api_key_env`: every command that reads one of these keys rejects a non-null project value with `InvalidConfig`, and commands that do not read it ignore it. Other protected keys may have environment or flag overrides; `aa_api_key_env` and `worker_api_key_env` have only environment overrides. Hanu reserves `Authorization`, `x-api-key` and `anthropic-version` regardless of case. Project configuration can still change Skills directories; `bash` runs with the current user's privileges, with no per-command approval prompt or built-in sandbox. Inspect unfamiliar project configs before supplying credentials.
 
 For the agent role, Hanu adds up to 32 KiB of the nearest `AGENTS.md` to the model prompt at session start and on `--resume`. Inside a Git worktree, the search starts at the launch directory and stops at the worktree root; outside Git, Hanu checks only the launch directory. Symlinks are followed only when their resolved target stays strictly inside that root; Advisor skips the search.
@@ -134,6 +138,8 @@ In `models.json` beside it, select `messages` without a `profile`:
 Export `ANTHROPIC_API_KEY` in your shell, then run `hanu probe` from your project. Look for `sse PASS: api=messages` and token counts, including cache writes. Then try `hanu -p 'Run pwd and report the directory.'` and `hanu -c -p 'Which directory was that?'`.
 
 Messages requires SSE (`auto` or `sse`) and `store:false`. It uses adaptive thinking with `--effort low|medium|high|xhigh|max` (default `medium`). **Hanu stores thinking text in plaintext** in the session's `blobs/` directory. On resume it replays signed blocks unchanged only for the original API, endpoint and model.
+
+If a response stops at `max_tokens`, raise `max_tokens` in the model’s `models.json` entry. Hanu requests 16,384 output tokens by default. Stay within the model’s synchronous output limit.
 
 ## Pricing and usage
 

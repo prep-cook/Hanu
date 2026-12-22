@@ -674,7 +674,7 @@ const DeadlinePeer = struct {
             .retrying, .turn_incomplete => {
                 const reason = if (event == .retrying) event.retrying.reason else event.turn_incomplete.reason;
                 try t.expectEqual(success or scenario == .hard, event == .retrying);
-                try t.expect(std.mem.find(u8, reason, if (upgrade) "drop" else if (scenario == .cap) "has been billed" else "may have been billed") != null);
+                try t.expect(std.mem.find(u8, reason, if (upgrade) "WebSocket upgrade timed out" else if (scenario == .cap) "has been billed" else "may have been billed") != null);
                 notices += 1;
             },
             .limit => |l| {

@@ -60,7 +60,7 @@ pub const Stream = union(enum) { responses: codec.Stream, chat_completions: @imp
 stream: Stream,
 obs: Observer,
 deadline: Deadline,
-phase: enum { opening, upgrade, upload, sent } = .opening,
+phase: seg.Phase = .opening,
 result: ?Outcome = null,
 
 pub fn fail(x: *Exchange, f: seg.Failure) void {

@@ -672,3 +672,39 @@ test "provider deadlines allow slow uploads, delayed headers and keep-alives" {
     }
     for (&jobs) |*job| try job.await(t.io);
 }
+
+test "TLS diagnostics distinguish handshake timeout from failure" {
+    try tlsGateway(true);
+    try tlsGateway(false);
+}
+
+fn tlsGateway(stall: bool) !void {
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const base = try a.print("https://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
+    var s = try tr.Session.init(t.allocator, io, .{ .url = try a.print("{s}/responses", .{base}), .key = "fixture", .mode = .ws, .open_timeout_ms = 700 });
+    defer s.deinit();
+    var b = try s.budget(true, "test");
+    try b.issue(.{});
+    const req = try s.prepare(a, b, .{ .model = "test" });
+    var fence: tr.Fence = .{};
+    var job = try io.concurrent(tr.Session.attempt, .{ &s, req, fence.issue(), tr.Observer{} });
+    defer _ = job.cancel(io) catch {};
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var out: [128]u8 = undefined;
+    var writer = stream.writer(io, &out);
+    if (!stall) try writer.interface.writeAll("HTTP/1.1 400 Bad Request\r\n\r\n");
+    try writer.interface.flush();
+    const f = (try job.await(io)).failed.why;
+    try t.expect((s.afterFailure(&b, f, false) == .retry) == stall);
+    var buf: [seg.Failure.description_limit]u8 = undefined;
+    const detail = try f.describe(&buf, false);
+    try t.expect(std.mem.find(u8, detail, base) != null and std.mem.find(u8, detail, "TLS") != null);
+    try t.expect((std.mem.find(u8, detail, "timed out") != null) == stall);
+}

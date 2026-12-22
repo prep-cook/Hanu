@@ -6,6 +6,10 @@
 
 网关、模型、推理强度、上下文容量和软预算可用 `HANU_BASE_URL`、`HANU_MODEL`、`HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW`、`HANU_CONTEXT_BUDGET` 或 CLI 参数覆盖。
 
+如果网关拒绝连接，请在报错所示的地址启动网关，或更正用户配置里的 `base_url`。DNS 解析失败时，检查主机名。TLS 出错时，检查 URL 的协议和网关证书。
+
+如果历史记录超出模型的上下文窗口，用 `/rewind` 回到较早的轮次，或用 `/branch NAME ID` 从该轮创建分支。`/compact` 也需要完整历史。
+
 信任边界：Hanu 自动读取启动目录的 `.hanu/config.json`，不弹信任提示。项目配置不能设置 `base_url`、`api_key_env`、`extra_headers`、`worker_api_key_env`、`mcp_servers`、`tui` 或 `aa_api_key_env`：读取这些键的命令遇到项目中的非 null 值即报 `InvalidConfig`，不读取该键的命令忽略它。其他受保护的键可有环境变量或命令行参数覆盖；`aa_api_key_env` 和 `worker_api_key_env` 只有环境变量。`Authorization`、`x-api-key` 和 `anthropic-version` 是保留请求头，不区分大小写。项目配置仍可改变 Skills 目录；`bash` 以当前用户权限运行，无命令审批或内置沙箱。提供凭据前请先检查陌生项目的配置。
 
 启动或恢复 agent 会话时，Hanu 从启动目录向上查找最近的 `AGENTS.md`，最多读取 32 KiB 加入模型提示词。在 Git 工作树内时查找到工作树根目录为止；不在 Git 工作树内时只检查启动目录。符号链接仅在解析后的目标严格位于该根目录内时生效。Advisor 不查找该文件。
@@ -134,6 +138,8 @@ hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env M
 在 shell 中导出 `ANTHROPIC_API_KEY`，然后在项目目录执行 `hanu probe`。探测成功时，输出包含 `sse PASS: api=messages` 和各项用量，包括缓存写入量。执行 `hanu -p '请执行 pwd 并报告当前目录。'`，再用 `hanu -c -p '刚才在哪个目录？'` 恢复会话。
 
 Messages 仅支持 SSE（`auto` 或 `sse`），要求 `store:false`。模型采用自适应思考，用 `--effort low|medium|high|xhigh|max` 指定推理强度，默认为 `medium`。**Hanu 将思考文本以明文保存在会话的 `blobs/` 目录中。** 恢复会话时，只有 API、端点和模型都与原来相同，Hanu 才会原样重放带签名的思考块。
+
+如果响应因 `max_tokens` 停止，请在 `models.json` 中调高该模型的 `max_tokens`。Hanu 默认请求 16,384 个输出 token。设置值不能超过模型的同步输出上限。
 
 ## 价格和用量
 
