@@ -1,31 +1,59 @@
 # Headless mode
 
-`hanu -p 'PROMPT'` runs one turn: the final answer goes to stdout, diagnostics to stderr, and stdin is never read.
+`hanu -p 'PROMPT'` runs one turn: the final answer goes to stdout, diagnostics to stderr, and stdin is not read. Add `-c` or `--resume SID` to continue a session.
 
-`--json-events` reads one JSON object per stdin line: `{"user":"text"}`, `{"cancel":true}`, or `{"control":"/retry off"}`. An optional `-p PROMPT` starts the first turn. The stream opens with one schema-2 `start` record (or `start_error` if startup fails) and emits one `result` with `stop_reason` per turn; controls emit no `result`. EOF finishes the active turn and drains queued input before exit. Pipe or file JSON input is read until EOF; terminal stdin is ignored, so `-p PROMPT --json-events` exits after the first turn.
+## JSON events
 
-SIGHUP (`129`), SIGINT (`130`), SIGQUIT (`131`) and SIGTERM (`143`) cancel the active turn. Hanu stops the foreground Bash process group before exiting. Further signals cannot interrupt this cleanup. If Hanu started with SIGHUP ignored (for example, under `nohup`), it keeps ignoring SIGHUP.
+`--json-events` reads one JSON object per stdin line: `{"user":"text"}`, `{"cancel":true}` or `{"control":"/retry off"}`.
 
-After cleanup, Hanu gives the handoff and turn file capture a total of 5 seconds. If time runs out, Hanu skips the remaining work and still writes the result. Output has a separate limit: Hanu stops writing only if the stream accepts no bytes for 500 ms. A stalled reader may miss part or all of the last record.
+- Controls are `/retry`, `/bg`, `/branch`, `/rewind ID`, `/clear`, `/segment`, `/cancel` and `/ack-effects`. They emit no `result`.
+- The stream starts with a schema-2 `start` record (`start_error` on failure) and emits one `result` with a `stop_reason` per turn.
+- EOF finishes the active turn and the queued input, then exits.
+- Terminal stdin is ignored, so `-p PROMPT --json-events` exits after one turn.
 
-Hanu exits with the first signal’s code. If another signal arrives after cleanup, Hanu exits immediately with the new signal’s code.
+The event format is in [terminal protocol and headless events](../design/5.3-herdr.md).
 
-With `-p` or `--json-events`, set process-wide limits such as `--max-turns 10 --max-cost 0.50 --timeout 30m`. Hanu counts completed model responses, charges final usage even on failed attempts, and includes idle time. By default the model receives a notice on the next tool receipt and can continue; `--hard-limits` blocks the next request (exit `3`) or cancels on timeout (`124`). A sent request can exceed the limit, so use a gateway budget for a strict cap. `stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`. A limit reason can also mean the turn completed after a soft notice.
+## Limits
 
-For `--max-cost`, set `price.input` and `price.output` in the model catalog. Kimi and Messages also require `price.cache_write`. If a required rate is missing, a soft limit warns and cost stays unknown; `--hard-limits` exits before sending a request (`CostUnenforceable`, exit `2`). If cost becomes unknown during a run, a hard cost limit blocks the next request or retry.
+With `-p` or `--json-events`:
 
-`--heartbeat 30s` reports an active turn after 30 seconds without output (choose an interval from `1s` to `1h`). Heartbeats go to the JSON stream, or to stderr with plain `-p`, and are skipped while the stream is busy.
+| Flag | Effect |
+|---|---|
+| `--max-turns N` | Completed model responses, 1–10000 |
+| `--max-cost USD` | Needs `price.input` and `price.output` ([prices](configuration.md#limits-and-prices)); Kimi and Messages also `price.cache_write`. Includes reported worker costs |
+| `--timeout DURATION` | Process time including idle, such as `30m` |
+| `--hard-limits` | Block the next request (exit `3`) or cancel on timeout (`124`) |
+| `--heartbeat DURATION` | Report a quiet turn, `1s` to `1h`; to the JSON stream, or stderr with `-p` |
 
-When `stop_reason` is not `done`, Hanu exports JSON and Markdown to the session's `handoff/` directory without calling the model; `result.handoff` gives both paths. Use `--handoff DIR` to change the directory or `--no-handoff` to disable exports. `--handoff-note` (off by default) asks the model at a soft limit to write progress and next steps to `$HANU_NOTE_FILE`; hard limits never request a note or grant another turn.
+Limits are soft by default: the model is told with its next tool result and may continue, so a `*_limit` stop reason can also follow a completed turn. Even a hard limit cannot stop a request already sent; set a budget at the gateway for a strict cap. With a hard cost limit and a missing price, Hanu exits before sending anything (`CostUnenforceable`, exit `2`).
+
+`stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`.
+
+## Handoff
+
+When `stop_reason` is not `done`, Hanu writes JSON and Markdown handoff files to the session's `handoff/` directory without calling the model; `result.handoff` gives the paths. `--handoff DIR` changes the directory and `--no-handoff` turns this off. `--handoff-note` asks the model at a soft limit to write progress and next steps to `$HANU_NOTE_FILE`; it cannot be combined with `--hard-limits`.
+
+## Exit codes and signals
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Failure |
+| `2` | Usage error |
+| `3` | Hard limit |
+| `4` | Unknown effects ([after a crash](sessions.md#after-a-crash)) |
+| `77` | No API key |
+| `124` | Hard timeout |
+| `129`, `130`, `131`, `143` | SIGHUP, SIGINT or cancel, SIGQUIT, SIGTERM |
+
+On a signal, Hanu cancels the turn, stops the foreground Bash process group, spends at most 5 s on the handoff and writes the result. Output that accepts no bytes for 500 ms is abandoned. A second signal after cleanup exits at once with its code. Under `nohup`, SIGHUP stays ignored.
 
 ## Provider deadlines and billing
 
-The same rules apply to SSE and WebSocket requests:
+These apply to SSE and WebSocket:
 
-1. DNS, connection setup, TLS and the WebSocket upgrade share 20 seconds. After that, Hanu disconnects after 300 seconds without upload progress, response headers or stream activity. Upload progress counts when a write returns.
-2. Once Hanu hands the entire request to the connection, a disconnect before a terminal event means the provider may have billed the attempt, even if the server received only part of the request. Hanu reports unknown cost. Retries are on by default. Set `retry.retry_on_midstream_drop` to `false` to prevent these retries.
-3. After 30 minutes without text, reasoning, refusal or tool data, Hanu stops without retrying. The provider has billed the generation. Keep-alives and status events reset only the idle timer.
+1. Connecting, including TLS and the WebSocket upgrade, has 20 s. After that, 300 s without upload progress, response headers or stream activity disconnects.
+2. Once the whole request is handed to the connection, a disconnect before the final event may still be billed, and Hanu reports unknown cost. Hanu retries by default; `retry.retry_on_midstream_drop: false` stops these retries.
+3. After 30 minutes without text, reasoning, refusal or tool data, Hanu stops without retrying. The generation is billed.
 
-Retries never repeat earlier tool calls. If a disconnect leaves a response incomplete after tools ran earlier in the same turn, `result` and the handoff report `stream_dropped_after_tool`.
-
-With `retry.respect_retry_after` enabled, Hanu accepts `Retry-After` as whole seconds or an IMF-fixdate. The wait cannot exceed `retry.max_delay_ms`.
+Retries never repeat earlier tool calls. If tools ran in the turn and a dropped or closed connection leaves a partial response, it ends as `stream_dropped_after_tool`. With `retry.respect_retry_after`, `Retry-After` (seconds or an HTTP date) is honoured up to `retry.max_delay_ms`.
