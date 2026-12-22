@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
+const i18n = @import("../i18n.zig");
 const Doc = @import("../render_text.zig");
 const sep = @import("../ui.zig").glyph.sep;
 const A = std.mem.Allocator;
@@ -16,6 +17,7 @@ const Archive = @This();
 pub const limit = 512 * 1024;
 pub const chunk = 32 * 1024;
 
+lang: m.Language = .en,
 file: Io.File,
 io: Io,
 name: []const u8,
@@ -29,11 +31,12 @@ start: Checkpoint = .{},
 /// A background task's archive facts, shown with the window and bounding it.
 facts: ?m.task.Progress = null,
 
-pub fn open(a: A, runtime: *rt, path: []const u8, facts: ?m.task.Progress) !Archive {
+pub fn open(a: A, runtime: *rt, lang: m.Language, path: []const u8, facts: ?m.task.Progress) !Archive {
     const file = try rt.openArchiveAt(runtime.io, runtime.sessionDir(), path);
     errdefer file.close(runtime.io);
     var arc: Archive = .{
         .file = file,
+        .lang = lang,
         .io = runtime.io,
         .size = 0,
         .facts = facts,
@@ -195,13 +198,26 @@ pub fn describe(arc: *const Archive, a: A, info: *Doc) !void {
     var label: Io.Writer.Allocating = .init(a);
     defer label.deinit();
     const w = &label.writer;
-    if (arc.size > arc.span)
-        try w.print("bytes {d}..{d} of {d}" ++ sep ++ "512 KiB window" ++ sep ++ "artifacts/{s}", .{ arc.offset, arc.end, arc.size, arc.name })
-    else
-        try w.print("artifacts/{s}" ++ sep ++ "{d} bytes", .{ arc.name, arc.size });
+    const words = &i18n.of(arc.lang).viewer;
+    if (arc.size > arc.span) {
+        if (arc.lang == .en)
+            try w.print("bytes {d}..{d} of {d}", .{ arc.offset, arc.end, arc.size })
+        else
+            try w.print("{d}..{d} / {d} {s}", .{ arc.offset, arc.end, arc.size, words.byte_unit });
+        try w.print(sep ++ "{s}" ++ sep ++ "artifacts/{s}", .{ words.window, arc.name });
+    } else try w.print("artifacts/{s}" ++ sep ++ "{d} {s}", .{ arc.name, arc.size, words.byte_unit });
     if (arc.facts) |facts| {
         try w.writeByte('\n');
-        try m.feedback.writeArchiveStatus(w, facts);
+        try writeStatus(w, arc.lang, facts);
     }
     try info.replace(a, label.written());
+}
+
+pub fn writeStatus(w: *Io.Writer, lang: m.Language, facts: m.task.Progress) !void {
+    if (lang == .en) return m.feedback.writeArchiveStatus(w, facts);
+    const words = &i18n.of(lang).viewer;
+    try w.print("{s} {d}/{d} B", .{ words.saved, facts.saved_bytes, facts.observed_bytes });
+    if (facts.cut) |cause| try w.print(sep ++ "{s} {t} @ {d} B", .{ words.cut, cause, facts.cut_offset.? });
+    if (facts.archive_error) |err| try w.print(sep ++ "{s}：{t}", .{ words.io_failure, err });
+    if (facts.log_incomplete) try w.print("（{s}）", .{words.incomplete});
 }

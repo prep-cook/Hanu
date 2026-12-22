@@ -426,7 +426,8 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, ui: *
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
-    if (win.height > 1) kit.panelHeader(pal, win, 0, "Context", if (win.width >= 100) c.facts_wide else c.facts);
+    const words = &@import("../i18n.zig").of(ui.lang).viewer;
+    if (win.height > 1) kit.panelHeader(pal, win, 0, words.context_title, if (win.width >= 100) c.facts_wide else c.facts);
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(@as(u16, if (win.height >= 4) 2 else 1), footer);
@@ -438,7 +439,7 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, ui: *
     c.list.fit(c.rows.len, pos, pos + 1);
     const body = kit.panel(win);
     const cols: Cols = .of(body.width, c.widths);
-    if (c.rows.len == 0 and top < bottom) _ = kit.dim(pal, body, top, kit.item_x, "empty");
+    if (c.rows.len == 0 and top < bottom) _ = kit.dim(pal, body, top, kit.item_x, words.empty);
     for (c.list.top..c.rows.len) |p| {
         const y = c.list.at(p, top) orelse break;
         if (y >= bottom) break;
@@ -456,7 +457,6 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, ui: *
         _ = kit.dim(pal, body, footer - 1, x, c.line);
     }
     if (footer == win.height) return;
-    const words = &@import("../i18n.zig").of(ui.lang).viewer;
     var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', words.close);
     if (ui.feedback.items.len != 0) return @import("text_viewer.zig").message(a, &f, ui.feedback.items);
     f.target = .{ .id = c.current };

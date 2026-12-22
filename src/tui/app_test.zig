@@ -785,7 +785,7 @@ test "during a turn the owner delivers the window Progress asked for, and a live
     s.view.task_cursor = 0;
     const id: m.task.Id = .{ .epoch = 2, .call = 1, .op = 1 };
     var row: rt.TaskView = .{ .id = id, .state = .running, .start_ms = 1, .timeout_s = 60, .progress = .{ .observed_bytes = 4, .saved_bytes = 4 } };
-    s.overlay = try overlays.backgroundPager(t.allocator, &engine, null, row.progress.?, id);
+    s.overlay = try overlays.backgroundPager(t.allocator, &engine, .en, null, row.progress.?, id);
     row.progress.?.observed_bytes = 40;
     Worker.observeTasks(&s, .{ .version = 2, .rows = &.{row}, .total = 1 });
     const now = s.view.now();
@@ -1238,7 +1238,7 @@ test "whole-output copy refuses a live tail, incomplete log and length mismatch"
             s.view.pending.clearRetainingCapacity();
         }
     }
-    const arc = try @import("panel/pager.zig").open(s.a, &engine, path, null);
+    const arc = try @import("panel/pager.zig").open(s.a, &engine, .en, path, null);
     defer arc.close(s.a);
     try file.setLength(t.io, 2);
     var doc: @import("render_text.zig") = .{};

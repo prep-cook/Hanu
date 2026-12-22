@@ -28,6 +28,7 @@ pub const Line = struct {
     }
 
     id: []const u8,
+    label: ?[]const u8 = null,
     title: []const u8,
     state: kit.Line,
     /// Shown instead of a bar when the line keeps no todo.
@@ -86,6 +87,7 @@ fn lessThan(_: void, l: Line, r: Line) bool {
 /// The lines of work now: main, each task slot, and each finished task that
 /// failed; finished tasks that succeeded only count toward `done`.
 pub fn lines(a: A, ui: *const View, now: i64) !Lines {
+    const words = &i18n.of(ui.lang).viewer;
     var list: std.ArrayList(Line) = .empty;
     var done: usize = 0;
     const user = for (0..ui.blocks.items.len) |i| {
@@ -96,18 +98,19 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
     const failed = ui.status == .@"error" or ui.status == .blocked;
     try list.append(a, .{
         .id = "main",
+        .label = words.main,
         .title = try Doc.single(a, user),
         .state = if (working) .running else if (failed) .failed else .idle,
-        .word = if (working) "running" else if (failed) @tagName(ui.status) else "idle",
+        .word = if (working) words.running else if (ui.status == .blocked) words.blocked else if (failed) words.error_state else words.idle,
         .elapsed = if (working) @intCast(@max(0, now - ui.began)) else null,
         .todo = if (ui.todo.items.items.len != 0) &ui.todo else null,
     });
     for (ui.window[0..ui.window_len]) |task| {
         const state: kit.Line, const word: []const u8 = switch (task.state) {
-            .running => .{ .running, "running" },
-            .cancel_requested => .{ .waiting, "cancelling" },
-            .staged => .{ .waiting, "staged" },
-            .unknown => .{ .failed, "unknown" },
+            .running => .{ .running, words.running },
+            .cancel_requested => .{ .waiting, words.cancelling },
+            .staged => .{ .waiting, words.staged },
+            .unknown => .{ .failed, words.unknown },
             .ready => {
                 done += 1;
                 continue;
@@ -136,7 +139,7 @@ pub fn lines(a: A, ui: *const View, now: i64) !Lines {
             .id = b.id,
             .title = try Doc.single(a, task_view.taskTitle(ui, id) orelse ""),
             .state = .failed,
-            .word = if (b.code) |code| try a.print("exit {d}", .{code}) else "failed",
+            .word = if (b.code) |code| try a.print("{s} {d}", .{ words.exit, code }) else words.failed,
             .elapsed = b.ms,
             .task = id,
             .facts = b.bg,
@@ -153,7 +156,7 @@ fn finished(a: A, ui: *const View, id: []const u8) !Line {
     const task = m.task.Id.parse(id) catch null;
     const title = if (task) |t| task_view.taskTitle(ui, t) orelse "" else "";
     const result = if (task) |t| task_view.settled(ui, t) else null;
-    return .{ .id = try a.dupe(u8, id), .title = try Doc.single(a, title), .state = .done, .word = "done", .task = task, .facts = if (result) |b| b.bg else null };
+    return .{ .id = try a.dupe(u8, id), .title = try Doc.single(a, title), .state = .done, .word = i18n.of(ui.lang).viewer.done, .task = task, .facts = if (result) |b| b.bg else null };
 }
 
 /// Find the selected line by ID. Outside the follow view a line that is gone
@@ -267,7 +270,7 @@ const Cols = struct {
         var id_w: u16 = 4;
         var cell_w: u16 = bar;
         for (list) |line| {
-            id_w = @max(id_w, theme.width(line.id));
+            id_w = @max(id_w, theme.width(line.label orelse line.id));
             if (line.todo == null) cell_w = @max(cell_w, theme.width(line.word));
         }
         const title = kit.item_x + 6 + id_w + 2;
@@ -297,7 +300,7 @@ fn row(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, line: Line
     if (number < 9) _ = pal.write(w, y, c.num, try a.print("{d}", .{number + 1}), .{ .fg = pal.muted, .bg = bg });
     const d = kit.dot(pal, line.state);
     _ = pal.write(w, y, c.dot, d.glyph, .{ .fg = d.color, .bg = bg });
-    _ = pal.write(w, y, c.id, line.id, base);
+    _ = pal.write(w, y, c.id, line.label orelse line.id, base);
     _ = pal.write(theme.strip(w, 0, c.title + c.title_w), y, c.title, line.title, base);
     if (line.todo) |todo| {
         _ = kit.progress(pal, w, y, c.cell, todo.done(), todo.items.items.len, Cols.bar, bg);
@@ -315,7 +318,7 @@ fn row(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, line: Line
 
 /// One item of the expanded plan: done dim with the time it took, the
 /// current one with `now` and its elapsed time, pending dim.
-fn planItem(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, todo: *const Todo, i: usize, now: i64) !void {
+fn planItem(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, todo: *const Todo, i: usize, now: i64, current_label: []const u8) !void {
     const it = todo.items.items[i];
     const current = it.mark == .current;
     const mk = kit.todoMark(pal, it.mark == .done, current);
@@ -323,16 +326,22 @@ fn planItem(pal: *const theme.Palette, a: A, w: v.Window, y: u16, c: Cols, todo:
     const text = try Doc.single(a, it.text);
     _ = pal.write(theme.strip(w, 0, c.title + c.title_w), y, c.title, text, .{ .fg = if (current) pal.text else pal.muted, .bold = current });
     if (current) {
-        _ = pal.write(w, y, c.cell, "now", .{ .fg = pal.focus });
+        _ = pal.write(w, y, c.cell, current_label, .{ .fg = pal.focus });
         c.clock(pal, w, y, try short(a, @intCast(@max(0, now - it.started.?))), .{ .fg = pal.focus });
     } else if (todo.took(i)) |ms| c.clock(pal, w, y, try short(a, ms), .{ .fg = pal.muted });
 }
 
 /// A task's archive facts on the row under its own, from column `x`; on a
 /// narrow window a cut or failure keeps its labels and drops the counts.
-fn detail(pal: *const theme.Palette, a: A, w: v.Window, y: u16, x: u16, end: u16, facts: m.task.Progress) !void {
-    const full = try task_view.archiveText(a, facts, false);
-    const text = if (theme.width(full) > end -| x) try task_view.archiveText(a, facts, true) else full;
+fn detail(lang: m.Language, pal: *const theme.Palette, a: A, w: v.Window, y: u16, x: u16, end: u16, facts: m.task.Progress) !void {
+    var buf: std.Io.Writer.Allocating = .init(a);
+    try @import("pager.zig").writeStatus(&buf.writer, lang, facts);
+    const full = buf.written();
+    const text = if (theme.width(full) <= end -| x or (facts.cut == null and facts.archive_error == null)) full else if (lang == .en) try task_view.archiveText(a, facts, true) else blk: {
+        const words = &i18n.of(lang).viewer;
+        if (facts.archive_error) |err| break :blk try a.print("{s}：{t}", .{ words.io_failure, err });
+        break :blk try a.print("{s} {t}@{d}", .{ words.cut, facts.cut.?, facts.cut_offset.? });
+    };
     _ = pal.write(theme.strip(w, 0, end), y, x, text, .{ .fg = task_view.archiveColor(pal, facts) });
 }
 
@@ -360,7 +369,8 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         const line = if (here) all.list[p.selected] else try finished(a, ui, p.current.?.buf[0..p.current.?.len]);
         return renderFollow(a, win, ui, line, now);
     }
-    if (win.height > 1) kit.panelHeader(pal, win, 0, "Progress", &.{try cost(a, ui)});
+    const words = &i18n.of(ui.lang).viewer;
+    if (win.height > 1) kit.panelHeader(pal, win, 0, words.progress_title, &.{try cost(a, ui)});
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(2, footer);
@@ -388,19 +398,18 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         }
         r += 1;
         if (line.facts) |facts| {
-            if (p.list.at(r, top)) |y| try detail(pal, a, body, y, c.title, c.end, facts);
+            if (p.list.at(r, top)) |y| try detail(ui.lang, pal, a, body, y, c.title, c.end, facts);
             r += 1;
         }
         if (p.expanded(line)) |todo| for (0..todo.items.items.len) |n| {
-            if (p.list.at(r, top)) |y| try planItem(pal, a, body, y, c, todo, n, now);
+            if (p.list.at(r, top)) |y| try planItem(pal, a, body, y, c, todo, n, now, words.now);
             r += 1;
         };
     }
     if (all.done != 0) if (p.list.at(r, top)) |y| {
-        _ = kit.dim(pal, body, y, c.title, try a.print("{d} done", .{all.done}));
+        _ = kit.dim(pal, body, y, c.title, try @import("../turn_status.zig").counted(a, words.done_count, all.done));
     };
     if (footer == win.height) return;
-    const words = &i18n.of(ui.lang).viewer;
     var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', words.close);
     if (p.selected < all.list.len) {
         f.target = all.list[p.selected].target();
@@ -425,7 +434,7 @@ fn renderFollow(a: A, win: v.Window, ui: *View, line: Line, now: i64) !void {
     var facts: std.ArrayList(u8) = .empty;
     if (line.todo) |todo| try facts.print(a, "{d}/{d}", .{ todo.done(), todo.items.items.len });
     if (line.elapsed) |ms| try facts.print(a, "{s}{s}", .{ if (facts.items.len != 0) kit.glyph.sep else "", try short(a, ms) });
-    if (win.height > 1) kit.headerFacts(pal, win, 0, line.id, line.title, facts.items, &.{});
+    if (win.height > 1) kit.headerFacts(pal, win, 0, line.label orelse line.id, line.title, facts.items, &.{});
     if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     const footer = if (win.height >= 3) win.height - 1 else win.height;
     const top: u16 = @min(2, footer);
@@ -468,7 +477,7 @@ fn taskTail(pal: *const theme.Palette, a: A, w: v.Window, ui: *View, line: Line,
         if (y == 1) _ = kit.dim(pal, w, 1, 2, kit.glyph.elbow);
         _ = pal.write(w, @intCast(y), 5, try Doc.single(a, raw), .{ .fg = pal.text });
     }
-    if (facts_row != 0) try detail(pal, a, w, @intCast(@max(shown.len, 1) + 1), 5, w.width, line.facts.?);
+    if (facts_row != 0) try detail(ui.lang, pal, a, w, @intCast(@max(shown.len, 1) + 1), 5, w.width, line.facts.?);
 }
 
 test "handover: page history covers the adopted overflow range" {

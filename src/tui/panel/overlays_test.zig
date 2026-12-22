@@ -338,7 +338,7 @@ test "pager End and Home seek a single validated 512 KiB window across a UTF-8 b
         try f.writePositionalAll(t.io, "界TAIL\n", size - Archive.limit - 1);
         try f.writePositionalAll(t.io, "\n" ++ marker, size - marker.len - 1);
     }
-    var o = try pager(a, &engine, path, &.{});
+    var o = try pager(a, &engine, .en, path, &.{});
     defer o.deinit(a);
     try tmp.dir.deleteFile(t.io, path); // navigation must not reopen an untrusted path
     var ar = std.heap.ArenaAllocator.init(a);
@@ -1529,7 +1529,7 @@ test "a background pager reads a sparse archive past 4 GiB by positional windows
         try f.writePositionalAll(t.io, "SECRET\n", saved);
     }
     const facts: m.task.Progress = .{ .observed_bytes = saved + 4096, .saved_bytes = saved, .cut = .archive_max, .cut_offset = saved, .log_incomplete = true };
-    var o = try backgroundPager(a, &engine, path, facts, null);
+    var o = try backgroundPager(a, &engine, .en, path, facts, null);
     defer o.deinit(a);
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer ui.deinit();
@@ -1580,7 +1580,7 @@ test "a background pager without a readable file keeps the task's archive facts"
     const path = try m.task.archivePath(&buf, "bg-7-1-2");
     const open_failed: m.task.Progress = .{ .observed_bytes = 4, .archive_error = .open, .log_incomplete = true };
     for ([_]?[]const u8{ path, null }, [_][]const u8{ "FileNotFound", "no verified archive" }) |file, why| {
-        var o = try backgroundPager(a, &engine, file, open_failed, null);
+        var o = try backgroundPager(a, &engine, .en, file, open_failed, null);
         defer o.deinit(a);
         try t.expect(o.pager.archive == null and o.pager.source == .background);
         const want = try std.fmt.allocPrint(a, "{s}\nsaved 0/4 B · archive I/O failure: open (incomplete)", .{why});
@@ -1588,7 +1588,7 @@ test "a background pager without a readable file keeps the task's archive facts"
         try t.expectEqualStrings(want, viewer(&o).info.text.items);
     }
     // A live task's file appears later: its facts still change, never into another task's file.
-    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 0 }, m.task.Id.parse("bg-7-1-2") catch unreachable);
+    var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 0 }, m.task.Id.parse("bg-7-1-2") catch unreachable);
     defer o.deinit(a);
     try o.pager.backgroundFacts(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, true);
     try t.expectEqualStrings("FileNotFound\nsaved 9/9 B", viewer(&o).info.text.items);
@@ -1615,7 +1615,7 @@ test "a live background pager grows with the saved prefix, follows its end and k
     for (0..40) |i| try log.print(a, "line {d}\n", .{i});
     try f.writePositionalAll(t.io, log.items, 0);
     const id = try m.task.Id.parse("bg-7-1-3");
-    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = log.items.len, .saved_bytes = log.items.len }, id);
+    var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = log.items.len, .saved_bytes = log.items.len }, id);
     defer o.deinit(a);
     viewer(&o).height = 10;
     try viewer(&o).layout(a, 60);
@@ -1653,7 +1653,7 @@ test "settlement reconciles a background pager with the verified file: one that 
     const path = try m.task.archivePath(&buf, "bg-7-1-4");
     const id = try m.task.Id.parse("bg-7-1-4");
     // Opened before the file existed, the pager shows the file it settles with.
-    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 0 }, id);
+    var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 0 }, id);
     defer o.deinit(a);
     viewer(&o).height = 10;
     try viewer(&o).layout(a, 60);
@@ -1664,7 +1664,7 @@ test "settlement reconciles a background pager with the verified file: one that 
     try t.expect(std.mem.find(u8, viewer(&o).body.text.items, "verified") != null);
     // Open while the task ran, the file then fails its identity check: the
     // body goes, nothing is left to select, the facts stay.
-    var p = try backgroundPager(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
+    var p = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
     defer p.deinit(a);
     p.pager.text.height = 10;
     try p.pager.text.layout(a, 60);
@@ -1688,7 +1688,7 @@ test "settlement drops a descriptor on a file the verified path no longer names 
     const id = try m.task.Id.parse("bg-7-1-5");
     try tmp.dir.createDirPath(t.io, "artifacts/bg");
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "replaced\n" });
-    var o = try backgroundPager(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
+    var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, id);
     defer o.deinit(a);
     viewer(&o).height = 10;
     try viewer(&o).layout(a, 60);
@@ -2069,5 +2069,33 @@ test "a missing call disables b and Backspace and removes the calls button" {
         const w = try testScreen(a, 100, 10);
         try o.render(&ui, a, w, ui.palette());
         try t.expect(std.mem.find(u8, try screenRow(a, w, 9), "b calls") == null);
+    }
+}
+
+test "Chinese Bash viewers localize titles, inline source and copy count" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var engine: rt = undefined;
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| {
+        var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low", .lang = lang };
+        const words = &i18n.of(lang).viewer;
+        const w = try testScreen(a, 60, 10);
+        try projection.update(&ui, .{ .tool_call = .{ .call_id = "1", .args = .{ .command = "echo 中文" } } });
+        var o = try fixture(a, .logs);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 0), words.calls_title) != null);
+        var body: Doc = .{};
+        try body.replace(a, "中文");
+        o = try pager(a, &engine, lang, null, &body);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 0), words.log_title) != null);
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 2), words.inline_output) != null);
+        _ = try o.key(&ui, .{ .codepoint = 'y' }, false);
+        try t.expectEqualStrings(if (lang == .@"zh-TW") "已複製 2 個字元" else "已复制 2 个字符", ui.feedback.items);
+        _ = try o.key(&ui, .{ .codepoint = 'c' }, false);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 0), words.command_title) != null);
     }
 }

@@ -246,6 +246,7 @@ pub const Overlay = union(enum) {
     }
 
     pub fn render(o: *Overlay, ui: *View, frame: A, win: v.Window, pal: *const theme.Palette) !void {
+        const words = &i18n.of(ui.lang).viewer;
         switch (o.*) {
             .transcript => try history.viewer(ui, &ui.ui.transcript, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
@@ -266,17 +267,17 @@ pub const Overlay = union(enum) {
             inline .logs, .tree => |*p| try Picker.render(p, ui, frame, win, pal),
             .context => |*p| switch (p.ledger.open) {
                 .list => try p.ledger.render(frame, win, pal, ui),
-                .row => try p.text.render(ui, frame, win, pal, .{ .title = "Context", .badge = try p.ledger.rowFacts(frame), .back = true }),
-                .raw => try p.text.render(ui, frame, win, pal, .{ .title = "Context · working/context.jsonl (read only)", .badge = "snapshot", .back = true }),
+                .row => try p.text.render(ui, frame, win, pal, .{ .title = words.context_title, .badge = try p.ledger.rowFacts(frame), .back = true }),
+                .raw => try p.text.render(ui, frame, win, pal, .{ .title = words.raw_title, .badge = words.snapshot, .back = true }),
             },
-            .command => |*p| try p.text.render(ui, frame, win, pal, .{ .title = "Bash command", .serial = o.focusedCall(ui) orelse 0, .calls = o.canListCalls(ui), .back = p.call.back != null }),
+            .command => |*p| try p.text.render(ui, frame, win, pal, .{ .title = words.command_title, .serial = o.focusedCall(ui) orelse 0, .calls = o.canListCalls(ui), .back = p.call.back != null }),
             .help => |*p| try p.text.render(ui, frame, win, pal, .{ .title = i18n.of(ui.lang).help_title, .marks = &p.marks }),
             .pager => |*p| {
                 const bg = p.source == .background;
                 const back = !bg and p.source.call.back != null;
                 try p.text.render(ui, frame, win, pal, .{
-                    .title = if (bg) "Background log pager" else "Bash log pager",
-                    .badge = if (p.archive != null) "archive" else if (bg) "no file" else "inline",
+                    .title = if (bg) words.background_title else words.log_title,
+                    .badge = if (p.archive != null) words.archive else if (bg) words.no_file else words.inline_badge,
                     .calls = o.canListCalls(ui),
                     .command = !bg and o.focusedCall(ui) != null,
                     .serial = o.focusedCall(ui) orelse 0,
@@ -428,15 +429,15 @@ const Pager = struct {
     archive: ?Archive = null,
     source: union(enum) {
         call: Call,
-        background: struct { task: ?m.task.Id, facts: m.task.Progress, missing: []const u8 = "no verified archive" },
+        background: struct { task: ?m.task.Id, facts: m.task.Progress, lang: m.Language, missing: ?[]const u8 = null },
     } = .{ .call = .{} },
 
     fn describeMissing(p: *Pager, a: A) !void {
         const bg = &p.source.background;
         var label: Io.Writer.Allocating = .init(a);
         defer label.deinit();
-        try label.writer.print("{s}\n", .{bg.missing});
-        try m.feedback.writeArchiveStatus(&label.writer, bg.facts);
+        try label.writer.print("{s}\n", .{bg.missing orelse i18n.of(bg.lang).viewer.no_archive});
+        try Archive.writeStatus(&label.writer, bg.lang, bg.facts);
         try p.text.info.replace(a, label.written());
     }
 
@@ -450,13 +451,13 @@ const Pager = struct {
         if (p.archive) |arc| if (path == null or (!live and !(arc.names(runtime, path.?) catch false))) {
             arc.close(a);
             p.archive = null;
-            bg.missing = "no verified archive";
+            bg.missing = null;
             o.body.reset();
             o.selection = .{};
             o.top = 0;
         };
         const opened = p.archive == null and path != null;
-        if (opened) p.archive = Archive.open(a, runtime, path.?, facts) catch |err| blk: {
+        if (opened) p.archive = Archive.open(a, runtime, bg.lang, path.?, facts) catch |err| blk: {
             bg.missing = @errorName(err);
             break :blk null;
         };
@@ -473,15 +474,15 @@ const Pager = struct {
     }
 };
 
-pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !Overlay {
+pub fn pager(a: A, runtime: *rt, lang: m.Language, archive: ?[]const u8, inline_doc: *const Doc) !Overlay {
     var next: Overlay = .{ .pager = .{} };
     errdefer next.deinit(a);
     const o = &next.pager.text;
     if (archive) |path| {
-        next.pager.archive = try Archive.open(a, runtime, path, null);
+        next.pager.archive = try Archive.open(a, runtime, lang, path, null);
         _ = try next.pager.archive.?.window(a, &o.body, &o.info, .{ .raw = 0 });
     } else {
-        try o.info.replace(a, "inline output");
+        try o.info.replace(a, i18n.of(lang).viewer.inline_output);
         try o.body.text.appendSlice(a, inline_doc.text.items);
         try o.body.runs.appendSlice(a, inline_doc.runs.items);
         try o.body.tabs.appendSlice(a, inline_doc.tabs.items);
@@ -491,11 +492,11 @@ pub fn pager(a: A, runtime: *rt, archive: ?[]const u8, inline_doc: *const Doc) !
 
 /// A background task's archive: a live task's (`live`) or a settled result's.
 /// A missing or refused file still shows the task's archive facts.
-pub fn backgroundPager(a: A, runtime: *rt, path: ?[]const u8, facts: m.task.Progress, live: ?m.task.Id) !Overlay {
-    var next: Overlay = .{ .pager = .{ .source = .{ .background = .{ .task = live, .facts = facts } } } };
+pub fn backgroundPager(a: A, runtime: *rt, lang: m.Language, path: ?[]const u8, facts: m.task.Progress, live: ?m.task.Id) !Overlay {
+    var next: Overlay = .{ .pager = .{ .source = .{ .background = .{ .task = live, .lang = lang, .facts = facts } } } };
     errdefer next.deinit(a);
     const o = &next.pager;
-    if (path) |p| if (Archive.open(a, runtime, p, facts)) |arc| {
+    if (path) |p| if (Archive.open(a, runtime, lang, p, facts)) |arc| {
         o.archive = arc;
         _ = try o.archive.?.window(a, &o.text.body, &o.text.info, .{ .raw = 0 });
         return next;

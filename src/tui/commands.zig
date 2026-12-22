@@ -5,7 +5,7 @@ const v = @import("vaxis");
 const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
 const theme = @import("theme.zig");
-const View = @import("view.zig");
+const i18n = @import("i18n.zig");
 const overlays = @import("panel/overlays.zig");
 const Settings = @import("panel/settings.zig");
 const Editor = @import("editor.zig").Editor;
@@ -37,7 +37,7 @@ pub fn Commands(comptime App: type) type {
                 return true;
             }
             const b = s.view.callAt(selected);
-            var next = overlays.pager(s.a, s.engine, b.archive, &b.doc) catch |err| {
+            var next = overlays.pager(s.a, s.engine, s.view.lang, b.archive, &b.doc) catch |err| {
                 try s.view.showFeedback(@errorName(err));
                 return false;
             };
@@ -130,7 +130,7 @@ pub fn Commands(comptime App: type) type {
             const ui = &s.view;
             const b = (try ui.copyBash()) orelse return;
             const total = b.total;
-            const arc = @import("panel/pager.zig").open(s.a, s.engine, b.archive.?, null) catch return ui.showFeedback("Cannot open Bash log");
+            const arc = @import("panel/pager.zig").open(s.a, s.engine, ui.lang, b.archive.?, null) catch return ui.showFeedback("Cannot open Bash log");
             defer arc.close(s.a);
             var doc: @import("render_text.zig") = .{};
             defer doc.deinit(s.a);
@@ -140,7 +140,7 @@ pub fn Commands(comptime App: type) type {
             ui.mutex.lockUncancelable(s.io);
             result catch |err| return ui.showFeedback(switch (err) {
                 error.SizeMismatch => "Cannot copy: Bash log size mismatch",
-                error.ClipboardTooLarge => View.too_large,
+                error.ClipboardTooLarge => i18n.of(ui.lang).viewer.copy_limit,
                 error.EndOfStream => "Cannot copy: short read of Bash log",
                 else => "Cannot read Bash log",
             });
@@ -228,10 +228,10 @@ pub fn Commands(comptime App: type) type {
                     // own archive by full ID, never the slot's next occupant.
                     var path: [128]u8 = undefined;
                     const next = if (task_view.settled(&s.view, task)) |b|
-                        overlays.backgroundPager(s.a, s.engine, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
+                        overlays.backgroundPager(s.a, s.engine, s.view.lang, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
                     else if (task_view.findTask(&s.view, task)) |row| blk: {
                         const facts = row.progress orelse return s.view.note("No archive yet: the task has not started");
-                        break :blk overlays.backgroundPager(s.a, s.engine, try Worker.livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
+                        break :blk overlays.backgroundPager(s.a, s.engine, s.view.lang, try Worker.livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
                     } else return s.view.note("No background task or result for that ID");
                     s.closeOverlay();
                     s.overlay = next;

@@ -395,7 +395,8 @@ pub fn viewer(s: *View, vp: *Viewport, a: A, win: v.Window) !void {
     defer theme.wrapLinks(win);
     win.hideCursor();
     if (win.height < 4 or win.width == 0) return s.forgetLayout();
-    kit.header(pal, win, 0, "Transcript", &.{});
+    const words = &@import("i18n.zig").of(s.lang).viewer;
+    kit.header(pal, win, 0, words.transcript_title, &.{});
     kit.rule(pal, win, 1, pal.border, &.{});
     // Expanded until the viewer closes: selection and scrolling between frames
     // must see the rows painted here.
@@ -406,7 +407,6 @@ pub fn viewer(s: *View, vp: *Viewport, a: A, win: v.Window) !void {
     const y = win.height - 1;
     const p = vp.selection.port;
     const hidden = p.total -| p.top -| p.height;
-    const words = &@import("i18n.zig").of(s.lang).viewer;
     var f = kit.Footer.init(pal, win, y, s.ui.hits, 'q', words.close);
     if (s.feedback.items.len != 0) return @import("panel/text_viewer.zig").message(a, &f, s.feedback.items);
     if (hidden != 0) {

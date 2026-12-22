@@ -127,7 +127,7 @@ pub fn key(o: *TextViewer, ui: *View, archive: ?*Archive, whole_copy: bool, k: v
         if (o.selection.range != null) {
             try ui.copySelection(o, &o.selection);
         } else if (!whole_copy) {
-            try ui.showFeedback("Cannot copy an incomplete background log; select text to copy it");
+            try ui.showFeedback(i18n.of(ui.lang).viewer.copy_selection);
         } else try ui.copyDoc(&o.body, o.body.text.items);
         return true;
     }

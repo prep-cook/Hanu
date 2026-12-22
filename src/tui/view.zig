@@ -8,6 +8,7 @@ const proto = @import("term_proto");
 const Doc = @import("render_text.zig");
 const command = @import("command.zig");
 const Selection = @import("selection.zig");
+const i18n = @import("i18n.zig");
 const theme = @import("theme.zig");
 const cells = @import("cells.zig");
 const Popup = @import("slash.zig").Popup;
@@ -272,8 +273,6 @@ pub fn showFeedback(s: *View, text: []const u8) !void {
     try s.feedback.appendSlice(s.a, text);
 }
 
-pub const too_large = "Cannot copy: OSC 52 limit is 1 MiB";
-
 pub fn enqueueCopy(s: *View, text: []const u8) !void {
     const record = try proto.clipboard(s.a, text);
     defer s.a.free(record);
@@ -281,18 +280,19 @@ pub fn enqueueCopy(s: *View, text: []const u8) !void {
 }
 
 pub fn copy(s: *View, text: []const u8) !void {
-    if (text.len == 0) return s.showFeedback("Nothing to copy");
+    if (text.len == 0) return s.showFeedback(i18n.of(s.lang).viewer.nothing_to_copy);
     s.enqueueCopy(text) catch |err| switch (err) {
-        error.ClipboardTooLarge => return s.showFeedback(too_large),
+        error.ClipboardTooLarge => return s.showFeedback(i18n.of(s.lang).viewer.copy_limit),
         else => return err,
     };
-    var buf: [64]u8 = undefined;
-    try s.showFeedback(try std.fmt.bufPrint(&buf, "copied {d} chars", .{try std.unicode.utf8CountCodepoints(text)}));
+    const msg = try @import("turn_status.zig").counted(s.a, i18n.of(s.lang).viewer.copied, try std.unicode.utf8CountCodepoints(text));
+    defer s.a.free(msg);
+    try s.showFeedback(msg);
 }
 
 pub fn copySelection(s: *View, src: anytype, span: *Selection) !void {
     var out = (span.range orelse return).extract(s.a, src) catch |err| switch (err) {
-        error.ClipboardTooLarge => return s.showFeedback(too_large),
+        error.ClipboardTooLarge => return s.showFeedback(i18n.of(s.lang).viewer.copy_limit),
         else => return err,
     };
     defer out.deinit(s.a);
@@ -311,7 +311,7 @@ pub fn copyDoc(s: *View, doc: *const Doc, text: []const u8) !void {
     while (tabs.len != 0 and tabs[0] < start) tabs = tabs[1..];
     while (tabs.len != 0 and tabs[tabs.len - 1] >= start + text.len) tabs = tabs[0 .. tabs.len - 1];
     const size = text.len - 3 * tabs.len;
-    if (size > proto.max_clipboard) return s.showFeedback(too_large);
+    if (size > proto.max_clipboard) return s.showFeedback(i18n.of(s.lang).viewer.copy_limit);
     const buf = try s.a.alloc(u8, size);
     defer s.a.free(buf);
     var out = Io.Writer.fixed(buf);

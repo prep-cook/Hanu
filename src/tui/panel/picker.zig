@@ -31,10 +31,11 @@ pub const Tree = struct {
         t.entries.deinit(a);
     }
 
-    pub fn init(a: A, r: *rt) !Tree {
+    pub fn init(a: A, r: *rt, lang: m.Language) !Tree {
+        const words = &@import("../i18n.zig").of(lang).viewer;
         var o: Tree = .{};
         errdefer o.deinit(a);
-        try o.info.replace(a, m.feedback.navigation);
+        try o.info.replace(a, words.navigation);
         const pos = r.position();
         var cursor: usize = 0;
         while (r.nextBoundary(&cursor)) |batch| {
@@ -45,7 +46,7 @@ pub const Tree = struct {
             var label: std.Io.Writer.Allocating = .init(tmp);
             const w = &label.writer;
             try w.print("#{d}", .{@backingInt(id)});
-            if (batch[0].parent_id) |p| try w.print(" <- #{d}", .{@backingInt(p)}) else try w.writeAll(" root");
+            if (batch[0].parent_id) |p| try w.print(" <- #{d}", .{@backingInt(p)}) else try w.print(" {s}", .{words.root});
             for (pos.branches) |br| if (br.head == id) try w.print(" [{s}{s}]", .{ if (std.mem.eql(u8, br.name, pos.branch)) @as([]const u8, "*") else "", br.name });
             if (batch[0].kind == .background_result) for (batch) |n| try w.print("  {s}", .{n.kind.background_result.id});
             for (batch) |n| if (n.kind == .user_message) {
@@ -175,7 +176,8 @@ pub fn render(data: anytype, ui: *View, frame: A, win: v.Window, pal: *const the
     if (logs) try data.refresh(ui);
     const n = if (logs) data.count(ui) else data.entries.items.len;
     p.selected = @min(p.selected, n -| 1);
-    const title = if (logs) "Bash calls · logs" else "Rewind · committed boundary tree";
+    const words = &@import("../i18n.zig").of(ui.lang).viewer;
+    const title = if (logs) words.calls_title else words.rewind_title;
     if (!Viewer.begin(&p.selection, win, pal, title, try frame.print("{d}/{d}", .{ @min(p.selected + 1, n), n }))) return;
     const margin = kit.marginAt(win.width);
     // Measure without a scrollbar first: reclaiming one column may free a whole row.
@@ -215,7 +217,6 @@ pub fn render(data: anytype, ui: *View, frame: A, win: v.Window, pal: *const the
     p.selection.place(port);
     p.selection.paint(pal, win, p);
     if (footer == win.height) return;
-    const words = &@import("../i18n.zig").of(ui.lang).viewer;
     if (logs and data.filter.input != null) {
         var f = kit.Footer.init(pal, win, footer, ui.ui.hits, v.Key.escape, words.cancel);
         try Viewer.prompt(frame, &f, words, data.query().line.text(), words.apply);
