@@ -64,7 +64,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
     switch (c.mode) {
         .models => {
             if (n.form) |*form| {
-                try form.draw(a, pal, kit.panel(win).child(.{ .y_off = 4, .height = height }), &words.picker);
+                try form.draw(a, pal, kit.panel(win).child(.{ .y_off = 4, .height = height }), &words.picker, null, .{});
                 hint = if (form.visible) form.warning(&words.picker) else words.picker.small;
             } else hint = w.no_entries;
         },

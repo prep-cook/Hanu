@@ -274,7 +274,6 @@ pub const strings: Strings = .{
     },
     .picker = .{
         .none = "none",
-        .model_keys = "a add   e edit",
         .switch_model = "Switch model",
         .title = "Model",
         .level = "Reasoning effort",

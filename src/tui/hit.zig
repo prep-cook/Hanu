@@ -5,7 +5,30 @@ const Mouse = @import("decoder.zig").Mouse;
 const Hit = @This();
 
 /// Node ID, call serial, immutable context file index or complete task ID.
-pub const Target = struct { id: u64 = 0, call: u16 = 0, op: u8 = 0 };
+pub const Target = struct {
+    id: u64 = 0,
+    call: u16 = 0,
+    op: u8 = 0,
+    control: Control = .key,
+    arg: u32 = 0,
+
+    pub const Control = enum(u8) { key, model, effort };
+
+    /// Qualify controls with public identities, not labels or screen positions.
+    pub fn scoped(t: Target, identity: anytype) Target {
+        var h = std.hash.Wyhash.init(t.id);
+        std.hash.autoHash(&h, identity);
+        return .{ .id = h.final() };
+    }
+
+    pub fn named(t: Target, name: []const u8) Target {
+        return .{ .id = std.hash.Wyhash.hash(t.id, name) };
+    }
+
+    pub fn pick(t: Target, control: Control, arg: usize) Target {
+        return .{ .id = t.id, .control = control, .arg = @intCast(arg) };
+    }
+};
 
 pub const Entry = struct {
     target: Target,

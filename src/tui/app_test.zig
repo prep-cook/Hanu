@@ -5255,3 +5255,55 @@ test "Chinese chat notices localize only UI text, never a command or a reply" {
         try t.expect(std.mem.find(u8, s.view.feedback.items, "copied") == null);
     };
 }
+
+test "primary model and effort clicks address terminal rows, change drafts only and hand back the mouse" {
+    const t = std.testing;
+    const Model = @import("panel/model.zig");
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var rows = [_]App.ModelChoice.Row{ .{ .model = "atlas", .effort = .low, .levels = .initMany(&.{ .low, .high }), .context_window = 0, .context_budget = 0, .price = null, .notes = null, .max_tokens = null }, undefined };
+    rows[1] = rows[0];
+    rows[1].model = "月亮";
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.terminal = &vx;
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    try app.region.start(&vx, &out.writer, 30, 60, 3);
+    for ([_]Model.Mode{ .model, .effort }) |mode| {
+        app.overlay = .{ .model = .{ .form = try Model.Form.init(&rows, "atlas", "atlas", .low, mode), .arena = .init(t.allocator), .versions = @splat(null) } };
+        const f = &app.overlay.?.model.form;
+        for ([_][]const u8{ "月亮", "月亮", "high", "high", "Esc cancel" }) |label| {
+            const model_row = std.mem.eql(u8, label, "月亮");
+            if (mode == .effort and model_row) continue;
+            try Frame.paint(&app, a, &out.writer, 30, 60, null);
+            try t.expect(!vx.state.alt_screen and vx.state.mouse and app.region.origin != 0);
+            var m_: @import("decoder.zig").Mouse = .{ .row = 0, .col = 0, .button = .left, .kind = .press };
+            var found = false;
+            for (0..vx.window().height) |y| {
+                const line = try screenRow(a, vx.window(), @intCast(y));
+                const i = std.mem.find(u8, line, label) orelse continue;
+                m_.row = @intCast(y + app.region.origin);
+                m_.col = theme.width(line[0..i]);
+                found = true;
+                break;
+            }
+            try t.expect(found);
+            try app.event(.{ .mouse = m_ });
+            m_.kind = .release;
+            try app.event(.{ .mouse = m_ });
+            if (model_row) try t.expectEqual(1, f.picker.selected);
+            if (std.mem.eql(u8, label, "high")) try t.expect(f.effort == .high);
+        }
+        try t.expect(app.overlay == null);
+        try Frame.paint(&app, a, &out.writer, 30, 60, null);
+        try t.expect(!vx.state.mouse and hits.current().len == 0);
+    }
+}

@@ -275,8 +275,17 @@ pub const Footer = struct {
     target: Hit.Target = .{},
 
     pub fn init(pal: *const Palette, w: v.Window, y: u16, hits: ?*Hit.Map, cp: u21, label: []const u8) Footer {
+        return initTarget(pal, w, y, hits, .{}, cp, label);
+    }
+
+    pub fn line(pal: *const Palette, w: v.Window, y: u16, hits: ?*Hit.Map, target: Hit.Target) Footer {
         const room = panel(w);
-        var f: Footer = .{ .pal = pal, .room = room, .y = y, .x = lead(w.width), .end = room.width, .hits = hits };
+        return .{ .pal = pal, .room = room, .y = y, .x = lead(w.width), .end = room.width, .hits = hits, .target = target };
+    }
+
+    pub fn initTarget(pal: *const Palette, w: v.Window, y: u16, hits: ?*Hit.Map, target: Hit.Target, cp: u21, label: []const u8) Footer {
+        var f = line(pal, w, y, hits, target);
+        const room = f.room;
         const text = if (theme.width(label) <= room.width) label else if (cp == 'q') "q" else "Esc";
         if (theme.width(text) <= room.width) {
             const left = room.width - theme.width(text);
@@ -304,6 +313,20 @@ pub const Footer = struct {
 
     pub fn key(f: *Footer, cp: u21, text: []const u8) void {
         f.add(.{ .codepoint = cp }, text);
+    }
+
+    pub const Span = struct { start: u16, end: ?u16 = null, cp: u21, ctrl: bool = false };
+
+    /// The caller supplies the cell ranges of the keycaps. Fit the whole
+    /// translated hint first. Delimiters between actions stay inert.
+    pub fn group(f: *Footer, label: []const u8, spans: []const Span) void {
+        const before = f.x;
+        f.add(null, label);
+        if (f.x == before) return;
+        const start = f.x - theme.width(label);
+        if (f.hits) |hits| for (spans) |span| {
+            hits.add(f.room, f.y, start + span.start, if (span.end) |end| start + end else f.x, .{ .codepoint = span.cp, .mods = .{ .ctrl = span.ctrl } }, f.target);
+        };
     }
 
     /// Fit the label with the first digit. Only the digits are targets.

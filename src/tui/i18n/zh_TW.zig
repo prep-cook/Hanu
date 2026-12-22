@@ -274,7 +274,6 @@ pub const strings: Strings = .{
     },
     .picker = .{
         .none = "無",
-        .model_keys = "a 新增   e 編輯",
         .switch_model = "切換模型",
         .title = "模型",
         .level = "推理強度",

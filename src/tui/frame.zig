@@ -47,7 +47,7 @@ pub fn Frame(comptime App: type) type {
 
         pub fn syncPointer(s: *App) bool {
             const mouse = s.pointer orelse return false;
-            const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
+            const uri = if (!s.terminal.state.alt_screen) "" else if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
             const map = s.view.ui.hits orelse if (s.hits) |hits| hits.current() else null;
             const shape: v.Mouse.Shape = if (uri.len != 0 or (map != null and map.?.at(mouse) != null)) .pointer else .default;
             if (s.terminal.screen.mouse_shape == shape) return false;
@@ -118,7 +118,7 @@ pub fn Frame(comptime App: type) type {
             const vx = s.terminal;
             s.saved = vx.state.cursor;
             try vx.enterAltScreen(w);
-            try vx.setMouseMode(w, true);
+            if (!vx.state.mouse) try vx.setMouseMode(w, true);
             try vx.resize(s.a, w, size);
         }
 
@@ -127,8 +127,11 @@ pub fn Frame(comptime App: type) type {
             try s.view.syncUi();
             const vx = s.terminal;
             const modal = fullWindow(s);
-            errdefer if (s.hits) |hits| hits.invalidate();
-            if (!modal) if (s.hits) |hits| hits.invalidate();
+            const model = s.overlay != null and s.overlay.? == .model;
+            if (model) s.overlay.?.model.busy = s.busy();
+            errdefer resetMouse(s, w) catch {};
+            if (!modal and !model) if (s.hits) |hits| hits.invalidate();
+            defer s.view.ui.hits = null;
             if (s.view.ui.fullscreen or modal) {
                 if (!vx.state.alt_screen) try enter(s, w, winsize(rows, cols));
                 if (vx.screen.width != cols or vx.screen.height != rows) {
@@ -139,7 +142,7 @@ pub fn Frame(comptime App: type) type {
                 }
                 // In fullscreen restore already put the divider in the transcript.
                 if (s.view.ui.fullscreen) s.page_break = false;
-                defer s.view.ui.hits = null;
+
                 if (modal) {
                     if (s.hits) |hits| s.view.ui.hits = hits.begin(vx.window(), s.opened.load(.monotonic));
                     const o = &s.overlay.?;
@@ -147,17 +150,23 @@ pub fn Frame(comptime App: type) type {
                     try o.render(&s.view, a, vx.window(), s.view.palette());
                 } else {
                     try chrome.render(&s.view, a, vx.window(), &s.editor);
+                    if (model) if (s.hits) |hits| {
+                        s.view.ui.hits = hits.begin(vx.window(), s.opened.load(.monotonic));
+                    };
                     if (panel(s)) |o| try o.render(&s.view, a, vx.window().child(.{ .y_off = panelKeep(o, rows, cols) }), s.view.palette());
                 }
                 _ = syncPointer(s);
                 try vx.render(w);
-                if (modal) if (s.hits) |hits| {
+                if (modal or model) if (s.hits) |hits| {
                     try w.flush();
                     hits.publish();
                 };
                 return;
             }
             if (vx.state.alt_screen) try leaveOverlay(s, w, rows, cols);
+            if (model != vx.state.mouse) {
+                if (model) try vx.setMouseMode(w, true) else try resetMouse(s, w);
+            }
             const r = &s.region;
             const reprint = switch (r.change(rows, cols)) {
                 .none => false,
@@ -189,6 +198,11 @@ pub fn Frame(comptime App: type) type {
                 const keep = panelKeep(o, r.rows, r.cols);
                 top = keep;
                 cover = r.tail.items.len -| keep;
+                // This sheet already uses terminal coordinates. After settle,
+                // row y is copied to y - origin in the region at origin.
+                if (model) if (s.hits) |hits| {
+                    s.view.ui.hits = hits.begin(live, s.opened.load(.monotonic));
+                };
                 try o.render(&s.view, a, live.child(.{ .y_off = top }), s.view.palette());
             } else {
                 try chrome.render(&s.view, a, live, &s.editor);
@@ -210,11 +224,19 @@ pub fn Frame(comptime App: type) type {
             if (live.screen.cursor_vis and cursor.row >= top and cursor.row < r.rows) {
                 win.showCursor(cursor.col, cursor.row - r.origin);
             } else win.hideCursor();
+            if (model) _ = syncPointer(s);
             try vx.render(out);
+            // With no cell or cursor change vaxis emits nothing, leaving our
+            // sync_set buffered. Close it before flushing the picker map.
+            if (model and !reprint and out.end != 0) try out.writeAll(v.ctlseqs.sync_reset);
             if (reprint) {
                 try w.writeAll(whole.written());
                 try w.flush();
             }
+            if (model) if (s.hits) |hits| {
+                try w.flush();
+                hits.publish();
+            };
         }
 
         fn copyRow(win: v.Window, to: usize, src: v.Window, from: usize) void {
@@ -244,16 +266,23 @@ pub fn Frame(comptime App: type) type {
             }
         }
 
-        /// Back to the primary screen: mouse reporting off, the default pointer,
-        /// the cursor where vaxis left it, then a full repaint of the region.
-        pub fn leaveOverlay(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
+        pub fn resetMouse(s: *App, w: *Io.Writer) !void {
             const vx = s.terminal;
-            try vx.setMouseMode(w, false);
-            vx.state.mouse = false; // vaxis leaves the flag set when it turns reporting off
+            s.pointer = null;
+            if (s.hits) |hits| hits.invalidate();
             if (vx.screen_last.mouse_shape != .default) try w.print(v.ctlseqs.osc22_mouse_shape, .{"default"});
             vx.screen.mouse_shape = .default;
             vx.screen_last.mouse_shape = .default;
-            s.pointer = null;
+            if (vx.state.mouse) {
+                try vx.setMouseMode(w, false);
+                vx.state.mouse = false; // vaxis leaves the flag set
+            }
+        }
+
+        /// Restore the saved primary cursor before repainting the region.
+        pub fn leaveOverlay(s: *App, w: *Io.Writer, rows: u16, cols: u16) !void {
+            const vx = s.terminal;
+            try resetMouse(s, w);
             try vx.exitAltScreen(w);
             vx.state.cursor = s.saved;
             // Resized meanwhile: paint reprints, or finds a taller region from the

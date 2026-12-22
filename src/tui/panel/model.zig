@@ -8,6 +8,7 @@ const Picker = @import("picker.zig");
 const List = @import("../list_cursor.zig");
 const Doc = @import("../render_text.zig");
 const theme = @import("../theme.zig");
+const Hit = @import("../hit.zig");
 const kit = @import("../ui.zig");
 const i18n = @import("../i18n.zig");
 const Words = i18n.Strings.Picker;
@@ -20,7 +21,8 @@ const limit = 6;
 arena: std.heap.ArenaAllocator,
 versions: [4]?[32]u8,
 form: Form,
-notice: union(enum) { none, text: Text, not_default } = .none,
+busy: bool = false,
+notice: union(enum) { none, text: Text, apply: Text, not_default } = .none,
 message: [128]u8 = undefined,
 
 pub const outcome_capacity = blk: {
@@ -93,6 +95,32 @@ pub const Form = struct {
         if (was != f.picker.selected) f.effort = f.row().effort;
     }
 
+    pub fn target(f: *const Form, base: Hit.Target) Hit.Target {
+        return base.scoped(.{ f.mode, f.effort }).named(f.row().model);
+    }
+
+    pub fn ready(f: *const Form) bool {
+        return f.visible and f.row().disabled == null and f.effort != null;
+    }
+
+    pub fn pick(f: *Form, base: Hit.Target, t: Hit.Target) bool {
+        if (!f.visible) return false;
+        const current = f.target(base);
+        const i = t.arg;
+        switch (t.control) {
+            .model => {
+                if (f.mode == .effort or i >= f.rows.len or current.named(f.rows[i].model).id != t.id) return false;
+                f.move(@as(i64, i) - @as(i64, @intCast(f.picker.selected)));
+            },
+            .effort => {
+                if (current.id != t.id or i >= levels.len or !f.row().levels.contains(levels[i])) return false;
+                f.effort = levels[i];
+            },
+            else => return false,
+        }
+        return true;
+    }
+
     pub fn key(f: *Form, k: v.Key, pasted: bool) Action {
         if (pasted) return .none;
         if (f.mode == .embedded) {
@@ -110,7 +138,7 @@ pub const Form = struct {
             '[', v.Key.left => f.step(-1, true),
             ']', v.Key.right => f.step(1, true),
             v.Key.enter, 's' => {
-                if (!f.visible or f.row().disabled != null or f.effort == null) return .none;
+                if (!f.ready()) return .none;
                 if (k.codepoint == v.Key.enter) return .accept;
                 if (f.mode != .embedded) return .session;
             },
@@ -127,23 +155,26 @@ pub const Form = struct {
         return if (f.effort == null) words.required else "";
     }
 
-    fn drawLevels(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, y: u16, words: *const Words) !void {
+    fn drawLevels(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, y: u16, words: *const Words, hits: ?*Hit.Map, base: Hit.Target) !void {
         var x = pal.write(w, y, kit.item_x, kit.glyph.effort, .{ .fg = pal.accent });
-        for (levels) |level| {
+        for (levels, 0..) |level, i| {
             if (!f.row().levels.contains(level)) continue;
             const chosen = level == f.effort;
             const name = if (f.mode == .embedded and level == .none) words.none else @tagName(level);
             const label = if (chosen) try a.print("[{s}]", .{name}) else name;
-            x = pal.write(w, y, x + 2, label, .{ .fg = if (chosen) pal.focus else pal.subtle, .bold = chosen });
+            const start = x + 2;
+            if (theme.width(label) > w.width -| start) break;
+            x = pal.write(w, y, start, label, .{ .fg = if (chosen) pal.focus else pal.subtle, .bold = chosen });
+            if (hits) |map| map.add(w, y, start, x, .{ .codepoint = 0 }, f.target(base).pick(.effort, i));
         }
     }
 
     /// The heading and the inserted effort line do not count toward the page.
-    pub fn draw(f: *Form, a: A, pal: *const theme.Palette, w: v.Window, words: *const Words) !void {
+    pub fn draw(f: *Form, a: A, pal: *const theme.Palette, w: v.Window, words: *const Words, hits: ?*Hit.Map, base: Hit.Target) !void {
         f.visible = false;
         if (w.width < 56 or w.height == 0) return;
         if (f.mode == .effort) {
-            try f.drawLevels(a, pal, w, 0, words);
+            try f.drawLevels(a, pal, w, 0, words, hits, base);
             f.visible = true;
             return;
         }
@@ -175,6 +206,7 @@ pub const Form = struct {
         var y: u16 = 1;
         for (cells[0..page], top..) |c, i| {
             const selected = i == f.picker.selected;
+            if (hits) |map| map.item(w, y, false, f.target(base).named(f.rows[i].model).pick(.model, i));
             const bg = kit.listRow(pal, w, y, selected, .default);
             const style: v.Style = .{ .fg = if (selected) pal.focus else if (f.rows[i].disabled != null) pal.muted else pal.text, .bg = bg, .bold = selected };
             _ = pal.write(w, y, kit.item_x, try kit.cut(a, c.id, id_width), style);
@@ -184,7 +216,7 @@ pub const Form = struct {
             _ = kit.flushRight(pal, w, y, c.price, subtle, 0);
             y += 1;
             if (selected) {
-                try f.drawLevels(a, pal, w, y, words);
+                try f.drawLevels(a, pal, w, y, words, hits, base);
                 y += 1;
             }
         }
@@ -238,7 +270,8 @@ pub fn height(p: *const Panel) u16 {
     return if (p.form.mode == .effort) 8 else 10 + @as(u16, @intCast(@min(limit, p.form.rows.len)));
 }
 
-pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: *const Words) !void {
+pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings: *const i18n.Strings, hits: ?*Hit.Map) !void {
+    const words = &strings.picker;
     const f = &p.form;
     const effort = f.mode == .effort;
     pal.canvas(win);
@@ -247,7 +280,7 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: 
     const h = win.height;
     f.visible = false;
     if (h >= (if (effort) @as(u16, 8) else 11)) {
-        try f.draw(a, pal, w.child(.{ .y_off = 3, .height = if (effort) 1 else h - 8 }), words);
+        try f.draw(a, pal, w.child(.{ .y_off = 3, .height = if (effort) 1 else h - 8 }), words, hits, .{});
     }
     if (!f.visible) {
         _ = pal.write(w, 0, kit.lead(w.width), words.small, .{ .fg = pal.warning });
@@ -266,7 +299,7 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: 
     if (!effort and f.picker.selected != f.live) _ = kit.dim(pal, w, h - 4, kit.item_x, words.replay);
     const notice = switch (p.notice) {
         .none => f.warning(words),
-        .text => |text| text,
+        .text, .apply => |text| text,
         .not_default => blk: {
             const room = w.width - kit.item_x - 1;
             const suffix = if (theme.width(words.not_default) + @min(theme.width(name), 8) <= room)
@@ -276,14 +309,39 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, words: 
             break :blk try a.print("{s} {s}", .{ try kit.cut(a, name, room -| theme.width(suffix)), suffix });
         },
     };
+    const target = f.target(.{});
+    const can_apply = f.ready() and !p.busy;
     if (notice.len != 0) {
-        _ = pal.write(w, h - 3, kit.item_x, notice, .{ .fg = pal.warning });
-    } else if (effort) {
-        _ = kit.hints(pal, w, h - 3, kit.item_x, &.{words.cycle}, .default);
+        const right = pal.write(w, h - 3, kit.item_x, notice, .{ .fg = pal.warning });
+        if (hits) |map| {
+            if (p.notice == .none and f.row().disabled == null and f.effort == null) {
+                // Only fixed keycaps in the translated prompt, never model names.
+                for ([_]Text{ "←", "→" }, [_]u21{ v.Key.left, v.Key.right }) |cap, cp| {
+                    const index = std.mem.find(u8, words.required, cap) orelse continue;
+                    const x = kit.item_x + theme.width(words.required[0..index]);
+                    if (x < right) map.add(w, h - 3, x, x + 1, .{ .codepoint = cp }, target);
+                }
+            } else if (can_apply and (p.notice == .apply or p.notice == .not_default)) {
+                if (std.mem.findLast(u8, notice, " s ")) |index| {
+                    const x = kit.item_x + theme.width(notice[0 .. index + 1]);
+                    if (x < right) map.add(w, h - 3, x, x + 1, .{ .codepoint = 's' }, target);
+                }
+            }
+        }
     } else {
-        _ = kit.hints(pal, w, h - 3, kit.item_x, &.{ words.move, words.cycle, words.model_keys }, .default);
+        var hints = kit.Footer.line(pal, win, h - 3, hits, target);
+        if (!effort and f.rows.len > 1) hints.group(words.move, &.{ .{ .start = 0, .end = 1, .cp = v.Key.up }, .{ .start = 1, .cp = v.Key.down } });
+        if (f.row().levels.count() > 1) hints.group(words.cycle, &.{ .{ .start = 0, .end = 1, .cp = v.Key.left }, .{ .start = 1, .cp = v.Key.right } });
+        if (!effort and !p.busy) {
+            hints.key('a', strings.config.add);
+            hints.key('e', strings.config.modify);
+        }
     }
-    kit.footer(pal, win, h - 1, &.{ words.save, words.session }, &.{words.cancel});
+    var footer = kit.Footer.initTarget(pal, win, h - 1, hits, target, v.Key.escape, words.cancel);
+    if (can_apply) {
+        footer.key(v.Key.enter, words.save);
+        footer.key('s', words.session);
+    }
 }
 
 pub fn request(p: *const Panel, a: A, save: bool) !Model.Choice {

@@ -16,6 +16,7 @@
 | 正在执行的 Bash 命令 | 主视图在对话记录下方显示命令条数和最新命令。按 `Ctrl+O` 查看实时输出。命令失败时，主视图保留最后几行输出。使用 Responses 的 Advisor 可按 `Ctrl+B` 将正在执行的命令转到后台。命令执行超过 2 秒后，状态行显示按键提示。在 tmux 中需连按两次 `Ctrl+B`。 |
 | Bash 日志 | `Ctrl+P` 单次调用打开 Pager，多次调用打开 `/logs`。`/logs` 中 `f` 筛选失败/异常，`/` 实时过滤，`↑`/`↓` 选择，`Enter` 打开，`c` 查看完整命令，`b`/`Esc` 返回。Pager 中 `/` 搜索（智能大小写：小写可匹配任意大小写），`Home`/`End` 跳到首尾 512 KiB。 |
 | 在全窗口视图中点击 | 在 `/help`、`/logs`、`/context`、`/rewind`、Bash 命令和日志查看器、进度面板和 `Ctrl+O` 查看器中，点击底部的操作标签相当于按一次对应的键。点击列表行可选中该行。点击已选中的行（包括默认选中行）相当于按 `Enter`。在 `/rewind` 中，这会回到该节点。窗口较窄时，部分标签会隐藏，按键仍然可用。 |
+| 点击 `/model` 和 `/effort` | 点击模型或推理强度只修改草稿。点击 `Enter` 提示可保存，点击 `s` 提示可仅应用于当前会话。面板打开时，滚轮控制选择器，Hanu 接收整个窗格的鼠标事件。只有按住终端的选择修饰键才能拖选文本。通常用 `Shift`，部分 macOS 终端用 `Option`。关闭面板后，终端恢复正常滚动和选择。 |
 | 复制与链接 | 主视图的鼠标选择和 `Cmd`/`Ctrl`+点击链接由终端处理。全窗口视图中，左键拖选、双击或三击松手时经 OSC 52 复制，`y` 复制选区或已载入文本；`/copy`、`/copy code`、`/copy bash` 分别复制最近回答、代码块和完整 Bash 输出。`Ctrl`+点击打开链接（macOS 用 `open`，Linux 用 `xdg-open`，SSH 或无图形环境回退为 OSC 52 复制）。 |
 | 分支与恢复 | `/rewind` 打开边界选择器（`Enter` 确认），`/rewind ID` 直接跳转，`/branch NAME [ID]` 新建或切换分支，`/clear` 回到根，`/ack-effects` 在你核实后解锁崩溃遗留副作用，不会重新执行命令。 |
 | Advisor 后台任务 | 仅限使用 Responses 的交互式 `hanu advisor`。模型在 Bash 中用 `hanu task watch --timeout-s N -- '<cmd>'`（1–86400 秒）和 `hanu task cancel ID` 暂存启动和取消请求。每个用户周期最多自动请求 6 次。TUI 显示 `N tasks`，按槽号列出前几项，用 `+N` 表示隐藏的任务数。`/bg ls` 列出前 100 个任务。用 `/bg cancel ID` 或 `/bg cancel all` 停止任务，用 `/pager bg-…` 查看归档。这样启动的 Hanu worker 使用自己的密钥：在用户配置中设置 `worker_api_key_env`（或 `HANU_WORKER_API_KEY_ENV`），值为保存该密钥的环境变量名。Bash 可以读取该密钥，父层密钥不会进入 Bash，worker 也不会再向下传递。 |

@@ -235,7 +235,6 @@ pub const Sessions = struct {
 pub const Picker = struct {
     none: []const u8,
     switch_model: []const u8,
-    model_keys: []const u8,
     title: []const u8,
     level: []const u8,
     running: []const u8,

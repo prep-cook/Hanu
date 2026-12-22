@@ -142,6 +142,10 @@ pub const Overlay = union(enum) {
     pub fn resolve(o: *Overlay, ui: *View, e: @import("../hit.zig").Entry) !bool {
         const id = e.target.id;
         switch (o.*) {
+            .model => |*p| {
+                if (e.cp != 0) return p.form.target(.{}).id == id;
+                if (p.form.pick(.{}, e.target)) p.notice = .none;
+            },
             .logs => |*p| {
                 if (p.remap != null and e.cp != 'q') return false;
                 if (e.cp == 0) {
@@ -251,7 +255,7 @@ pub const Overlay = union(enum) {
             .transcript => try history.viewer(ui, &ui.ui.transcript, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
             .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items),
-            .model => |*p| try p.render(frame, win, pal, &i18n.of(ui.lang).picker),
+            .model => |*p| try p.render(frame, win, pal, i18n.of(ui.lang), ui.ui.hits),
             .settings => |*p| try p.render(frame, win, pal, .{
                 .lang = ui.lang,
                 .status = ui.selection_info,
