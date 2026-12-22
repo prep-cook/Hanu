@@ -928,3 +928,33 @@ test "a pasted tab stays one character four columns wide through moves, undo, hi
     defer h.a.free(sent);
     try t.expectEqualStrings(log, sent);
 }
+
+test "keypad keys of the kitty protocol are the main keys, modifiers kept" {
+    const Keys = struct {
+        k: v.Key = undefined,
+        pub fn event(s: *@This(), e: Event) !void {
+            s.k = e.key.k;
+        }
+    };
+    const t = std.testing;
+    var h: Keys = .{};
+    var dec: Decoder = .{};
+    const K = v.Key;
+    for ([_]u21{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '/', '*', '-', '+', K.enter, '=', ',', K.left, K.right, K.up, K.down, K.page_up, K.page_down, K.home, K.end }, K.kp_0..) |want, cp| {
+        var buf: [32]u8 = undefined;
+        try dec.feed(&h, try std.fmt.bufPrint(&buf, "\x1b[{d}u", .{cp}));
+        try t.expect(h.k.matchExact(want, .{}));
+        try dec.feed(&h, try std.fmt.bufPrint(&buf, "\x1b[{d};133u", .{cp})); // Ctrl with Num Lock
+        try t.expect(h.k.matches(want, .{ .ctrl = true }));
+    }
+    try dec.feed(&h, "\x1b[57426u");
+    try t.expect(h.k.matchExact(K.delete, .{}));
+    var c: Capture = .{ .a = t.allocator };
+    defer c.e.deinit(c.a);
+    defer t.allocator.free(c.last);
+    try dec.feed(&c, "\x1b[57400u\x1b[57413u\x1b[57401u\x1b[57414;3u\x1b[57405u\x1b[57414u");
+    try t.expectEqualStrings("1+2\n6", c.last);
+    // The same codepoints as text are icon glyphs.
+    try dec.feed(&c, "\u{e046}\x1b[200~\u{e046}\x1b[201~");
+    try t.expectEqualStrings("\u{e046}\u{e046}", c.e.bytes.items);
+}
