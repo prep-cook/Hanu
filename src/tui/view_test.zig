@@ -1194,14 +1194,14 @@ test "turn summaries count every call even for repeated reads and pluralize time
     try t.expect(mem.endsWith(u8, view.blocks.items[view.blocks.items.len - 1].doc.text.items, " · 1 call · 1 timeout"));
 }
 
-test "working and retry breathe one cell per frame and static states do not animate" {
+test "working and retry steam in one cell and static states do not animate" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const w = try testWindow(a, 110, 8);
     var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const expected = [_][]const u8{ "·", "∘", "○", "◎", "◉", "●", "◉", "◎", "○", "∘", "·" };
+    const expected = [_][]const u8{ "∼", "≈", "≋", "≈", "∼" };
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     for ([_]bool{ false, true }) |retry| {
         if (retry) try projection.update(&view, .{ .retrying = .{
@@ -1219,7 +1219,7 @@ test "working and retry breathe one cell per frame and static states do not anim
             try t.expectEqualStrings(glyph, icon.char.grapheme);
             try t.expectEqual(1, icon.char.width);
             try t.expectEqual(1, theme.width(glyph));
-            try t.expectEqual(if (retry) view.palette().warning else view.palette().accent, icon.style.fg);
+            try t.expectEqual(view.palette().warning, icon.style.fg);
             try t.expectEqualStrings(glyph, kit.spin(elapsed + frame_ms - 1));
             const label = if (retry) " retry 2/3 in " else try a.print(" {s}…", .{@import("i18n.zig").of(.en).turn.live[view.turn.verb]});
             try t.expect(mem.startsWith(u8, try rowText(a, w, 6), try a.print("{s}{s}", .{ glyph, label })));
@@ -1227,7 +1227,7 @@ test "working and retry breathe one cell per frame and static states do not anim
         view.reduced_motion = true;
         for ([_]i64{ 0, frame_ms, 5 * frame_ms }) |elapsed| {
             try chrome.statusLine(&view, a, w, 6, view.began + elapsed, .{}, .{});
-            try t.expectEqualStrings("◈", w.readCell(0, 6).?.char.grapheme);
+            try t.expectEqualStrings("≋", w.readCell(0, 6).?.char.grapheme);
         }
         view.reduced_motion = false;
     }
