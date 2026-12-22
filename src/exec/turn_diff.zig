@@ -248,7 +248,10 @@ const Scan = struct {
         // Exclude a sweep between mkdir and flock, not between concurrent captures.
         const guard: Io.File = .{ .handle = parent.handle, .flags = .{ .nonblocking = false } };
         const dir = blk: {
-            if (!try guard.tryLock(io, .shared)) return error.ConcurrencyUnavailable;
+            while (!try guard.tryLock(io, .shared)) {
+                try s.check();
+                try io.sleep(.fromMilliseconds(5), .awake);
+            }
             defer guard.unlock(io);
             try parent.createDir(io, &name, .fromMode(0o700));
             errdefer parent.deleteDir(io, &name) catch {};
