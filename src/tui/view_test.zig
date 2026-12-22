@@ -2172,13 +2172,13 @@ test "turn files: escapes in paths and hunks stay literal; narrow CJK headers el
     var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer view.deinit();
     const hostile = [_]m.TurnFiles.File{
-        .{ .path = "a\x1b]0;pwn\x07\nb\xc2\x9b\xff\\c", .status = .M, .added = 2, .deleted = 0, .hunks = "@@ -0,0 +1,2 @@\n+\x1b]2;title\n+\x1b[31mred\x1b[0m \x9b2J\r\n" },
+        .{ .path = "a\x1b]0;pwn\x07\nb\xc2\x9b\xff\\c", .status = .M, .added = 2, .deleted = 0, .hunks = "@@ -0,0 +1,2 @@\n+\x1b]2;title\n+\x1b[31mred\x1b[0m \x9b2J\xc2\x9b2J\r\n" },
     };
     try projection.appendFiles(&view, .{ .head = @fromBackingInt(1), .files = &hostile });
     const rows = try committedRows(a, &view, 60);
     try t.expectEqualStrings("  a\\x1b]0;pwn\\x07\\nb\\xc2\\x9b\\xff\\\\c  +2 −0", rows[0]);
     try t.expectEqualStrings("     +", rows[2]);
-    try t.expectEqualStrings("     +red", rows[3]);
+    try t.expectEqualStrings("     +red �2J", rows[3]);
     const doc = &view.blocks.items[view.blocks.items.len - 1].files.?.list.items[0].doc;
     try t.expect(mem.findAny(u8, doc.text.items, "\x1b\x07\r") == null);
     try t.expectEqual(0, doc.runs.items.len);
