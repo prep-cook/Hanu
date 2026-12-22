@@ -586,7 +586,7 @@ class Terminal:
         assert s.x == 2 + len(draft), (s.y, s.x, s.lines())
         assert '\n'.join(s.history()).count(marker) == 1, s.history()
         assert self.raw.count(b'\x1b[?1002;1003;1004;1006h') == self.raw.count(b'\x1b[?1002;1003;1004;1006;1016l') > 0
-        assert b'\x1b[?1002' not in self.raw.split(b'\x1b[?1049l')[-1]
+        assert not s.mouse_modes, s.mouse_modes  # /resume captures on the primary screen until it closes
 
     def until(self, start, needles, seconds=12):
         end = time.monotonic() + seconds

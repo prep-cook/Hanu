@@ -5,7 +5,7 @@ session header still above it; `hanu --resume` without an id opens it at start."
 import json, os, pathlib, subprocess, sys, termios, threading, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fixture
-from fixture import Lab, Terminal, answer, complete, setup, users, wait
+from fixture import Lab, Terminal, answer, click, complete, setup, users, wait
 
 
 def sessions():
@@ -76,6 +76,77 @@ def edges(lab):
     print('PASS empty, single and only unreadable rows; arrows and Enter', flush=True)
 
 
+def guards(lab):
+    """A click holds off a different control for 500 ms, whatever happened in between."""
+    def rows(t):
+        t.pump(.03)
+        return t.screen.lines()
+
+    def see(t, needle):
+        wait(lambda: any(needle in line for line in rows(t)), needle, 8)
+        return t.screen.lines()
+
+    for name in ('keep old', 'keep mid', 'drop new'):
+        lab.cli('-n', name, '-p', name, '--json-events')
+
+    def still_open(t, at, keys):
+        os.write(t.fd, keys)
+        t.pump(.4)
+        assert any('Resume session' in line for line in rows(t)), t.screen.lines()
+        assert b'Hanu session' not in t.raw[at:], 'the click opened a session'
+
+    with Terminal('click-guard', ('--resume',)) as t:
+        see(t, '❯ drop new')
+        os.write(t.fd, b'\x1b[B')
+        lines = see(t, '❯ keep mid')
+        report = click(lines, lines.index('    drop new'), 'drop new')
+        for _ in range(3):
+            at = len(t.raw)
+            os.write(t.fd, report)
+            first = time.monotonic()
+            see(t, '❯ drop new')
+            os.write(t.fd, b'keep')
+            see(t, '⌕ keep')
+            see(t, '❯ keep mid')
+            time.sleep(.15)
+            quick = time.monotonic() - first < .45
+            if quick:
+                break
+            os.write(t.fd, b'\x15\x1b[B')  # too slow to prove anything: start over
+            see(t, '❯ keep mid')
+        assert quick, 'no click within 500 ms'
+        still_open(t, at, report)
+        os.write(t.fd, b'\x1b')
+        see(t, 'type to search')
+        os.write(t.fd, b'\x1b')
+        see(t, 'Message Hanu')
+
+    with Terminal('preview-guard', ('--resume',)) as t:
+        see(t, '❯ drop new')
+        t.repaint(30, 120, lambda lines: '❯ drop new' in '\n'.join(lines))
+        os.write(t.fd, b' ')
+        lines = see(t, 'Esc back')
+        report = click(lines, len(lines) - 1, 'Esc back')
+        for _ in range(3):
+            at = len(t.raw)
+            os.write(t.fd, report)
+            first = time.monotonic()
+            see(t, 'Enter resume · Ctrl+R')
+            time.sleep(.15)
+            quick = time.monotonic() - first < .45
+            if quick:
+                break
+            os.write(t.fd, b' ')
+            see(t, 'Esc back')
+        assert quick, 'no click within 500 ms'
+        still_open(t, at, report)
+        os.write(t.fd, b'\x1b')
+        see(t, 'Message Hanu')
+    for sid in sessions():
+        lab.cli('session', 'rm', sid)
+    print('PASS clicks within 500 ms of a reload or a closed preview open nothing', flush=True)
+
+
 def main():
     setup()
 
@@ -104,6 +175,7 @@ def main():
 
     with Lab('resume-picker', reply) as lab:
         edges(lab)
+        guards(lab)
         first = lab.cli('-n', 'alpha', '-p', 'FIRST', '--json-events')[0]['start']['session_id']
         with Terminal('resume-picker') as term:
             term.submit('SECOND')
@@ -191,13 +263,20 @@ def main():
             # /resume again and switch: discard this scratch directory before exec.
             at = len(term.raw)
             os.write(term.fd, b'/resume\r')
-            wait(lambda: term.pump(.02) or any('Resume session' in line for line in term.screen.lines()), 'Resume session', 8)
-            os.write(term.fd, b'alp')
-            wait(lambda: term.pump(.02) or any('⌕ alp' in line for line in term.screen.lines()), 'filter', 8)
-            os.write(term.fd, b'\r')
+            wait(lambda: term.pump(.02) or '    SECOND' in term.screen.lines(), 'Resume session', 8)
+            term.pump(.1)
+            # A click selects the row, a click on the selected row opens it.
+            lines = term.screen.lines()
+            assert term.screen.mouse_modes and '    SECOND' in lines, lines
+            report = click(lines, lines.index('    SECOND'), 'SECOND')
+            os.write(term.fd, report)
+            wait(lambda: term.pump(.02) or '  ❯ SECOND' in term.screen.lines(), 'click selects', 8)
+            os.write(term.fd, report)
             term.until(at, [b'Hanu session not saved:'])
             term.until(term.raw.find(b'Hanu session not saved:', at), [term.osc('idle')])
             term.pump(.3)
+            assert not term.screen.mouse_modes, term.screen.mouse_modes
+            assert any('SECOND' in line for line in term.screen.history() + term.screen.lines()), term.screen.lines()
             after = sessions()
             assert len(after) == len(before) and before == after, (after, before)
             # The old process restored the terminal before exec: the new one saved cooked

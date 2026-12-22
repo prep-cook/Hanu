@@ -4,6 +4,9 @@ const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const theme = @import("../theme.zig");
 const kit = @import("../ui.zig");
+const Hit = @import("../hit.zig");
+const i18n = @import("../i18n.zig");
+const Mouse = @import("../decoder.zig").Mouse;
 const projection = @import("../projection.zig");
 const View = @import("../view.zig");
 const A = std.mem.Allocator;
@@ -252,7 +255,7 @@ test "resume picker: two-line entries, the title, the search and scope lines and
     var s = try init(testing.allocator, &list, local);
     defer s.deinit();
     const w = try testWindow(a, 120, 30);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings(kit.glyph.edge, w.readCell(0, 0).?.char.grapheme);
     try testing.expectEqualStrings("  Resume session", try rowText(a, w, 1));
     try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " type to search", try rowText(a, w, 3));
@@ -280,13 +283,13 @@ test "resume picker: two-line entries, the title, the search and scope lines and
 
     // At 80 columns the hints wrap at whole pairs.
     const narrow = try testWindow(a, 80, 30);
-    try s.render(a, narrow, pal, "");
+    try s.render(a, narrow, pal, "", null);
     try testing.expectEqualStrings("  ↑/↓ move · Space preview · Enter resume · Ctrl+R rename", try rowText(a, narrow, 28));
     try testing.expectEqualStrings("  Ctrl+B current branch · Ctrl+W all worktrees · Esc close", try rowText(a, narrow, 29));
 
     // A search shows on its line.
     _ = try s.key(.{ .codepoint = 'r', .text = "readme" }, true);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " readme", try rowText(a, w, 3));
     try testing.expectEqualStrings("  " ++ kit.glyph.select ++ " write the README", try rowText(a, w, 6));
 }
@@ -303,7 +306,7 @@ test "resume picker: a CJK title is cut on a whole character at 40, 80 and 120 c
     for ([_]u16{ 40, 80, 120 }) |width| {
         // At 40 columns the key hints take five rows.
         const w = try testWindow(a, width, 20);
-        try s.render(a, w, pal, "");
+        try s.render(a, w, pal, "", null);
         const row = try rowText(a, w, 9);
         try testing.expect(mem.startsWith(u8, row, "  " ++ kit.glyph.select ++ " 訓練鬥地主模型"));
         // The title ends before the last column, on an ellipsis when cut, and no wide glyph is split.
@@ -328,7 +331,7 @@ test "resume picker: a long list scrolls with the selection and keeps it in view
     var s = try init(testing.allocator, &list, .{ .current = "s00", .now_ms = noon });
     defer s.deinit();
     const w = try testWindow(a, 80, 24);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     // Rows 6 to 20 hold five entries of three rows.
     try testing.expectEqual(5, s.list.page);
     const selected = struct {
@@ -342,12 +345,12 @@ test "resume picker: a long list scrolls with the selection and keeps it in view
     };
     for ([_]u21{ v.Key.page_down, v.Key.page_down, v.Key.down, v.Key.end, v.Key.page_up, v.Key.home }) |c| {
         _ = try press(&s, c);
-        try s.render(a, w, pal, "");
+        try s.render(a, w, pal, "", null);
         const y = (try selected.row(a, w, s.index.chosen().?.id)) orelse return error.SelectionOffScreen;
         try testing.expect(y >= 6 and y < 21);
     }
     _ = try press(&s, v.Key.end);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("s29", s.index.chosen().?.id);
     try testing.expectEqual(25, s.list.top);
 }
@@ -377,7 +380,7 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     try projection.replay(tv, &refs);
     try s.showTranscript("", "named567", tv, 80, try s.previewFacts(a, s.index.chosen().?, &refs));
     const w = try testWindow(a, 80, 20);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expect(tv.current(&tv.ui.transcript));
     try testing.expect(tv.ui.transcript.fold == .expanded and tv.ui.chat.laid_blocks == 0);
     _ = try press(&s, v.Key.home);
@@ -388,7 +391,7 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     try testing.expectEqualStrings(kit.glyph.rule, w.readCell(0, 17).?.char.grapheme);
     try testing.expectEqualStrings("  5h ago · 4 messages", try rowText(a, w, 18));
     try testing.expectEqualStrings("  ↑/↓ scroll · Enter resume · Esc back", try rowText(a, w, 19));
-    try s.render(a, try testWindow(a, 80, 6), pal, "");
+    try s.render(a, try testWindow(a, 80, 6), pal, "", null);
     try testing.expect(tv.ui.transcript.selection.port.top > 0);
     _ = try press(&s, v.Key.home);
     try testing.expect(tv.ui.transcript.anchor != null and tv.ui.chat.anchor == null);
@@ -432,7 +435,7 @@ test "resume picker: Ctrl+R renames the selection in place; Enter saves a valid 
     for (0..6) |_| _ = try press(&s, v.Key.backspace);
     try typeText(&s, "v2");
     const w = try testWindow(a, 80, 20);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  " ++ kit.glyph.select ++ " billingv2", try rowText(a, w, 6));
     try testing.expectEqualStrings("  Enter save · Esc cancel", try rowText(a, w, 19));
     const act = try press(&s, v.Key.enter);
@@ -447,7 +450,7 @@ test "resume picker: Ctrl+R renames the selection in place; Enter saves a valid 
     try typeText(&s, " padded");
     try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
     try testing.expectEqual(Mode.rename, s.mode);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expect(mem.startsWith(u8, try rowText(a, w, 19), "  Invalid name: use 1 to 64 printable bytes"));
     // A session another Hanu took meanwhile: the app refuses and marks it.
     _ = try press(&s, v.Key.escape);
@@ -480,14 +483,14 @@ test "resume picker: Ctrl+A asks for every project; entries elsewhere show their
     // Without a launch directory a session elsewhere cannot be resumed.
     try testing.expectEqual(State.damaged, s.index.entries[3].state);
     const w = try testWindow(a, 120, 20);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  Resume session", try rowText(a, w, 1));
     try testing.expectEqualStrings("  All projects · 4 sessions", try rowText(a, w, 2));
     try testing.expectEqualStrings("    1h ago · ~/code/Hanu", try rowText(a, w, 10));
     try testing.expectEqualStrings("    2h ago · ~/work/a-very-long-project-directory-name/sub", try rowText(a, w, 13));
     try testing.expect(mem.find(u8, try rowText(a, w, 18), "Ctrl+A this folder") != null);
     const narrow = try testWindow(a, 40, 20);
-    try s.render(a, narrow, pal, "");
+    try s.render(a, narrow, pal, "", null);
     const cut_row = try rowText(a, narrow, 13);
     try testing.expectEqualStrings("    2h ago · " ++ kit.glyph.ellipsis ++ "oject-directory-name/sub", cut_row);
     // It ends at the right margin.
@@ -510,19 +513,19 @@ test "resume picker: an empty list, a search that matches nothing, and a tiny wi
     _ = try ctrl(&s, 'r');
     try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
     const w = try testWindow(a, 40, 14);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("    No sessions", try rowText(a, w, 6));
     const list = sample();
     var t2 = try init(testing.allocator, &list, local);
     defer t2.deinit();
     _ = try t2.key(.{ .codepoint = 'q', .text = "qqq" }, true);
     const wide = try testWindow(a, 80, 14);
-    try t2.render(a, wide, pal, "");
+    try t2.render(a, wide, pal, "", null);
     try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " qqq", try rowText(a, wide, 3));
     try testing.expectEqualStrings("", try rowText(a, wide, 4));
     try testing.expectEqualStrings("  No sessions match \"qqq\"", try rowText(a, wide, 5));
     try testing.expectEqualStrings("  Esc clear", try rowText(a, wide, 13));
-    for ([_]u16{ 1, 2, 3, 5, 8 }) |rows| try t2.render(a, try testWindow(a, 20, rows), pal, "");
+    for ([_]u16{ 1, 2, 3, 5, 8 }) |rows| try t2.render(a, try testWindow(a, 20, rows), pal, "", null);
 }
 
 test "resume picker: a recheck marks only its own project's session when two share an id" {
@@ -567,7 +570,7 @@ test "resume picker: long launch directories cut in a narrow window each keep th
     var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = true });
     defer s.deinit();
     const w = try testWindow(a, 40, 20);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     const one = try rowText(a, w, 7);
     const two = try rowText(a, w, 10);
     try testing.expect(mem.endsWith(u8, one, "long-name/src"));
@@ -584,11 +587,11 @@ test "resume picker: the wheel keeps the selection in view, the facts line, a mi
     var s = try init(testing.allocator, &list, .{ .current = "s00", .now_ms = noon });
     defer s.deinit();
     const w = try testWindow(a, 80, 24);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     for (0..12) |_| s.scroll(1);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     _ = try ctrl(&s, 'r');
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     var editing = false;
     for (5..21) |y| editing = editing or mem.eql(u8, try rowText(a, w, @intCast(y)), "  " ++ kit.glyph.select ++ "");
     try testing.expect(editing);
@@ -600,7 +603,7 @@ test "resume picker: the wheel keeps the selection in view, the facts line, a mi
     var t2 = try init(testing.allocator, &long, .{ .current = "me", .now_ms = noon, .here = "aaaa", .all = true });
     defer t2.deinit();
     const narrow = try testWindow(a, 80, 16);
-    try t2.render(a, narrow, pal, "");
+    try t2.render(a, narrow, pal, "", null);
     const facts = try rowText(a, narrow, 10);
     try testing.expectEqualStrings("    1h ago · in use · /w/a", facts);
     // No journal: listed, never selected.
@@ -623,11 +626,11 @@ test "resume picker: the wheel never moves a rename to another session" {
     var s = try init(testing.allocator, &list, .{ .current = "s00", .now_ms = noon });
     defer s.deinit();
     const w = try testWindow(a, 80, 24);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     _ = try ctrl(&s, 'r');
     try typeText(&s, "kept");
     for (0..12) |_| s.scroll(1);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     const act = try press(&s, v.Key.enter);
     try testing.expectEqualStrings("s01", act.rename.pick.id);
     try testing.expectEqualStrings("kept", act.rename.name);
@@ -644,12 +647,12 @@ test "resume picker: the wheel can select an unavailable row but Enter cannot op
     var s = try init(testing.allocator, &list, .{ .current = "s00", .now_ms = noon });
     defer s.deinit();
     const w = try testWindow(a, 80, 24);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     for (0..12) |_| s.scroll(1);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
     try testing.expectEqual(State.busy, s.index.chosen().?.state);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  Cannot resume: in use", try rowText(a, w, 23));
 }
 
@@ -662,7 +665,7 @@ test "resume picker: the scope line shows a clean directory name" {
     var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
     defer s.deinit();
     const w = try testWindow(a, 80, 16);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqual(null, mem.findScalar(u8, s.index.here_name, 0x1b));
     try testing.expectEqualStrings("  This folder: badname · 2 sessions", try rowText(a, w, 2));
 }
@@ -684,7 +687,7 @@ test "resume picker: the preview ignores Ctrl+A and reads a transcript again for
     try testing.expectEqual(null, s.restale());
     // Painted at another width: dropped, shown as loading and asked for once.
     const w = try testWindow(a, 100, 20);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqual(null, s.shown);
     try testing.expectEqualStrings("  Loading", try rowText(a, w, 1));
     try testing.expectEqualStrings("plain222", s.restale().?.id);
@@ -769,7 +772,7 @@ test "resume picker: Ctrl+B shows only the current branch and names it on the sc
     try testing.expectEqualStrings("me mainA", try ids(&s, a));
     try testing.expectEqualStrings("mainA", s.index.chosen().?.id);
     const w = try testWindow(a, 160, 20);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  This folder: app · main · 2 sessions", try rowText(a, w, 2));
     try testing.expectEqualStrings("    1h ago · main · 2.0KB", try rowText(a, w, 10));
     try testing.expectEqualStrings("  ↑/↓ move · Space preview · Enter resume · Ctrl+R rename · Ctrl+B all branches · Ctrl+W all worktrees · Esc close", try rowText(a, w, 19));
@@ -777,13 +780,13 @@ test "resume picker: Ctrl+B shows only the current branch and names it on the sc
     // A search within the branch; no match reads as before.
     try typeText(&s, "topic");
     try testing.expectEqualStrings("", try ids(&s, a));
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  No sessions match \"topic\"", try rowText(a, w, 5));
     try testing.expectEqualStrings("  Esc clear", try rowText(a, w, 19));
     // Ctrl+B again shows every branch, keeping the search.
     try testing.expectEqual(Action.none, try ctrl(&s, 'b'));
     try testing.expectEqualStrings("topic1", try ids(&s, a));
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  This folder: app · 4 sessions", try rowText(a, w, 2));
 }
 
@@ -803,7 +806,7 @@ test "resume picker: Ctrl+W shows this repository's worktrees, Ctrl+A every proj
     try testing.expectEqualStrings("me mainA topic1 wt1 wt2 plain", try ids(&s, a));
     try testing.expectEqualStrings("/r/app-wt", s.index.entries[3].elsewhere.?);
     const w = try testWindow(a, 160, 30);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  All worktrees · 6 sessions · Ctrl+A all projects", try rowText(a, w, 2));
     // Every entry ends with its launch directory, as under Ctrl+A.
     try testing.expectEqualStrings("    1h ago · main · 2.0KB · /r/app", try rowText(a, w, 10));
@@ -814,14 +817,14 @@ test "resume picker: Ctrl+W shows this repository's worktrees, Ctrl+A every proj
     try testing.expectEqualStrings("me mainA wt1", try ids(&s, a));
     try testing.expectEqual(Action.none, try ctrl(&s, 'a'));
     try testing.expectEqualStrings("me mainA wt1 other", try ids(&s, a));
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  All projects · main · 4 sessions", try rowText(a, w, 2));
     try expectHints(a, w, "Ctrl+A this folder", "Ctrl+W all worktrees");
     // Ctrl+W from every project shows the worktrees, and the footer says so.
     try testing.expectEqual(Action.none, try ctrl(&s, 'w'));
     try testing.expectEqual(Range.worktrees, s.index.filter.range);
     try testing.expectEqualStrings("me mainA wt1", try ids(&s, a));
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  All worktrees · main · 3 sessions · Ctrl+A all projects", try rowText(a, w, 2));
     try expectHints(a, w, "Ctrl+A all projects", "Ctrl+W this worktree");
     // Ctrl+A twice: every project, then this directory, from the list already read.
@@ -829,7 +832,7 @@ test "resume picker: Ctrl+W shows this repository's worktrees, Ctrl+A every proj
     try testing.expectEqual(Action.none, try ctrl(&s, 'a'));
     try testing.expectEqual(Range.directory, s.index.filter.range);
     try testing.expectEqualStrings("me mainA", try ids(&s, a));
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try expectHints(a, w, "Ctrl+A all projects", "Ctrl+W all worktrees");
     try testing.expectEqualStrings("    1h ago · main · 2.0KB", try rowText(a, w, 10));
     // Ctrl+W on again reads nothing: the list already holds every project.
@@ -852,22 +855,22 @@ test "resume picker: Ctrl+B and Ctrl+W do nothing outside a repository or on a d
     try testing.expectEqual(Action.none, try ctrl(&s, 'b'));
     try testing.expectEqual(Filter{}, s.index.filter);
     try testing.expectEqualStrings("me x", try ids(&s, a));
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  No current branch: not a Git repository", try rowText(a, w, 15));
     try testing.expectEqual(Action.none, try ctrl(&s, 'w'));
     try testing.expectEqual(Filter{}, s.index.filter);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  No other worktrees: not a Git repository", try rowText(a, w, 15));
     // The next key clears the reason.
     _ = try press(&s, v.Key.down);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expect(mem.find(u8, try screenText(a, w), "Ctrl+B current branch") != null);
     // A detached HEAD has no branch, but its repository has worktrees.
     const detached = [_]Session{ .{ .id = "me", .first = "this one", .last_ms = noon, .git_worktree = "/r/app", .git_common_dir = "/r/app/.git" }, .{ .id = "x", .first = "older", .last_ms = noon - hour } };
     var t2 = try init(testing.allocator, &detached, .{ .current = "me", .now_ms = noon });
     defer t2.deinit();
     try testing.expectEqual(Action.none, try ctrl(&t2, 'b'));
-    try t2.render(a, w, pal, "");
+    try t2.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  No current branch: HEAD is detached", try rowText(a, w, 15));
     try testing.expectEqual(Action{ .scope = .{ .range = .worktrees } }, try ctrl(&t2, 'w'));
 }
@@ -885,13 +888,13 @@ test "resume picker: line 2 shows a clean branch, and none without one; the foot
     var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
     defer s.deinit();
     const w = try testWindow(a, 40, 24);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("    1h ago · feat/ x · 2.0KB", try rowText(a, w, 10));
     try testing.expectEqualStrings("    2h ago · 2.0KB", try rowText(a, w, 13));
     // Matching uses the raw branch; the scope line shows the clean one.
     _ = try ctrl(&s, 'b');
     try testing.expectEqualStrings("me", try ids(&s, a));
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  This folder: app · main · 1 session", try rowText(a, w, 2));
     try testing.expectEqualStrings("  Ctrl+B all branches", try rowText(a, w, 22));
     try testing.expectEqualStrings("  Ctrl+W all worktrees · Esc close", try rowText(a, w, 23));
@@ -924,14 +927,14 @@ test "resume picker: a probe result changes nothing on screen; the next Ctrl+B u
     _ = try press(&s, v.Key.escape);
     try testing.expect(s.index.filter.branch);
     const w = try testWindow(a, 160, 20);
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  This folder: app · main · 2 sessions", try rowText(a, w, 2));
     // Ctrl+B off, then on: the probe's values now apply.
     try s.index.live(s.arena.allocator(), "topic", "/r/app/.git");
     _ = try ctrl(&s, 'b');
     _ = try ctrl(&s, 'b');
     try testing.expectEqualStrings("topic1", try ids(&s, a));
-    try s.render(a, w, pal, "");
+    try s.render(a, w, pal, "", null);
     try testing.expectEqualStrings("  This folder: app · topic · 1 session", try rowText(a, w, 2));
     try s.index.live(s.arena.allocator(), "", "/r/app/.git");
     try testing.expectEqualStrings("topic1", try ids(&s, a));
@@ -949,7 +952,7 @@ test "resume picker: keep the count even when the directory does not fit" {
     defer s.deinit();
     for ([_]u16{ 13, 12 }) |cols| {
         const w = try testWindow(a, cols, 24);
-        try s.render(a, w, theme.palette(.main), "");
+        try s.render(a, w, theme.palette(.main), "", null);
         try testing.expect(mem.startsWith(u8, try rowText(a, w, 2), "  2 sess"));
     }
 }
@@ -969,7 +972,7 @@ test "resume picker: at 40 and 60 columns a long branch gives way first, then th
     defer s.deinit();
     for ([_]u16{ 40, 60 }) |cols| {
         const w = try testWindow(a, cols, 24);
-        try s.render(a, w, pal, "");
+        try s.render(a, w, pal, "", null);
         const row = try rowText(a, w, 10);
         try testing.expect(mem.startsWith(u8, row, "    1h ago · 界"));
         try testing.expect(mem.find(u8, row, kit.glyph.ellipsis ++ " · 2.0KB · in use") != null);
@@ -982,7 +985,7 @@ test "resume picker: at 40 and 60 columns a long branch gives way first, then th
     _ = try ctrl(&s, 'b');
     for ([_]u16{ 40, 60 }) |cols| {
         const w = try testWindow(a, cols, 24);
-        try s.render(a, w, pal, "");
+        try s.render(a, w, pal, "", null);
         const row = try rowText(a, w, 2);
         try testing.expect(mem.find(u8, row, "1 session") != null);
         try testing.expect(theme.width(row) <= cols - 1);
@@ -1081,11 +1084,172 @@ test "resume picker: CJK names and a filtered all-project list at 60 by 20" {
     defer s.deinit();
     try s.search("渡輪");
     const w = try testWindow(a, 60, 20);
-    try s.render(a, w, theme.palette(.main), "");
+    try s.render(a, w, theme.palette(.main), "", null);
     try testing.expectEqualStrings("  All projects · 2 sessions", try rowText(a, w, 2));
     try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " 渡輪", try rowText(a, w, 3));
     const text = try screenText(a, w);
     for ([_][]const u8{ "❯ 渡輪時刻表", "/港口", "Ctrl+A this folder", "Esc clear" }) |part| try testing.expect(mem.find(u8, text, part) != null);
     try testing.expect(mem.find(u8, text, "地图编辑器") == null);
     try testing.expectEqualStrings("other", (try press(&s, v.Key.enter)).open.id);
+}
+
+/// The painted cell `offset` columns into the first `label` on screen.
+fn cellOf(a: A, w: v.Window, label: []const u8, offset: u16) !Mouse {
+    for (0..w.height) |y| {
+        const line = try rowText(a, w, @intCast(y));
+        const i = mem.find(u8, line, label) orelse continue;
+        return .{ .row = @intCast(y), .col = theme.width(line[0..i]) + offset, .button = .left, .kind = .press };
+    }
+    std.debug.print("Missing painted label: {s}\n{s}", .{ label, try screenText(a, w) });
+    return error.MissingControl;
+}
+
+fn paintTargets(s: *Sessions, hits: *Hit, a: A, w: v.Window) !void {
+    w.clear();
+    const map = hits.begin(w, 1);
+    try s.render(a, w, theme.palette(.main), "", map);
+    hits.publish();
+}
+
+/// Each label's first cell, and the last one, send `cp`.
+fn expectKey(hits: *const Hit, a: A, w: v.Window, label: []const u8, cp: u21, ctrl_key: bool) !void {
+    for ([_]u16{ 0, theme.width(label) - 1 }) |offset| {
+        const e = hits.current().at(try cellOf(a, w, label, offset)) orelse {
+            std.debug.print("No target on: {s}\n", .{label});
+            return error.MissingTarget;
+        };
+        try testing.expectEqual(cp, e.cp);
+        try testing.expectEqual(ctrl_key, e.ctrl);
+    }
+}
+
+test "resume picker clicks: every target kind in each language at 60 and 120 columns" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const list = [_]Session{
+        .{ .id = "me", .first = "目前的工作", .last_ms = noon },
+        .{ .id = "first", .name = "訓練鬥地主模型並整理報告給大家看看", .last_ms = noon - hour },
+        .{ .id = "second", .name = "翻譯軟體的測試", .last_ms = noon - 2 * hour },
+        .{ .id = "other", .first = "別的專案", .project = "far", .launch = "/w/far", .last_ms = noon - 3 * hour },
+    };
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }) |lang| {
+        const words = &i18n.of(lang).sessions;
+        for ([_][2]u16{ .{ 60, 30 }, .{ 120, 30 }, .{ 60, 20 } }) |size| {
+            var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon, .lang = lang });
+            defer s.deinit();
+            s.index.others = true;
+            const w = try testWindow(a, size[0], size[1]);
+            var hits: Hit = .{};
+            try paintTargets(&s, &hits, a, w);
+            // Both lines of a row select it; only the selected row carries Enter.
+            const title = try cellOf(a, w, "翻譯軟體的測試", 0);
+            const picked = hits.current().at(title).?;
+            try testing.expectEqual(0, picked.cp);
+            var facts = title;
+            facts.row += 1;
+            facts.col = kit.item_x;
+            try testing.expectEqual(picked.target, hits.current().at(facts).?.target);
+            facts.row += 1;
+            try testing.expect(hits.current().at(facts) == null);
+            try testing.expectEqual(v.Key.enter, hits.current().at(try cellOf(a, w, "訓練", 0)).?.cp);
+            try testing.expect(hits.current().at(try cellOf(a, w, words.search, 0)) == null);
+            try testing.expect(hits.current().at(try cellOf(a, w, words.title, 0)) == null);
+
+            try expectKey(&hits, a, w, words.all, 'a', true);
+            try testing.expectEqual(v.Key.up, hits.current().at(try cellOf(a, w, words.move, 0)).?.cp);
+            try testing.expectEqual(v.Key.down, hits.current().at(try cellOf(a, w, words.move, 2)).?.cp);
+            try expectKey(&hits, a, w, words.preview, v.Key.space, false);
+            try expectKey(&hits, a, w, words.open, v.Key.enter, false);
+            try expectKey(&hits, a, w, words.rename, 'r', true);
+            try expectKey(&hits, a, w, words.branch, 'b', true);
+            try expectKey(&hits, a, w, words.trees, 'w', true);
+            try expectKey(&hits, a, w, words.close, v.Key.escape, false);
+
+            s.index.filter = .{ .range = .projects, .branch = false };
+            try paintTargets(&s, &hits, a, w);
+            try expectKey(&hits, a, w, words.here, 'a', true);
+            try s.search("zzzz");
+            try paintTargets(&s, &hits, a, w);
+            try expectKey(&hits, a, w, words.clear, v.Key.escape, false);
+            try s.search("");
+
+            // Renaming: only its own two keys act.
+            _ = try ctrl(&s, 'r');
+            try testing.expectEqual(Mode.rename, s.mode);
+            try paintTargets(&s, &hits, a, w);
+            try expectKey(&hits, a, w, words.save, v.Key.enter, false);
+            try expectKey(&hits, a, w, words.cancel, v.Key.escape, false);
+            try testing.expectEqual(2, hits.current().len);
+
+            s.mode = .preview;
+            try paintTargets(&s, &hits, a, w);
+            try testing.expectEqual(v.Key.up, hits.current().at(try cellOf(a, w, words.scroll, 0)).?.cp);
+            try testing.expectEqual(v.Key.down, hits.current().at(try cellOf(a, w, words.scroll, 2)).?.cp);
+            try expectKey(&hits, a, w, words.open, v.Key.enter, false);
+            try expectKey(&hits, a, w, words.back, v.Key.escape, false);
+            try testing.expect(hits.current().at(try cellOf(a, w, words.loading, 0)) == null);
+        }
+    }
+}
+
+test "resume picker clicks: a reload never turns a click onto another session" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const list = sample();
+    var s = try init(testing.allocator, &list, local);
+    defer s.deinit();
+    const w = try testWindow(a, 80, 30);
+    var hits: Hit = .{};
+    try paintTargets(&s, &hits, a, w);
+
+    var m_ = try cellOf(a, w, "working draft", 0);
+    const other = hits.current().at(m_).?;
+    try testing.expect(s.resolve(other));
+    try testing.expectEqualStrings("fresh999", s.index.chosen().?.id);
+    try paintTargets(&s, &hits, a, w);
+    const selected = hits.current().at(m_).?;
+    try testing.expectEqual(v.Key.enter, selected.cp);
+    try testing.expect(s.resolve(selected));
+    try testing.expectEqualStrings("fresh999", (try s.key(selected.key(), false)).open.id);
+
+    // The list is read again between press and release: the row under the pointer changed.
+    try testing.expect(hits.mouse(m_, 0) == .consume);
+    var fewer = try init(testing.allocator, list[1..], local);
+    defer fewer.deinit();
+    try paintTargets(&fewer, &hits, a, w);
+    m_.kind = .release;
+    try testing.expect(hits.mouse(m_, 0) != .click);
+    // A target painted for one session does nothing to a list without it.
+    var none = try init(testing.allocator, &.{}, local);
+    defer none.deinit();
+    try testing.expect(!none.resolve(selected) and !none.resolve(other));
+    _ = try press(&s, v.Key.down);
+    try testing.expect(!s.resolve(selected));
+}
+
+test "resume picker clicks: after a wheel scroll the footer addresses the selection the frame shows" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var list: [8]Session = undefined;
+    for (&list, 0..) |*e, i| e.* = .{ .id = try a.print("s{d}", .{i}), .first = try a.print("session {d}", .{i}), .last_ms = noon - @as(i64, @intCast(i)) * hour };
+    // The first row the wheel brings into view cannot be resumed: its footer is shorter.
+    list[3].busy = true;
+    var s = try init(testing.allocator, &list, .{ .current = "me", .now_ms = noon });
+    defer s.deinit();
+    const w = try testWindow(a, 60, 20);
+    var hits: Hit = .{};
+    try paintTargets(&s, &hits, a, w);
+    const words = &i18n.of(.en).sessions;
+    for (0..6) |_| {
+        s.scroll(1);
+        try paintTargets(&s, &hits, a, w);
+        const close = hits.current().at(try cellOf(a, w, words.close, 0)).?;
+        try testing.expect(s.resolve(close));
+        const free = s.index.chosen().?.state == .free;
+        try testing.expectEqual(free, mem.find(u8, try screenText(a, w), words.open) != null);
+        if (free) try testing.expect(s.resolve(hits.current().at(try cellOf(a, w, words.open, 0)).?));
+    }
 }

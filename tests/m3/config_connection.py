@@ -113,6 +113,48 @@ def click_through(t, first, second, path, result):
     assert path.read_bytes() != before
 
 
+def quick_clicks(t):
+    """A click elsewhere counts at once, whatever the last click replaced."""
+    def on(rows, label):
+        return click(rows, next(i for i, row in enumerate(rows) if label in row), label)
+
+    def within(prepare, second):
+        for _ in range(3):
+            prepare()
+            first = time.monotonic()
+            second()
+            if time.monotonic() - first < .45:
+                return
+        raise AssertionError('no second click within 500 ms')
+
+    def config():
+        time.sleep(.55)
+        keys(t, on(see(t, 'Config'), 'Config'), 'Write to:')
+
+    def usage_from_status():
+        close(t)
+        time.sleep(.55)
+        keys(t, b'/status\r', 'Setting sources')
+        keys(t, on(see(t, 'Config'), 'Config'), 'Write to:')
+
+    keys(t, b'/status\r', 'Setting sources')
+    within(usage_from_status, lambda: keys(t, on(see(t, 'Usage'), 'Usage'), 'Agents'))
+    close(t)
+
+    # Config is no longer a target once clicked; a key and Ctrl+S review follow.
+    keys(t, b'/config\r]' + END + UP * 7 + b'\ra/tmp/more\r' + BACK + HOME, 'User only')
+
+    def config_tab():
+        if 'Enter save' in '\n'.join(t.screen.lines()):
+            keys(t, BACK, 'Ctrl+S review')
+        keys(t, b'\t', 'Agents')
+        config()
+        keys(t, HOME, 'Ctrl+S review')
+
+    within(config_tab, lambda: keys(t, on(see(t, 'Ctrl+S review'), 'Ctrl+S review'), 'Enter save'))
+    close(t)
+
+
 def http():
     remote = 'http://gateway.invalid/proxy/v1'
     CONFIG.write_text(json.dumps(dict(model='atlas', base_url=remote, extra_headers={'X-Example':'fixture-header'})))
@@ -262,7 +304,7 @@ def click_connection(t):
     pick('Restart now', 'Restart now')
     pick('Restart now', 'Restart now')
     pick('Later', 'Later')
-    pick('Enter select', 'Write to: User', rapid=True)
+    pick('Enter select', 'Write to: User')  # Ctrl+S review is painted in this cell next
     assert json.loads(KEYS.read_bytes())['providers']['responses']['key'].encode() == FIRST
     close(t)
     assert not t.screen.mouse_modes
@@ -271,6 +313,7 @@ def click_connection(t):
     keys(t, b'/config\r]' + END + UP * 7 + b'\ra/tmp/skills\r' + BACK + HOME, 'User only')
     click_through(t, 'Ctrl+S review', 'Enter save', path, 'Saved')
     close(t)
+    quick_clicks(t)
     scan(t)
 
 

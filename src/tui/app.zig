@@ -229,7 +229,11 @@ pub fn event(s: *App, e: framing.Event) !void {
                 .click => |entry| click = entry,
             }
         }
-        if (click == null) return Opener.mouseEvent(s, e.mouse);
+        if (click == null) {
+            // On the primary screen the cells are the region's, not the terminal's: no link under Ctrl+click.
+            if (e.mouse.ctrl and e.mouse.kind == .press and !s.terminal.state.alt_screen) return;
+            return Opener.mouseEvent(s, e.mouse);
+        }
     } else if (e == .key or e == .paste_start) {
         if (s.hits) |hits| hits.invalidate();
     }

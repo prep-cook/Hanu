@@ -101,9 +101,9 @@ pub fn current(h: *const Hit) *const Map {
     return &h.maps[h.front];
 }
 
+/// Forget the painted controls, never the last accepted click: only its time ends that guard.
 pub fn invalidate(h: *Hit) void {
     h.maps[h.front].len = 0;
-    h.last = null;
     h.press = null;
 }
 
@@ -138,9 +138,9 @@ pub fn mouse(h: *Hit, m: Mouse, now: i64) Result {
         const map = h.current();
         const entry = map.at(m) orelse return .pass;
         if (h.last) |last| {
-            // A repaint alone is not a transition: check what replaced the clicked control.
-            if (now < last.until and (last.opening != map.opening or
-                (!last.entry.sameTarget(entry) and !last.entry.sameTarget(map.at(last.cell))))) return .consume;
+            // A second press where the first one landed must not reach what replaced the clicked control.
+            if (now < last.until and m.row == last.cell.row and @max(m.col, last.cell.col) - @min(m.col, last.cell.col) <= 2 and
+                (last.opening != map.opening or !last.entry.sameTarget(entry))) return .consume;
         }
         h.press = m;
         return .consume;
@@ -175,18 +175,39 @@ test "nested half-open spans, last paint wins, overflow drops even underlying ta
     try t.expect(next.overflow and next.at(m) == null and hits.press == null);
 }
 
-test "a quick click can change controls on the same screen but not in a new panel" {
+test "for 500 ms a press where the first one landed reaches only the clicked target" {
     const t = std.testing;
     var hits: Hit = .{};
     const map = &hits.maps[0];
-    map.entries[0] = .{ .row = 0, .left = 0, .right = 1, .target = .{}, .cp = 'a', .ctrl = false };
-    map.entries[1] = .{ .row = 0, .left = 1, .right = 2, .target = .{}, .cp = 'b', .ctrl = false };
-    map.len = 2;
+    const at = struct {
+        fn entry(row: u16, col: u16, cp: u21) Entry {
+            return .{ .row = row, .left = col, .right = col + 1, .target = .{}, .cp = cp, .ctrl = false };
+        }
+    };
+    map.entries[0..4].* = .{ at.entry(0, 0, 'a'), at.entry(0, 2, 'b'), at.entry(0, 3, 'c'), at.entry(1, 0, 'd') };
+    map.len = 4;
     var m: Mouse = .{ .kind = .press, .button = .left, .row = 0, .col = 0 };
     hits.last = .{ .entry = map.entries[0], .cell = m, .opening = 0, .until = 500 };
-    m.col = 1;
-    try t.expect(hits.mouse(m, 499) == .consume and hits.press != null);
+    const press = struct {
+        fn accepted(h: *Hit, event: Mouse, col: u16, row: u16, now: i64) bool {
+            var e = event;
+            e.col = col;
+            e.row = row;
+            _ = h.mouse(e, now);
+            return h.press != null;
+        }
+    };
+    try t.expect(press.accepted(&hits, m, 0, 0, 499)); // the clicked target itself
+    try t.expect(!press.accepted(&hits, m, 2, 0, 499)); // something else two columns away
+    try t.expect(press.accepted(&hits, m, 3, 0, 499));
+    try t.expect(press.accepted(&hits, m, 0, 1, 499));
+    try t.expect(press.accepted(&hits, m, 2, 0, 500));
     map.opening += 1;
+    try t.expect(!press.accepted(&hits, m, 0, 0, 499));
+    try t.expect(press.accepted(&hits, m, 3, 0, 499));
+    // Only time ends the guard.
+    hits.invalidate();
+    map.len = 4;
+    m.col = 2;
     try t.expect(hits.mouse(m, 499) == .consume and hits.press == null);
-    try t.expect(hits.mouse(m, 500) == .consume and hits.press != null);
 }

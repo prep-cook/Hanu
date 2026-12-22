@@ -17,8 +17,8 @@ def exercise(send, screen, task):
         assert label in rows[y], (label, rows)
         send(click(rows, y, label))
         rows = see(result)
-        if transition and result != chat:
-            time.sleep(.55)
+        if transition:
+            time.sleep(.55)  # the next panel paints its close hint in the same cell
         return rows
 
     chat = 'Message Hanu'

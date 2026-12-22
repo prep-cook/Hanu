@@ -149,16 +149,21 @@ pub fn hintsRight(pal: *const Palette, w: v.Window, y: u16, items: []const []con
 
 /// The rows `items` take as wrapped hints from column `x` in `width` columns.
 pub fn hintRows(items: []const []const u8, x: u16, width: u16) u16 {
-    return wrapped(null, undefined, 0, x, items, width);
+    return wrapped(null, undefined, 0, x, items, width, null);
 }
 
 /// Key hints wrapped at whole pairs from row `y` down, each row starting at
 /// column `x`. Returns the rows used.
 pub fn wrapHints(pal: *const Palette, w: v.Window, y: u16, x: u16, items: []const []const u8) u16 {
-    return wrapped(pal, w, y, x, items, w.width);
+    return wrapped(pal, w, y, x, items, w.width, null);
 }
 
-fn wrapped(pal: ?*const Palette, w: v.Window, y: u16, x: u16, items: []const []const u8, width: u16) u16 {
+/// `wrapHints` within `width` columns, noting the column and row of each pair in `at`.
+pub fn wrapHintsAt(pal: *const Palette, w: v.Window, y: u16, x: u16, items: []const []const u8, width: u16, at: [][2]u16) u16 {
+    return wrapped(pal, w, y, x, items, width, at);
+}
+
+fn wrapped(pal: ?*const Palette, w: v.Window, y: u16, x: u16, items: []const []const u8, width: u16, at: ?[][2]u16) u16 {
     if (items.len == 0) return 0;
     const sep = theme.width(glyph.sep);
     var rows: u16 = 1;
@@ -172,6 +177,7 @@ fn wrapped(pal: ?*const Palette, w: v.Window, y: u16, x: u16, items: []const []c
             if (pal) |p| _ = p.write(w, y + rows - 1, end, glyph.sep, .{ .fg = p.subtle });
             end +|= sep;
         }
+        if (at) |a| a[i] = .{ end, y + rows - 1 };
         if (pal) |p| _ = p.write(w, y + rows - 1, end, item, .{ .fg = p.subtle });
         end +|= n;
     }
