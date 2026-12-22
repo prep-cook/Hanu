@@ -98,8 +98,9 @@ pub fn dollars(a: A, micro: ?u64, estimated: bool) ![]const u8 {
 fn count(a: A, n: u64) ![]const u8 {
     if (n < 1000) return a.print("{d}", .{n});
     const x: f64 = @floatFromInt(n);
-    if (n < 1_000_000) return a.print("{d:.1}k", .{x / 1e3});
-    if (n < 1_000_000_000) return a.print("{d:.1}M", .{x / 1e6});
+    // Rounding must not reach 1000.0 of a unit.
+    if (n < 999_950) return a.print("{d:.1}k", .{x / 1e3});
+    if (n < 999_950_000) return a.print("{d:.1}M", .{x / 1e6});
     return a.print("{d:.1}G", .{x / 1e9});
 }
 
@@ -223,4 +224,12 @@ pub fn paintLine(pal: *const theme.Palette, w: v.Window, y: u16, line: Line) voi
         const room = if (p.end) |e| w.child(.{ .width = @min(e, w.width) }) else w;
         _ = pal.write(room, y, p.x, p.text, style(pal, p.tone));
     }
+}
+
+test "a count rounds into the next unit instead of reaching 1000.0" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]u64{ 999, 41_200, 999_949, 999_960, 999_949_999, 999_960_000 }, [_][]const u8{ "999", "41.2k", "999.9k", "1.0M", "999.9M", "1.0G" }) |n, want|
+        try t.expectEqualStrings(want, try count(ar.allocator(), n));
 }
