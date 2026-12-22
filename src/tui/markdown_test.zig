@@ -180,6 +180,23 @@ test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and w
     }
 }
 
+test "a table keeps short columns whole and breaks no word while a longer column can give way" {
+    const test_ = std.testing;
+    const a = test_.allocator;
+    var d: @import("render_text.zig") = .{ .mode = .markdown };
+    defer d.deinit(a);
+    try d.replace(a, "| id | note | lines |\n|---|---|---|\n| 10482 | the invoice total was rounded twice and drifted by one cent the invoice total was rounded twice and drifted by one cent the invoice total was rounded twice and drifted by one cent | 7 |");
+    for ([_]u16{ 40, 80 }) |width| {
+        try d.layout(a, width);
+        for ([_][]const u8{ "10482", "lines", "rounded" }) |word| {
+            const found = for (d.parts.items) |part| {
+                if (std.mem.find(u8, part.text, word) != null) break true;
+            } else false;
+            try test_.expect(found);
+        }
+    }
+}
+
 test "a wrapped label or bare URL retains one borrowed target across word and grapheme breaks" {
     const T = std.testing;
     const a = T.allocator;

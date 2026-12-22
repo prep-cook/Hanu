@@ -16,6 +16,7 @@ const Io = std.Io;
 const Archive = @import("pager.zig");
 const Progress = @import("progress.zig");
 const Ledger = @import("context.zig");
+const report = @import("report.zig");
 const Sessions = @import("sessions.zig");
 const Settings = @import("settings.zig");
 const Picker = @import("picker.zig");
@@ -353,7 +354,6 @@ pub fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.She
     var output: [20]u8 = undefined;
     var cap: [25]u8 = undefined;
     var soft: [64]u8 = undefined;
-    var price: [24]u8 = undefined;
     var info: Io.Writer.Allocating = .init(a);
     const w = &info.writer;
     try w.print("head #{d} · {d} rows · {d} notes · {d} opaque blobs · {d} context edits\n", .{ @backingInt(head), f.rows, f.notes, blobs, b.context_edits });
@@ -366,7 +366,7 @@ pub fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.She
         m.feedback.lastCached(&cached, b),
         m.feedback.amount(&output, b.last_out),
     });
-    try w.print("Σ in {d} · cached {d} ({s}) · out {d} · cost {s} · turn {d}\n", .{ u.input, u.cached, hit, u.output, m.feedback.cost(&price, u), u.turn });
+    try w.print("Σ in {d} · cached {d} ({s}) · out {d} · cost {s} · turn {d}\n", .{ u.input, u.cached, hit, u.output, try report.dollars(a, u.cost_microusd, u.cost_estimated), u.turn });
     try w.print("cwd {s} · env_delta {d}", .{ try Doc.single(a, shell.cwd), shell.env_delta.len });
     return info.written();
 }
@@ -382,6 +382,7 @@ pub fn context(a: A, r: *rt, ui: *const View) !Overlay {
         .head = r.position().head,
         .shell = snap.shell,
         .wire = wire,
+        .lang = ui.lang,
     });
 }
 

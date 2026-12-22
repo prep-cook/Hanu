@@ -13,6 +13,7 @@ const theme = @import("../theme.zig");
 const kit = @import("../ui.zig");
 const Doc = @import("../render_text.zig");
 const cells = @import("../cells.zig");
+const report = @import("report.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 const Context = @This();
@@ -68,8 +69,9 @@ widths: Widths = .{},
 facts: []const []const u8 = &.{},
 /// The full input share for wide windows.
 facts_wide: []const []const u8 = &.{},
-/// Every other number, on one dim line above the footer.
-line: []const u8 = "",
+/// Every other number, on one dim line above the footer; a narrow window
+/// keeps the first ones that fit.
+line: []const []const u8 = &.{},
 /// The full ledger, shown above the raw file behind `i`; the overlay sets it.
 ledger: []const u8 = "",
 /// A projection whose user counts differ from the lineage's.
@@ -91,6 +93,7 @@ pub const Facts = struct {
     head: m.NodeId = .root,
     shell: m.ShellSnapshot = .{ .cwd = "/" },
     wire: []const u8 = "",
+    lang: m.Language = .en,
 };
 
 pub fn init(gpa: A, bytes: []const u8, facts: Facts) !Context {
@@ -207,19 +210,22 @@ pub fn percent(a: A, part: usize, whole: usize) ![]const u8 {
 
 fn describe(c: *Context, a: A, f: Facts) !void {
     const b = f.budget;
+    const words = &@import("../i18n.zig").of(f.lang).viewer.ledger;
     const in = if (b.last_in) |n| try cells.tokens(a, n) else "?";
     const cap = if (b.capacity != 0) try cells.tokens(a, b.capacity) else "?";
-    const share: []const u8, const wide: []const u8 = if (b.last_stale) .{ "ctx pre-edit", "ctx pre-edit" } else if (b.inputPercent()) |pct| .{
-        try a.print("ctx ~{d}%", .{pct}),
-        try a.print("ctx ~{d}% · {s}/{s}", .{ pct, in, cap }),
+    const stale = try a.print("{s} {s}", .{ words.ctx, words.pre_edit });
+    const share: []const u8, const wide: []const u8 = if (b.last_stale) .{ stale, stale } else if (b.inputPercent()) |pct| .{
+        try a.print("{s} ~{d}%", .{ words.ctx, pct }),
+        try a.print("{s} ~{d}% · {s}/{s}", .{ words.ctx, pct, in, cap }),
     } else blk: {
-        const text = try a.print("ctx {s}/{s}", .{ in, cap });
+        const text = try a.print("{s} {s}/{s}", .{ words.ctx, in, cap });
         break :blk .{ text, text };
     };
-    const file = try a.print("file {s} ({s})", .{ try cells.bytes(a, b.file.bytes), try percent(a, b.file.bytes, b.file.limit) });
+    const file = try a.print("{s} {s} ({s})", .{ words.file, try cells.bytes(a, b.file.bytes), try percent(a, b.file.bytes, b.file.limit) });
     const soft: ?[]const u8 = if (b.soft_budget == 0) null else if (b.softPercent()) |pct|
-        try a.print("soft {d}%", .{pct})
-    else if (b.last_stale) "soft pre-edit" else "soft ?";
+        try a.print("{s} {d}%", .{ words.soft, pct })
+    else
+        try a.print("{s} {s}", .{ words.soft, if (b.last_stale) words.pre_edit else "?" });
     const narrow: []const []const u8 = if (soft) |s| &.{ share, file, s } else &.{ share, file };
     c.facts = try a.dupe([]const u8, narrow);
     const full: []const []const u8 = if (soft) |s| &.{ wide, file, s } else &.{ wide, file };
@@ -230,21 +236,21 @@ fn describe(c: *Context, a: A, f: Facts) !void {
     // the exact figures are in the full ledger behind `i`.
     const u = b.usage;
     var parts: std.ArrayList([]const u8) = .empty;
-    if (c.differs) try parts.append(a, try a.print("users {d}/{d} differ", .{ b.file.users, b.lineage_users }));
-    try parts.append(a, try a.print("turn {d}", .{u.turn}));
+    if (c.differs) try parts.append(a, try a.print("{s} {d}/{d}", .{ words.users_differ, b.file.users, b.lineage_users }));
+    try parts.append(a, try a.print("{s} {d}", .{ words.turn, u.turn }));
     try parts.append(a, if (u.cost_microusd) |micro|
-        try a.print("{s}${d}.{d:0>2}", .{ if (u.cost_estimated) "~" else "", micro / 1_000_000, micro % 1_000_000 / 10_000 })
+        try report.dollars(a, micro, u.cost_estimated)
     else
-        "cost ?");
-    try parts.append(a, try a.print("Σ in {s} cached {s} out {s}", .{ try cells.tokens(a, u.input), try cells.tokens(a, u.cached), try cells.tokens(a, u.output) }));
+        try a.print("{s} {s}", .{ words.cost, try report.dollars(a, null, false) }));
+    try parts.append(a, try a.print("Σ {s} {s} {s} {s} {s} {s}", .{ words.in, try cells.tokens(a, u.input), words.cached, try cells.tokens(a, u.cached), words.out, try cells.tokens(a, u.output) }));
     const cached = if (b.last_stale) "?" else if (b.last_cached) |n| (if (n == 0) "0*" else try cells.tokens(a, n)) else "?";
     const out = if (b.last_out) |n| try cells.tokens(a, n) else "?";
-    try parts.append(a, try a.print("last cached {s} out {s}", .{ cached, out }));
-    if (b.context_edits != 0) try parts.append(a, try a.print("edited {d}x", .{b.context_edits}));
-    try parts.append(a, try a.print("{d} blob{s}", .{ c.blobs, if (c.blobs == 1) "" else "s" }));
-    try parts.append(a, try a.print("cwd {s}", .{try Doc.single(a, f.shell.cwd)}));
-    try parts.append(a, try a.print("env {d}", .{f.shell.env_delta.len}));
-    c.line = try mem.join(a, kit.glyph.sep, parts.items);
+    try parts.append(a, try a.print("{s} {s} {s} {s}", .{ words.last_cached, cached, words.out, out }));
+    if (b.context_edits != 0) try parts.append(a, try a.print("{s} {d}", .{ words.edited, b.context_edits }));
+    try parts.append(a, try a.print("{d} {s}", .{ c.blobs, if (c.blobs == 1) words.blob else words.blobs }));
+    try parts.append(a, try a.print("{s} {s}", .{ words.cwd, try Doc.single(a, f.shell.cwd) }));
+    try parts.append(a, try a.print("{s} {d}", .{ words.env, f.shell.env_delta.len }));
+    c.line = parts.items;
 }
 
 /// The file index of list position `pos`.
@@ -326,7 +332,7 @@ const Widths = struct {
 /// Column positions shared by every row: number, kind, turn and preview from
 /// the left; the bar, size and share flush right, the shares ending at the
 /// panel's right margin, where the footer's `esc` does. As the window narrows, whole columns drop in a
-/// fixed order, so no two ever overlap: the preview, the bar, the turn, the
+/// fixed order, so no two ever overlap: the bar, the preview, the turn, the
 /// share, the kind, then the size.
 const Cols = struct {
     num: u16 = kit.item_x,
@@ -348,7 +354,7 @@ const Cols = struct {
     const kind_w = 6; // "answer"
     const preview_min = 16;
 
-    const Drop = enum { preview, bar, turn, share, kind, size };
+    const Drop = enum { bar, preview, turn, share, kind, size };
 
     fn of(width: u16, w: Widths) Cols {
         var show: std.EnumSet(Drop) = .full;
@@ -454,7 +460,12 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, ui: *
             const mk = kit.mark(pal, .unknown);
             x = pal.write(body, footer - 1, x, mk.glyph, .{ .fg = mk.color }) + 1;
         }
-        _ = kit.dim(pal, body, footer - 1, x, c.line);
+        for (c.line, 0..) |part, i| {
+            const gap: u16 = if (i == 0) 0 else theme.width(kit.glyph.sep);
+            if (x + gap + theme.width(part) > body.width) break;
+            if (i != 0) x = kit.separator(pal, body, footer - 1, x, .default);
+            x = kit.dim(pal, body, footer - 1, x, part);
+        }
     }
     if (footer == win.height) return;
     var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', words.close);
@@ -582,7 +593,7 @@ test "context counts distinct opaque blobs while it parses the rows" {
     defer c.deinit();
     try t.expectEqual(3, c.rows.len);
     try t.expectEqual(2, c.blobs);
-    try t.expect(mem.find(u8, c.line, "2 blobs") != null);
+    try t.expectEqualStrings("2 blobs", c.line[4]);
     try t.expectEqualStrings("[1 opaque blob]", c.rows[1].full);
 }
 
@@ -596,4 +607,9 @@ test "context shares: one formatter for the file's fill and each row's share" {
     try t.expectEqualStrings("<1%", try percent(a, 1, 1000));
     try t.expectEqualStrings("50%", try percent(a, 1, 2));
     try t.expectEqualStrings("?", try percent(a, 1, 0));
+}
+
+test "a narrow window gives up the usage bar before the preview" {
+    const cols: Cols = .of(58, .{ .num = 2, .turn = 3, .size = 9 });
+    try std.testing.expect(cols.preview != null and cols.bar == null);
 }

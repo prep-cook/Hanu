@@ -36,6 +36,8 @@ pub const Group = struct {
     len: usize = 0,
     calls: usize = 0,
     failed: usize = 0,
+    /// The closed line's dot: a cancel or an incomplete log is not green.
+    dot: kit.Status = .done,
     /// Until text or the turn's end flushes it; an open group never commits.
     /// A single call at the end of a working turn is held the same way.
     open: bool = false,

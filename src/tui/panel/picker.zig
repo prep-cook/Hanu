@@ -49,11 +49,8 @@ pub const Tree = struct {
             if (batch[0].parent_id) |p| try w.print(" <- #{d}", .{@backingInt(p)}) else try w.print(" {s}", .{words.root});
             for (pos.branches) |br| if (br.head == id) try w.print(" [{s}{s}]", .{ if (std.mem.eql(u8, br.name, pos.branch)) @as([]const u8, "*") else "", br.name });
             if (batch[0].kind == .background_result) for (batch) |n| try w.print("  {s}", .{n.kind.background_result.id});
-            for (batch) |n| if (n.kind == .user_message) {
-                const text = std.mem.sliceTo(n.kind.user_message.text, '\n');
-                try w.print("  {s}", .{text[0..@min(120, text.len)]});
-                break;
-            };
+            const text = try summary(tmp, batch);
+            if (text.len != 0) try w.print("  {s}", .{text});
             if (id == pos.head) o.picker.selected = o.entries.items.len;
             try o.entries.ensureUnusedCapacity(a, 1);
             o.entries.appendAssumeCapacity(.{ .id = id, .label = try a.dupe(u8, label.written()) });
@@ -61,6 +58,27 @@ pub const Tree = struct {
         return o;
     }
 };
+
+/// What a step did: its user message, else its first command or the start of
+/// its answer.
+fn summary(a: A, batch: []const m.EventNode) ![]const u8 {
+    for (batch) |n| if (n.kind == .user_message) return line(a, n.kind.user_message.text);
+    for (batch) |n| if (n.kind == .model_turn) {
+        const turn = n.kind.model_turn;
+        if (turn.tool_calls.len != 0) return line(a, try a.print("$ {s}", .{std.mem.trim(u8, turn.tool_calls[0].args.command, blank)}));
+        return line(a, turn.assistant_text);
+    };
+    return "";
+}
+
+const blank = " \t\r\n";
+
+/// The first line that says something, one command being one line.
+fn line(a: A, text: []const u8) ![]const u8 {
+    var rest = std.mem.trim(u8, text, blank);
+    if (!std.mem.startsWith(u8, rest, "$ ")) rest = std.mem.sliceTo(rest, '\n');
+    return kit.cut(a, try @import("context.zig").preview(a, rest), 120);
+}
 
 pub const Bookmark = struct { only: bool = false, query: Find.Query = .{}, top: usize = 0 };
 pub const Call = struct { raw: usize = 0, back: ?Bookmark = null };
@@ -295,4 +313,23 @@ pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style, col
         } else if (kit.flushRight(pal, w, y, b.shortFacts(available), st, 0)) |at| right = at - 2;
     }
     try Doc.label(a, pal, theme.strip(w, x, right -| x), y, try command.literal(a, b.cmd), style, s.links());
+}
+
+test "a rewind row without a user message shows its first command or answer, cut between characters" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const calls = [_]m.Call{.{ .call_id = "c", .args = .{ .command = "zig build test\n--summary all" } }};
+    const root: m.NodeId = .root;
+    try t.expectEqualStrings("$ zig build test --summary all", try summary(a, &.{.{ .id = root, .parent_id = null, .kind = .{ .model_turn = .{ .assistant_text = "Run it.", .tool_calls = &calls } } }}));
+    try t.expectEqualStrings("The fix is in.", try summary(a, &.{.{ .id = root, .parent_id = null, .kind = .{ .model_turn = .{ .assistant_text = "The fix is in.\nDetails" } } }}));
+    try t.expectEqualStrings("Hello", try summary(a, &.{.{ .id = root, .parent_id = null, .kind = .{ .model_turn = .{ .assistant_text = "\r\nHello\r\nmore" } } }}));
+    const indented = [_]m.Call{.{ .call_id = "c", .args = .{ .command = "\n" ++ "                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        " ++ "ls" } }};
+    try t.expectEqualStrings("$ ls", try summary(a, &.{.{ .id = root, .parent_id = null, .kind = .{ .model_turn = .{ .tool_calls = &indented } } }}));
+    var text: std.ArrayList(u8) = .empty;
+    try text.append(a, 'a');
+    for (0..80) |_| try text.appendSlice(a, "界");
+    const long = try summary(a, &.{.{ .id = root, .parent_id = null, .kind = .{ .user_message = .{ .text = text.items } } }});
+    try t.expect(std.unicode.utf8ValidateSlice(long) and theme.width(long) <= 120 and std.mem.endsWith(u8, long, kit.glyph.ellipsis));
 }

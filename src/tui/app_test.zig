@@ -191,7 +191,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
         try t.expectEqual(pos, s.editor.cursor);
     }
     try s.decoder.feed(&s, "\x03/rewind 999\r");
-    try t.expectEqualStrings("NotCommittedBoundary", s.view.hint.items);
+    try t.expectEqualStrings("That ID is not a rewind point. Run /rewind to pick one.", s.view.hint.items);
     try t.expectEqual(0, s.editor.history.items.len);
     try s.editor.set(s.a, "/skill sam");
     s.editor.cursor = 8;

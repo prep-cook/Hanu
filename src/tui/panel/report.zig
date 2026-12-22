@@ -87,9 +87,11 @@ pub const Lines = struct {
 
 /// Exact dollars as the limits print them (`$0.42`, `$0.0481`), with `~`
 /// when the provider omitted cache usage.
-pub fn dollars(a: A, micro: u64, estimated: bool) ![]const u8 {
+/// The panels' one cost format: `—` when unknown, `~` when estimated.
+pub fn dollars(a: A, micro: ?u64, estimated: bool) ![]const u8 {
     var buf: [24]u8 = undefined;
-    return a.print("{s}{s}", .{ if (estimated) "~" else "", m.feedback.dollars(&buf, micro) });
+    const n = micro orelse return "—";
+    return a.print("{s}{s}", .{ if (estimated) "~" else "", m.feedback.dollars(&buf, n) });
 }
 
 /// `812`, `41.2k`, `12.3M`.

@@ -73,11 +73,6 @@ pub const Agents = struct {
 const AgentCol = enum { run, state, model, turns, cost, children };
 const AgentGrid = report.Grid(AgentCol, .turns);
 
-/// `$0.0812`, `~` when estimated, `—` when unknown.
-fn money(a: A, micro: ?u64, estimated: bool) ![]const u8 {
-    return if (micro) |n| try dollars(a, n, estimated) else "—";
-}
-
 /// The Agents view: one row per worker this session's runs started, from the
 /// ledger `hanu usage --agents SID` reads, and the total.
 pub fn agentsLines(a: A, width: u16, u: *const Usage, words: *const Words) ![]const Line {
@@ -110,8 +105,8 @@ pub fn agentsLines(a: A, width: u16, u: *const Usage, words: *const Words) ![]co
             .state = @tagName(e.state),
             .model = try Doc.single(a, e.model),
             .turns = try a.print("{d}", .{e.turns}),
-            .cost = try money(a, e.cost_microusd, e.estimated),
-            .children = try money(a, e.children_cost_microusd, false),
+            .cost = try dollars(a, e.cost_microusd, e.estimated),
+            .children = try dollars(a, e.children_cost_microusd, false),
         });
     }
     // An unreadable entry leaves the total unknown, never a partial sum.
@@ -121,8 +116,8 @@ pub fn agentsLines(a: A, width: u16, u: *const Usage, words: *const Words) ![]co
         .state = "",
         .model = "",
         .turns = try a.print("{d}", .{turns}),
-        .cost = if (sum.invalid) unknown else try money(a, sum.own, estimated),
-        .children = if (sum.invalid) unknown else try money(a, sum.descendants, false),
+        .cost = if (sum.invalid) unknown else try dollars(a, sum.own, estimated),
+        .children = if (sum.invalid) unknown else try dollars(a, sum.descendants, false),
     });
     try AgentGrid.draw(&l, width, rows, &.{
         .{ .cols = &.{ .run, .state, .model, .turns, .cost, .children }, .flex = .model, .least = 10 },
@@ -190,7 +185,7 @@ pub fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, rows: []const Row,
     }
     const hit = if (meter.input == 0) "—" else try a.print("{d}%", .{@as(u128, meter.cached) * 100 / meter.input});
     const requests = try a.print("{d} {s}", .{ meter.turn, if (meter.turn == 1) words.request else words.requests });
-    try l.metric(width, words.columns[3], .subtle, try money(a, meter.cost_microusd, meter.cost_estimated));
+    try l.metric(width, words.columns[3], .subtle, try dollars(a, meter.cost_microusd, meter.cost_estimated));
     try l.metric(width, words.cache_hit, .subtle, hit);
     try l.metric(width, "", .text, requests);
     try l.end();

@@ -126,6 +126,7 @@ pub fn Bash(comptime C: type) type {
             if (calls == 1 and !open and run[0].state != .running and !run[0].opened) return;
             var failed: usize = 0;
             var running = false;
+            var dot: kit.Status = .done;
 
             for (run) |*b| {
                 if (b.dropped) continue;
@@ -133,6 +134,7 @@ pub fn Bash(comptime C: type) type {
                     .bash => if (b.state != .queued) {
                         b.group = .{ .role = .member, .start = start };
                         failed += @intFromBool(b.failure());
+                        if (b.failure() or b.log_incomplete) dot = .failed else if (b.state == .cancelled and dot == .done) dot = .cancelled;
                         running = running or b.state == .running;
                     },
                     // Inside a run, text is blank.
@@ -140,7 +142,7 @@ pub fn Bash(comptime C: type) type {
                     else => {},
                 }
             }
-            run[0].group = .{ .role = .head, .start = start, .len = run.len, .calls = calls, .failed = failed, .open = open or running };
+            run[0].group = .{ .role = .head, .start = start, .len = run.len, .calls = calls, .failed = failed, .dot = dot, .open = open or running };
             run[run.len - 1].group.last = true;
             if (open or running) run[0].group.hint = start + run.len - 1;
         }
@@ -229,6 +231,9 @@ pub fn Bash(comptime C: type) type {
             if (b.state == .handed_to_background) {
                 var receipt = try outputBody(b, c);
                 if (receipt.fold) |*fold| fold.hint = .{ .group = groupHead(b, c) };
+                // An open group may already name this call on its hint line.
+                const hinted = if (groupHead(b, c).group.hint) |i| &c.blocks[i] == b else false;
+                if (!hinted) receipt.label = .{ .text = try stepName(b, c, b.width -| C.body_x), .style = .{ .fg = c.pal.subtle } };
                 return receipt;
             }
             if (!b.exceptional()) return .{};
@@ -238,12 +243,16 @@ pub fn Bash(comptime C: type) type {
             if (b.failure()) p.label.?.hint = .logs;
             const room = b.width -| C.body_x -| theme.width(kit.glyph.sep) -| theme.width(label.text);
             if (room < 8) return p;
-            const name = if (b.description.len != 0)
+            p.step = .{ .text = try stepName(b, c, room), .style = .{ .fg = c.pal.subtle } };
+            return p;
+        }
+
+        /// The call's description, or its command, in `room` columns.
+        fn stepName(b: *const Block, c: Ctx, room: u16) ![]const u8 {
+            return if (b.description.len != 0)
                 try kit.cut(c.a, try Doc.single(c.a, b.description), room)
             else
-                try c.a.print("$ {s}", .{try command.preview(c.a, b.cmd, b.base, c.home, room - 2)});
-            p.step = .{ .text = name, .style = .{ .fg = c.pal.subtle } };
-            return p;
+                try c.a.print("$ {s}", .{try command.preview(c.a, b.cmd, b.base, c.home, room -| 2)});
         }
 
         fn status(b: *const Block) kit.Status {
@@ -396,7 +405,7 @@ pub fn Bash(comptime C: type) type {
             const pal = c.pal;
             const text = i18n.of(c.lang).activity;
             const g = b.group;
-            const dot = kit.mark(pal, if (g.open) .running else if (g.failed != 0) .failed else .done);
+            const dot = kit.mark(pal, if (g.open) .running else g.dot);
             _ = pal.write(w, y, 0, dot.glyph, .{ .fg = dot.color });
             const words = if (g.open)
                 try c.a.print("{s}" ++ kit.glyph.ellipsis, .{try activity.counted(c.a, if (g.calls == 1) text.running_one else text.running_many, g.calls)})

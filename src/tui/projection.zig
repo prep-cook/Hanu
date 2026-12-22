@@ -260,7 +260,7 @@ pub fn update(s: *View, e: rt.Report) !void {
         .diagnostic => |text| {
             // A command the worker refuses reports its error name; only `/bg` raises this one.
             if (mem.eql(u8, text, "TaskUnavailable")) try tasks.bgRefused(s);
-            try s.note(text);
+            try s.note(notices.plain(s, text));
         },
         .status => |st| {
             const prev = s.status;

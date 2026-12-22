@@ -117,7 +117,7 @@ def controls():
         for json_mode in (False,True):
             res=cli('--resume',sid,'-p','/rewind 999',*(['--json-events'] if json_mode else []));assert res.returncode!=0 and 'NotCommittedBoundary' in res.stderr
         with Terminal('invalid-control',['--resume',sid]) as t:
-            visible(t,'/rewind 999',b'NotCommittedBoundary');assert json.loads((sd/'meta.json').read_text())['head']==before['head']
+            visible(t,'/rewind 999',b'not a rewind point');assert json.loads((sd/'meta.json').read_text())['head']==before['head']
             t.submit('/branch still-alive',end='idle');assert json.loads((sd/'meta.json').read_text())['branch']=='still-alive'
         proc=subprocess.Popen([exe,'--resume',sid,'-p','CRASH','--json-events'],cwd=project,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         try:

@@ -146,7 +146,7 @@ hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env M
 
 Chat uses SSE for `transport: "auto"` or `"sse"`. `"ws"` and `store: true` cause `InvalidConfig`. DeepSeek and GLM explicitly enable thinking. Kimi’s thinking mode is always on. Hanu omits `thinking` and requests up to 16,384 output tokens. The Kimi probe reports cache writes as `writes`. Use `--effort low|high|max` (default `high`). `hanu model show ID` shows the profile and its source.
 
-**Chat reasoning is stored in plaintext** under the session's `blobs/` directory. Hanu omits private reasoning when switching APIs, endpoints or models. Notes and edited rows can replay without reasoning. Chat does not support Advisor background tasks: `/bg` returns `TaskUnavailable`. If the selected history contains background results, resume on Responses or rewind before those results.
+**Chat reasoning is stored in plaintext** under the session's `blobs/` directory. Hanu omits private reasoning when switching APIs, endpoints or models. Notes and edited rows can replay without reasoning. Chat does not support Advisor background tasks: `/bg` is refused: the TUI says why and headless runs report `TaskUnavailable`. If the selected history contains background results, resume on Responses or rewind before those results.
 
 ## Claude via Anthropic Messages
 

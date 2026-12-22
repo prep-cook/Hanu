@@ -31,6 +31,11 @@ refused: bool = false,
 mode: Mode = .list,
 query: LineInput(128) = .{},
 draft: LineInput(rt.inventory.max_name) = .{},
+/// A name over the limit: the warning stays until the draft is edited down.
+long: bool = false,
+/// The draft's length before the current paste, and whether it overflowed.
+paste: ?usize = null,
+paste_refused: bool = false,
 list: ListCursor = .{},
 /// The transcript Space opened, the width it is laid out for, and its facts line.
 shown: ?*View = null,
@@ -364,6 +369,8 @@ pub fn key(s: *Sessions, k: v.Key, pasted: bool) !Action {
         if (k.matches('r', .{ .ctrl = true })) if (s.index.chosen()) |e| {
             _ = s.pick() orelse return .none;
             s.draft.set(e.name orelse "");
+            s.long = false;
+            s.paste = null;
             s.mode = .rename;
         };
         if (k.mods.ctrl or k.mods.alt or k.mods.super) return .none;
@@ -386,7 +393,11 @@ fn previewKey(s: *Sessions, k: v.Key, pasted: bool) Action {
 }
 
 fn renameKey(s: *Sessions, k: v.Key, pasted: bool) Action {
+    defer if (s.long and s.mode == .rename and s.note.len == 0) {
+        s.note = s.words.name_too_long;
+    };
     if (!pasted) {
+        s.paste = null;
         switch (k.codepoint) {
             v.Key.escape => {
                 s.mode = .list;
@@ -403,14 +414,31 @@ fn renameKey(s: *Sessions, k: v.Key, pasted: bool) Action {
             },
             v.Key.backspace => {
                 s.draft.erase();
+                s.long = false;
                 return .none;
             },
             else => {},
         }
-        if (k.matches('u', .{ .ctrl = true })) s.draft.len = 0;
+        if (k.matches('u', .{ .ctrl = true })) {
+            s.draft.len = 0;
+            s.long = false;
+        }
         if (k.mods.ctrl or k.mods.alt or k.mods.super) return .none;
     }
-    _ = s.draft.typeKey(k, false);
+    if (pasted and s.paste == null) {
+        s.paste = s.draft.len;
+        s.paste_refused = false;
+    }
+    if (pasted and s.paste_refused) return .none;
+    var one: [4]u8 = undefined;
+    const bytes = @TypeOf(s.draft).keyText(k, &one) orelse return .none;
+    if (!s.draft.typeKey(k, false) and bytes.len > rt.inventory.max_name - s.draft.len) {
+        s.long = true;
+        if (pasted) {
+            s.draft.set(s.draft.text()[0..s.paste.?]);
+            s.paste_refused = true;
+        }
+    }
     return .none;
 }
 

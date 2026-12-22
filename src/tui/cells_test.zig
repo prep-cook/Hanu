@@ -282,6 +282,30 @@ test "a group counts failed calls: a non-zero exit, no exit code, a timeout and 
     try t.expectEqual(1, (try render(a, &clean[1], c, 60)).len);
 }
 
+test "a group with a cancelled call or an incomplete log is not green; a receipt names its command" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    for ([_]m.CallState{ .ok, .cancelled, .ok }, [_]bool{ false, false, true }, [_]kit.Status{ .done, .cancelled, .failed }) |state, incomplete, want| {
+        const blocks = try testRun(a, &.{ .{ .ok, 0 }, .{ state, 0 } });
+        blocks[1].log_incomplete = incomplete;
+        foldGroups(blocks, false, .committed);
+        const w = try testWindow(a, 60, 1);
+        const c: Ctx = .{ .blocks = blocks, .gpa = a, .a = a, .pal = pal };
+        try layout(&blocks[0], c, 60, "");
+        try paint(&blocks[0], c, w, 0, 0);
+        const dot = w.readCell(0, 0).?;
+        try t.expectEqualStrings(kit.mark(pal, want).glyph, dot.char.grapheme);
+        try t.expectEqual(kit.mark(pal, want).color, dot.style.fg);
+    }
+    const blocks = try testRun(a, &.{ .{ .ok, 0 }, .{ .handed_to_background, null } });
+    foldGroups(blocks, false, .committed);
+    const receipt = try render(a, &blocks[1], .{ .blocks = blocks, .gpa = a, .a = a, .pal = pal }, 60);
+    try t.expectEqualStrings("  ⎿  $ step 2", receipt[0]);
+}
+
 test "reopening the Ctrl+O view keeps every call its own cell; one call folds only while open" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

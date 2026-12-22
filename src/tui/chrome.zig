@@ -462,8 +462,9 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
     if (s.prompt == .exit_again and (s.status == .working or editor.exitWait(s.now()) == 0)) s.clearHint();
     // The popup sits on the composer's top rule, capped at rows - 6.
     const draft = editor.bytes.items;
+    s.ui.slash.no_bg = s.role != .advisor;
     const active = s.ui.slash.active(draft, editor.search != null);
-    const popup: u16 = if (active) @min(Popup.rows(draft), height -| 6, rule -| 1) else 0;
+    const popup: u16 = if (active) @min(s.ui.slash.rows(draft), height -| 6, rule -| 1) else 0;
     const edge = rule - popup;
     const bare = Dock.layout(edge, s, s.steering.len, 1);
     const with_status = Dock.layout(edge, s, s.steering.len, 2);
@@ -490,7 +491,7 @@ fn popupHits(s: *const View, w: v.Window, y: u16, draft: []const u8) void {
     var row: usize = 0;
     var n: usize = 0;
     var last: ?slash.Group = null;
-    for (&slash.registry) |*c| if (mem.startsWith(u8, c.name, draft)) {
+    for (&slash.registry) |*c| if (s.ui.slash.matches(draft, c)) {
         if (last != c.group) row += 1;
         last = c.group;
         if (s.ui.slash.list.at(row, y)) |at| hits.add(w, at, 0, w.width, .{ .codepoint = v.Key.tab }, .{ .control = .slash, .arg = @intCast(n) });
