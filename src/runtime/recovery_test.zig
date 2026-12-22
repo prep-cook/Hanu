@@ -16,7 +16,15 @@ const Trace = struct {
     dispatches: std.ArrayList(m.Budget) = .empty,
     published: ?m.NodeId = null,
     watch_files: bool = false,
+    park: bool = false,
+    interactive: bool = false,
+    fail_commit: bool = false,
+    ops: Io.VTable = undefined,
     file_reports: std.ArrayList(m.TurnFiles) = .empty,
+
+    fn full(_: ?*anyopaque, _: Io.File, _: []const u8, _: []const []const u8, _: usize, _: u64) Io.File.WritePositionalError!usize {
+        return error.NoSpaceLeft;
+    }
 
     fn files(ptr: *anyopaque, value: m.TurnFiles) void {
         const self: *Trace = @ptrCast(@alignCast(ptr));
@@ -52,6 +60,12 @@ const Trace = struct {
             try t.expect(std.mem.endsWith(u8, intents[1].cwd, "/sub/nested"));
             try self.runtime.post(.ack_effects);
         }
+        if (self.fail_commit) {
+            self.ops = self.runtime.session.io.vtable.*;
+            self.ops.fileWritePositional = full;
+            self.runtime.session.io.vtable = &self.ops;
+        }
+        if (self.park) try self.runtime.post(.{ .steer = "parked" });
         try self.runtime.post(.cancel);
     }
 
@@ -67,7 +81,7 @@ const Trace = struct {
 };
 
 fn serve(listener: *Io.net.Server, replies: []const []const u8, hold: bool) !void {
-    for (replies) |reply| {
+    for (replies, 0..) |reply, i| {
         const stream = try listener.accept(t.io);
         defer stream.close(t.io);
         var in: [8192]u8 = undefined;
@@ -80,7 +94,7 @@ fn serve(listener: *Io.net.Server, replies: []const []const u8, hold: bool) !voi
         try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
         try writer.interface.writeAll(reply);
         try writer.interface.flush();
-        if (hold) try t.expectError(error.EndOfStream, reader.interface.takeByte());
+        if (hold and i + 1 == replies.len) try t.expectError(error.EndOfStream, reader.interface.takeByte());
     }
 }
 
@@ -90,7 +104,7 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
     var listener = try addr.listen(t.io, .{});
     defer listener.deinit(t.io);
     const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-    const opts: R.Options = .{ .model = "local", .session_id = "s", .link = .{
+    const opts: R.Options = .{ .model = "local", .session_id = "s", .interactive = trace.interactive, .link = .{
         .url = url,
         .key = "fixture",
         .mode = .sse,
@@ -107,7 +121,14 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
     if (failure) |err| try t.expectError(err, r.run(.human, "go")) else try r.run(.human, "go");
     try peer.await(t.io);
     try t.expect(!r.session.active and r.session.meta.intents.len == 0 and r.session.meta.intent_details.len == 0);
-    if (failure != null and failure.? == error.Canceled) {
+    if (trace.fail_commit) try t.expect(!r.session.usable and r.target == null);
+    if (trace.interactive and trace.watch_files) {
+        try t.expectEqual(1, r.budget.lineage_users);
+        try t.expectEqual(2, r.budget.usage.turn);
+        const head = try r.session.tree().get(r.session.meta.head);
+        try t.expect(head.kind == .model_turn and head.kind.model_turn.status == .interrupted);
+        try t.expect((try r.session.tree().get(head.parent_id.?)).kind == .tool_exec);
+    } else if (failure != null and failure.? == error.Canceled) {
         try t.expectEqual(m.NodeId.root, r.session.meta.head);
         try t.expectEqualDeep(m.Budget{}, r.budget);
     }
@@ -285,7 +306,7 @@ test "cancel at ready includes sealed plan; rollback drops it before retry sleep
         defer tmp.cleanup();
         var ar = std.heap.ArenaAllocator.init(t.allocator);
         defer ar.deinit();
-        var trace: Trace = .{ .a = ar.allocator(), .stop_at = stop };
+        var trace: Trace = .{ .a = ar.allocator(), .stop_at = stop, .interactive = stop == .retrying };
         try exercise(&trace, tmp.dir, &.{sealed}, error.Canceled);
         const calls = try trace.interruption();
         try t.expectEqual(@as(usize, if (stop == .tool_ready) 1 else 0), calls.len);
@@ -551,14 +572,15 @@ test "turn files span all Bash batches and follow the last published head includ
     const second = complete(
         \\{"type":"function_call","name":"bash","call_id":"two","arguments":"{\"command\":\"echo second >> turn.txt\"}"}
     );
-    for ([_]bool{ false, true }) |incomplete| {
+    for ([_]?anyerror{ null, error.ProviderFailed, error.Canceled }) |failure| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         const git = try std.process.run(a, t.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .dir = tmp.dir } });
         try t.expect(git.term.success());
         try tmp.dir.writeFile(t.io, .{ .sub_path = ".git/info/exclude", .data = "*\n!turn.txt\n" });
-        var trace: Trace = .{ .a = a, .watch_files = true };
-        try exercise(&trace, tmp.dir, &.{ first, second, if (incomplete) sealed else complete("") }, if (incomplete) error.ProviderFailed else null);
+        const cancel = failure != null and failure.? == error.Canceled;
+        var trace: Trace = .{ .a = a, .watch_files = true, .interactive = cancel, .stop_at = if (cancel) .tool_ready else null };
+        try exercise(&trace, tmp.dir, &.{ first, second, if (failure != null) sealed else complete("") }, failure);
         try t.expectEqual(1, trace.file_reports.items.len);
         const files = trace.file_reports.items[0];
         try t.expectEqual(trace.published.?, files.head);
@@ -724,4 +746,199 @@ test "provider deadline matrix: retries, notices and charges on both transports"
         result = err;
     };
     return result;
+}
+
+test "interactive interruption keeps only public text and parks steering even with pending background work" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const opts: R.Options = .{ .model = "local", .session_id = "s", .interactive = true, .identity = .{ .role = .advisor }, .link = .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "fixture",
+        .mode = .sse,
+    } };
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var trace: Trace = .{ .a = a, .stop_at = .tool_ready, .park = true };
+    var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = &trace, .receive = Trace.observe });
+    defer r.deinit();
+    trace.runtime = &r;
+    try R.testWatches(&r, &.{"sleep 60"});
+    r.armed = true;
+    const old = r.session.tree().nodes.len;
+    var peer = try t.io.concurrent(serve, .{ &listener, &.{sealed}, true });
+    defer peer.cancel(t.io) catch {};
+    try t.expectError(error.Canceled, r.run(.human, "go"));
+    try peer.await(t.io);
+    try r.drainCommands();
+    const nodes = r.session.tree().nodes[old..];
+    try t.expectEqual(2, nodes.len);
+    try t.expectEqualStrings("go", nodes[0].kind.user_message.text);
+    try t.expectEqualDeep(m.ModelTurn{ .model = "local", .effort = .medium, .assistant_text = "draft", .status = .interrupted }, nodes[1].kind.model_turn);
+    try t.expectEqual(nodes[1].id, r.session.meta.head);
+    try t.expect(!r.session.active and !r.armed and r.held and r.steered == 1);
+    try t.expectEqual(1, r.session.meta.pending_bg.len);
+    try t.expectEqual(0, r.spend.turns);
+    try t.expect(r.spend.cost_microusd == null);
+    const calls = try trace.interruption();
+    var rolled_back = false;
+    for (trace.events.items) |event| switch (event) {
+        .rollback => rolled_back = true,
+        .published => try t.expect(rolled_back),
+        .interrupted => try t.expectEqualStrings("draft", event.interrupted.answer.?),
+        else => {},
+    };
+    try t.expectEqual(trace.published.?, nodes[1].id);
+    try t.expectEqual(1, calls.len);
+    try t.expectEqual(.not_started, calls[0].state);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "never", .{}));
+}
+
+test "interruption at join keeps a racing completion but not a provider failure, blank text or exit" {
+    const Race = struct {
+        r: *R = undefined,
+        exit: bool = false,
+        fn cancel(ptr: *anyopaque, _: m.MeterSnapshot, _: ?R.ServedModel) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.r.exiting.store(self.exit, .release);
+            @import("controls.zig").Controls(R).command(self.r, .cancel) catch unreachable;
+        }
+    };
+    const done = complete(
+        \\{"type":"reasoning","id":"rs","encrypted_content":"cipher"},
+        \\data: {"type":"message","role":"assistant","content":[{"type":"output_text","text":"final"}]},
+        \\data: {"type":"function_call","name":"bash","call_id":"x","arguments":"{\"command\":\"touch never\"}"}
+    );
+    for ([_][]const u8{
+        done, sealed,
+        complete(
+            \\{"type":"message","role":"assistant","content":[{"type":"output_text","text":"  "}]}
+        ),
+        done,
+    }, 0..) |reply, i| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        const opts: R.Options = .{ .model = "local", .session_id = "s", .interactive = true, .link = .{
+            .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+            .key = "fixture",
+            .mode = .sse,
+        } };
+        var race: Race = .{ .exit = i == 3 };
+        const env = std.process.Environ.Map.init(a);
+        var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = &race, .charged = Race.cancel });
+        defer r.deinit();
+        race.r = &r;
+        var peer = try t.io.concurrent(serve, .{ &listener, &.{reply}, false });
+        defer peer.cancel(t.io) catch {};
+        try t.expectError(error.Canceled, r.run(.human, "go"));
+        try peer.await(t.io);
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "never", .{}));
+        try t.expectEqual(0, r.budget.usage.turn);
+        if (i == 0) {
+            try t.expectEqual(1, r.spend.turns);
+            try t.expectEqual(2, r.spend.output);
+            const node = try r.session.tree().get(r.session.meta.head);
+            try t.expect(node.kind == .model_turn);
+            try t.expectEqualDeep(m.ModelTurn{ .model = "local", .effort = .medium, .assistant_text = "final", .status = .interrupted }, node.kind.model_turn);
+        } else try t.expectEqual(m.NodeId.root, r.session.meta.head);
+    }
+}
+
+test "interruption resets a live WS chain and replays the full history without measuring the partial" {
+    const Peer = struct {
+        fn run(listener: *Io.net.Server, a: A) !void {
+            for ([_]bool{ false, true }) |replay| {
+                const stream = try listener.accept(t.io);
+                defer stream.close(t.io);
+                var in: [32768]u8 = undefined;
+                var out: [1024]u8 = undefined;
+                var reader = stream.reader(t.io, &in);
+                var writer = stream.writer(t.io, &out);
+                var server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = try server.receiveHead();
+                var socket = try req.respondWebSocket(.{ .key = req.upgradeRequested().websocket.? });
+                try writer.interface.flush();
+                const body = (try socket.readSmallMessage()).data;
+                const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+                try t.expect(!obj.contains("previous_response_id"));
+                if (replay) {
+                    try t.expectEqualStrings(
+                        \\[{"role":"user","content":"A"},{"role":"assistant","content":"one"},{"role":"user","content":"B"},{"role":"assistant","content":"part\n\n[The user interrupted this response here.]"},{"role":"user","content":"continue"}]
+                    , try std.json.Stringify.valueAlloc(a, obj.get("input").?, .{}));
+                    try socket.writeMessage(completedPacket(""), .text);
+                    return;
+                }
+                try socket.writeMessage(
+                    \\{"type":"response.completed","response":{"id":"prefix","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"one"}]}],"usage":{"input_tokens":90,"output_tokens":2}}}
+                , .text);
+                const second = (try socket.readSmallMessage()).data;
+                try t.expect(std.mem.find(u8, second, "\"previous_response_id\":\"prefix\"") != null);
+                try socket.writeMessage(
+                    \\{"type":"response.output_text.delta","delta":"part"}
+                , .text);
+                try t.expectError(error.EndOfStream, reader.interface.takeByte());
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const opts: R.Options = .{ .model = "local", .session_id = "s", .interactive = true, .context_window = 300, .context_budget = 60, .link = .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "fixture",
+        .mode = .ws,
+        .idle_timeout_ms = 3000,
+        .policy = .{ .max_attempts = 1 },
+    } };
+    const env = std.process.Environ.Map.init(a);
+    var trace: Trace = .{ .a = a };
+    var r = try R.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{ .ptr = &trace, .receive = Trace.observe });
+    defer r.deinit();
+    trace.runtime = &r;
+    var peer = try t.io.concurrent(Peer.run, .{ &listener, a });
+    defer peer.cancel(t.io) catch {};
+    try r.run(.human, "A");
+    var expected = r.budget;
+    trace.stop_at = .text;
+    try t.expectError(error.Canceled, r.run(.human, "B"));
+    try t.expect(r.link.previous == null);
+    expected.file = r.budget.file;
+    expected.lineage_users += 1;
+    try t.expectEqualDeep(expected, r.budget);
+    try t.expectEqual(150, r.budget.softPercent().?);
+    try r.run(.human, "continue");
+    try peer.await(t.io);
+}
+
+test "interruption commit failure releases the Guard and preserves the earlier batch on recovery" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const first = complete(
+        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
+    );
+    var trace: Trace = .{ .a = ar.allocator(), .stop_at = .tool_ready, .interactive = true, .fail_commit = true };
+    try exercise(&trace, tmp.dir, &.{ first, sealed }, error.NoSpaceLeft);
+    const S = @import("hanu_store");
+    try S.verify(t.allocator, t.io, tmp.dir);
+    const meta = try S.readMeta(trace.a, t.io, tmp.dir);
+    try t.expectEqual(trace.published.?, meta.head);
+    try t.expectEqual(1, meta.usage.turn);
 }

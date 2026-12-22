@@ -590,7 +590,17 @@ pub const CallFact = struct {
     }
 };
 
-pub const Interruption = struct { action: Action, calls: []const CallFact };
+pub const Interruption = struct {
+    action: Action,
+    calls: []const CallFact,
+    answer: ?[]const u8 = null,
+
+    // The interactive answer is absent from headless JSONL.
+    pub fn jsonStringify(event: Interruption, j: *std.json.Stringify) !void {
+        if (event.answer) |text| return j.write(.{ .action = event.action, .calls = event.calls, .answer = text });
+        try j.write(.{ .action = event.action, .calls = event.calls });
+    }
+};
 
 pub const TurnSummary = struct {
     total: usize = 0,

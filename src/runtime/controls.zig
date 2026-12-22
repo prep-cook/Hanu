@@ -197,7 +197,12 @@ pub fn Controls(comptime Runtime: type) type {
             defer r.gpa.free(target.branch);
             Tasks.disarm(r);
             const navigate = target.action == .branch or target.action == .rewind or target.action == .clear;
-            var joined: ?Store.Joined = if (live) |b| .{ .guard = b.guard, .results = b.results.items } else null;
+            // Publishing an interrupted answer already spent the Guard. The
+            // joined plan still supplies facts about calls that never started.
+            var joined: ?Store.Joined = null;
+            if (live) |b| {
+                if (b.interrupted == null) joined = .{ .guard = b.guard, .results = b.results.items };
+            }
             const discarded = if (live) |b| b.plan.reserved.items.len != 0 or b.plan.cancel.items.len != 0 else false;
             var revoked: [m.task.max_batch]m.task.Id = undefined;
             var n: usize = 0;
@@ -235,7 +240,7 @@ pub fn Controls(comptime Runtime: type) type {
             if (live) |b| {
                 var ar = std.heap.ArenaAllocator.init(r.gpa);
                 defer ar.deinit();
-                try r.report(.{ .interrupted = .{ .action = target.action, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
+                try r.report(.{ .interrupted = .{ .action = target.action, .answer = b.interrupted, .calls = try b.facts(ar.allocator(), r.session.tree()) } });
                 if (discarded) try r.report(.{ .bg_list = .{ .kind = .discarded, .revoked = revoked[0..n] } });
             }
             if (r.opts.defer_navigation and target.action == .cancel) {

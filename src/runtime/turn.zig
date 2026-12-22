@@ -24,6 +24,7 @@ pub fn Turn(comptime Runtime: type) type {
             shell: m.ShellSnapshot,
             first_node: usize = 0,
             planned: []const m.Call = &.{},
+            interrupted: ?[]const u8 = null,
             results: std.ArrayList(m.ToolExec) = .empty,
 
             pub fn facts(b: *const Batch, a: A, tree: m.EventTree) ![]const m.CallFact {
@@ -359,6 +360,15 @@ pub fn Turn(comptime Runtime: type) type {
             if (r.capture.active) r.capture.head = result.head;
         }
 
+        fn interruptedTurn(result: anyerror!tr.Outcome) ?m.ModelTurn {
+            const turn = switch (result catch return null) {
+                .complete => |v| v.model,
+                .failed => |f| if (f.why.kind == .canceled) f.partial else return null,
+            };
+            if (m.isBlank(turn.assistant_text)) return null;
+            return .{ .status = .interrupted, .assistant_text = turn.assistant_text, .model = turn.model, .provider = turn.provider, .effort = turn.effort };
+        }
+
         fn loop(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8) !void {
             var ended = false;
             defer endTurn(r, &ended); // also covers returns before a batch exists
@@ -487,7 +497,22 @@ pub fn Turn(comptime Runtime: type) type {
                         .complete => |*v| v.model.tool_calls,
                         .failed => |failure| failure.partial.tool_calls,
                     } else |_| &.{};
-                    if (Controls.takeTarget(r)) |nav| return Controls.reconcileTo(r, nav, &batch);
+                    // Keep ownership of the target until publication succeeds. On failure
+                    // the ordinary Guard cleanup and run error path still own it.
+                    if (r.target) |*nav| {
+                        if (r.opts.interactive and nav.action == .cancel and !r.exiting.load(.acquire)) {
+                            if (interruptedTurn(job.out)) |turn| {
+                                try nodes.append(a, .{ .model_turn = turn });
+                                const committed = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+                                nav.head = committed.head;
+                                batch.interrupted = turn.assistant_text;
+                                r.link.reset();
+                                try r.report(.rollback);
+                                try reportCommit(r, committed);
+                            }
+                        }
+                        return Controls.reconcileTo(r, Controls.takeTarget(r).?, &batch);
+                    }
                     if (r.link.last_wire) |wire| try r.report(.{ .link_state = .{ .name = @tagName(wire), .seq = r.link.segment_seq } });
                     switch (try job.out) {
                         .failed => |failure| {

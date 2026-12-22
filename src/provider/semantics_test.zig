@@ -607,13 +607,19 @@ test "interrupted history sends exact next request messages on all three APIs" {
     const blocks =
         \\[{"role":"user","content":[{"type":"text","text":"ask"}]},{"role":"assistant","content":[{"type":"text","text":"part\n\n[The user interrupted this response here.]"}]},{"role":"user","content":[{"type":"text","text":"continue"}]}]
     ;
-    for ([_][]const u8{
-        try c.encode(a, .sse, in, null),
-        (try @import("chat.zig").encode(a, .deepseek, "https://a/chat/completions", in)).body,
-        (try @import("messages.zig").encode(a, "https://a/messages", in)).body,
-    }, 0..) |body, i| {
-        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
-        const rows = obj.get(if (i == 0) "input" else "messages").?;
-        try t.expectEqualStrings(if (i == 2) blocks else plain, try std.json.Stringify.valueAlloc(a, rows, .{}));
+    const Requests = struct {
+        fn bodies(arena: std.mem.Allocator, input: common.Input) ![3][]const u8 {
+            return .{
+                try c.encode(arena, .sse, input, null),
+                (try @import("chat.zig").encode(arena, .deepseek, "https://a/chat/completions", input)).body,
+                (try @import("messages.zig").encode(arena, "https://a/messages", input)).body,
+            };
+        }
+    };
+    // Keep each codec's normal envelope and replace only the empty message list.
+    for (try Requests.bodies(a, .{ .model = "m" }), try Requests.bodies(a, in), 0..) |empty, body, i| {
+        const key: []const u8 = if (i == 0) "\"input\":" else "\"messages\":";
+        const expected = try std.mem.replaceOwned(u8, a, empty, try a.print("{s}[]", .{key}), try a.print("{s}{s}", .{ key, if (i == 2) blocks else plain }));
+        try t.expectEqualStrings(expected, body);
     }
 }
