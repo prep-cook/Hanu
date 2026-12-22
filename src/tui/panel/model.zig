@@ -189,7 +189,7 @@ pub const Form = struct {
         var context_width = theme.width(words.context);
         var price_width = theme.width(words.prices);
         for (f.rows[top..][0..page], cells[0..page]) |r, *c| {
-            c.* = try Cells.init(a, r, words);
+            c.* = try Cells.init(a, r);
             context_width = @max(context_width, theme.width(c.window));
             price_width = @max(price_width, theme.width(c.price));
             id_width = @max(id_width, theme.width(c.id));
@@ -231,12 +231,11 @@ const Cells = struct {
     window: Text,
     price: Text,
 
-    fn init(a: A, r: Model.Row, words: *const Words) !Cells {
+    fn init(a: A, r: Model.Row) !Cells {
         const n = r.context_window;
-        const notes = try single(a, r.notes orelse "");
         return .{
             .id = try single(a, r.model),
-            .notes = if (notes.len == 0) words.missing else notes,
+            .notes = try single(a, r.notes orelse ""),
             .window = if (n == 0) "?" else if (n % 1000 == 0) try a.print("{d}k", .{n / 1000}) else try a.print("{d}", .{n}),
             .price = if (r.price) |p| try a.print("${s}/${s}", .{ try rate(a, p.input), try rate(a, p.output) }) else "?",
         };
@@ -413,8 +412,11 @@ test "exact price, sanitized notes and required effort; confirmations require vi
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const c = try Cells.init(a, sample, &i18n.of(.en).picker);
+    const c = try Cells.init(a, sample);
     try t.expectEqualStrings("說明?", c.notes);
+    var bare = sample;
+    bare.notes = null;
+    try t.expectEqualStrings("", (try Cells.init(a, bare)).notes);
     try t.expectEqualStrings("$0/$0.000000001", c.price);
     try t.expectEqualStrings("128k", c.window);
     try t.expectEqualStrings("18446744073.709551615", try rate(a, std.math.maxInt(u64)));

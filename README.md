@@ -6,6 +6,8 @@ Hanu is a terminal coding agent for Linux and macOS whose model uses one tool, `
 
 **English** | [简体中文](README.zh-CN.md)
 
+<p align="center"><img src="docs/assets/chat.en.png" alt="Hanu fixes a failing test: a grouped Bash summary, the test output, a short answer and the diff of cart.py"></p>
+
 ## Build
 
 Requires Linux or macOS, Zig `0.17.1`, `bash`, and an `env` supporting `-0` on `PATH`. From the repository root:
@@ -31,6 +33,13 @@ hanu setup                              # Change the look, provider, key or mode
 Type a request and press `Enter`. `Esc` cancels a turn, `/help` shows the keys and `/exit` quits.
 
 `hanu -c` continues the last session. In chat, `/model` switches model or provider and `/tui fullscreen` goes fullscreen. An existing `credentials` file also stops setup from opening by itself.
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/assets/setup.en.png" alt="First screen of hanu setup: choose Auto, Dark or Light, with a preview"></td>
+<td width="50%" valign="top"><img src="docs/assets/model.en.png" alt="The /model picker listing OpenAI and Anthropic models with context size, price and reasoning effort"></td>
+</tr>
+</table>
 
 ## Memory use
 

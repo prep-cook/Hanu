@@ -248,7 +248,6 @@ pub const Picker = struct {
     running: []const u8,
     context: []const u8,
     prices: []const u8,
-    missing: []const u8,
     replay: []const u8,
     save: []const u8,
     session: []const u8,

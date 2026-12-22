@@ -284,7 +284,6 @@ pub const strings: Strings = .{
         .running = "In use:",
         .context = "Context",
         .prices = "In/out per 1M",
-        .missing = "No description",
         .replay = "Switching models re-reads the context once.",
         .save = "Enter save default",
         .session = "s session only",
