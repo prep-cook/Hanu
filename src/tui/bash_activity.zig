@@ -3,18 +3,8 @@ const std = @import("std");
 const mem = std.mem;
 const Block = @import("cells.zig").Block;
 const Activity = @import("i18n.zig").Strings.Activity;
+const counted = @import("turn_status.zig").counted;
 const A = mem.Allocator;
-
-/// `N` in a table entry, the count, replaced by `n`.
-pub fn counted(a: A, text: []const u8, n: usize) ![]const u8 {
-    var from: usize = 0;
-    while (mem.findPos(u8, text, from, "N")) |at| : (from = at + 1) {
-        const before = at == 0 or !std.ascii.isAlphanumeric(text[at - 1]);
-        const after = at + 1 == text.len or !std.ascii.isAlphanumeric(text[at + 1]);
-        if (before and after) return a.print("{s}{d}{s}", .{ text[0..at], n, text[at + 1 ..] });
-    }
-    return text;
-}
 
 const Str = []const u8;
 const Action = union(enum) { pr: usize, read: []const Str, search, commit, push, tests, other };

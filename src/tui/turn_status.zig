@@ -33,8 +33,17 @@ pub fn resetResponse(t: *Turn) void {
     t.thinking_since = null;
 }
 
+/// `pattern` with its placeholder `N` replaced by `value`. `N` stands alone,
+/// so `No` stays, or starts a unit that is the whole pattern, such as `Ns`.
 pub fn substitute(a: A, pattern: Text, value: Text) !Text {
-    return std.mem.replaceOwned(u8, a, pattern, "N", value);
+    const unit = std.mem.findScalar(u8, pattern, ' ') == null;
+    var from: usize = 0;
+    while (std.mem.findScalarPos(u8, pattern, from, 'N')) |at| : (from = at + 1) {
+        const before = at == 0 or !std.ascii.isAlphanumeric(pattern[at - 1]);
+        const after = unit or at + 1 == pattern.len or !std.ascii.isAlphanumeric(pattern[at + 1]);
+        if (before and after) return a.print("{s}{s}{s}", .{ pattern[0..at], value, pattern[at + 1 ..] });
+    }
+    return a.dupe(u8, pattern);
 }
 
 pub fn counted(a: A, pattern: Text, n: u64) !Text {

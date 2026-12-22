@@ -144,3 +144,30 @@ test "a translation that drops a key, a letter key, a line or a /help row, or re
         return error.TestUnexpectedResult;
     };
 }
+
+test "every placeholder takes its value in every language" {
+    @setEvalBranchQuota(20000);
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const substitute = @import("turn_status.zig").substitute;
+    inline for (comptime std.enums.values(Language)) |lang| {
+        for (comptime entries(of(.en).*), comptime entries(of(lang).*)) |source, text| {
+            const n = count(text, "N");
+            if (count(source, "N") == 0) continue;
+            const out = try substitute(a, text, "7");
+            try t.expectEqual(n - 1, count(out, "N"));
+            try t.expect(std.mem.find(u8, out, "7") != null);
+        }
+        for (of(lang).settings.duration_units ++ .{ of(lang).turn.seconds, of(lang).turn.minutes }) |unit| {
+            const out = try substitute(a, unit, "7");
+            try t.expect(out[0] == '7' and std.mem.eql(u8, out[1..], unit[1..]));
+        }
+    }
+    const words = &of(.en).setup.trouble;
+    try t.expectEqualStrings("No secure connection to 127.0.0.1:1", try substitute(a, words.tls, "127.0.0.1:1"));
+    try t.expectEqualStrings(words.no_list, try substitute(a, words.no_list, "x"));
+    try t.expect(std.mem.endsWith(u8, try substitute(a, of(.en).chat.lost, "bg-1-1-1"), "No automatic rerun or rollback."));
+    try t.expectEqualStrings("无法和 h 建立加密连接", try substitute(a, of(.@"zh-CN").setup.trouble.tls, "h"));
+}
