@@ -335,13 +335,14 @@ pub const file_limit = 256 * 1024;
 
 fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
     var refusal: ?files.Refusal = null;
-    if (d.source == .user) return (files.readUser(d.a, io, project, path, .@"models.json", file_limit, &refusal) catch |err| return d.readFailure(err, refusal, switch (err) {
+    const hint = d.hint orelse &refusal;
+    if (d.source == .user) return (files.readUser(d.a, io, project, path, .@"models.json", file_limit, hint) catch |err| return d.readFailure(err, hint.*, switch (err) {
         error.AccessDenied => "permission denied reading file",
         error.UnsafeFile => "not a regular file",
         error.FileTooLarge => "file exceeds 256 KiB",
         else => null,
     })) orelse error.FileNotFound;
-    const dir = files.directory(io, project, path, false, &refusal) catch |err| return d.readFailure(err, refusal, switch (err) {
+    const dir = files.directory(io, project, path, false, hint) catch |err| return d.readFailure(err, hint.*, switch (err) {
         error.AccessDenied => "permission denied opening catalog directory",
         error.SymLinkLoop => "catalog directory must not be a symbolic link",
         error.NotDir => "a catalog path component is not a directory or is a symbolic link",
@@ -411,6 +412,7 @@ const Diagnostic = struct {
     user: ?files.Path,
     home: Text,
     out: ?*?CatalogDiagnostic,
+    hint: files.Hint = null,
     source: Source = .project,
     related: ?Source = null,
     model: ?Text = null,
@@ -497,8 +499,8 @@ pub const Selection = struct {
     }
 };
 
-pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic, staged: ?Staged, trusted: ?*Selection) !Directory {
-    var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic };
+pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Text, diagnostic: ?*?CatalogDiagnostic, hint: files.Hint, staged: ?Staged, trusted: ?*Selection) !Directory {
+    var d: Diagnostic = .{ .a = a, .user = user, .home = home, .out = diagnostic, .hint = hint };
     var dir: Directory = .empty;
     for ([_]Source{ .user, .project }) |source| {
         if (source == .project) if (trusted) |selection| {

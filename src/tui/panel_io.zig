@@ -65,10 +65,10 @@ pub fn PanelIO(comptime App: type) type {
         }
 
         /// Without an effort, start on the running one or on the default of model `id`.
-        fn readModel(s: *App, mode: Model.Mode, id: ?[]const u8, effort: ?m.Effort) !Model {
+        fn readModel(s: *App, mode: Model.Mode, id: ?[]const u8, effort: ?m.Effort, hint: ?*?m.Refusal) !Model {
             var arena = std.heap.ArenaAllocator.init(s.a);
             errdefer arena.deinit();
-            const catalog = try s.modelCatalog(arena.allocator(), id);
+            const catalog = try s.modelCatalog(arena.allocator(), id, hint);
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             const live = s.view.model;
@@ -89,7 +89,8 @@ pub fn PanelIO(comptime App: type) type {
                 return false;
             }
             const opening = s.opened.load(.monotonic);
-            var result = readModel(s, mode, typed, null);
+            var hint: ?m.Refusal = null;
+            var result = readModel(s, mode, typed, null, &hint);
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
             if (s.opened.load(.monotonic) != opening or s.overlay != null) {
@@ -97,7 +98,11 @@ pub fn PanelIO(comptime App: type) type {
                 return false;
             }
             const panel = result catch |err| {
-                try s.view.note(if (err == error.UnknownModel) words.args else words.read);
+                if (hint) |refusal| {
+                    const text = try refusal.text(s.a, &i18n.of(s.view.lang).config.refusal);
+                    defer s.a.free(text);
+                    try s.view.note(text);
+                } else try s.view.note(if (err == error.UnknownModel) words.args else words.read);
                 return false;
             };
             s.closeOverlay();
@@ -132,7 +137,7 @@ pub fn PanelIO(comptime App: type) type {
             // model-bound settings so `s` can apply the draft without a write.
             var refreshed: ?Model = null;
             if (result) |done| {
-                if (done.project) refreshed = readModel(s, if (req.model == null) .effort else .model, req.model, req.effort) catch null;
+                if (done.project) refreshed = readModel(s, if (req.model == null) .effort else .model, req.model, req.effort, null) catch null;
             } else |_| {}
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);

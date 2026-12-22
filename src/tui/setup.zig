@@ -911,7 +911,7 @@ fn notes(s: *Setup, a: A) ![]const Note {
     var out: std.ArrayList(Note) = .empty;
     if (s.trouble) |t| {
         const detail = if (t.refusal) |r| try r.text(a, &i18n.of(s.opts.language).config.refusal) else t.detail;
-        const text = switch (t.why) {
+        const text = if (t.why == .unusable and t.refusal != null) "N" else switch (t.why) {
             inline else => |why| @field(words.trouble, @tagName(why)),
         };
         try out.append(a, .{ .text = try a.print(kit.glyph.warn ++ " {s}", .{if (detail.len == 0) text else try substitute(a, text, detail)}), .fg = pal.@"error" });

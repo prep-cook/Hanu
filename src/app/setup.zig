@@ -19,6 +19,13 @@ const eql = std.mem.eql;
 const Self = @This();
 
 const alone: schema.ResolveOptions = .{ .purpose = .run, .interactive = true, .project = false };
+
+fn hinted(hint: config.files.Hint) schema.ResolveOptions {
+    var options = alone;
+    options.hint = hint;
+    return options;
+}
+
 const default_variable = (schema.Settings{}).api_key_env;
 const services = std.EnumArray(Setup.Service, struct { Net.Provider, Text, Text }).init(.{
     .openai = .{ .responses, "https://api.openai.com/v1", "OPENAI_API_KEY" },
@@ -92,9 +99,10 @@ pub fn init(s: *Self, a: A, gpa: A, io: std.Io, project: std.Io.Dir, env: *const
         _ = files_env.swapRemove(name);
     };
     var start: ?Setup.Trouble = null;
-    const inputs = config.inputs(a, io, project, files_env, &.{}, alone, false) catch |err| blk: {
+    var hint: ?config.files.Refusal = null;
+    const inputs = config.inputs(a, io, project, files_env, &.{}, hinted(&hint), false) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
-        start = .{ .why = .unusable };
+        start = .{ .why = .unusable, .refusal = hint };
         break :blk config.Inputs{ .settings = .{}, .layers = .initFill(.{}), .home = home, .config_dir = null, .trusted = .{ .id = "" } };
     };
     const launch = config.resolve(a, io, project, env, flags, alone) catch |err| blk: {
@@ -269,9 +277,9 @@ fn outside(s: *Self, now: *const schema.Settings, comptime name: Text, comptime 
 }
 
 /// The next launch must use the URL, key and API on screen, whatever overrides the user file.
-fn route(s: *Self, a: A, d: *const Setup.Draft) !config.Inputs {
+fn route(s: *Self, a: A, d: *const Setup.Draft, hint: config.files.Hint) !config.Inputs {
     if (s.start) |start| if (start.why == .unusable) return error.UnusableFile;
-    const next = try config.inputs(a, s.io, s.files.project, s.env, s.flags, alone, false);
+    const next = try config.inputs(a, s.io, s.files.project, s.env, s.flags, hinted(hint), false);
     if (!std.meta.eql(next.versions(), s.inputs.versions())) return error.FileChanged;
     const now = &next.settings;
     const entry = next.directory.get(now.model) orelse config.models.Entry{};
@@ -295,7 +303,7 @@ pub fn connect(ctx: *anyopaque, a: A, d: *const Setup.Draft) Setup.Hooks.Reply {
 }
 
 fn list(s: *Self, a: A, d: *const Setup.Draft, failure: *provider.catalog.Failure, hint: config.files.Hint) !Setup.Found {
-    const next = try s.route(a, d);
+    const next = try s.route(a, d, hint);
     if (d.key == .typed) _ = config.credentials.read(a, s.io, s.inputs.home, hint) catch return error.UnsafeCredentials;
     const api = apiOf(d.service);
     const base = s.baseOf(a, d);
@@ -351,7 +359,7 @@ pub fn save(ctx: *anyopaque, a: A, d: *const Setup.Draft) ?Setup.Trouble {
 
 fn write(s: *Self, a: A, d: *const Setup.Draft, hint: config.files.Hint) !Panel.Result {
     if (!config.models.validId(d.model)) return error.InvalidModelsCatalog;
-    _ = try s.route(a, d);
+    _ = try s.route(a, d, hint);
     var req = try s.request(a, d);
     req.hint = hint;
     const service = s.files.service();
@@ -393,7 +401,7 @@ fn trouble(s: *Self, a: A, d: *const Setup.Draft, err: anyerror, status: u16, hi
         error.InvalidCredential => .{ .why = .bad_key },
         error.ReflectedSecret => .{ .why = .reflected },
         error.Unsaved => .{ .why = .collision },
-        error.UnusableFile => .{ .why = .unusable },
+        error.UnusableFile => s.start.?,
         error.EffortRequired => .{ .why = .effort },
         error.InvalidModelsCatalog => .{ .why = .bad_model },
         error.UnknownHostName, error.NameServerFailure, error.ConnectionRefused, error.NetworkUnreachable, error.HostUnreachable, error.ConnectionResetByPeer, error.ConnectionTimedOut, error.HttpConnectionClosing => .{ .why = .unreachable_host, .detail = at },

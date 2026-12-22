@@ -54,7 +54,7 @@ pub const Result = struct {
 
 pub const Service = struct {
     ctx: *const anyopaque,
-    /// The last argument is a typed model ID to list too.
-    load: *const fn (*const anyopaque, A, rt.Selection, ?Text) anyerror!Catalog,
+    /// `typed` is a model ID to list too.
+    load: *const fn (*const anyopaque, A, rt.Selection, typed: ?Text, hint: ?*?m.Refusal) anyerror!Catalog,
     confirm: *const fn (*const anyopaque, A, rt.Selection, Choice) anyerror!Result,
 };

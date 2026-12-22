@@ -177,7 +177,7 @@ fn keyFor(ctx: *const Adapter, cfg: config.Config, store: config.credentials.Sto
 
 fn preview(ctx: *const Adapter, a: A, opts: config.ExplainOptions) !config.Inputs {
     var staged: schema.Preview = .{ .options = opts };
-    return config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .{ .purpose = .run, .project = ctx.in_project, .preview = &staged }, true);
+    return config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .{ .purpose = .run, .project = ctx.in_project, .hint = opts.hint, .preview = &staged }, true);
 }
 
 // Compare decoded entries, not whitespace. Keep number strings exact.

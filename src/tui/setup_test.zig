@@ -311,7 +311,7 @@ test "a changed paste is refused whole" {
 
 test "setup words a refused file in the interface language" {
     const refusal: @import("hanu_model").Refusal = .{ .cause = .group, .path = "~/.config/hanu" };
-    for ([_]Setup.Trouble{.{ .why = .failed, .refusal = refusal }}, [_]Text{"設定失敗："}) |trouble, before| {
+    for ([_]Setup.Trouble{ .{ .why = .failed, .refusal = refusal }, .{ .why = .unusable, .refusal = refusal } }, [_]Text{ "設定失敗：", @import("ui.zig").glyph.warn ++ " " }) |trouble, before| {
         var f: Fake = undefined;
         try f.init(.openai);
         defer f.deinit();

@@ -355,3 +355,20 @@ test "setup explains a refused credentials directory before connecting or saving
     try t.expectEqualDeep(want, trouble.refusal.?);
     try t.expectEqualDeep(trouble, (try f.save(draft)).?);
 }
+
+test "setup names settings others can change, at the start and while it is open" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.put(dir ++ "config.json", "{}");
+    const file = try f.tmp.dir.openFile(t.io, dir ++ "config.json", .{ .mode = .read_write });
+    defer file.close(t.io);
+    const want: config.files.Refusal = .{ .cause = .file_writable, .path = "~/.config/hanu/config.json" };
+    _ = try f.open(&.{});
+    const draft = f.draft(.openai, "orion");
+    try file.setPermissions(t.io, .fromMode(0o666));
+    try t.expectEqualDeep(Setup.Trouble{ .why = .failed, .refusal = want }, (try f.save(draft)).?);
+    _ = try f.open(&.{});
+    try t.expectEqualDeep(Setup.Trouble{ .why = .unusable, .refusal = want }, (try f.save(draft)).?);
+    try t.expectEqualStrings("{}", try f.read("config.json"));
+}

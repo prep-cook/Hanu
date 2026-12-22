@@ -156,7 +156,7 @@ pub fn notify(s: *App, key: View.Prompt) !void {
 }
 
 /// Take a copy while the TTY owns the view. A worker never changes selection.
-pub fn modelCatalog(s: *App, a: A, typed: ?[]const u8) !ModelChoice.Catalog {
+pub fn modelCatalog(s: *App, a: A, typed: ?[]const u8, hint: ?*?m.Refusal) !ModelChoice.Catalog {
     const service = s.selection.?;
     const live = blk: {
         try s.view.mutex.lock(s.io);
@@ -165,7 +165,7 @@ pub fn modelCatalog(s: *App, a: A, typed: ?[]const u8) !ModelChoice.Catalog {
         copy.model = try a.dupe(u8, copy.model);
         break :blk copy;
     };
-    return service.load(service.ctx, a, live, typed);
+    return service.load(service.ctx, a, live, typed, hint);
 }
 
 /// Synchronous on the TTY. Do not run endTurn (which can start another

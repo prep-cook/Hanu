@@ -4745,9 +4745,13 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     const t = std.testing;
     const Choice = App.ModelChoice;
     const Callback = struct {
-        fn load(_: *const anyopaque, a: A, live: rt.Selection, typed: ?[]const u8) !Choice.Catalog {
+        fn load(_: *const anyopaque, a: A, live: rt.Selection, typed: ?[]const u8, hint: ?*?m.Refusal) !Choice.Catalog {
             try t.expectEqualStrings("m", live.model);
             if (typed) |id| if (std.mem.eql(u8, id, "bad id")) return error.UnknownModel;
+            if (typed) |id| if (std.mem.eql(u8, id, "refused")) {
+                hint.?.* = .{ .cause = .group, .path = "~/.config" };
+                return error.UnsafeDirectory;
+            };
             const rows = try a.alloc(Choice.Row, 2);
             for (rows, [_][]const u8{ "B", "m" }) |*row, id| row.* = .{ .model = try a.dupe(u8, id), .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
             return .{ .rows = rows, .versions = @splat(null) };
@@ -4773,6 +4777,11 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     try s.decoder.feed(&s, "/model bad id\r");
     try t.expectEqualStrings("/model bad id", s.editor.bytes.items);
     try t.expectEqualStrings(i18n.of(.en).picker.args, s.view.hint.items);
+    s.view.lang = .@"zh-TW";
+    try s.decoder.feed(&s, "\x15/model refused\r");
+    try t.expect(s.overlay == null);
+    try t.expectEqualStrings("所屬群組可以寫入 ~/.config，請執行 chmod g-w ~/.config", s.view.hint.items);
+    s.view.lang = .en;
     try s.decoder.feed(&s, "\x15/model B\r");
     try t.expectEqualStrings("B", s.overlay.?.model.form.row().model);
     s.closeOverlay();
@@ -4847,7 +4856,7 @@ test "a model on another gateway reopens this session with the pick; a refusal k
         key: bool = false,
         fail: ?anyerror = null,
         moved: bool = false,
-        fn load(ctx: *const anyopaque, a: A, _: rt.Selection, _: ?[]const u8) !Choice.Catalog {
+        fn load(ctx: *const anyopaque, a: A, _: rt.Selection, _: ?[]const u8, _: ?*?m.Refusal) !Choice.Catalog {
             const f: *const @This() = @ptrCast(@alignCast(ctx));
             const rows = try a.alloc(Choice.Row, 2);
             for (rows, [_][]const u8{ "gw/x", "m" }, [_]?[]const u8{ "gw", if (f.moved) "" else null }) |*row, id, gateway| row.* = .{ .model = id, .gateway = gateway, .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };

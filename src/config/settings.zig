@@ -452,6 +452,7 @@ pub const ResolveOptions = struct {
     catalog_id: ?[]const u8 = null,
     /// On InvalidModelsCatalog or a refused user file, receives raw and escaped text owned by the resolve arena.
     diagnostic: ?*?local.CatalogDiagnostic = null,
+    hint: files.Hint = null,
     /// Without it, the launch is one outside any project.
     project: bool = true,
 
@@ -544,6 +545,7 @@ pub const ExplainOptions = struct {
     target: Target = .user,
     flags: []const []const u8 = &.{},
     diagnostic: ?*?local.CatalogDiagnostic = null,
+    hint: files.Hint = null,
     config_json: ?[]const u8 = null,
     models_json: ?[]const u8 = null,
 };
