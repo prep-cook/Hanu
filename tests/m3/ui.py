@@ -129,7 +129,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert rows[c+2].startswith('◆ Hanu') and 'ctx 10/?' in rows[c+2] and 'turn ' not in rows[c+2]
             # Ctrl+O: the transcript viewer, every cell expanded; Ctrl+O again closes it.
             keys('ctrl+o');assert 'Transcript' in find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('Message Hanu…')
-            send('/context');txt=find('r file order');assert 'Context' in txt and 'turn 2' in txt and 'edited 1x' in txt and '1 blob' in txt and 'summary before card' in txt and 'file ' in txt
+            send('/context');txt=find('r file order');assert 'Context' in txt and 'turn 2' in txt and 'edits 1' in txt and '1 blob' in txt and 'summary before card' in txt and 'file ' in txt
             keys('i');txt=find('Context · working/context.jsonl (read only)');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'turn 2' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('r file order');keys('esc');find('BASE-ANSWER')
             size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')
             assert len(lab.wires)==2 and journal.stat().st_size==size

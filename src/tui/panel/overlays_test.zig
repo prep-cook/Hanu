@@ -544,7 +544,7 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
     const a = ar.allocator();
     const shell: m.ShellSnapshot = .{ .cwd = "/repo", .env_delta = &.{.{ .key = "A", .value = "B" }} };
     const empty = try contextInfo(a, .root, .{}, 0, shell);
-    for ([_][]const u8{ "head #0", "file 0 bytes / 8 MiB (0%)", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost ? · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
+    for ([_][]const u8{ "head #0", "file 0 bytes / 8 MiB (0%)", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost — · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
     for ([_][]const u8{ "<1%", "cached 0 (0%)", "$0", "(cfg)", "counts differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
     var b: m.Budget = .{
         .usage = .{ .input = 30, .cached = 15, .output = 9, .turn = 3 },
@@ -563,7 +563,7 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
         "User counts differ",
         "immutable execution facts remain in session.jsonl",
         "last in 12/60(cfg) · ~20% · cached 5 · out 4",
-        "Σ in 30 · cached 15 (50%) · out 9 · cost ? · turn 3",
+        "Σ in 30 · cached 15 (50%) · out 9 · cost — · turn 3",
         "cwd /repo · env_delta 1",
     }) |field| try t.expect(std.mem.find(u8, info, field) != null);
     b.soft_budget = 10;
@@ -1293,7 +1293,7 @@ test "context ranks rows largest first: rank, kind, turn, preview, bar, size and
     try t.expectEqual(pal.warning, w.readCell(@intCast(kind), 2).?.style.fg);
     try t.expectEqual(pal.text, w.readCell(@intCast(kind), 3).?.style.fg);
     // Every other number on one dim line; key hints below, esc flush right.
-    try t.expect(std.mem.startsWith(u8, rows[14], "  turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edited 1x · 0 blobs"));
+    try t.expect(std.mem.startsWith(u8, rows[14], "  turn 2 · $1.42 · Σ in 300k cached 150k out 9k · last cached 70k out 4k · edits 1 · 0 blobs"));
     try t.expectEqual(pal.muted, w.readCell(2, 14).?.style.fg);
     try t.expect(std.mem.startsWith(u8, rows[15], "  Enter open · r file order · i raw · y copy") and std.mem.endsWith(u8, rows[15], " Esc/q close"));
     try t.expectEqualStrings("e", w.readCell(97, 15).?.char.grapheme);

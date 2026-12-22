@@ -4,6 +4,7 @@
 //! Everything draws through ui.zig.
 
 const std = @import("std");
+const report = @import("report.zig");
 const ListCursor = @import("../list_cursor.zig");
 const v = @import("vaxis");
 const m = @import("hanu_model");
@@ -290,8 +291,7 @@ fn short(a: A, ms: u64) ![]const u8 {
 }
 
 fn cost(a: A, ui: *const View) ![]const u8 {
-    const micro = ui.budget.usage.cost_microusd orelse return "";
-    return a.print("{s}${d}.{d:0>2}", .{ if (ui.budget.usage.cost_estimated) "~" else "", micro / 1_000_000, micro % 1_000_000 / 10_000 });
+    return report.dollars(a, ui.budget.usage.cost_microusd, ui.budget.usage.cost_estimated);
 }
 
 /// One line's row: number, dot, ID, title, bar or word, elapsed.

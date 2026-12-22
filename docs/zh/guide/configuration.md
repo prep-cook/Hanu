@@ -146,7 +146,7 @@ hanu probe --model kimi-k3 --base-url https://api.moonshot.ai/v1 --api-key-env M
 
 使用 Chat 时，`transport` 设为 `"auto"` 或 `"sse"` 都使用 SSE。设为 `"ws"` 或启用 `store: true` 会报 `InvalidConfig`。DeepSeek 和 GLM 显式启用思考模式。Kimi 始终启用思考，Hanu 不发送 `thinking`，每次请求的输出上限为 16,384 个 token。探测结果中的 `writes` 表示缓存写入量。用 `--effort low|high|max` 指定推理强度，默认为 `high`。用 `hanu model show ID` 查看 `profile` 及其来源。
 
-**Chat 的推理文本以明文保存在会话的 `blobs/` 目录中。** 切换 API、端点或模型时，Hanu 会略去其他来源的私有推理。笔记和编辑过的行即使没有推理文本也能重放。Chat 不支持 Advisor 后台任务，`/bg` 返回 `TaskUnavailable`。所选历史中若有后台结果，请使用 Responses 恢复会话，或回退到这些结果之前。
+**Chat 的推理文本以明文保存在会话的 `blobs/` 目录中。** 切换 API、端点或模型时，Hanu 会略去其他来源的私有推理。笔记和编辑过的行即使没有推理文本也能重放。Chat 不支持 Advisor 后台任务，`/bg` 会被拒绝：TUI 说明原因，无界面运行报告 `TaskUnavailable`。所选历史中若有后台结果，请使用 Responses 恢复会话，或回退到这些结果之前。
 
 ## 通过 Anthropic Messages 使用 Claude
 

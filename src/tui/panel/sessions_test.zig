@@ -458,6 +458,33 @@ test "resume picker: Ctrl+R renames the selection in place; Enter saves a valid 
     try testing.expectEqual(State.busy, s.index.chosen().?.state);
 }
 
+test "resume picker: a name too long is refused whole and keeps its warning until edited down" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const list = sample();
+    var s = try init(testing.allocator, &list, local);
+    defer s.deinit();
+    _ = try ctrl(&s, 'r');
+    try typeText(&s, "docs");
+    const warned = struct {
+        fn row(al: std.mem.Allocator, panel: *Sessions) !bool {
+            const w = try testWindow(al, 80, 20);
+            try panel.render(al, w, theme.palette(.main), "", null);
+            return mem.startsWith(u8, try rowText(al, w, 19), "  Name is too long");
+        }
+    }.row;
+    for (0..58) |_| _ = try s.key(.{ .codepoint = 'a', .text = "a" }, true);
+    _ = try s.key(.{ .codepoint = '界', .text = "界" }, true);
+    _ = try s.key(.{ .codepoint = 'z', .text = "z" }, true);
+    try testing.expectEqualStrings("docs", s.draft.text());
+    try testing.expect(try warned(a, &s));
+    _ = try press(&s, v.Key.left);
+    try testing.expect(try warned(a, &s));
+    _ = try press(&s, v.Key.backspace);
+    try testing.expect(!try warned(a, &s));
+}
+
 test "resume picker: Ctrl+A asks for every project; entries elsewhere show their directory, cut from the left" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

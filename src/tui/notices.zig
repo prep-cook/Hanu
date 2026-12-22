@@ -129,3 +129,10 @@ pub fn bgAnswer(a: A, lang: m.Language, answer: @import("hanu_runtime").BgAnswer
     for (list.recent) |result| try out.print(a, "\n{s}", .{try background(a, lang, result)});
     return out.items;
 }
+
+/// A refused command's error name in plain words; other diagnostics unchanged.
+pub fn plain(s: *const View, text: []const u8) []const u8 {
+    if (std.mem.eql(u8, text, "NotCommittedBoundary")) return s.words().no_rewind_point;
+    if (std.mem.eql(u8, text, "TaskUnavailable")) return s.words().bg_unavailable;
+    return text;
+}

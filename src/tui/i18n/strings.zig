@@ -137,6 +137,8 @@ pub const Chat = struct {
     bg_requested: []const u8,
     bg_finished: []const u8,
     bg_not_found: []const u8,
+    bg_unavailable: []const u8,
+    no_rewind_point: []const u8,
     bg_discarded: []const u8,
     bg_count: []const u8,
     slot: []const u8,
@@ -234,6 +236,7 @@ pub const Sessions = struct {
     renamed: []const u8,
     rename_busy: []const u8,
     rename_failed: []const u8,
+    name_too_long: []const u8,
 };
 
 pub const Picker = struct {
@@ -394,6 +397,25 @@ pub const Viewer = struct {
     root: []const u8,
     navigation: []const u8,
     context_title: []const u8,
+    /// The words of the /context header and ledger line.
+    ledger: struct {
+        ctx: []const u8,
+        pre_edit: []const u8,
+        file: []const u8,
+        soft: []const u8,
+        users_differ: []const u8,
+        turn: []const u8,
+        cost: []const u8,
+        in: []const u8,
+        cached: []const u8,
+        out: []const u8,
+        last_cached: []const u8,
+        edited: []const u8,
+        blob: []const u8,
+        blobs: []const u8,
+        cwd: []const u8,
+        env: []const u8,
+    },
     raw_title: []const u8,
     snapshot: []const u8,
     empty: []const u8,

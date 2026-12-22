@@ -95,14 +95,16 @@ pub const Popup = struct {
     filter: u64 = 0,
     /// Esc closed the popup on this draft; it stays closed until the draft changes.
     dismissed: ?u64 = null,
+    /// This session's role can never run background tasks.
+    no_bg: bool = false,
 
-    fn matches(draft: []const u8, c: *const Command) bool {
-        return mem.startsWith(u8, c.name, draft);
+    pub fn matches(p: *const Popup, draft: []const u8, c: *const Command) bool {
+        return mem.startsWith(u8, c.name, draft) and !(p.no_bg and mem.eql(u8, c.name, "/bg"));
     }
 
-    pub fn count(draft: []const u8) usize {
+    pub fn count(p: *const Popup, draft: []const u8) usize {
         var n: usize = 0;
-        for (&registry) |*c| n += @intFromBool(matches(draft, c));
+        for (&registry) |*c| n += @intFromBool(p.matches(draft, c));
         return n;
     }
 
@@ -110,10 +112,10 @@ pub const Popup = struct {
     /// selection and forgets an earlier Esc.
     pub fn active(p: *Popup, draft: []const u8, searching: bool) bool {
         const id = std.hash.Wyhash.hash(0, draft);
-        if (id != p.filter) p.* = .{ .filter = id, .dismissed = if (p.dismissed == id) id else null };
+        if (id != p.filter) p.* = .{ .filter = id, .dismissed = if (p.dismissed == id) id else null, .no_bg = p.no_bg };
         if (searching or p.dismissed == id) return false;
         if (!mem.startsWith(u8, draft, "/") or mem.findAny(u8, draft, " \n") != null) return false;
-        return count(draft) != 0;
+        return p.count(draft) != 0;
     }
 
     pub fn dismiss(p: *Popup, draft: []const u8) void {
@@ -122,14 +124,14 @@ pub const Popup = struct {
 
     /// Move the selection by one, wrapping at both ends.
     pub fn move(p: *Popup, draft: []const u8, down: bool) void {
-        const n = count(draft);
+        const n = p.count(draft);
         if (n == 0) return;
         p.selected = if (down) (p.selected + 1) % n else (p.selected + n - 1) % n;
     }
 
     pub fn selection(p: *const Popup, draft: []const u8) ?*const Command {
         var i: usize = 0;
-        for (&registry) |*c| if (matches(draft, c)) {
+        for (&registry) |*c| if (p.matches(draft, c)) {
             if (i == p.selected) return c;
             i += 1;
         };
@@ -137,10 +139,10 @@ pub const Popup = struct {
     }
 
     /// List rows: one header per group with matches, then its commands.
-    pub fn rows(draft: []const u8) u16 {
+    pub fn rows(p: *const Popup, draft: []const u8) u16 {
         var n: u16 = 0;
         var last: ?Group = null;
-        for (&registry) |*c| if (matches(draft, c)) {
+        for (&registry) |*c| if (p.matches(draft, c)) {
             if (last != c.group) n += 1;
             last = c.group;
             n += 1;
@@ -158,7 +160,7 @@ pub const Popup = struct {
         var head: usize = 0;
         var i: usize = 0;
         var last: ?Group = null;
-        for (&registry) |*c| if (matches(draft, c)) {
+        for (&registry) |*c| if (p.matches(draft, c)) {
             if (last != c.group) {
                 if (i == p.selected) head = at;
                 at += 1;
@@ -176,7 +178,7 @@ pub const Popup = struct {
         last = null;
         // The first row's end and background, for the key hint.
         var first: struct { end: u16 = 0, bg: v.Color = .default } = .{};
-        for (&registry, 0..) |*c, n| if (matches(draft, c)) {
+        for (&registry, 0..) |*c, n| if (p.matches(draft, c)) {
             if (last != c.group) {
                 if (p.list.at(at, y)) |row| {
                     const end = kit.dim(pal, w, row, 0, switch (c.group) {
@@ -203,7 +205,7 @@ pub const Popup = struct {
         const exact = find(draft) != null;
         var hints = words.popup_keys;
         if (selected.args == .required and !exact) hints[2] = words.chat.complete;
-        const start: usize = if (count(draft) > 1) 0 else if (exact and selected.args == .none) 2 else 1;
+        const start: usize = if (p.count(draft) > 1) 0 else if (exact and selected.args == .none) 2 else 1;
         // Enter submits an exact name; without a required argument this
         // only yields a usage error. Tab still supplies the space.
         if (exact and selected.args == .required) {
@@ -218,8 +220,8 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     const t = std.testing;
     var p: Popup = .{};
     try t.expect(p.active("/", false));
-    try t.expectEqual(registry.len, Popup.count("/"));
-    try t.expectEqual(registry.len + 4, Popup.rows("/"));
+    try t.expectEqual(registry.len, (Popup{}).count("/"));
+    try t.expectEqual(registry.len + 4, (Popup{}).rows("/"));
     try t.expectEqualStrings("/clear", p.selection("/").?.name);
     p.move("/", false);
     try t.expectEqualStrings("/exit", p.selection("/").?.name);
@@ -229,15 +231,15 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     p.move("/", true);
     try t.expect(p.active("/co", false));
     try t.expectEqualStrings("/context", p.selection("/co").?.name);
-    try t.expectEqual(5, Popup.count("/co"));
-    try t.expectEqual(6, Popup.rows("/co"));
+    try t.expectEqual(5, (Popup{}).count("/co"));
+    try t.expectEqual(6, (Popup{}).rows("/co"));
     for ([_][]const u8{ "", "x", "/theme ", "/a\nb", "/nothing" }) |draft| try t.expect(!p.active(draft, false));
     // The session commands: /re still completes to /rewind first.
     try t.expectEqual(Group.session, find("/resume").?.group);
     try t.expectEqual(Args.optional, find("/rename").?.args);
     try t.expect(p.active("/re", false));
     try t.expectEqualStrings("/rewind", p.selection("/re").?.name);
-    try t.expectEqual(4, Popup.count("/re"));
+    try t.expectEqual(4, (Popup{}).count("/re"));
     try t.expect(!p.active("/", true)); // Ctrl+R search owns the keys
     // Esc keeps it closed until the draft changes.
     try t.expect(p.active("/he", false));
@@ -254,7 +256,7 @@ test "/co selects the free /context view first; /com selects /compact" {
     try t.expectEqualStrings("/context", p.selection("/co").?.name);
     try t.expect(p.active("/com", false));
     try t.expectEqualStrings("/compact", p.selection("/com").?.name);
-    try t.expectEqual(1, Popup.count("/com"));
+    try t.expectEqual(1, (Popup{}).count("/com"));
     try t.expectEqual(Args.optional, find("/compact").?.args);
 }
 
@@ -265,7 +267,7 @@ test "/usage and /cost are listed; /cos selects /cost, /u selects /usage" {
     try t.expectEqualStrings("/usage", p.selection("/u").?.name);
     try t.expect(p.active("/cos", false));
     try t.expectEqualStrings("/cost", p.selection("/cos").?.name);
-    try t.expectEqual(1, Popup.count("/cos"));
+    try t.expectEqual(1, (Popup{}).count("/cos"));
     try t.expectEqual(Args.none, find("/cost").?.args);
     try t.expectEqual(Group.view, find("/usage").?.group);
 }
@@ -321,7 +323,7 @@ test "the popup fits 60 and 120 columns in every language, cutting descriptions 
     defer ar.deinit();
     const a = ar.allocator();
     const pal = theme.palette(.main);
-    const height = Popup.rows("/");
+    const height = (Popup{}).rows("/");
     var cut: usize = 0;
     inline for (comptime std.enums.values(i18n.Language)) |lang| for ([_]u16{ 60, 120 }) |cols| {
         const words = i18n.of(lang);
@@ -377,4 +379,13 @@ test "settings entries leave command prefixes unambiguous" {
     try t.expectEqualStrings("/effort", p.selection("/ef").?.name);
     try t.expectEqualStrings("/exit", p.selection("/ex").?.name);
     try t.expectEqualStrings("/compact", p.selection("/com").?.name);
+}
+
+test "a role that cannot run background tasks is not offered /bg" {
+    const t = std.testing;
+    var p: Popup = .{ .no_bg = true };
+    try t.expect(!p.active("/bg", false));
+    try t.expect(p.active("/b", false));
+    try t.expectEqual(1, p.count("/b"));
+    try t.expect(p.no_bg);
 }

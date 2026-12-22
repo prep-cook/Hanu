@@ -413,7 +413,7 @@ def unavailable():
         with Terminal('agent', ['agent', '/bg invalid']) as term:
             assert len(lab.wires) == 4
             os.write(term.fd, b'\x15')
-            send(term, '/bg', b'TaskUnavailable')
+            send(term, '/bg', b'/bg works only')
             term.submit('off')
             assert len(lab.wires) == 6 and 'TaskUnavailable' in outputs(lab.wires[-1][1])[0]['output']
             settle(term)

@@ -131,7 +131,7 @@ def interactive(lab, waiting, release):
         assert '150.2k/922k' in wide and not any(s in wide for s in ('hit ', '210000', 'turn ', 'Σ ', 'ws#', 'cost')), wide
         info = context(t)
         assert 'last in 150200/922000(cfg) · ~16% · cached 75100 · out 11400' in info, info
-        assert 'Σ in 420000 · cached 210000 (50%) · out 18400 · cost ? · turn 6' in info, info
+        assert 'Σ in 420000 · cached 210000 (50%) · out 18400 · cost — · turn 6' in info, info
         assert '1 notes' in info and '2 context edits' in info and 'session.jsonl' in info and 'ws#' in info
         _, narrow, footer = frame(t, width=32)
         assert '~16%' in footer and '150.2k/922k' not in footer and '❯' in narrow and 'Σ' not in footer and 'hit' not in footer, narrow
@@ -163,7 +163,7 @@ def headless(lab):
         assert '—/?' in footer and not any(c in footer for c in '%━─'), footer
         info = context(t)
         assert 'last in ?/? · ? · cached ? · out ?' in info and 'cached 0 (?)' in info, info
-        assert 'cost ?' in info and '$0' not in info and '~0%' not in info, info
+        assert 'cost —' in info and '$0' not in info and '~0%' not in info, info
     args = []
     summaries = []
     for i, prompt in enumerate(PROMPTS):
@@ -202,7 +202,7 @@ def headless(lab):
         warning(raw, text)
         assert '150.2k/?' in footer and not any(c in footer for c in '%━─'), footer
         info = context(t)
-        assert 'last in 150200/? · ? · cached 75100 · out 11400' in info and 'cost ?' in info and '$0' not in info, info
+        assert 'last in 150200/? · ? · cached 75100 · out 11400' in info and 'cost —' in info and '$0' not in info, info
     print('JSONL: typed budgets, exact EditSummary vs sealed receipts, immutable log, unknown-capacity PTY restore')
 
     args = []
@@ -453,7 +453,7 @@ def costs():
             total = None if micro is None else sum(t['cost_microusd'] for t in turns)
             if name == 'half-up':
                 assert total == 2, turns
-            amount = cost if total is None else f'{"~" if cost.startswith("~") else ""}$0' + (f'.{total:06d}' if total else '')
+            amount = '—' if total is None else f'{"~" if cost.startswith("~") else ""}$0.' + f'{total:06d}'.rstrip('0').ljust(2, '0')
             with Terminal('cost-' + name, ['--resume', sid]) as terminal:
                 info = context(terminal)
                 assert f'cost {amount} · turn 2' in info, info

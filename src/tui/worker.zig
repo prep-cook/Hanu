@@ -5,6 +5,7 @@ const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
 const Editor = @import("editor.zig").Editor;
 const Io = std.Io;
+const notices = @import("notices.zig");
 const projection = @import("projection.zig");
 const task_view = @import("tasks_view.zig");
 
@@ -263,7 +264,7 @@ pub fn Worker(comptime App: type) type {
             while (true) {
                 s.engine.drainCommands() catch |err| switch (err) {
                     error.NotCommittedBoundary, error.TaskUnavailable => {
-                        try s.note(@errorName(err));
+                        try s.note(notices.plain(&s.view, @errorName(err)));
                         // With the worker joined, only the TTY posts commands. A
                         // refusal before the last command is not its admission result.
                         if (s.engine.mail().commands) continue;
