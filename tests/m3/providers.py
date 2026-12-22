@@ -1,0 +1,255 @@
+"""Two loopback gateways. Reject the other gateway's key, headers or model on every request."""
+import json, os, pathlib, subprocess, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from settings import close, see
+from config_connection import KEY, DOWN, REVIEW, keys, paste
+from fixture import Gateway, Lab, Terminal, answer, complete, exe, outputs, project, setup, tool, users, wait
+
+
+class Strict(Gateway):
+    def guard(self):
+        lab = self.server.env
+        lab.seen.append(self.path)
+        assert self.headers.get_all('Authorization') == ['Bearer ' + lab.key]
+        assert self.headers.get_all('X-Route') == [lab.route]
+        assert 'X-Other' not in self.headers
+        assert self.path in ('/v1/responses', '/v1/models', '/v1/models/x')
+
+    def exchange(self, body, ws, conn):
+        assert body['model'] == self.server.env.model, body['model']
+        return super().exchange(body, ws, conn)
+
+
+def reply(body, i, conn):
+    return [complete('r' + str(i), answer('received'))], False
+
+
+def cli(*args, code=0, **env):
+    r = subprocess.run([exe, *args], cwd=project, env=dict(os.environ, **env), stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=15)
+    assert r.returncode == code, (args, r.returncode, r.stderr, r.stdout[:300])
+    for secret in ('flat-token', 'red-token', 'blue-token', 'blue-header', 'red-header'):
+        assert secret not in r.stderr + r.stdout
+    return r.stdout if not code else r.stderr + r.stdout
+
+
+def install(lab, color):
+    lab.srv.RequestHandlerClass = Strict
+    lab.model, lab.seen = 'x', []
+    lab.route, lab.key = color + '-header', color + '-token'
+    lab.catalog = dict(data=[dict(id='x', object='model')])
+    var = color.upper() + '_KEY'
+    os.environ[var] = lab.key
+    return dict(base_url=lab.base_url, api_key_env=var, transport='sse', extra_headers={'X-Route': lab.route})
+
+
+setup()
+user = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu'
+config = user / 'config.json'
+repo = project / '.hanu/config.json'
+price = dict(input=1, output=1)
+with Lab('red', reply) as red, Lab('blue', reply) as blue:
+    providers = dict(local=install(blue, 'blue'), other=install(red, 'red'))
+    cfg = dict(base_url=red.base_url, api_key_env='FLAT_KEY', transport='sse', extra_headers={'X-Route': red.route},
+               model='local/x', providers=providers, retry=dict(enabled=False))
+    os.environ['FLAT_KEY'] = red.key
+    config.write_text(json.dumps(cfg))
+    repo.write_text('{}')
+    models = {'x': dict(api='responses', efforts=['low', 'high'], default_effort='low', context_window=8000, price=price),
+              'other/x': dict(price=price), 'vendor/x': dict(api='responses')}
+    (user/'models.json').write_text(json.dumps(dict(version=1, models=models)))
+    status = cli('status')
+    assert 'Provider: local' in status and 'env BLUE_KEY' in status and 'Effort: low' in status, status
+    assert 'CostUnenforceable' in cli('--hard-limits', '--max-cost', '1', '-p', 'no', code=2)
+    assert 'received' in cli('--session-id', 'first', '--effort', 'high', '-p', 'go')
+    assert blue.wires[-1][1]['reasoning']['effort'] == 'high'
+    assert 'received' in cli('--model', 'other/x', '-p', 'red', '--hard-limits', '--max-cost', '1')
+    assert 'received' in cli('-p', 'env', HANU_MODEL='other/x')
+    assert 'PASS' in cli('probe', '--model', 'local/x', HANU_BASE_URL=red.base_url, HANU_API_KEY_ENV='RED_KEY',
+                         HANU_EXTRA_HEADERS='{"X-Other":"red-header"}')
+    repo.write_text(json.dumps(dict(model='local/x')))
+    for name, lab in [('local', blue), ('other', red)]:
+        ref = name + '/x'
+        assert 'PASS' in cli('probe', '--model', ref, '--api-key-env', 'FLAT_KEY',
+                             '--extra-headers', '{"X-Other":"ignored"}', HANU_MODEL='vendor/x')
+        assert 'received' in cli('--model', ref, '-p', 'mixed', HANU_MODEL='vendor/x',
+                                 HANU_API_KEY_ENV='FLAT_KEY', HANU_EXTRA_HEADERS='{"X-Other":"ignored"}')
+        out = json.loads(cli('model', 'list', '--refresh', '-f', 'json', HANU_MODEL=name + '/x'))
+        assert any(m['id'] == name + '/x' and m['availability'] == 'listed' for m in out['models']), out
+        show = json.loads(cli('model', 'show', name + '/x', '--refresh', '-f', 'json'))['models'][0]
+        assert show['context_window'] == 8000 and show.get('price') == (price if name == 'other' else None), show
+        assert lab.seen[-2:] == ['/v1/models', '/v1/models/x']
+    with Terminal('named-picker', []) as t:
+        os.write(t.fd, b'/model\r')
+        see(t, 'Switch model')
+        os.write(t.fd, b'\x1b[B')
+        see(t, 'Different provider')
+        os.write(t.fd, b'q')
+        see(t, 'Message Hanu')
+    red.model = 'vendor/x'
+    assert 'received' in cli('--model', 'vendor/x', '-p', 'slash')
+    red.model = 'x'
+    before = len(red.seen), len(blue.seen)
+    assert '--base-url' in cli('--base-url', red.base_url, '-p', 'no', code=2)
+    for change in [dict(providers={}), dict(providers=providers), dict(model='other/x')]:
+        repo.write_text(json.dumps(change))
+        cli('-p', 'no', code=1)
+    repo.write_text('{}')
+    for args, env in [((), dict(HANU_API_KEY_ENV='BLUE_KEY')), (('--api-key-env', 'BLUE_KEY'), {})]:
+        error = cli('--model', 'x', *args, '-p', 'no', code=1, **env)
+        assert all(part in error for part in ('BLUE_KEY', 'local', 'flat gateway', 'different')), error
+    for overrides in [dict(HANU_EXTRA_HEADERS='{"X-Other":"blue-header"}'),
+                      dict(HANU_AA_API_KEY_ENV='BLUE_KEY'), dict(HANU_WORKER_API_KEY_ENV='BLUE_KEY')]:
+        cli('--model', 'x', '-p', 'no', code=1, **overrides)
+    for args in [('probe', '--model', 'x'), ('model', 'list', '--refresh'), ('model', 'show', 'x', '--refresh')]:
+        cli(*args, code=1, HANU_MODEL='x', HANU_API_KEY_ENV='BLUE_KEY')
+    cli('--model', 'x', '--extra-headers', '{"X-Other":"blue-token"}', '-p', 'no', code=1)
+    assert before == (len(red.seen), len(blue.seen))
+    print('PASS provider selection, prices, probe, catalog, project and environment isolation', flush=True)
+
+    for var in ('HANU_API_KEY', 'FLAT_KEY', 'MCP_ROUTE'):
+        bad = dict(cfg, providers=dict(local=dict(providers['local'], api_key_env=var)))
+        if var == 'HANU_API_KEY':
+            del bad['api_key_env']
+        config.write_text(json.dumps(bad))
+        error = cli('status', code=1)
+        assert all(part in error for part in ('local', var, 'different')), error
+    config.write_text(json.dumps(cfg))
+
+    for model in ('y', 'vendor/y'):
+        repo.write_text(json.dumps(dict(model=model, reasoning_effort='high')))
+        status = cli('status')
+        assert 'Model: local/' + model in status and 'Effort: high' in status, status
+        blue.model = model
+        assert 'received' in cli('-p', 'project')
+        config.write_text(json.dumps(dict(cfg, model='x')))
+        assert 'Model: ' + model in cli('status')
+        config.write_text(json.dumps(cfg))
+    blue.model = 'x'
+    repo.write_text('{}')
+
+    short = dict(providers['local'], extra_headers={'X-Level': '1'})
+    config.write_text(json.dumps(dict(cfg, providers=dict(local=short))))
+    assert 'received' in cli('--model', 'x', '-p', 'headers', HANU_EXTRA_HEADERS='{"X-Route":"red-header","X-Run":"run-12"}')
+    cli('--model', 'x', '-p', 'no', code=1, HANU_EXTRA_HEADERS='{"X-Run":"1"}')
+    cli('--model', 'x', '-p', 'no', code=1, HANU_EXTRA_HEADERS='{"X-Run":"prefix-blue-token"}')
+    config.write_text(json.dumps(cfg))
+
+    credentials = pathlib.Path.home() / '.config/hanu/credentials'
+    credentials.parent.mkdir(parents=True, exist_ok=True)
+    saved = {'local/': dict(api='responses', base=blue.base_url, key=blue.key),
+             'responses': dict(api='responses', base=red.base_url, key=red.key)}
+    credentials.write_text(json.dumps(dict(version=1, providers=saved)))
+    credentials.chmod(0o600)
+    config.write_text(json.dumps(dict(cfg, providers=dict(providers, responses=providers['local']))))
+    assert 'BLUE_KEY' in cli('--model', 'responses/x', '-p', 'no', BLUE_KEY='', code=77)
+    saved['responses/'] = saved['local/']
+    credentials.write_text(json.dumps(dict(version=1, providers=saved)))
+    assert 'received' in cli('--model', 'responses/x', '-p', 'collision', BLUE_KEY='')
+    config.write_text(json.dumps(cfg))
+    assert 'saved (local)' in cli('status', BLUE_KEY='')
+    assert 'received' in cli('-p', 'saved', BLUE_KEY='')
+    assert 'received' in cli('--model', 'x', '-p', 'flat saved', FLAT_KEY='')
+    before = len(red.seen), len(blue.seen)
+    alias = dict(providers['local'], base_url=red.base_url)
+    config.write_text(json.dumps(dict(cfg, providers=dict(providers, local=alias))))
+    assert 'BLUE_KEY' in cli('-p', 'no', BLUE_KEY='', code=77)
+    config.write_text(json.dumps(cfg))
+    # The user catalog and request agree, but the saved record has the wrong API.
+    saved['local/'] = dict(saved['local/'], api='messages')
+    credentials.write_text(json.dumps(dict(version=1, providers=saved)))
+    assert 'BLUE_KEY' in cli('-p', 'no', BLUE_KEY='', code=77)
+    assert 'saved (Responses)' in cli('status', '--model', 'x', FLAT_KEY='')
+    saved['local/']['api'] = 'responses'
+    credentials.write_text(json.dumps(dict(version=1, providers=saved)))
+    overlay = project / '.hanu/models.json'
+    overlay.write_text(json.dumps(dict(version=1, models={'local/x': dict(api='messages')})))
+    assert 'BLUE_KEY' in cli('-p', 'no', BLUE_KEY='', code=77)
+    overlay.unlink()
+    assert before == (len(red.seen), len(blue.seen))
+    # Review the new destination before replacing a key bound to another base.
+    saved['local/'] = dict(saved['local/'], base=red.base_url)
+    credentials.write_text(json.dumps(dict(version=1, providers=saved)))
+    with Terminal('review-base', []) as t:
+        keys(t, b'/config\r' + KEY + b'\r]]' + DOWN + paste(blue.key.encode()) + b'\r' + REVIEW, 'Replace')
+        see(t, blue.base_url)
+        see(t, 'local (Responses)')
+        assert json.loads(credentials.read_bytes())['providers'] == saved
+        keys(t, b'\r', 'Restart now')
+        assert blue.key.encode() not in t.raw
+        close(t)
+    saved['local/']['base'] = blue.base_url
+    assert json.loads(credentials.read_bytes())['providers'] == saved
+    assert 'received' in cli('-p', 'replaced', BLUE_KEY='')
+    print('PASS saved keys bind name, base and trusted API; replacing a key requires review', flush=True)
+
+    class Delegated(Strict):
+        def guard(self):
+            if self.headers.get('Authorization') == 'Bearer child-token':
+                assert self.server.env is red and self.headers.get_all('X-Route') == [red.route]
+                assert 'X-Other' not in self.headers
+                return
+            super().guard()
+
+    def delegate(body, i, conn):
+        msg = users(body)[-1]
+        if msg.startswith('child'):
+            item = answer(msg + '-done')
+        elif not outputs(body):
+            cmd = 'bash verify ' + msg
+            if msg == 'background':
+                cmd = "hanu task watch --timeout-s 15 -- '" + cmd + "'"
+            item = tool('delegate' + str(i), cmd, timeout=15)
+        else:
+            item = answer('done')
+        return [complete('r' + str(i), item)], False
+
+    (project/'verify').write_text('''set -eu
+for name in RED_KEY BLUE_KEY FLAT_KEY OVERRIDE_KEY HANU_API_KEY SOURCE HANU_EXTRA_HEADERS; do
+    [[ ! -v $name ]] || exit 1
+done
+if [[ $1 == flat ]]; then
+    [[ $HANU_BASE_URL == "''' + red.base_url + '''" && $HANU_API_KEY_ENV == HANU_WORKER_KEY ]]
+    # Keep the model flat so only the delegated base check can reject this change.
+    if hanu status --model x --base-url "$HANU_BASE_URL/other" > wrong.out 2>&1; then exit 1; fi
+    grep -q 'drop --base-url' wrong.out
+    if hanu agent --model local/x -p wrong > wrong.out 2>&1; then exit 1; fi
+    grep -q 'local.*--model' wrong.out
+    if hanu agent --model other/x -p wrong; then exit 1; fi
+    hanu agent -p childflat > flat.out
+    grep -q childflat-done flat.out
+else
+    [[ ! -v HANU_WORKER_KEY && ! -v HANU_API_KEY_ENV ]]
+    hanu agent -p child > $1.out 2>&1 || status=$?
+    [[ $status == 77 ]]
+    if [[ $1 == absent || $1 == unset ]]; then
+        grep -q 'no gateway request sent' $1.out
+        if grep -q 'worker keys are for the flat gateway only' $1.out; then exit 1; fi
+    else
+        grep -q 'worker keys are for the flat gateway only' $1.out
+    fi
+fi
+touch $1.ok
+''')
+    assert 'received' in cli('-p', 'ignore missing worker key', HANU_WORKER_API_KEY_ENV='ABSENT')
+    blue.reply = red.reply = delegate
+    for prompt, env in [('absent', {}), ('unset', dict(HANU_WORKER_API_KEY_ENV='ABSENT'))]:
+        assert 'done' in cli('-p', prompt, **env)
+        assert (project/(prompt + '.ok')).exists()
+    os.environ.update(HANU_WORKER_API_KEY_ENV='SOURCE', SOURCE='child-token')
+    config.write_text(json.dumps(dict(cfg, model='other/x')))
+    assert 'done' in cli('--model', 'local/x', '-p', 'foreground', HANU_API_KEY_ENV='OVERRIDE_KEY', OVERRIDE_KEY='override-token')
+    assert (project/'foreground.ok').exists()
+    with Terminal('background', ['advisor', '--model', 'local/x']) as t:
+        t.submit('background')
+        wait(lambda: (project/'background.ok').exists(), 'background child and environment')
+    blue.reply = reply
+    red.srv.RequestHandlerClass = Delegated
+    for model, prompt in [('other/x', 'named'), ('x', 'flat')]:
+        start = len(red.wires)
+        assert 'done' in cli('--model', model, '-p', prompt)
+        assert (project/(prompt + '.ok')).exists()
+        assert len(red.wires) - start == (3 if prompt == 'flat' else 2)
+    del os.environ['HANU_WORKER_API_KEY_ENV'], os.environ['SOURCE']
+    red.reply = reply
+    print('PASS only flat parents delegate a worker key, and only to the flat gateway', flush=True)

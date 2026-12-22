@@ -18,7 +18,7 @@ pub const Row = struct {
     context_window: u64,
     context_budget: u64,
     max_tokens: ?u32,
-    disabled: ?enum { restart, budget } = null,
+    disabled: ?enum { provider, restart, budget } = null,
 };
 
 pub const Catalog = struct {

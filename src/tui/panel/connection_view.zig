@@ -286,7 +286,7 @@ pub fn keySource(a: A, words: *const i18n.Strings, s: *const Net.State) !Text {
     return switch (s.source_kind) {
         .none => words.settings.none,
         .env => a.print("{s} {s}", .{ w.sources.env, s.variable }),
-        .saved => a.print("{s}{s}{s}", .{ w.saved_provider[0], s.provider.label(), w.saved_provider[1] }),
+        .saved => a.print("{s}{s}{s}", .{ w.saved_provider[0], if (s.name.len != 0) s.name else s.provider.label(), w.saved_provider[1] }),
     };
 }
 
@@ -305,7 +305,7 @@ fn review(c: *const Config, a: A, width: u16, words: *const i18n.Strings) ![]con
     var longest: u16 = 0;
     for (labels) |label| longest = @max(longest, theme.width(label));
     const values = [_]Text{
-        s.provider.label(),
+        if (s.name.len != 0) try a.print("{s} ({s})", .{ s.name, s.provider.label() }) else s.provider.label(),
         s.base,
         s.destination,
         s.variable,

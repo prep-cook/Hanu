@@ -301,6 +301,7 @@ pub const strings: Strings = .{
         .launch = "Saved and applied. Can't start here with these settings.",
         .locked = "sets it. Not saved. s to apply.",
         .flag = "Saved and applied. CLI flag overrides on next launch.",
+        .other_provider = "Different provider. Start Hanu with --model.",
         .restart = "Connection settings differ. Restart to use this model.",
         .budget = "Fix the context budget in /config and restart.",
         .required = "Choose an effort with ← or → first.",

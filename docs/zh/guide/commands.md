@@ -10,7 +10,7 @@
 |---|---|
 | 发送与补充 | `Enter` 提交；忙时并入 Steering 队列。`Alt+Enter` / `Shift+Enter` 换行，`Tab` 补全；支持多行移动、按词编辑和历史回溯。`Ctrl+Y` / `Alt+Y` 粘回 `Ctrl+U/K/W` 删除的文本，`Ctrl+_` 撤销，`Ctrl+R` 搜索输入历史（输入关键字缩小范围，`Ctrl+R` 或 `↑` 查看更早的匹配，`Enter` 编辑匹配项，`Esc` 或 `Ctrl+G` 保留草稿）。多行粘贴按一次 `Enter` 提交；达到 20 行或 2 KiB 的粘贴显示为一个 `[粘贴内容：N 行]` 或 `[已粘贴 N KiB]` 标记，发送时展开原文。 |
 | 编辑排队消息 | 编辑框为空时 `Alt+↑` 取回最近一条未发送输入；`↑` 仍查历史。取消本轮后队列暂停；下一条消息先按原顺序发送停放项。排队输入退出时不保存。 |
-| 选择模型 | `/model` 列出模型目录中的上下文窗口和价格：`↑`/`↓` 选择模型，`←`/`→` 调整推理强度。`Enter` 保存为默认值，从下一轮开始生效；`s` 仅应用于当前会话。`/effort` 只调整推理强度，仅在当前使用默认模型时可以保存。 |
+| 选择模型 | `/model` 列出模型目录中的上下文窗口和价格：`↑`/`↓` 选择模型，`←`/`→` 调整推理强度。`Enter` 保存为默认值，从下一轮开始生效；`s` 仅应用于当前会话。其他服务商的模型在这里不可选。要使用这些模型，请用 `--model name/ID` 启动 Hanu。`/effort` 只调整推理强度，仅在当前使用默认模型时可以保存。 |
 | 查看上下文 | 已完成的输出留在终端回滚缓冲区。`Ctrl+O`（也可用 `PgUp`，草稿为空时也可用 `Home`）打开展开全部单元的全窗口对话查看器，在查看器内按 `Ctrl+T` 显示或隐藏思考内容。`/context` 按大小降序列出已提交上下文行，显示类型、轮次、预览、大小和占比（`r` 切到文件顺序，`Enter` 打开整行，`i` 显示原始文件，`y` 复制文件）。`/compact [focus]` 请模型自行压缩上下文，Hanu 只发送这条请求。`q` / `Esc` 关闭全窗口视图。 |
 | 查看计划进度 | `Ctrl+T` 打开 Progress，列出 `main` 与前 100 个后台任务的计划条或状态及耗时（`1`–`9` 跳转，`Enter` 展开待办，`o` 实时跟随，`[` `]` 切换行）。计划由模型写在 `$HANU_TODO_FILE`。忙时状态行显示 `todo 3/6 ▸ <当前项>`。 |
 | 正在执行的 Bash 命令 | 主视图在对话记录下方显示命令条数和最新命令。按 `Ctrl+O` 查看实时输出。命令失败时，主视图保留最后几行输出。使用 Responses 的 Advisor 可按 `Ctrl+B` 将正在执行的命令转到后台。命令执行超过 2 秒后，状态行显示按键提示。在 tmux 中需连按两次 `Ctrl+B`。 |
@@ -21,7 +21,7 @@
 | 点击 `/resume` | 点击一个会话选中它，再点击选中的会话即可恢复。点击底部提示或范围行的 `Ctrl+A` 提示相当于按对应的键。滚轮移动列表。列表打开时，Hanu 和在 `/model` 中一样接收整个窗格的鼠标事件。 |
 | 复制与链接 | 主视图的鼠标选择和 `Cmd`/`Ctrl`+点击链接由终端处理。全窗口视图中，左键拖选、双击或三击松手时经 OSC 52 复制，`y` 复制选区或已载入文本；`/copy`、`/copy code`、`/copy bash` 分别复制最近回答、代码块和完整 Bash 输出。`Ctrl`+点击打开链接（macOS 用 `open`，Linux 用 `xdg-open`，SSH 或无图形环境回退为 OSC 52 复制）。 |
 | 分支与恢复 | `/rewind` 打开边界选择器（`Enter` 确认），`/rewind ID` 直接跳转，`/branch NAME [ID]` 新建或切换分支，`/clear` 回到根，`/ack-effects` 在你核实后解锁崩溃遗留副作用，不会重新执行命令。 |
-| Advisor 后台任务 | 仅限使用 Responses 的交互式 `hanu advisor`。模型在 Bash 中用 `hanu task watch --timeout-s N -- '<cmd>'`（1–86400 秒）和 `hanu task cancel ID` 暂存启动和取消请求。每个用户周期最多自动请求 6 次。TUI 显示 `N tasks`，按槽号列出前几项，用 `+N` 表示隐藏的任务数。`/bg ls` 列出前 100 个任务。用 `/bg cancel ID` 或 `/bg cancel all` 停止任务，用 `/pager bg-…` 查看归档。这样启动的 Hanu worker 使用自己的密钥：在用户配置中设置 `worker_api_key_env`（或 `HANU_WORKER_API_KEY_ENV`），值为保存该密钥的环境变量名。Bash 可以读取该密钥，父层密钥不会进入 Bash，worker 也不会再向下传递。 |
+| Advisor 后台任务 | 仅限使用 Responses 的交互式 `hanu advisor`。模型在 Bash 中用 `hanu task watch --timeout-s N -- '<cmd>'`（1–86400 秒）和 `hanu task cancel ID` 暂存启动和取消请求。每个用户周期最多自动请求 6 次。TUI 显示 `N tasks`，按槽号列出前几项，用 `+N` 表示隐藏的任务数。`/bg ls` 列出前 100 个任务。用 `/bg cancel ID` 或 `/bg cancel all` 停止任务，用 `/pager bg-…` 查看归档。只有使用顶层网关时才能为 Hanu worker 单独提供密钥：在用户配置中设置 `worker_api_key_env`（或 `HANU_WORKER_API_KEY_ENV`），值为保存该密钥的环境变量名。Bash 可以读取该密钥，父层密钥不会进入 Bash，worker 也不会再向下传递。 |
 | 控制、主题与帮助 | `/retry` 查询状态，`/retry on` / `/retry off` 切换自动重试，`/segment` 重置连接段。忙时 `Esc` / `Ctrl+C` 或 `/cancel` 取消（`/` 弹窗打开时 `Esc` 先关闭弹窗）；空闲时 `Ctrl+C` 清草稿，空输入 1.5 秒内双 `Ctrl+C` 或 `/exit` 退出。`Ctrl+Z` 把 Hanu 挂起为 shell 作业（`fg` 恢复）；收到 SIGTERM 或 SIGHUP 时先交还终端，再与 `/exit` 一样退出；SIGHUP 之后或处于后台时，Hanu 最后写入终端的是交还终端时的模式重置（SIGHUP 之后只尽力写入），不打印退出行，`/resume` 也不重新启动。`/theme` 按内置与用户主题循环，`/theme NAME` 直接选择或热重载（只影响本地重绘，忙时可用）。`/image PATH` 预览本地图片，不写入模型上下文；助手回复中的本地 Markdown 图片自动渲染。`/` 打开分组命令弹窗（`Tab` 补全，`Enter` 执行，`Esc` 关闭）；`/skill NAME` 请求已索引 Skill；`/help` 查看快捷键。 |
 
 模型可在 Bash 中用 `hanu task ls` 查询任务和请求中省略的通知。JSON 中的 `running` 是正在运行的进程数，`occupied` 是已占用的槽数，包括预留槽和待结算任务占用的槽。每页最多 100 条。将 `next_cursor` 的值作为 `hanu task ls --cursor N` 的参数，直到该字段为 `null`。

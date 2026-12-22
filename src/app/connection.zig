@@ -223,18 +223,18 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
     const old = config.version(store.original);
     if (net.revision) |rev| if (!std.meta.eql(rev.credentials, old)) return error.FileChanged;
     const revision = Net.Revision{ .files = if (saving) batch.inputs.versions() else batch.versions, .credentials = old };
-    var state: Net.State = .{ .revision = revision, .provider = p, .project = req.scope == .project };
-    for (std.enums.values(Net.Provider)) |k| if (store.has(api(k))) {
+    var state: Net.State = .{ .revision = revision, .provider = p, .project = req.scope == .project, .name = try a.dupe(u8, s.providerName() orelse "") };
+    for (std.enums.values(Net.Provider)) |k| if (store.has(s.providerName(), api(k))) {
         state.saved.insert(k);
     };
     var matching = if (environment == null) store.matchingKey(cfg) else null;
     var paste: Text = "";
     if (net.binding) |b| {
-        if (b.provider != p or !eql(u8, b.url, s.base_url) or !eql(u8, b.variable, s.api_key_env)) return error.BindingConflict;
+        if (!eql(u8, b.name, state.name) or b.provider != p or !eql(u8, b.url, s.base_url) or !eql(u8, b.variable, s.api_key_env)) return error.BindingConflict;
         if (b.op == .environment and live.len == 0) return error.MissingEnvironment;
         if (b.op.writes()) {
             if (nested or !std.meta.eql(cfg.trusted_api orelse return error.BindingConflict, cfg.api)) return error.BindingConflict;
-            if (net.revision == null or store.has(cfg.api) != (b.op != .save)) return error.FileChanged;
+            if (net.revision == null or store.has(s.providerName(), cfg.api) != (b.op != .save)) return error.FileChanged;
             if (b.op.paste()) {
                 const secret = b.secret orelse return error.MissingSecret;
                 if (secret.missing) {
@@ -245,7 +245,7 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
                 }
             }
             if (saving) {
-                const write = try config.credentials.prepare(tmp, ctx.io, cfg.home, cfg.api, cfg.urls.base, if (b.op == .remove) null else paste, net.confirmed_base);
+                const write = try config.credentials.prepare(tmp, ctx.io, cfg.home, cfg.settings.providerName(), cfg.api, cfg.urls.base, if (b.op == .remove) null else paste, net.confirmed_base);
                 if (!std.meta.eql(config.version(write.original), old)) return error.FileChanged;
                 batch.writes.set(.credentials, write);
                 state.revision.?.credentials = config.version(write.bytes);
@@ -257,7 +257,7 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
     }
     if (saving and s.worker_api_key_env != null) {
         const parent = if (live.len != 0) live else matching orelse "";
-        _ = try @import("launch.zig").workerKey(ctx.env, s.api_key_env, parent, s.worker_api_key_env);
+        _ = try config.auth.workerKey(ctx.env, &s, parent);
     }
     if (!saving) if (batch.writes.get(.@"models.json")) |w| {
         state.catalog = try a.dupe(u8, w.bytes);

@@ -161,6 +161,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     const user = schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
     if (config_dir) |dir| try s.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir, "config.json" }), layers.getPtr(.user), .user, options);
+    const user_key_env = s.api_key_env;
     const user_model = s.model;
     try s.read(arena, io, project, ".hanu/config.json", layers.getPtr(.project), .project, options);
     if (purpose == .skills or purpose == .mcp) return .{
@@ -168,7 +169,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
         .home = home,
         .config_dir = config_dir,
         .layers = layers,
-        .trusted = .{ .id = user_model, .detail = null },
+        .trusted = .{ .id = user_model },
     };
     const env_layer = layers.getPtr(.env);
     inline for (.{ "base_url", "api_key_env", "aa_api_key_env", "model" }) |name|
@@ -234,12 +235,21 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
             try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}), .flag);
         } else return error.UnknownOption;
     }
+    s.flat_keys = .{ user_key_env, environment(env, "api_key_env") orelse user_key_env, s.api_key_env };
+    if (auth.nested(env) and env.contains("HANU_WORKER_KEY"))
+        s.worker_base = env.get("HANU_BASE_URL") orelse return error.InvalidConfig;
+    const from_project = s.sources[comptime keyIndex("model")] == .project;
     cli.id = s.model;
     const staged = if (options.preview) |p| p.options else ExplainOptions{};
     // Never let a project model override choose which saved credential to load.
+    const trusted_id = if (from_project) user_model else s.model;
+    const selected = options.catalog_id orelse s.model;
+    const flat_detail = options.catalog_id != null and s.providerOf(selected) == null and s.providerName() == null;
     var trusted: models.Selection = .{
-        .id = if (s.sources[comptime keyIndex("model")] == .project) user_model else s.model,
-        .detail = options.catalog_id,
+        .id = options.catalog_id orelse trusted_id,
+        .flat_fallback = if (flat_detail and s.providerOf(trusted_id) == null) trusted_id else null,
+        .providers = s.providers,
+        .selected = selected,
         .user = if (capture_user) .empty else null,
     };
     const dir = try models.loadDirectory(arena, io, project, user, home, options.diagnostic, if (staged.models_json) |bytes| .{
@@ -251,13 +261,11 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
 
 /// Bind before validation so a failed launch still identifies the winning layers.
 pub fn resolveModel(arena: Allocator, s: *schema.Settings, layers: Layers, entry: models.Entry, purpose: schema.Purpose) !provider.transport.Endpoints {
-    const api = entry.transportApi();
     if (purpose == .run or purpose == .probe) {
         const effort = try bind(s, layers, entry, purpose == .probe);
         s.reasoning_effort = try entry.selectEffort(effort, purpose == .probe);
-        s.transport = try api.mode(s.transport, s.store);
     }
-    return schema.validate(arena, s.*, purpose, api);
+    return s.connection(arena, purpose, entry.transportApi());
 }
 
 pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions) !Config {
@@ -276,10 +284,11 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         .config_dir = config_dir,
         .session_root = null,
     };
-    // A detail query can name a different API. Unlisted IDs use the configured gateway.
-    const target = if (options.catalog_id) |id| dir.get(id) else null;
-    if (purpose == .models and target != null) s.model = options.catalog_id.?;
-    const entry = target orelse dir.get(s.model) orelse models.Entry{};
+    // Unlisted flat IDs keep the configured flat API. Never borrow it across providers.
+    if (options.catalog_id) |id| {
+        if (dir.contains(id) or s.providerName() != null or s.providerOf(id) != null) s.model = id;
+    }
+    const entry = dir.get(s.model) orelse models.Entry{};
     const api = entry.transportApi();
     const urls = resolveModel(arena, &s, loaded.layers, entry, purpose) catch |err| {
         if (err == error.EffortRequired) std.log.warn("EffortRequired: choose --effort from {f}", .{std.json.fmt(entry.efforts.?, .{})});
@@ -296,6 +305,26 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         .home = home,
         .config_dir = config_dir,
         .session_root = if (purpose == .run) try sessionRoot(arena, io, project, env) else null,
+    };
+}
+
+pub const Gateway = struct {
+    cfg: Config,
+    credential: auth.Credential,
+    aa_key: []const u8 = "",
+    worker: error{ InvalidConfig, SameWorkerKey }!auth.WorkerKey = .none,
+};
+
+/// Resolve a single destination and its secrets from one config/catalog snapshot.
+pub fn gateway(a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions, authenticate: bool) !Gateway {
+    const cfg = try resolve(a, io, project, env, flags, options);
+    const credential: auth.Credential = if (authenticate) try auth.load(a, io, cfg, env) else .{};
+    const s = cfg.settings;
+    return .{
+        .cfg = cfg,
+        .credential = credential,
+        .aa_key = if (authenticate and options.purpose == .models) env.get(s.aa_api_key_env) orelse "" else "",
+        .worker = if (authenticate) auth.workerKey(env, &s, credential.key) else .none,
     };
 }
 
@@ -345,6 +374,7 @@ fn targetText(a: Allocator, root: std.json.ObjectMap, key: schema.Key) !?[]const
     else
         root.get(key.name) orelse return null;
     if (v == .null) return null;
+    if (key.kind == .providers) return try std.json.Stringify.valueAlloc(a, v.object.keys(), .{});
     if (key.kind == .servers) return try mcp.summary(a, try mcp.parse(a, v));
     if (key.kind == .headers) {
         var s: schema.Settings = .{};
@@ -355,6 +385,7 @@ fn targetText(a: Allocator, root: std.json.ObjectMap, key: schema.Key) !?[]const
 }
 
 fn valueText(a: Allocator, s: schema.Settings, comptime name: []const u8) ![]const u8 {
+    if (comptime mem.eql(u8, name, "providers")) return std.json.Stringify.valueAlloc(a, s.providers.keys(), .{});
     if (comptime mem.eql(u8, name, "mcp_servers")) return mcp.summary(a, s.mcp_servers);
     if (comptime mem.eql(u8, name, "extra_headers")) {
         var hidden: std.json.ObjectMap = .empty;

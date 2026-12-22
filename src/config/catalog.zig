@@ -8,7 +8,7 @@ const Text = []const u8;
 const eq = std.mem.eql;
 const Value = std.json.Value;
 const auth = @import("auth.zig");
-const Config = @import("settings.zig").Config;
+const Settings = @import("settings.zig").Settings;
 const models = @import("models.zig");
 const Entry = models.Entry;
 const Directory = models.Directory;
@@ -162,19 +162,21 @@ fn budgetNumber(a: A, b: models.SoftBudget) !Value {
     } };
 }
 
-fn listRows(a: A, dir: Directory, res: Result) ![]const Row {
+fn listRows(a: A, dir: Directory, res: Result, settings: *const Settings) ![]const Row {
     const known = res.known;
     const now = res.now;
     const index = try indexAA(a, res.aa.variants);
     var rows: std.ArrayList(Row) = .empty;
     for (known.keys(), known.values()) |id, observed| {
-        const e = dir.get(id) orelse Entry{};
+        const prefix = settings.providerOf(id);
+        const here = eq(u8, prefix orelse "", settings.providerName() orelse "");
+        const e = models.capabilities(dir, id, prefix) orelse Entry{};
         var buf: [256]u8 = undefined;
         const key = if (family(e, id, &buf)) |k| try a.dupe(u8, k) else null;
         const m = if (key) |k| try match(a, index, k, e) else Match{};
         try rows.append(a, .{
             .id = id,
-            .availability = if (observed.row == null) (if (cache.fresh(now, res.gateway.listTime(), cache.gateway_ttl)) .not_listed else .configured_only) else if (!cache.fresh(now, observed.at, cache.gateway_ttl)) .stale else if (observed.detail) .detail else .listed,
+            .availability = if (observed.row == null) (if (here and cache.fresh(now, res.gateway.listTime(), cache.gateway_ttl)) .not_listed else .configured_only) else if (!cache.fresh(now, observed.at, cache.gateway_ttl)) .stale else if (observed.detail) .detail else .listed,
             .owned_by = if (observed.row) |r| r.owned_by else null,
             .created = if (observed.row) |r| r.created else null,
             .max_input_tokens = if (observed.row) |r| r.max_input_tokens else null,
@@ -220,6 +222,17 @@ pub const Input = struct {
     aa_key: Text,
     query: Query,
     directory: Directory,
+    settings: ?*const Settings = null,
+
+    fn reference(in: Input, a: A, model: Text) !?Text {
+        const s = in.settings orelse return model;
+        if (s.providerName()) |name| {
+            const id = try a.print("{s}/{s}", .{ name, model });
+            return if (models.validId(id)) id else null;
+        }
+        // A flat listing must not claim a configured prefix.
+        return if (s.providerOf(model) == null) model else null;
+    }
 };
 
 const Known = std.StringArrayHashMapUnmanaged(Observation);
@@ -263,14 +276,16 @@ fn plan(a: A, in: Input, g: cache.Gateway, aa: cache.Analysis, now: i64, blocked
         while (ids.next()) |id| try known.put(a, id.*, .{});
     }
     if (g.list) |list| for (list.rows) |item| {
-        if (q.id) |id| if (!eq(u8, id, item.id)) continue;
-        try known.put(a, item.id, .{ .row = item, .at = list.fetched_at });
+        const ref = try in.reference(a, item.id) orelse continue;
+        if (q.id) |id| if (!eq(u8, id, ref)) continue;
+        try known.put(a, ref, .{ .row = item, .at = list.fetched_at });
     };
     var latest: ?i64 = null;
     for (g.details) |d| {
-        if (q.id) |id| if (!eq(u8, id, d.id)) continue;
+        const ref = try in.reference(a, d.id) orelse continue;
+        if (q.id) |id| if (!eq(u8, id, ref)) continue;
         if (!preferDetail(now, g.listTime(), d.fetched_at)) continue;
-        try known.put(a, d.id, .{ .row = d.row, .at = d.fetched_at, .detail = true });
+        try known.put(a, ref, .{ .row = d.row, .at = d.fetched_at, .detail = true });
         if (preferDetail(now, latest, d.fetched_at)) latest = d.fetched_at;
     }
     const at = if (q.id) |id| (known.get(id) orelse Observation{}).at else g.listTime();
@@ -313,7 +328,8 @@ pub fn collect(gpa: A, a: A, io: Io, in: Input) !Result {
     if (gateway == .get) {
         auth.warnHttp(in.base, in.gateway_key, in.headers);
         var failure: catalog.Failure = .{};
-        if (catalog.gateway(gpa, a, io, in.base, q.id, .{ .api = in.api, .key = in.gateway_key, .headers = in.headers }, in.user_agent, &failure)) |rows| {
+        const wire = if (q.id != null and in.settings != null and in.settings.?.providerName() != null) in.settings.?.wireModel() else q.id;
+        if (catalog.gateway(gpa, a, io, in.base, wire, .{ .api = in.api, .key = in.gateway_key, .headers = in.headers }, in.user_agent, &failure)) |rows| {
             const at = seconds(io);
             if (q.id != null) try g.upsert(a, rows[0], at) else g = .{ .base_key = key, .list = .{ .fetched_at = at, .rows = rows } };
             g.reason = null;
@@ -398,7 +414,8 @@ pub const Report = struct {
 };
 
 /// Borrows cfg and q. Release the collected rows with report.arena.deinit().
-pub fn report(gpa: A, io: Io, cfg: Config, env: *const std.process.Environ.Map, q: Query, user_agent: Text) !Report {
+pub fn report(gpa: A, io: Io, gateway: @import("config.zig").Gateway, q: Query, user_agent: Text) !Report {
+    const cfg = gateway.cfg;
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -408,12 +425,13 @@ pub fn report(gpa: A, io: Io, cfg: Config, env: *const std.process.Environ.Map, 
         .api = cfg.api,
         .headers = cfg.settings.extra_headers,
         .user_agent = user_agent,
-        .gateway_key = if (q.offline) "" else (try auth.load(a, io, cfg, env)).key,
-        .aa_key = if (q.offline) "" else env.get(cfg.settings.aa_api_key_env) orelse "",
+        .settings = &cfg.settings,
+        .gateway_key = gateway.credential.key,
+        .aa_key = gateway.aa_key,
         .query = q,
         .directory = cfg.directory,
     });
-    const rows = try listRows(a, cfg.directory, res);
+    const rows = try listRows(a, cfg.directory, res, &cfg.settings);
     const sources: Freshness = .{ .gateway = res.gateway_status, .aa = res.aa_status };
     const problem: ?Text = if (rows.len != 0 or (q.id == null and res.gateway.list != null))
         null

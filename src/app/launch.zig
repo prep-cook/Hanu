@@ -11,7 +11,7 @@ const startup = @import("startup_log.zig");
 pub const Issue = runtime.inventory.Issue;
 
 fn providerName(cfg: config.Config) []const u8 {
-    return switch (cfg.api) {
+    return cfg.settings.providerName() orelse switch (cfg.api) {
         .responses => "Responses",
         .messages => "Messages",
         .chat_completions => |profile| switch (profile) {
@@ -22,7 +22,11 @@ fn providerName(cfg: config.Config) []const u8 {
     };
 }
 
-pub fn missingCredential(a: std.mem.Allocator, cfg: config.Config) ![]const u8 {
+// A child cannot infer this from its environment: the source variable is always filtered.
+const withheld = "HANU_AGENT_WORKER_KEY_WITHHELD";
+
+pub fn missingCredential(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map) ![]const u8 {
+    if (config.auth.nested(env) and env.contains(withheld)) return a.print("{s}: no gateway request sent; {f} is unset or empty; worker keys are for the flat gateway only", .{ providerName(cfg), output.safe(cfg.settings.api_key_env) });
     const setup = if (cfg.settings.sources[comptime config.schema.keyIndex("base_url")] == .default)
         "configure your gateway with \"hanu config set base_url URL\", then "
     else
@@ -71,8 +75,9 @@ test "rendered Status rows show the key source without a single credential byte"
     // Every byte is distinct from the labels and public values in this fixture.
     const key = "!@#$%^&*~";
     try env.put("HANU_API_KEY", key);
-    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
-    const credential = try config.auth.load(a, t.io, cfg, &env);
+    const route = try config.gateway(a, t.io, tmp.dir, &env, &.{}, .run, true);
+    const cfg = route.cfg;
+    const credential = route.credential;
     try t.expectEqualStrings(key, credential.key);
     const status = try runningStatus(a, cfg, credential.source);
     const rows = try @import("tui").Status.lines(a, 56, .{ .status = status, .model = cfg.settings.model });
@@ -130,7 +135,10 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     launch.sid = session;
     const prompt = parsed.prompt;
     const json = parsed.json;
-    const cfg = try config.resolve(arena, init.io, project, init.environ_map, parsed.flags, .{ .purpose = .run, .diagnostic = config_diagnostic });
+    const interactive = runsTui(parsed, tty);
+    const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
+    const gateway = try config.gateway(arena, init.io, project, init.environ_map, parsed.flags, .{ .purpose = .run, .diagnostic = config_diagnostic }, interactive or json or (prompt != null and control == null));
+    const cfg = gateway.cfg;
     if (!sameProject(parsed.resume_project, cfg.session_root)) {
         const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
         return reportFailure(json, out, error.ProjectMoved, try sourceMessage(arena, parsed, session, msg));
@@ -146,7 +154,6 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         const msg = try arena.print("{t}: set {s} for this model in models.json", .{ err, field });
         return reportFailure(json, out, err, msg);
     };
-    const interactive = runsTui(parsed, tty);
     const has_tui = @import("features").tui;
     const cwd = try project.realPathFileAlloc(init.io, ".", arena);
     const resumed = if (session) |sid| dir: {
@@ -164,22 +171,17 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const identity: runtime.Identity = if (resumed) |d| try runtime.inspectIdentity(init.gpa, init.io, d) else .{ .role = parsed.role orelse .agent };
     if (parsed.role) |role| if (role != identity.role) return error.RoleMismatch;
     const advisor: config.advisor.Override = if (identity.role == .advisor) try config.advisor.load(arena, init.io, cfg.home) else .{};
-    const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
-    const credential: config.auth.Credential = if (interactive or json or (prompt != null and control == null))
-        try config.auth.load(arena, init.io, cfg, init.environ_map)
-    else
-        .{};
+    const credential = gateway.credential;
     const key = credential.key;
     config.auth.warnHttp(cfg.urls.http, key, cfg.settings.extra_headers);
-    const hint = if (key.len == 0) try missingCredential(arena, cfg) else "";
+    const hint = if (key.len == 0) try missingCredential(arena, cfg, init.environ_map) else "";
     if (key.len == 0 and !interactive and control == null and (prompt != null or json)) {
         if (parsed.fork) return reportFailure(json, out, error.MissingCredential, try sourceMessage(arena, parsed, session, hint));
         return skipCredential(hint, json, if (json) out else err_writer);
     }
     const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, project, cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
-    const source = cfg.settings.worker_api_key_env;
-    const worker = workerKey(init.environ_map, cfg.settings.api_key_env, key, source) catch |err| {
+    const worker = gateway.worker catch |err| {
         const msg = switch (err) {
             error.SameWorkerKey => "worker key equals the parent key",
             error.InvalidConfig => "worker key is unset or empty",
@@ -189,8 +191,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         if (json) try headless.writeStartMessage(out, error.InvalidConfig, msg);
         return 1;
     };
-    const credentials = cfg.settings.credentialNames();
-    const current: []const []const u8 = if (source) |name| &(credentials ++ [_][]const u8{name}) else &credentials;
+    const current = try cfg.settings.credentialNames(arena);
     const private = if (resumed) |d| try runtime.inspectKeyNames(init.gpa, arena, init.io, d, current) else current;
     var base = try runtime.baseEnvironment(arena, init.environ_map, private);
     if (entry.api == null or entry.api == .unknown) startup.apiUnconfirmed();
@@ -246,6 +247,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .idle_s = cfg.settings.ws_idle_ttl_s,
         },
         .model = cfg.settings.model,
+        .provider_name = cfg.settings.providerName(),
         .price = price,
         .limits = limits,
         .parent_ledger = if (interactive) null else init.environ_map.get("HANU_AGENT_LEDGER"),
@@ -259,10 +261,16 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .skills = lines,
         .identity = identity,
         .private_env = private,
-        .worker_env = if (worker) |value| &.{
-            .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" },
-            .{ .key = "HANU_WORKER_KEY", .value = value },
-        } else &.{},
+        .worker_env = switch (worker) {
+            .none => &.{},
+            .withheld => &.{.{ .key = withheld, .value = "1" }},
+            .delegated => |value| &.{
+                .{ .key = "HANU_MODEL", .value = cfg.settings.model },
+                .{ .key = "HANU_BASE_URL", .value = cfg.urls.base },
+                .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" },
+                .{ .key = "HANU_WORKER_KEY", .value = value },
+            },
+        },
         .advisor_text = advisor.text,
         .replace_advisor = advisor.replace,
     };
@@ -379,15 +387,6 @@ pub fn startupPrice(api: provider.transport.Api, price: RunPrice, limits: config
     }
     if (limits.hard and limits.max_cost_microusd != null) return error.CostUnenforceable;
     return null;
-}
-
-pub fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, key: []const u8, source: ?[]const u8) !?[]const u8 {
-    const name = source orelse return null;
-    if (config.auth.nested(env) or std.mem.eql(u8, parent, "HANU_WORKER_KEY")) return null;
-    const value = env.get(name) orelse return error.InvalidConfig;
-    if (value.len == 0) return error.InvalidConfig;
-    if (std.mem.eql(u8, value, key)) return error.SameWorkerKey;
-    return value;
 }
 
 pub fn skipCredential(hint: []const u8, json: bool, w: *std.Io.Writer) !u8 {

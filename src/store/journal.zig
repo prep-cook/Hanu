@@ -233,7 +233,6 @@ pub fn Replay(comptime Session: type) type {
             _ = try scanJournal(&s, a, .root, null);
             if (s.nodes.items.len == 0) return error.MissingSessionInit;
             const root = s.nodes.items[0].kind.session_init;
-            if (root.key_names.len > 4) return error.InvalidNode;
             const meta = try metadata.readMeta(s.meta_mem.allocator(), io, dir);
             var names = std.StringArrayHashMapUnmanaged(void).empty;
             for ([_][]const []const u8{ root.key_names, meta.private_env, current }) |set| for (set) |name| {

@@ -237,9 +237,9 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try env.put("HANU_BASE_URL", base);
     try env.put("HANU_API_KEY", gateway_secret);
     try env.put(config.schema.default_aa_env, aa_secret);
-    const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
+    const route = try config.gateway(a, io, tmp.dir, &env, &.{}, .models, false);
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.catalog.report(t.allocator, io, cfg, &env, .{ .offline = true }, "hanu/test");
+    const r = try config.catalog.report(t.allocator, io, route, .{ .offline = true }, "hanu/test");
     defer r.arena.deinit();
     try t.expectEqual(0, r.code());
     try r.writeJson(&out.writer, r.rows);
@@ -456,9 +456,9 @@ const Output = struct {
     @"error": ?Text,
 };
 
-fn query(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map, q: config.catalog.Query, code: u8) !Output {
+fn query(a: std.mem.Allocator, route: config.Gateway, q: config.catalog.Query, code: u8) !Output {
     var out: Io.Writer.Allocating = .init(a);
-    const r = try config.catalog.report(t.allocator, io, cfg, env, q, "hanu/test");
+    const r = try config.catalog.report(t.allocator, io, route, q, "hanu/test");
     defer r.arena.deinit();
     try t.expectEqual(code, r.code());
     try r.writeJson(&out.writer, r.rows);
@@ -481,7 +481,7 @@ test "detail 404 is local: A then list then B; a 5xx is not a negative observati
     try env.put("HANU_BASE_URL", try g.url(a));
     try env.put("HANU_EXTRA_HEADERS", "{\"x-proxy\":\"local\"}");
     try env.put("HANU_API_KEY", gateway_secret);
-    const cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
+    const route = try config.gateway(a, io, tmp.dir, &env, &.{}, .models, true);
     const Case = struct {
         id: ?Text,
         status: std.http.Status,
@@ -500,7 +500,7 @@ test "detail 404 is local: A then list then B; a 5xx is not a negative observati
         g.script = &.{.{ .target = if (case.id) |id| try a.print(list_path ++ "/{s}", .{id}) else list_path, .body = case.body }};
         var server = try io.concurrent(Peer.serve, .{ &g, 1, case.status });
         defer _ = server.cancel(io) catch {};
-        const reply = try query(a, cfg, &env, .{
+        const reply = try query(a, route, .{
             .id = case.id,
             .refresh = case.refresh,
         }, @intFromBool(case.result == null));
@@ -541,14 +541,14 @@ test "one observation drives rollback, exact hits, unlisted static rows and deta
     try env.put("HOME", in.path.?.root);
     try env.put("HANU_BASE_URL", in.base);
     try env.put("HANU_API_KEY", gateway_secret);
-    var cfg = try config.resolve(a, io, tmp.dir, &env, &.{}, .models);
-    try cfg.directory.put(a, "static", .{});
-    const hit = try query(a, cfg, &env, .{ .id = id }, 0);
+    var route = try config.gateway(a, io, tmp.dir, &env, &.{}, .models, true);
+    try route.cfg.directory.put(a, "static", .{});
+    const hit = try query(a, route, .{ .id = id }, 0);
     try t.expectEqualStrings("unit", hit.models[0].owned_by.?);
     try t.expectEqualStrings("listed", hit.models[0].availability);
     try t.expectEqual(now - 50, hit.sources.gateway.fetched_at.?);
     for ([_]?Text{ null, "static" }) |target| {
-        const result = try query(a, cfg, &env, .{ .offline = true, .id = target }, 0);
+        const result = try query(a, route, .{ .offline = true, .id = target }, 0);
         try t.expect(result.sources.gateway.state == .fresh);
         for (result.models) |item| {
             if (eq(u8, item.id, "static")) {

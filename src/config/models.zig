@@ -6,6 +6,8 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 
 const Text = []const u8;
+const Providers = @import("settings.zig").Providers;
+const wireModel = @import("hanu_model").wireModel;
 const eq = std.mem.eql;
 const Value = std.json.Value;
 const Price = @import("hanu_model").Price;
@@ -127,6 +129,28 @@ pub const Entry = struct {
 };
 
 pub const Directory = std.StringHashMapUnmanaged(Entry);
+
+pub fn providerOf(providers: Providers, id: Text) ?Text {
+    const prefix, _ = mem.cutScalar(u8, id, '/') orelse return null;
+    return if (providers.contains(prefix)) prefix else null;
+}
+
+// Inherit capabilities, never billing or annotations from another gateway.
+pub fn capabilities(dir: Directory, id: Text, prefix: ?Text) ?Entry {
+    const exact = dir.get(id);
+    if (prefix == null) return exact;
+    const wire = wireModel(id, prefix);
+    const fallback = dir.get(wire) orelse return exact;
+    var result = exact orelse Entry{};
+    const same_api = result.api == null or result.api == fallback.api;
+    inline for (.{ "api", "profile", "max_tokens", "efforts", "default_effort", "context_window" }) |field| {
+        if (@field(result, field) == null and (same_api or comptime eq(u8, field, "context_window"))) {
+            @field(result, field) = @field(fallback, field);
+            @field(result.field_sources, field) = @field(fallback.field_sources, field);
+        }
+    }
+    return result;
+}
 
 pub const validId = catalog.validId;
 
@@ -430,16 +454,35 @@ pub const Staged = struct { target: Source, bytes: Text };
 /// user entries may be valid after the merge, but cannot authorize a saved key.
 pub const Selection = struct {
     id: Text,
-    detail: ?Text,
+    providers: Providers = .empty,
+    selected: ?Text = null,
+    flat_fallback: ?Text = null,
     api: ?transport.Api = null,
 
     catalogs: std.EnumArray(Source, ?Text) = .initFill(null),
     user: ?Directory = null,
 
+    fn inherit(s: *const Selection, a: A, dir: *Directory) !void {
+        if (s.providers.count() == 0) return;
+        const raw = try dir.clone(a);
+        var ids = raw.keyIterator();
+        while (ids.next()) |key| {
+            const id = key.*;
+            const name = providerOf(s.providers, id) orelse continue;
+            if (!validId(wireModel(id, name))) return error.InvalidModelsCatalog;
+            dir.getPtr(id).?.* = capabilities(raw, id, name).?;
+        }
+        if (s.selected) |id| if (!dir.contains(id)) {
+            if (capabilities(raw, id, providerOf(s.providers, id))) |entry| try dir.put(a, id, entry);
+        };
+    }
+
     fn capture(s: *Selection, a: A, dir: Directory) !void {
-        if (s.user != null) s.user = try dir.clone(a);
-        const target = if (s.detail) |id| dir.get(id) else null;
-        const entry = target orelse dir.get(s.id) orelse Entry{};
+        if (s.user != null) {
+            s.user = try dir.clone(a);
+            try s.inherit(a, &s.user.?);
+        }
+        const entry = capabilities(dir, s.id, providerOf(s.providers, s.id)) orelse dir.get(s.flat_fallback orelse "") orelse Entry{};
         s.api = entry.trustedApi();
     }
 };
@@ -460,6 +503,7 @@ pub fn loadDirectory(a: A, io: Io, project: Io.Dir, user: ?files.Path, home: Tex
         };
         if (trusted) |selection| selection.catalogs.set(source, raw);
     }
+    if (trusted) |selection| try selection.inherit(a, &dir);
     try validateDirectory(dir, &d);
     return dir;
 }

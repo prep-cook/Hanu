@@ -144,6 +144,14 @@ pub fn Edit(comptime config: type) type {
             var s: schema.Settings = .{};
             var layer: schema.Layer = .{};
             s.apply(arena, bytes, &layer, target == .user, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
+            if (target == .project and mem.findScalar(u8, s.model, '/') != null) {
+                var user: schema.Settings = .{};
+                if (schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu")) |dir| {
+                    var defaults: schema.Layer = .{};
+                    try user.read(arena, io, project, try Io.Dir.path.join(arena, &.{ dir.root, dir.relative, "config.json" }), &defaults, .user, .models);
+                    _ = try user.projectModel(arena, s.model);
+                }
+            }
             _ = schema.validate(arena, s, .run, .responses) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
             if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return error.InvalidConfig;
             return .{ .target = target, .write = .{
@@ -191,7 +199,7 @@ fn parseValue(a: Allocator, k: schema.Key, text: []const u8) !std.json.Value {
             break :blk .{ .number_string = text };
         },
         .boolean => .{ .bool = schema.parseBool(text) catch return error.InvalidConfig },
-        .list, .headers, .servers => blk: {
+        .list, .headers, .servers, .providers => blk: {
             const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return error.InvalidConfig;
             if (k.kind == .servers) _ = try mcp.parse(a, v);
             const want: std.meta.Tag(std.json.Value) = if (k.kind == .list) .array else .object;

@@ -60,6 +60,7 @@ pub const Options = struct {
     advisor_text: []const u8 = "",
     replace_advisor: bool = false,
     link: tr.Options,
+    provider_name: ?[]const u8 = null,
     missing_credential: []const u8 = "provider credential missing",
     model: []const u8,
     price: ?m.Price = null,
@@ -71,6 +72,10 @@ pub const Options = struct {
     reasoning_effort: []const u8 = "medium",
     store: bool = false,
     skills: []const []const u8 = &.{},
+
+    pub fn wireModel(o: *const Options) []const u8 {
+        return m.wireModel(o.model, o.provider_name);
+    }
 
     pub fn canTask(o: Options) bool {
         return o.interactive and o.identity.role == .advisor and o.link.supportsBackground();

@@ -597,6 +597,12 @@ pub const TurnSummary = struct {
     }
 };
 
+/// Strip only the provider selected for this reference, not slashes in the model ID.
+pub fn wireModel(id: []const u8, provider_name: ?[]const u8) []const u8 {
+    const name = provider_name orelse return id;
+    return id[name.len + 1 ..];
+}
+
 pub const SessionInit = struct {
     initial_shell: ShellSnapshot,
     base_env_hash: BlobHash,

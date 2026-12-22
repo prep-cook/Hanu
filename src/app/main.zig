@@ -81,6 +81,12 @@ pub fn main(init: std.process.Init) !u8 {
             out.flush() catch {};
             err_writer.flush() catch {};
         }
+        if (err == error.ProviderBaseConflict) {
+            const msg = "drop --base-url to use the named provider, or drop the provider prefix from --model";
+            std.log.err("{s}", .{msg});
+            if (json) try @import("headless").writeStartMessage(out, err, msg);
+            return 2;
+        }
         if (config_diagnostic) |diagnostic| return agent.reportCatalogFailure(json, out, err_writer, err, diagnostic);
         if (command == .object) {
             std.log.err("{t}", .{err});
@@ -104,9 +110,8 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn status(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, diagnostic: *?config.models.CatalogDiagnostic) !u8 {
     const a = init.arena.allocator();
-    const cfg = try config.resolve(a, init.io, project, init.environ_map, flags, .{ .purpose = .run, .diagnostic = diagnostic });
-    const credential = try config.auth.load(a, init.io, cfg, init.environ_map);
-    try out.print("{s}\n", .{try selectionText(a, cfg, credential.source)});
+    const gateway = try config.gateway(a, init.io, project, init.environ_map, flags, .{ .purpose = .run, .diagnostic = diagnostic }, true);
+    try out.print("{s}\n", .{try selectionText(a, gateway.cfg, gateway.credential.source)});
     try out.flush();
     return 0;
 }
@@ -120,10 +125,11 @@ pub fn selectionText(a: std.mem.Allocator, cfg: config.Config, source: config.au
 }
 
 fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8, out: *std.Io.Writer, config_diagnostic: *?config.models.CatalogDiagnostic) !u8 {
-    const cfg = try config.resolve(init.arena.allocator(), init.io, project, init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
-    const key = (try config.auth.load(init.arena.allocator(), init.io, cfg, init.environ_map)).key;
+    const gateway = try config.gateway(init.arena.allocator(), init.io, project, init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic }, true);
+    const cfg = gateway.cfg;
+    const key = gateway.credential.key;
     config.auth.warnHttp(cfg.urls.http, key, cfg.settings.extra_headers);
-    if (key.len == 0) return agent.skipCredential(try agent.missingCredential(init.arena.allocator(), cfg), false, out);
+    if (key.len == 0) return agent.skipCredential(try agent.missingCredential(init.arena.allocator(), cfg, init.environ_map), false, out);
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
     if (entry.api == null or entry.api == .unknown) startup.apiUnconfirmed();
     var failed = false;
@@ -136,7 +142,7 @@ fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8,
             .user_agent = cli.user_agent,
             .effort = cfg.settings.reasoning_effort,
             .key = key,
-            .model = cfg.settings.model,
+            .model = cfg.settings.wireModel(),
             .wire = wire,
         }) catch |err| {
             try out.print("{t} FAIL: api={s}; {t}\n", .{ wire, @tagName(cfg.api), err });

@@ -149,7 +149,7 @@ const commands = .{
         .args = &.{ "KEY", "VALUE" },
         .project = true,
         .brief = "write a value to the user or project config",
-        .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env, worker_api_key_env, store, tui and mcp_servers.\nSetting mcp_servers replaces the entire map of stdio servers.",
+        .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env, worker_api_key_env, providers, store, tui\nand mcp_servers.\nSetting mcp_servers replaces the entire map of stdio servers.",
         .example = "hanu config set theme dawn",
     },
     .usage_agents = Spec{

@@ -44,6 +44,7 @@ pub const Operation = enum {
     }
 };
 pub const Binding = struct {
+    name: Text = "",
     provider: Provider,
     url: Text,
     variable: Text,
@@ -51,7 +52,7 @@ pub const Binding = struct {
     secret: ?*Config.Secret = null,
 
     pub fn clone(b: Binding, a: A) !Binding {
-        var out: Binding = .{ .provider = b.provider, .op = b.op, .url = try a.dupe(u8, b.url), .variable = try a.dupe(u8, b.variable) };
+        var out: Binding = .{ .name = try a.dupe(u8, b.name), .provider = b.provider, .op = b.op, .url = try a.dupe(u8, b.url), .variable = try a.dupe(u8, b.variable) };
         if (b.secret) |s| {
             out.secret = try a.create(Config.Secret);
             out.secret.?.* = .{ .bytes = try a.dupe(u8, s.bytes), .missing = s.missing };
@@ -80,6 +81,7 @@ pub const Update = struct {
 };
 
 pub const State = struct {
+    name: Text = "",
     project: bool = false,
     revision: ?Revision = null,
     catalog: ?Text = null,
@@ -232,7 +234,7 @@ pub fn update(c: *const Config, a: A, action: Config.Action) !Update {
         out.patch = patch;
     }
     if (stagingConnection(c, action)) {
-        var b: Binding = .{ .provider = n.provider, .url = try a.dupe(u8, c.field.text()), .variable = try a.dupe(u8, c.command.text()), .op = n.op };
+        var b: Binding = .{ .name = try a.dupe(u8, n.state.name), .provider = n.provider, .url = try a.dupe(u8, c.field.text()), .variable = try a.dupe(u8, c.command.text()), .op = n.op };
         if (n.op.paste()) {
             b.secret = try a.create(Config.Secret);
             b.secret.?.* = .{ .bytes = try a.dupe(u8, c.hidden.line.text()) };

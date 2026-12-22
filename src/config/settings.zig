@@ -72,9 +72,14 @@ pub const Transport = provider.segment.Mode;
 pub const Language = @import("hanu_model").Language;
 
 // Configuration validates names only. The interactive frontend resolves them.
+pub fn validNamePart(name: []const u8) bool {
+    if (name.len == 0 or name.len > 32 or !std.ascii.isLower(name[0])) return false;
+    for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-' and c != '_') return false;
+    return true;
+}
+
 pub fn themeName(name: []const u8) ![]const u8 {
-    if (name.len == 0 or name.len > 32 or !std.ascii.isLower(name[0])) return error.InvalidTheme;
-    for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-' and c != '_') return error.InvalidTheme;
+    if (!validNamePart(name)) return error.InvalidTheme;
     return name;
 }
 
@@ -102,6 +107,7 @@ pub const Display = enum {
 };
 
 const Patch = struct {
+    providers: ?std.json.Value = null,
     aa_api_key_env: ?[]const u8 = null,
     // An absent key inherits; explicit null and JSON byte arrays are not names.
     theme: struct {
@@ -155,7 +161,51 @@ pub fn environment(env: *const Env, comptime name: []const u8) ?[]const u8 {
     return env.get(keys[comptime keyIndex(name)].env.?);
 }
 
+const Text = []const u8;
+pub const Provider = struct {
+    base_url: Text,
+    api_key_env: Text,
+    extra_headers: []const std.http.Header = &.{},
+    store: bool = false,
+    transport: Transport = .auto,
+
+    pub fn parse(a: Allocator, value: std.json.Value, flat_key: Text) !Providers {
+        if (value != .object) return error.InvalidConfig;
+        var result: Providers = .empty;
+        var it = value.object.iterator();
+        while (it.next()) |kv| {
+            const name = kv.key_ptr.*;
+            if (!validNamePart(name)) return error.InvalidConfig;
+            const raw = try std.json.parseFromValueLeaky(struct {
+                base_url: Text,
+                api_key_env: Text,
+                extra_headers: ?std.json.Value = null,
+                store: bool = false,
+                transport: Transport = .auto,
+            }, a, kv.value_ptr.*, .{});
+            const mcp_key = mem.startsWith(u8, raw.api_key_env, "MCP_");
+            if (mcp_key or mem.eql(u8, raw.api_key_env, flat_key)) {
+                std.log.warn("provider {s}: {f} is reserved for {s}; use a different api_key_env", .{ name, std.json.fmt(raw.api_key_env, .{}), if (mcp_key) "MCP" else "the flat gateway" });
+                return error.InvalidConfig;
+            }
+            var s: Settings = .{ .base_url = raw.base_url, .api_key_env = raw.api_key_env };
+            if (raw.extra_headers) |headers| try s.headers(a, headers, .user);
+            _ = try validate(a, s, .run, .responses);
+            if (@import("hanu_model").reservedEnv(raw.api_key_env, &.{ "HOME", "PATH", "HANU_MODEL", "HANU_BASE_URL" })) return error.InvalidConfig;
+            try result.put(a, name, .{ .base_url = raw.base_url, .api_key_env = raw.api_key_env, .extra_headers = s.extra_headers, .store = raw.store, .transport = raw.transport });
+        }
+        return result;
+    }
+};
+
+pub const Providers = std.StringArrayHashMapUnmanaged(Provider);
+
 pub const Settings = struct {
+    providers: Providers = .empty,
+    worker_base: ?Text = null,
+    // Retain the user, environment and flag names even when a prefix wins.
+    flat_keys: [3]Text = @splat("HANU_API_KEY"),
+
     sources: [keys.len]Source = @splat(.default),
     theme: []const u8 = "main",
     tui: Display = .default,
@@ -179,6 +229,59 @@ pub const Settings = struct {
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     background: task.Policy = .{},
     retry: Retry = .{},
+
+    pub fn providerOf(s: *const Settings, id: Text) ?Text {
+        return local.providerOf(s.providers, id);
+    }
+
+    pub fn projectModel(s: *const Settings, a: Allocator, id: Text) !Text {
+        const chosen = s.providerName();
+        if (s.providerOf(id)) |name| {
+            if (!mem.eql(u8, name, chosen orelse return error.InvalidConfig)) return error.InvalidConfig;
+            return id;
+        }
+        return if (chosen) |name| try a.print("{s}/{s}", .{ name, id }) else id;
+    }
+
+    pub fn providerName(s: *const Settings) ?Text {
+        return s.providerOf(s.model);
+    }
+
+    pub fn wireModel(s: *const Settings) Text {
+        return @import("hanu_model").wireModel(s.model, s.providerName());
+    }
+
+    pub fn providerForVariable(s: *const Settings, name: Text) ?Text {
+        for (s.providers.keys(), s.providers.values()) |id, p| if (mem.eql(u8, name, p.api_key_env)) return id;
+        return null;
+    }
+
+    /// Replace the whole flat connection. Never overlay its headers onto a named gateway.
+    fn selectProvider(s: *Settings) !void {
+        const name = s.providerName() orelse return;
+        if (!local.validId(s.wireModel())) return error.InvalidConfig;
+        if (s.sources[comptime keyIndex("base_url")] == .flag) return error.ProviderBaseConflict;
+        const p = s.providers.get(name).?;
+        inline for (.{ "base_url", "api_key_env", "extra_headers", "transport", "store" }) |field| {
+            const source = s.sources[comptime keyIndex(field)];
+            const policy = comptime mem.eql(u8, field, "transport") or mem.eql(u8, field, "store");
+            if (!policy or (source != .flag and source != .env)) s.assign(field, .user, @field(p, field));
+        }
+    }
+
+    pub fn connection(s: *Settings, a: Allocator, purpose: Purpose, api: provider.transport.Api) !provider.transport.Endpoints {
+        try s.selectProvider();
+        if (purpose == .run or purpose == .probe) s.transport = try api.mode(s.transport, s.store);
+        if (s.worker_base != null and s.providerName() == null) s.assign("api_key_env", .env, "HANU_WORKER_KEY");
+        const urls = try validate(a, s.*, purpose, api);
+        if (s.worker_base) |base| if (!mem.eql(u8, urls.base, base)) {
+            if (s.providerName()) |name| {
+                std.log.warn("worker key is for the parent's flat gateway, not provider {s}; drop the provider prefix from --model", .{name});
+            } else std.log.warn("worker key is bound to the parent's gateway; drop --base-url", .{});
+            return error.InvalidConfig;
+        };
+        return urls;
+    }
 
     pub fn assign(s: *Settings, comptime name: []const u8, source: Source, value: anytype) void {
         if (comptime mem.cutScalar(u8, name, '.')) |parts| {
@@ -226,24 +329,33 @@ pub const Settings = struct {
         try s.apply(arena, bytes, layer, target == .user, options.purpose);
     }
 
-    pub fn privateVariable(s: *const Settings, name: []const u8) bool {
-        if (s.worker_api_key_env) |worker| if (mem.eql(u8, worker, name)) return true;
-        return @import("hanu_model").reservedEnv(name, &s.credentialNames());
+    fn keyNames(s: *const Settings) [6]Text {
+        return [_]Text{ default_aa_env, s.aa_api_key_env, s.api_key_env } ++ s.flat_keys;
     }
 
-    pub fn credentialNames(s: *const Settings) [3][]const u8 {
-        return .{ default_aa_env, s.aa_api_key_env, s.api_key_env };
+    pub fn privateVariable(s: *const Settings, name: Text) bool {
+        if (s.worker_api_key_env) |worker| if (mem.eql(u8, worker, name)) return true;
+        return s.providerForVariable(name) != null or @import("hanu_model").reservedEnv(name, &s.keyNames());
+    }
+
+    pub fn credentialNames(s: *const Settings, a: Allocator) ![]const Text {
+        var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (s.keyNames()) |key| try names.put(a, key, {});
+        if (s.worker_api_key_env) |key| try names.put(a, key, {});
+        if (s.providers.count() != 0) try names.put(a, "HANU_API_KEY", {});
+        for (s.providers.values()) |p| try names.put(a, p.api_key_env, {});
+        return names.keys();
     }
 
     pub fn apply(s: *Settings, arena: Allocator, bytes: []const u8, layer: *Layer, user: bool, purpose: Purpose) !void {
         // Diagnostics parse only what they consume; a broken run budget or AA
         // configuration must not disable the local index or transport probe.
-        const patch = switch (purpose) {
+        var patch = switch (purpose) {
             .run => std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}),
-            .models => subset(.{ "base_url", "api_key_env", "aa_api_key_env", "extra_headers", "model" }, arena, bytes),
+            .models => subset(.{ "providers", "base_url", "api_key_env", "aa_api_key_env", "extra_headers", "model" }, arena, bytes),
             .mcp => subset(.{"mcp_servers"}, arena, bytes),
             .skills => subset(.{"skills_dirs"}, arena, bytes),
-            .probe => subset(.{ "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
+            .probe => subset(.{ "providers", "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
         } catch |err| switch (err) {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
@@ -252,7 +364,11 @@ pub const Settings = struct {
         if (!user) inline for (keys) |k| {
             if (k.user_only and @field(patch, k.name) != null) return error.InvalidConfig;
         };
+        if (!user) if (patch.model) |id| {
+            patch.model = try s.projectModel(arena, id);
+        };
         const source: Source = if (user) .user else .project;
+        if (patch.providers) |v| s.assign("providers", source, Provider.parse(arena, v, patch.api_key_env orelse s.api_key_env) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig);
         if (patch.mcp_servers) |v| s.assign("mcp_servers", source, try mcp.parse(arena, v));
         if (patch.theme.value) |name| s.assign("theme", source, name);
         layer.* = .{
@@ -369,8 +485,9 @@ pub fn validate(arena: Allocator, s: Settings, purpose: Purpose, api: provider.t
     if (!local.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
     if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
     if (s.worker_api_key_env) |name| {
-        if (name.len == 0 or mem.findAny(u8, name, "=\x00") != null or @import("hanu_model").reservedEnv(name, &s.credentialNames())) return error.InvalidConfig;
+        if (name.len == 0 or mem.findAny(u8, name, "=\x00") != null or s.providerForVariable(name) != null or @import("hanu_model").reservedEnv(name, &s.keyNames())) return error.InvalidConfig;
     }
+    if (s.providerForVariable(s.aa_api_key_env) != null) return error.InvalidConfig;
     if (purpose != .probe) {
         if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
         for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
@@ -378,7 +495,7 @@ pub fn validate(arena: Allocator, s: Settings, purpose: Purpose, api: provider.t
     return provider.transport.endpoints(arena, s.base_url, api);
 }
 
-pub const Kind = enum { string, integer, count, size, budget, float, boolean, list, headers, servers };
+pub const Kind = enum { providers, string, integer, count, size, budget, float, boolean, list, headers, servers };
 
 /// Every settable key, with its environment variable. Nested keys use a dot.
 pub const Key = struct {
@@ -390,6 +507,7 @@ pub const Key = struct {
 };
 
 pub const keys = [_]Key{
+    .{ .name = "providers", .kind = .providers, .user_only = true },
     .{ .name = "base_url", .env = "HANU_BASE_URL", .kind = .string, .user_only = true },
     .{ .name = "api_key_env", .env = "HANU_API_KEY_ENV", .kind = .string, .user_only = true },
     .{ .name = "worker_api_key_env", .env = "HANU_WORKER_API_KEY_ENV", .kind = .string, .user_only = true },

@@ -1,4 +1,5 @@
 KEY                            VALUE                                SOURCE
+providers                      []                                   default
 base_url                       "http://127.0.0.1:8317/v1"           default
 api_key_env                    "HANU_API_KEY"                       default
 worker_api_key_env             null                                 default
