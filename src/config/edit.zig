@@ -49,6 +49,7 @@ pub fn Edit(comptime config: type) type {
         pub const Saved = struct {
             project: bool,
             flag: bool,
+            effort_flag: bool = false,
             launch_error: ?anyerror,
             dir_sync_failed: bool = false,
         };
@@ -86,6 +87,7 @@ pub fn Edit(comptime config: type) type {
                 .project = (changes_model and model == .project) or (changes_effort and effort == .project),
                 .flag = (changes_model and model == .flag) or (changes_effort and effort == .flag),
                 .launch_error = launch_error,
+                .effort_flag = effort == .flag,
             };
             edit.publish(a, io, project) catch |err| {
                 if (err != error.DirectorySyncFailed) return err;

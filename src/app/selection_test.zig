@@ -550,6 +550,7 @@ test "selection environment locks only the affected keys" {
     try f.env.put("HANU_MODEL", "A");
     try f.start();
     const locked = try f.choose("B", .low, true);
+    try t.expectEqualStrings("HANU_MODEL", (try f.choose(null, .high, true)).env.?);
     try t.expect(locked.install == null);
     try t.expectEqualStrings("HANU_MODEL", locked.env.?);
     try t.expectError(error.FileNotFound, f.bytes(user));

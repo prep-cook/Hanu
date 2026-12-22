@@ -426,20 +426,17 @@ pub const Selection = struct {
         };
         if (!choice.save) return .{ .install = selected };
 
-        // A User effort binds to the model at the User layer, before overrides.
-        if (choice.model == null) {
-            const user = snap.inputs.layers.get(.user);
-            const default_model = if (user.raw == null) (schema.Settings{}).model else user.id;
-            if (!eql(u8, live.model, default_model)) return error.NotDefaultModel;
-        }
-
         // Match Config's locks on the effective settings before staging.
         var disk = snap.inputs.settings;
         _ = config.bind(&disk, snap.inputs.layers, snap.inputs.directory.get(disk.model) orelse .{}, false) catch null;
         const model_key = comptime schema.keyIndex("model");
         const effort_key = comptime schema.keyIndex("reasoning_effort");
-        if (choice.model != null and disk.sources[model_key] == .env) return .{ .install = null, .env = schema.keys[model_key].env };
+        const user = snap.inputs.layers.get(.user);
+        const default_model = if (user.raw == null) (schema.Settings{}).model else user.id;
+        const needs_model = choice.model == null and !eql(u8, live.model, default_model);
+        if ((choice.model != null or needs_model) and disk.sources[model_key] == .env) return .{ .install = null, .env = schema.keys[model_key].env };
         if (disk.sources[effort_key] == .env) return .{ .install = null, .env = schema.keys[effort_key].env };
+        if (needs_model) return error.NotDefaultModel;
         const changes = [_]config.Edit.Change{
             .{ .name = "model", .text = choice.model },
             .{ .name = "reasoning_effort", .text = @tagName(choice.effort) },
@@ -450,6 +447,7 @@ pub const Selection = struct {
             .install = if (saved.project) null else selected,
             .project = saved.project,
             .flag = saved.flag,
+            .effort_flag = saved.effort_flag,
             .launch_error = saved.launch_error,
             .dir_sync_failed = saved.dir_sync_failed,
         };

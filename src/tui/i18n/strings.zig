@@ -36,6 +36,8 @@ pub const Picker = struct {
     project: []const u8,
     not_default: []const u8,
     not_default_short: []const u8,
+    effort_flag: []const u8,
+    masked_effort_flag: []const u8,
     masked_unsupported: []const u8,
     masked_launch: []const u8,
     masked_sync: []const u8,

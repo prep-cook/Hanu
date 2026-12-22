@@ -298,6 +298,7 @@ pub fn outcome(words: *const Words, save: bool, result: Model.Result) Text {
     if (!save) return words.applied;
     if (result.dir_sync_failed) return if (result.project) words.masked_sync else words.sync;
     if (result.launch_error) |err| {
+        if (err == error.UnsupportedEffort and result.effort_flag) return if (result.project) words.masked_effort_flag else words.effort_flag;
         if (err == error.UnsupportedEffort) return if (result.project) words.masked_unsupported else words.unsupported;
         return if (result.project) words.masked_launch else words.launch;
     }
