@@ -37,7 +37,9 @@ Run `hanu status` and check for `Provider: local` and `Key: env LOCAL_KEY`. Run 
 
 A project inherits the user’s gateway (`y` becomes `local/y` under `local/x`); Hanu rejects a different configured prefix.
 
-Use the same names in `models.json`. `local/gpt-6.3-astra` can reuse the API, effort levels and window of `gpt-6.3-astra`, but needs its own `price` for a hard cost limit. To change providers, start Hanu with `--model` rather than `/model`.
+Use the same names in `models.json`. `local/gpt-6.3-astra` can reuse the API, effort levels and window of `gpt-6.3-astra`, but needs its own `price` for a hard cost limit.
+
+`/model` lists the models of both gateways. Choosing one on the other gateway restarts Hanu into the same session. If a provider has no entry in `models.json`, type the model yourself, for example `/model local/gpt-6.3-astra`. Hanu then uses the Responses API unless the catalog has an entry for the ID after the prefix. For another API, add the model with `a` in the picker.
 
 ## Check the gateway key
 

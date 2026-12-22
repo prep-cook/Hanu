@@ -1,4 +1,4 @@
-"""Two loopback gateways. Reject the other gateway's key, headers or model on every request."""
+"""Loopback gateways. Reject the other gateway's key, headers or model on every request."""
 import json, os, pathlib, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from settings import close, see
@@ -83,7 +83,7 @@ with Lab('red', reply) as red, Lab('blue', reply) as blue:
         os.write(t.fd, b'/model\r')
         see(t, 'Switch model')
         os.write(t.fd, b'\x1b[B')
-        see(t, 'Different provider')
+        see(t, 'Choosing it restarts Hanu')
         os.write(t.fd, b'q')
         see(t, 'Message Hanu')
     red.model = 'vendor/x'
@@ -289,3 +289,88 @@ touch $1.ok
     assert len(red.seen) == before[0] + 1 and len(blue.seen) == before[1]
     send('--resume', 'first', '--model', 'other/x', provider='other', effort='low', lab=red)
     print('PASS last model and effort on continue, resume, fork, explicit switches and removal', flush=True)
+
+    config.write_text(json.dumps(cfg))
+    models['local/x'] = dict(price=price)
+    (user/'models.json').write_text(json.dumps(dict(version=1, models=models)))
+    credentials.unlink()
+    secrets = [lab.key.encode() for lab in (red, blue)] + [lab.route.encode() for lab in (red, blue)] + [b'green-token']
+
+    def sent(lab):
+        return [users(body)[-1] for _, body in lab.wires]
+
+    def restarts(t, data, title='Message Hanu'):
+        """Send the pick, then wait for the new process of the same terminal."""
+        at = len(t.raw)
+        os.write(t.fd, data)
+        t.until(at, [t.osc('idle')])
+        see(t, title)
+
+    def private(t):
+        assert not any(k in t.raw for k in secrets)
+        assert not any(k in pathlib.Path(f'/proc/{t.pid}/cmdline').read_bytes() for k in secrets)
+
+    red.wires.clear(), blue.wires.clear()
+    with Terminal('gateways', ['--model', 'x', '--effort', 'low']) as t:
+        t.submit('one')
+        keys(t, b'/model local/x\r', 'Choosing it restarts Hanu')
+        restarts(t, b']s')
+        see(t, 'one')  # the conversation is back
+        assert json.loads(config.read_text())['model'] == 'local/x'
+        t.submit('two')
+        assert blue.wires[-1][1]['reasoning']['effort'] == 'high'
+        assert users(blue.wires[-1][1]) == ['one', 'two']
+        # Both turns, 13 tokens each at $1 a million.
+        rows = keys(t, b'/usage\r', '2 requests')
+        assert any('cost $0.000026 ' in row for row in rows), rows
+        close(t)
+        # Enter also makes it the default, and the launch's own --model no longer decides.
+        keys(t, b'/model other/x\r', 'Choosing it restarts Hanu')
+        restarts(t, b'\r')
+        assert json.loads(config.read_text())['model'] == 'other/x'
+        t.submit('three')
+        keys(t, b'/model x\r', 'Choosing it restarts Hanu')
+        restarts(t, b's')
+        t.submit('four')
+        # The same gateway stays in this process.
+        keys(t, b'/model y\r', 'Switching models')
+        os.write(t.fd, b's')
+        see(t, 'Applied to this session only')
+        red.model = 'y'
+        t.submit('five')
+        red.model = 'x'
+        assert sent(red) == ['one', 'three', 'four', 'five'] and sent(blue) == ['two']
+        assert b'Hanu session ' not in t.raw
+        # A project file can neither pick another gateway nor block the draft.
+        repo.write_text(json.dumps(dict(model='local/x')))
+        config.write_text(json.dumps(dict(cfg, model='x')))
+        keys(t, b'/model local/x\r', 'Cannot read')
+        see(t, '/model local/x')
+        repo.write_text('{}')
+        os.write(t.fd, b'\x15')
+        private(t)
+    journals = [f for f in pathlib.Path('/tmp/data/hanu/sessions').rglob('*') if f.is_file()]
+    assert journals and not any(k in f.read_bytes() for f in journals for k in secrets)
+    print('PASS switching gateways both ways, one session, its cost and the right key and headers', flush=True)
+
+    hold = project/'hold'
+    red.reply = lambda body, i, conn: ([complete('h' + str(i), answer('done') if outputs(body) else tool('h' + str(i), f'while [[ ! -e {hold} ]]; do sleep .05; done'))], False)
+    config.write_text(json.dumps(dict(cfg, model='x')))
+    before = config.read_bytes()
+    os.environ['BLUE_KEY'] = ''
+    with Terminal('refused', []) as t:
+        keys(t, b'/model\r', 'Switch model')
+        keys(t, b'q/model local/x\r', 'Choosing it restarts Hanu')
+        keys(t, b'\r', 'local has no key. Set BLUE_KEY')
+        keys(t, b'\x1b', 'Message Hanu')
+        t.submit('busy', 'working')
+        keys(t, b'/model other/x\r', 'Choosing it restarts Hanu')
+        keys(t, b'\r', 'Cannot switch until the turn ends')
+        at = len(t.raw)
+        hold.touch()
+        t.until(at, [t.osc('done')])
+        keys(t, b'\x1b', 'Message Hanu')
+    assert config.read_bytes() == before and not blue.wires[1:]
+    os.environ['BLUE_KEY'] = blue.key
+    red.reply = reply
+    print('PASS a missing key and a running turn refuse the switch and change nothing', flush=True)

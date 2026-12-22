@@ -21,6 +21,7 @@ const limit = 6;
 arena: std.heap.ArenaAllocator,
 versions: [4]?[32]u8,
 form: Form,
+unlisted: ?Text = null,
 busy: bool = false,
 notice: union(enum) { none, text: Text, apply: Text, not_default } = .none,
 message: [128]u8 = undefined,
@@ -149,7 +150,6 @@ pub const Form = struct {
 
     pub fn warning(f: *const Form, words: *const Words) Text {
         if (f.row().disabled) |reason| return switch (reason) {
-            .provider => words.other_provider,
             .restart => words.restart,
             .budget => words.budget,
         };
@@ -297,7 +297,11 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings
     const id = try kit.cut(a, name, w.width -| (end + 2 + fixed));
     const label = try a.print("{s} {s}" ++ kit.glyph.sep ++ "{s}", .{ words.running, id, level });
     _ = kit.flushRight(pal, w, 1, label, .{ .fg = pal.subtle }, end + 2);
-    if (!effort and f.picker.selected != f.live) _ = kit.dim(pal, w, h - 4, kit.item_x, words.replay);
+    const hint = if (effort) "" else if (f.row().gateway != null) words.other_provider else if (f.picker.selected != f.live) words.replay else if (p.unlisted) |provider|
+        try a.print("{s}{s}{s}{s}{s}", .{ words.unlisted[0], provider, words.unlisted[1], provider, words.unlisted[2] })
+    else
+        "";
+    if (theme.width(hint) + kit.item_x < w.width) _ = kit.dim(pal, w, h - 4, kit.item_x, hint);
     const notice = switch (p.notice) {
         .none => f.warning(words),
         .text, .apply => |text| text,

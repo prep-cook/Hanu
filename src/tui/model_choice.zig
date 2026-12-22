@@ -18,12 +18,16 @@ pub const Row = struct {
     context_window: u64,
     context_budget: u64,
     max_tokens: ?u32,
-    disabled: ?enum { provider, restart, budget } = null,
+    /// The provider to restart on when it is not the running one; empty for the flat gateway.
+    gateway: ?Text = null,
+    disabled: ?enum { restart, budget } = null,
 };
 
 pub const Catalog = struct {
-    rows: []const Row,
+    rows: []Row,
     versions: [4]?[32]u8,
+    /// A configured provider with no row, if any.
+    unlisted: ?Text = null,
 };
 
 pub const Choice = struct {
@@ -39,6 +43,8 @@ pub const Result = struct {
     launch_error: ?anyerror = null,
     /// Name of the environment variable that prevented a save.
     env: ?Text = null,
+    /// The other gateway has no key. Nothing was saved.
+    no_key: ?struct { provider: Text, variable: Text } = null,
     project: bool = false,
     flag: bool = false,
     dir_sync_failed: bool = false,
@@ -46,6 +52,7 @@ pub const Result = struct {
 
 pub const Service = struct {
     ctx: *const anyopaque,
-    load: *const fn (*const anyopaque, A, rt.Selection) anyerror!Catalog,
+    /// The last argument is a typed model ID to list too.
+    load: *const fn (*const anyopaque, A, rt.Selection, ?Text) anyerror!Catalog,
     confirm: *const fn (*const anyopaque, A, rt.Selection, Choice) anyerror!Result,
 };

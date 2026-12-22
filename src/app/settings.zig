@@ -333,8 +333,8 @@ pub const Selection = struct {
         const inputs = try config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .run, true);
         var disk = inputs.settings;
         const fixed = self.launch.settings;
-        // Compare the running destination, not a new default from disk.
-        disk.model = fixed.model;
+        // Compare the running gateway, not a new default from disk or a prefix it has since gained.
+        disk.model = if (fixed.providerName() != null) fixed.model else "any";
         if (!eql(u8, disk.providerName() orelse "", fixed.providerName() orelse "")) return .{ .inputs = inputs, .compatible = false };
         const urls = disk.connection(a, .run, self.launch.api) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -346,10 +346,15 @@ pub const Selection = struct {
         return .{ .inputs = inputs, .compatible = compatible };
     }
 
-    fn row(self: *const Selection, snap: *const Snapshot, live: rt.Selection, id: Text) Model.Row {
-        const current = eql(u8, id, live.model);
-        const found = snap.inputs.directory.get(id);
-        var entry = found orelse self.launch.directory.get(id) orelse Entry{};
+    /// Without a choice of model, `id` keeps the live connection whatever its prefix now names.
+    fn row(self: *const Selection, snap: *const Snapshot, live: rt.Selection, id: Text, chosen: bool) Model.Row {
+        const settings = &snap.inputs.settings;
+        const gateway = settings.providerOf(id) orelse "";
+        const elsewhere = !eql(u8, gateway, self.launch.settings.providerName() orelse "");
+        const reopens = chosen and elsewhere;
+        const current = eql(u8, id, live.model) and !reopens;
+        const found = config.models.capabilities(snap.inputs.directory, id, settings.providerOf(id));
+        var entry = found orelse (if (reopens) null else self.launch.directory.get(id)) orelse Entry{};
         // Effort changes keep the live API and its already-authorized key.
         if (current) entry.api = switch (self.launch.api) {
             .messages => .messages,
@@ -372,12 +377,12 @@ pub const Selection = struct {
         };
 
         const api = entry.transportApi();
-        const trusted = (snap.inputs.trusted.user.?.get(id) orelse Entry{}).trustedApi();
+        const trusted = (config.models.capabilities(snap.inputs.trusted.user.?, id, settings.providerOf(id)) orelse Entry{}).trustedApi();
         var s: schema.Settings = .{ .model = id };
         var invalid = false;
-        // The only other unlisted ID is the launch model. Saving a new
-        // default may already have rebound its original settings on disk.
-        const level = if (found == null) launch: {
+        // Saving a new default may already have rebound the unlisted
+        // launch model's original settings on disk.
+        const level = if (!reopens and found == null and eql(u8, id, self.launch.settings.model)) launch: {
             s = self.launch.settings;
             break :launch s.reasoning_effort;
         } else config.bind(&s, snap.inputs.layers, entry, false) catch blk: {
@@ -388,7 +393,6 @@ pub const Selection = struct {
             std.meta.stringToEnum(Effort, name)
         else |_|
             null;
-        const same_provider = eql(u8, snap.inputs.settings.providerOf(id) orelse "", self.launch.settings.providerName() orelse "");
         const compatible = snap.compatible and std.meta.eql(api, self.launch.api) and
             (!self.saved_key or eql(u8, id, self.launch.settings.model) or (trusted != null and std.meta.eql(trusted.?, api)));
         return .{
@@ -400,7 +404,9 @@ pub const Selection = struct {
             .context_window = s.context_window,
             .context_budget = s.context_budget,
             .max_tokens = entry.max_tokens,
-            .disabled = if (!same_provider) .provider else if (!compatible) .restart else if (invalid) .budget else null,
+            .gateway = if (reopens) gateway else null,
+            // The launch that reopens the session decides by itself.
+            .disabled = if (reopens) null else if (!compatible) .restart else if (invalid) .budget else null,
         };
     }
 
@@ -408,26 +414,58 @@ pub const Selection = struct {
         return std.mem.lessThan(u8, l.model, r.model);
     }
 
-    fn load(ctx: *const anyopaque, a: A, live: rt.Selection) !Model.Catalog {
+    fn validId(settings: *const schema.Settings, id: Text) bool {
+        var s = settings.*;
+        s.model = id;
+        return config.models.validId(id) and config.models.validId(s.wireModel());
+    }
+
+    /// `typed` is listed even when no catalog has it, as `--model` accepts it.
+    fn load(ctx: *const anyopaque, a: A, live: rt.Selection, typed: ?Text) !Model.Catalog {
         const self: *const Selection = @ptrCast(@alignCast(ctx));
         var scratch = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&self.settings.gpa));
         defer scratch.deinit();
         const snap = try self.read(scratch.allocator());
         const dir = snap.inputs.directory;
         const initial = self.launch.settings.model;
-        var extra: [2]Text = undefined;
+        var extra: [3]Text = undefined;
         var missing = std.ArrayList(Text).initBuffer(&extra);
         if (!dir.contains(live.model)) missing.appendAssumeCapacity(live.model);
         if (!eql(u8, initial, live.model) and !dir.contains(initial)) missing.appendAssumeCapacity(initial);
+        if (typed) |id| {
+            if (!validId(&snap.inputs.settings, id)) return error.UnknownModel;
+            if (!dir.contains(id) and !eql(u8, id, live.model) and !eql(u8, id, initial)) missing.appendAssumeCapacity(id);
+        }
         const rows = try a.alloc(Model.Row, dir.count() + missing.items.len);
         var ids = dir.keyIterator();
         for (rows) |*r| {
             const id = if (ids.next()) |key| key.* else missing.pop().?;
-            r.* = self.row(&snap, live, try a.dupe(u8, id));
+            r.* = self.row(&snap, live, try a.dupe(u8, id), true);
             if (r.notes) |notes| r.notes = try a.dupe(u8, notes);
+            if (r.gateway) |name| r.gateway = try a.dupe(u8, name);
         }
         std.mem.sort(Model.Row, rows, {}, less);
-        return .{ .rows = rows, .versions = snap.inputs.versions() };
+        const unlisted = for (snap.inputs.settings.providers.keys()) |name| {
+            for (rows) |r| {
+                if (eql(u8, snap.inputs.settings.providerOf(r.model) orelse "", name)) break;
+            } else break try a.dupe(u8, name);
+        } else null;
+        return .{ .rows = rows, .versions = snap.inputs.versions(), .unlisted = unlisted };
+    }
+
+    /// Resolve the launch that reopens this session with `choice` typed, over the staged User
+    /// file if any. Without a key the result names the variable; null means it can start.
+    fn refusal(self: *const Selection, tmp: A, a: A, choice: config.Choice, staged: ?Text) !?Model.Result {
+        const ctx = self.settings;
+        const flags = try @import("parse.zig").choose(tmp, ctx.flags, choice);
+        var preview: schema.Preview = .{ .options = .{ .config_json = staged } };
+        const next = try config.gateway(tmp, ctx.io, ctx.project, ctx.env, flags, .{ .purpose = .run, .interactive = true, .preview = &preview }, true);
+        if (next.credential.key.len == 0) return .{ .install = null, .no_key = .{
+            .provider = try a.dupe(u8, @import("launch.zig").providerName(next.cfg)),
+            .variable = try a.dupe(u8, next.cfg.settings.api_key_env),
+        } };
+        _ = next.worker catch return error.WorkerKey;
+        return null;
     }
 
     fn confirm(ctx: *const anyopaque, a: A, live: rt.Selection, choice: Model.Choice) !Model.Result {
@@ -439,13 +477,15 @@ pub const Selection = struct {
         const snap = try self.read(tmp);
         if (!std.meta.eql(choice.versions, snap.inputs.versions())) return error.FileChanged;
         const id = choice.model orelse live.model;
-        if (!eql(u8, id, live.model) and !eql(u8, id, self.launch.settings.model) and !snap.inputs.directory.contains(id)) return error.UnknownModel;
-        const candidate = self.row(&snap, live, id);
+        if (!validId(&snap.inputs.settings, id)) return error.UnknownModel;
+        const candidate = self.row(&snap, live, id, choice.model != null);
         if (candidate.disabled) |reason| return switch (reason) {
-            .provider, .restart => error.RestartRequired,
+            .restart => error.RestartRequired,
             .budget => error.InvalidConfig,
         };
-        if (!candidate.levels.contains(choice.effort)) return error.UnsupportedEffort;
+        const reopens = candidate.gateway != null;
+        if (!reopens and !candidate.levels.contains(choice.effort)) return error.UnsupportedEffort;
+        const typed: config.Choice = .{ .model = id, .effort = @tagName(choice.effort) };
         const selected: rt.Selection = .{
             .model = try a.dupe(u8, id),
             .effort = choice.effort,
@@ -455,7 +495,10 @@ pub const Selection = struct {
             .context_budget = candidate.context_budget,
             .max_tokens = candidate.max_tokens,
         };
-        if (!choice.save) return .{ .install = selected };
+        if (!choice.save) {
+            if (reopens) if (try self.refusal(tmp, a, typed, null)) |refused| return refused;
+            return .{ .install = selected };
+        }
 
         // Match Config's locks on the effective settings before staging.
         var disk = snap.inputs.settings;
@@ -473,6 +516,7 @@ pub const Selection = struct {
             .{ .name = "reasoning_effort", .text = @tagName(choice.effort) },
         };
         const edit = try config.Edit.prepare(tmp, adapter.io, adapter.project, adapter.env, .user, if (choice.model == null) changes[1..] else &changes);
+        if (reopens) if (try self.refusal(tmp, a, typed, edit.write.bytes)) |refused| return refused;
         const saved = try edit.saveSelection(tmp, adapter.io, adapter.project, adapter.env, adapter.flags, choice.versions, choice.model != null);
         return .{
             .install = if (saved.project) null else selected,

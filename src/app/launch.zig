@@ -10,7 +10,7 @@ const output = @import("output.zig");
 const startup = @import("startup_log.zig");
 pub const Issue = runtime.inventory.Issue;
 
-fn providerName(cfg: config.Config) []const u8 {
+pub fn providerName(cfg: config.Config) []const u8 {
     return cfg.settings.providerName() orelse switch (cfg.api) {
         .responses => "Responses",
         .messages => "Messages",
@@ -293,7 +293,8 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .io = init.io,
             .project = project,
             .env = init.environ_map,
-            .flags = parsed.flags,
+            // The next start, without what a relaunch chose for this session.
+            .flags = parsed.carry,
             .config_dir = cfg.config_dir,
         };
         const models: @import("settings.zig").Selection = .{ .settings = &settings, .launch = &cfg, .saved_key = credential.source == .saved };

@@ -153,9 +153,13 @@ pub fn Commands(comptime App: type) type {
             const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
             for ([_][]const u8{ "/model", "/effort" }) |verb| {
                 if (localArg(line, verb)) |arg| {
-                    defer s.editor.clear(s.a);
-                    if (arg.len != 0) return s.note(@import("i18n.zig").of(s.view.lang).picker.args);
-                    return PanelIO.openModel(s, if (std.mem.eql(u8, verb, "/model")) .model else .effort);
+                    const mode: @import("panel/model.zig").Mode = if (std.mem.eql(u8, verb, "/model")) .model else .effort;
+                    if (arg.len != 0 and mode == .effort) {
+                        s.editor.clear(s.a);
+                        return s.note(i18n.of(s.view.lang).picker.args);
+                    }
+                    if (try PanelIO.openModel(s, mode, if (arg.len == 0) null else arg)) s.editor.clear(s.a);
+                    return;
                 }
             }
             const tab: ?Settings.Tab = if (std.mem.eql(u8, line, "/status"))
@@ -271,7 +275,7 @@ pub fn Commands(comptime App: type) type {
         const Mode = enum { default, fullscreen };
 
         /// What /model or /effort chose. The reopened session reads it as typed options.
-        fn choice(s: *App) !?[]const u8 {
+        pub fn choice(s: *App) !?[]const u8 {
             if (!s.chosen.effort) return null;
             const live = s.engine.selection();
             return try std.json.Stringify.valueAlloc(s.a, .{
@@ -319,7 +323,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Why this process cannot be replaced now, or null.
-        fn unsettled(s: *App) !?[]const u8 {
+        pub fn unsettled(s: *App) !?[]const u8 {
             const words = &i18n.of(s.view.lang).tui;
             if (!try Worker.joinFinished(s) or s.worker != null) return words.turn;
             if (s.engine.steered != 0 or s.engine.mail().tail != 0) return words.queued;

@@ -60,8 +60,10 @@ def idle():
             journal = locate('idle') / 'session.jsonl'
             files = [journal, USER, PROJECT, CATALOG]
             before = [p.read_bytes() for p in files]
-            for command in [b'/model arg', b'/effort high']:
-                press(t, command + b'\r', 'without arguments')
+            press(t, b'/effort high\r', 'without arguments')
+            press(t, b'/model a b\r', '[PROVIDER/]ID')
+            press(t, b'\x15/model test-1\r', '❯ test-1')
+            press(t, b'\x1b', 'Message Hanu')
             press(t, b'/m\t', '❯ /model')
             lines = press(t, b'\r', MODEL)
             assert t.screen.mouse_modes and t.screen.primary is None

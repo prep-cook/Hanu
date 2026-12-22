@@ -37,7 +37,9 @@
 
 项目沿用用户选定的网关（默认模型为 `local/x` 时，`y` 表示 `local/y`），不能指定其他已配置的服务商前缀。
 
-在 `models.json` 中使用相同的名称。`local/gpt-6.3-astra` 可沿用 `gpt-6.3-astra` 的 API、推理强度和上下文窗口，但要设置硬性费用上限，必须为它单独填写 `price`。要切换服务商，请用 `--model` 启动 Hanu，不能直接在 `/model` 中切换。
+在 `models.json` 中使用相同的名称。`local/gpt-6.3-astra` 可沿用 `gpt-6.3-astra` 的 API、推理强度和上下文窗口，但要设置硬性费用上限，必须为它单独填写 `price`。
+
+`/model` 列出两个网关的模型。选用另一个网关的模型时，Hanu 会重启并恢复同一会话。如果服务商在 `models.json` 中没有模型，请直接输入，例如 `/model local/gpt-6.3-astra`。此时 Hanu 使用 Responses API，除非目录中有去掉前缀后的同名模型。要使用其他 API，请在选择器中按 `a` 添加模型。
 
 ## 检查网关密钥
 

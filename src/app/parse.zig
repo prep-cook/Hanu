@@ -218,11 +218,32 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
     if (failure) |e| return e;
     if (task) try checkTask(a, args.flags, diag) else {
         args.carry = state.flags.items;
-        args.flags = try state.chosen();
+        args.flags = try choose(a, args.carry, args.resume_choice);
         args.columns = state.columns.items;
         if (args.command) |c| try state.checkObject(c) else try state.checkRun();
     }
     return args.*;
+}
+
+/// These options with `choice` typed in place of their own `--model` and `--effort`.
+pub fn choose(a: std.mem.Allocator, flags: []const Text, choice: config.Choice) ![]const Text {
+    if (choice.model == null and choice.effort == null) return flags;
+    var out: std.ArrayList(Text) = .empty;
+    var i: usize = 0;
+    while (i < flags.len) {
+        const r = cli.lookup(flags[i], false).?;
+        const end = i + @as(usize, if (r.operand == .none) 1 else 2);
+        const replaced = switch (r.kind) {
+            .model => choice.model != null,
+            .effort => choice.effort != null,
+            else => false,
+        };
+        if (!replaced) try out.appendSlice(a, flags[i..end]);
+        i = end;
+    }
+    if (choice.model) |v| try out.appendSlice(a, &.{ "--model", v });
+    if (choice.effort) |v| try out.appendSlice(a, &.{ "--effort", v });
+    return out.items;
 }
 
 const State = struct {
@@ -326,22 +347,6 @@ const State = struct {
                 try st.flags.appendSlice(st.arena, &.{ arg, v });
             },
         }
-    }
-
-    /// The options with the choice of a relaunch typed in place of the launch's own.
-    fn chosen(st: *State) ![]const Text {
-        const choice = st.args.resume_choice;
-        var out: std.ArrayList(Text) = .empty;
-        try out.appendSlice(st.arena, st.flags.items);
-        for ([_]struct { Option, Text, ?Text }{ .{ .model, "--model", choice.model }, .{ .effort, "--effort", choice.effort } }) |c| {
-            const value = c[2] orelse continue;
-            if (st.spelled.get(c[0])) |typed| for (out.items, 0..) |arg, i| if (arg.ptr == typed.ptr) {
-                out.replaceRangeAssumeCapacity(i, 2, &.{});
-                break;
-            };
-            try out.appendSlice(st.arena, &.{ c[1], value });
-        }
-        return out.items;
     }
 
     fn checkRun(st: *State) Usage!void {

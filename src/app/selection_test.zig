@@ -42,7 +42,7 @@ const Fixture = struct {
     }
     fn load(f: *Fixture) !Model.Catalog {
         const svc = f.selection.service();
-        return svc.load(svc.ctx, f.a(), live);
+        return svc.load(svc.ctx, f.a(), live, null);
     }
     fn choose(f: *Fixture, model: ?Text, effort: config.models.Effort, save: bool) !Model.Result {
         const svc = f.selection.service();
@@ -385,14 +385,14 @@ test "selection unlisted launch: restore A after saving B" {
     try f.start();
     const b = (try f.choose("B", .high, true)).install.?;
     const svc = f.selection.service();
-    const list = try svc.load(svc.ctx, f.a(), b);
+    const list = try svc.load(svc.ctx, f.a(), b, null);
     try t.expectEqual(2, list.rows.len);
     try t.expectEqualStrings("A", list.rows[0].model);
     try t.expectEqual(.low, list.rows[0].effort.?);
     const back = try svc.confirm(svc.ctx, f.a(), b, .{ .versions = list.versions, .model = "A", .effort = .low, .save = false });
     try t.expectEqualDeep(live, back.install.?);
     try f.tmp.dir.deleteFile(t.io, catalog);
-    try t.expectEqual(2, (try svc.load(svc.ctx, f.a(), b)).rows.len);
+    try t.expectEqual(2, (try svc.load(svc.ctx, f.a(), b, null)).rows.len);
 }
 
 const Override = enum { flag, environment, project, none };
@@ -469,18 +469,18 @@ test "selection launch trust: return to Project-only Messages over the original 
     f.selection.saved_key = true;
     const b = (try f.choose("B", .high, false)).install.?;
     const svc = f.selection.service();
-    var req: Model.Choice = .{ .versions = (try svc.load(svc.ctx, f.a(), b)).versions, .model = "C", .effort = .low, .save = false };
+    var req: Model.Choice = .{ .versions = (try svc.load(svc.ctx, f.a(), b, null)).versions, .model = "C", .effort = .low, .save = false };
     try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
     req.model = "A";
     const back = try svc.confirm(svc.ctx, f.a(), b, req);
     try t.expectEqualStrings("A", back.install.?.model);
     const messages = try f.bytes(overlay);
     try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"api\":\"responses\"}}}");
-    req.versions = (try svc.load(svc.ctx, f.a(), b)).versions;
+    req.versions = (try svc.load(svc.ctx, f.a(), b, null)).versions;
     try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
     try f.write(overlay, messages);
     try f.write(user, "{\"model\":\"B\",\"base_url\":\"https://other.invalid\"}");
-    req.versions = (try svc.load(svc.ctx, f.a(), b)).versions;
+    req.versions = (try svc.load(svc.ctx, f.a(), b, null)).versions;
     try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
 }
 
@@ -570,31 +570,168 @@ test "selection environment locks only the affected keys" {
     try t.expect(flag.env == null and flag.flag and flag.install.?.effort == .low);
 }
 
-test "named selection never crosses providers, even at identical bases" {
+const two_gateways =
+    \\{"model":"one/A","api_key_env":"FLAT","providers":{"one":{"base_url":"https://proxy.invalid","api_key_env":"KEY"},"two":{"base_url":"https://proxy.invalid","api_key_env":"KEY"},"bare":{"base_url":"https://bare.invalid/v1","api_key_env":"BARE"}}}
+;
+
+test "a model of another provider asks for a restart, even at identical bases, and names a missing key" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    try f.write(user,
-        \\{"model":"one/A","providers":{"one":{"base_url":"https://proxy.invalid","api_key_env":"KEY"},"two":{"base_url":"https://proxy.invalid","api_key_env":"KEY"}}}
-    );
+    try f.env.put("KEY", "fixture-key");
+    try f.write(user, two_gateways);
     try f.write(catalog,
         \\{"version":1,"models":{"A":{},"one/A":{},"one/B":{},"two/A":{}}}
+    );
+    f.adapter.flags = &.{ "--effort", "low", "--model", "one/A" };
+    try f.start();
+    const svc = f.selection.service();
+    const current: rt.Selection = .{ .model = "one/A", .effort = .low };
+    const list = try svc.load(svc.ctx, f.a(), current, null);
+    try t.expectEqual(4, list.rows.len);
+    try t.expectEqualStrings("bare", list.unlisted.?);
+    for (list.rows, [_]?Text{ "", null, null, "two" }) |r, gateway| {
+        try t.expect(r.disabled == null);
+        try t.expectEqualDeep(gateway, r.gateway);
+        const choice: Model.Choice = .{ .versions = list.versions, .model = r.model, .effort = .high, .save = r.gateway != null };
+        const result = try svc.confirm(svc.ctx, f.a(), current, choice);
+        if (std.mem.eql(u8, r.model, "A")) {
+            try t.expect(result.install == null);
+            try t.expectEqualStrings("Responses", result.no_key.?.provider);
+            try t.expectEqualStrings("FLAT", result.no_key.?.variable);
+            try t.expectEqualStrings(two_gateways, try f.bytes(user));
+        } else try t.expectEqualStrings(r.model, result.install.?.model);
+    }
+    try t.expect(std.mem.find(u8, try f.bytes(user), "\"model\": \"two/A\"") != null);
+    // Without the provider on disk its prefix is part of a flat ID, as with --model.
+    try f.write(user, "{}");
+    const changed = try svc.load(svc.ctx, f.a(), current, null);
+    for (changed.rows) |r| try t.expectEqualStrings("", r.gateway.?);
+}
+
+test "a typed model needs no catalog entry; an ID --model would refuse is refused" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.env.put("KEY", "fixture-key");
+    try f.env.put("BARE", "fixture-bare");
+    try f.write(user, two_gateways);
+    try f.write(catalog,
+        \\{"version":1,"models":{"A":{"api":"messages","context_window":700}}}
     );
     try f.start();
     const svc = f.selection.service();
     const current: rt.Selection = .{ .model = "one/A", .effort = .low };
-    const list = try svc.load(svc.ctx, f.a(), current);
-    try t.expectEqual(4, list.rows.len);
-    for (list.rows) |r| {
-        const ok = std.mem.startsWith(u8, r.model, "one/");
-        try t.expectEqual(ok, r.disabled == null);
-        const choice: Model.Choice = .{ .versions = list.versions, .model = r.model, .effort = .high, .save = false };
-        if (ok) {
-            const result = try svc.confirm(svc.ctx, f.a(), current, choice);
-            try t.expectEqualStrings(r.model, result.install.?.model);
-        } else try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), current, choice));
+    for ([_]struct { Text, ?Text, u64 }{ .{ "bare/A", "bare", 700 }, .{ "bare/v/x", "bare", 0 }, .{ "one/new", null, 0 }, .{ "v/x", "", 0 } }) |c| {
+        const list = try svc.load(svc.ctx, f.a(), current, c[0]);
+        const row = for (list.rows) |r| {
+            if (std.mem.eql(u8, r.model, c[0])) break r;
+        } else return error.MissingRow;
+        try t.expectEqualDeep(c[1], row.gateway);
+        try t.expectEqual(c[2], row.context_window);
     }
-    try f.write(user, "{}");
-    const changed = try svc.load(svc.ctx, f.a(), current);
-    for (changed.rows) |r| if (!std.mem.eql(u8, r.model, current.model)) try t.expect(r.disabled != null);
+    const picked = try svc.confirm(svc.ctx, f.a(), current, .{ .versions = (try svc.load(svc.ctx, f.a(), current, null)).versions, .model = "bare/v/x", .effort = .high, .save = false });
+    try t.expectEqualStrings("bare/v/x", picked.install.?.model);
+    for ([_]Text{ "bare/", "a b", "" }) |bad| try t.expectError(error.UnknownModel, svc.load(svc.ctx, f.a(), current, bad));
+}
+
+test "another gateway passes the launch rules: base override, project prefix and saved key" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.env.put("KEY", "fixture-key");
+    try f.write(user, two_gateways);
+    try f.start();
+    const svc = f.selection.service();
+    const current: rt.Selection = .{ .model = "one/A", .effort = .low };
+    const pick = struct {
+        fn go(service: Model.Service, a: std.mem.Allocator, from: rt.Selection, id: Text) !Model.Result {
+            return service.confirm(service.ctx, a, from, .{ .versions = (try service.load(service.ctx, a, from, null)).versions, .model = id, .effort = .high, .save = true });
+        }
+    }.go;
+    // The saved key works at the base it was saved for, and nowhere else.
+    for ([_]struct { Text, bool }{ .{ "https://bare.invalid/v1", true }, .{ "https://other.invalid/v1", false } }) |c| {
+        try f.write(".config/hanu/credentials", try f.a().print("{{\"version\":1,\"providers\":{{\"bare/\":{{\"api\":\"responses\",\"base\":\"{s}\",\"key\":\"fixture-saved\"}}}}}}", .{c[0]}));
+        const file = try f.tmp.dir.openFile(t.io, ".config/hanu/credentials", .{});
+        defer file.close(t.io);
+        try file.setPermissions(t.io, .fromMode(0o600));
+        const result = try pick(svc, f.a(), current, "bare/x");
+        try t.expectEqual(c[1], result.install != null);
+        if (!c[1]) try t.expectEqualStrings("BARE", result.no_key.?.variable);
+        try f.write(user, two_gateways);
+    }
+    f.adapter.flags = &.{ "--base-url", "https://flat.invalid" };
+    try t.expectError(error.ProviderBaseConflict, pick(svc, f.a(), current, "two/A"));
+    f.adapter.flags = &.{};
+    // A project tied to the current gateway keeps its default there.
+    try f.write(project, "{\"model\":\"one/B\"}");
+    try t.expectError(error.InvalidConfig, pick(svc, f.a(), current, "two/A"));
+    try t.expectEqualStrings(two_gateways, try f.bytes(user));
+}
+
+test "only the launch it proposes decides about a model on another gateway" {
+    const original = "{\"model\":\"A\",\"providers\":{\"gw\":{\"base_url\":\"https://gw.invalid\",\"api_key_env\":\"KEY\"}}}";
+    const Case = struct { project: Text = "{}", flags: []const Text, window: Text = "", session: bool, default: bool };
+    for ([_]Case{
+        // Project and environment values follow the default model, so only the save binds them to B.
+        .{ .project = "{\"context_budget\":10000}", .flags = &.{}, .session = true, .default = false },
+        .{ .project = "{\"context_window\":16000}", .flags = &.{ "--context-budget", "10000" }, .session = false, .default = true },
+        .{ .window = "16000", .flags = &.{ "--context-budget", "10000" }, .session = false, .default = true },
+        // The launch flags follow the typed model.
+        .{ .flags = &.{ "--model", "A", "--context-budget", "10000", "--context-window", "32000" }, .session = true, .default = true },
+    }) |c| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.env.put("KEY", "fixture-key");
+        if (c.window.len != 0) try f.env.put("HANU_CONTEXT_WINDOW", c.window);
+        try f.write(user, original);
+        try f.write(catalog,
+            \\{"version":1,"models":{"A":{"context_window":16000},"gw/B":{"context_window":8000}}}
+        );
+        try f.write(project, c.project);
+        f.adapter.flags = c.flags;
+        try f.start();
+        try t.expect((try f.load()).rows[1].disabled == null);
+        for ([_]bool{ false, true }, [_]bool{ c.session, c.default }) |save, starts| {
+            if (starts) {
+                try t.expectEqualStrings("gw/B", (try f.choose("gw/B", .low, save)).install.?.model);
+            } else try t.expectError(error.InvalidConfig, f.choose("gw/B", .low, save));
+            if (!save or !starts) try t.expectEqualStrings(original, try f.bytes(user));
+        }
+    }
+}
+
+test "the running model restarts once its prefix names another gateway" {
+    const flat = "{\"model\":\"d/x\",\"base_url\":\"https://flat.invalid\"}";
+    const named = "{\"model\":\"d/x\",\"base_url\":\"https://flat.invalid\",\"providers\":{\"d\":{\"base_url\":\"https://d.invalid\",\"api_key_env\":\"D_KEY\"}}}";
+    for ([_][4]Text{ .{ flat, named, "d", "y" }, .{ named, flat, "", "d/y" } }) |c| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.write(catalog,
+            \\{"version":1,"models":{"x":{"api":"chat_completions","profile":"deepseek"},"d/y":{},"y":{}}}
+        );
+        try f.write(user, c[0]);
+        try f.start();
+        const svc = f.selection.service();
+        const running: rt.Selection = .{ .model = "d/x", .effort = .low };
+        try f.write(user, c[1]);
+        const list = try svc.load(svc.ctx, f.a(), running, null);
+        const row = for (list.rows) |r| {
+            if (std.mem.eql(u8, r.model, "d/x")) break r;
+        } else return error.MissingRow;
+        try t.expectEqualStrings(c[2], row.gateway.?);
+        // On d it inherits Chat from x. The flat gateway knows nothing about it.
+        try t.expectEqual(c[2].len == 0, row.levels.contains(.medium));
+        var choice: Model.Choice = .{ .versions = list.versions, .model = "d/x", .effort = .high, .save = false };
+        try t.expect((try svc.confirm(svc.ctx, f.a(), running, choice)).no_key != null);
+        // Effort alone stays on the live connection.
+        choice.model = null;
+        try t.expect((try svc.confirm(svc.ctx, f.a(), running, choice)).install.?.effort == .high);
+        // The flat gateway itself did not change.
+        for (list.rows) |r| if (std.mem.eql(u8, r.model, "y")) {
+            try t.expect(r.disabled == null and (r.gateway == null) == std.mem.eql(u8, c[3], "y"));
+        };
+    }
 }
