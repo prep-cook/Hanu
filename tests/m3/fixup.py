@@ -41,7 +41,9 @@ def wire():
                     return super().do_POST()
             lab.srv.RequestHandlerClass=Broken
             log=lab.cli('-p','probe','--json-events'); attempts=[e['connecting'] for e in log if 'connecting' in e]
-            assert attempts==(['ws']*3+['sse'] if mode=='auto' else ['sse']*3) and all(e['retrying']['reason']=='drop' for e in log if 'retrying' in e)
+            assert attempts==(['ws']*3+['sse'] if mode=='auto' else ['sse']*3)
+            reason='drop' if mode=='auto' else 'drop; attempt may have been billed; cost unknown'
+            assert [e['retrying']['reason'] for e in log if 'retrying' in e]==[reason]*(len(attempts)-1)
             print('pre-head EOF / truncated status:',mode,attempts,flush=True)
     for status in (401,403,404,422):
         with Lab('denied-'+str(status),ok,mode='ws',handshake=lambda n:(status,'denied')) as lab:

@@ -8,25 +8,26 @@ const Session = tr.Session;
 const Api = tr.Api;
 const Options = tr.Options;
 
-test "drop and cancellation retain only the latest valid stream usage" {
+test "interim usage cannot price a drop or cancellation after send" {
     const t = std.testing;
     const latest: common.Usage = .{ .input_tokens = 5, .output_tokens = 2, .reads = 3 };
     for ([_]seg.Failure{ .{ .kind = .drop }, .{ .kind = .canceled } }) |why| {
-        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .idle_timeout_ms = 1000 };
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
         x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 0 });
+        x.phase = .sent;
         x.stream.responses.recordUsage(latest);
         x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 3, .total_tokens = 6 });
         x.fail(why);
         const f = x.result.?.failed;
-        try t.expectEqualDeep(why, f.why);
-        try t.expectEqualDeep(@as(?common.Usage, latest), try f.usage);
+        try t.expect(f.why.partial and f.why.kind == why.kind);
+        try t.expect(try f.usage == null);
         try t.expectEqualDeep(m.MeterSnapshot{}, f.partial.usage);
     }
 }
 
 test "invalid stream usage alone leaves usage unknown on drop" {
     const t = std.testing;
-    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     x.stream.responses.recordUsage(.{ .input_tokens = std.math.maxInt(u64), .output_tokens = 1 });
     x.fail(.{ .kind = .drop });
     try t.expect(try x.result.?.failed.usage == null);
@@ -36,9 +37,9 @@ test "terminal failure usage replaces partial usage and survives teardown" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     x.stream.responses.recordUsage(.{ .input_tokens = 5, .output_tokens = 1 });
-    try x.feedResponses(t.io,
+    try x.feedResponses(
         \\{"type":"response.failed","response":{"usage":{"input_tokens":5,"output_tokens":4}}}
     );
     x.fail(.{ .kind = .canceled });
@@ -51,8 +52,8 @@ test "invalid failed usage keeps the remote retry decision" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
-    x.feedResponses(t.io,
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    x.feedResponses(
         \\{"type":"response.failed","status":429,"response":{"error":{"code":"rate_limit_exceeded"},"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":5}}}
     ) catch x.fail(.{ .kind = .protocol });
     const f = x.result.?.failed;
@@ -69,9 +70,9 @@ test "terminal completion survives a retryable teardown error" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .idle_timeout_ms = 1000 };
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator() } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     x.stream.responses.recordUsage(.{ .input_tokens = 1, .output_tokens = 0 });
-    try x.feedResponses(t.io,
+    try x.feedResponses(
         \\{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}
     );
     x.fail(.{ .kind = .drop });
@@ -94,11 +95,11 @@ test "SSE and WebSocket errors redact gateway keys and headers" {
         });
         defer session.deinit();
         const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
-        var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
+        var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
         const data =
             \\{"type":"error","status":400,"error":{"message":"invalid test-secret proxy-value"}}
         ;
-        if (mode == .ws) try x.feedResponses(t.io, data) else try x.feedSse(t.io, .{ .event = null, .data = data });
+        if (mode == .ws) try x.feedResponses(data) else try x.feedSse(.{ .event = null, .data = data });
         var buf: [256]u8 = undefined;
         try t.expect(std.mem.eql(u8, "http 400: invalid [redacted] [redacted]", try x.result.?.failed.why.describe(&buf, false)));
     }
@@ -132,15 +133,15 @@ test "Chat drains all sealed calls before DONE over SSE" {
         }
     };
     var recorder: Recorder = .{};
-    var x: Exchange = .{ .stream = req.stream, .obs = .{ .ptr = &recorder, .notify = Recorder.notify }, .idle_timeout_ms = 1000 };
-    try x.feedSse(t.io, .{ .event = "message", .data =
+    var x: Exchange = .{ .stream = req.stream, .obs = .{ .ptr = &recorder, .notify = Recorder.notify }, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    try x.feedSse(.{ .event = "message", .data =
         \\{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}},{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}
     });
     try t.expectEqual(2, recorder.count);
     try t.expectEqualStrings("a", recorder.calls[0]);
     try t.expectEqualStrings("b", recorder.calls[1]);
     try t.expect(x.result == null);
-    try x.feedSse(t.io, .{ .event = null, .data = "[DONE]" });
+    try x.feedSse(.{ .event = null, .data = "[DONE]" });
     try t.expectEqual(2, recorder.count);
     try t.expectEqual(2, x.result.?.complete.model.tool_calls.len);
 }
@@ -154,11 +155,11 @@ test "Messages stream overload retains usage and only a redacted excerpt" {
     var session = try Session.init(t.allocator, t.io, opts);
     defer session.deinit();
     const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
-    var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
-    try x.feedSse(t.io, .{ .event = "message_start", .data =
+    var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    try x.feedSse(.{ .event = "message_start", .data =
         \\{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}
     });
-    try x.feedSse(t.io, .{ .event = "error", .data =
+    try x.feedSse(.{ .event = "error", .data =
         \\{"type":"error","error":{"type":"overloaded_error","message":"busy test-secret proxy-value"},"request_id":"private"}
     });
     const f = x.result.?.failed;
@@ -196,16 +197,16 @@ test "Messages Exchange keeps invalid usage null on unfinished drop and preserve
         \\{"type":"message_start","message":{"usage":{"input_tokens":-1,"output_tokens":1}}}
     ;
     const req1 = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
-    var dropped: Exchange = .{ .stream = req1.stream, .obs = .{}, .idle_timeout_ms = 1000 };
-    try dropped.feedSse(t.io, .{ .event = "message_start", .data = bad_start });
+    var dropped: Exchange = .{ .stream = req1.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    try dropped.feedSse(.{ .event = "message_start", .data = bad_start });
     dropped.fail(.{ .kind = .drop });
     try t.expect(!dropped.stream.messages.finished);
     try t.expect(try dropped.result.?.failed.usage == null);
 
     const req2 = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
-    var errored: Exchange = .{ .stream = req2.stream, .obs = .{}, .idle_timeout_ms = 1000 };
-    try errored.feedSse(t.io, .{ .event = "message_start", .data = bad_start });
-    try errored.feedSse(t.io, .{ .event = "error", .data =
+    var errored: Exchange = .{ .stream = req2.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    try errored.feedSse(.{ .event = "message_start", .data = bad_start });
+    try errored.feedSse(.{ .event = "error", .data =
         \\{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}
     });
     const f = errored.result.?.failed;
@@ -256,8 +257,8 @@ test "Responses error frames tolerate numeric codes, string errors, gRPC status,
 
     // Numeric error.code (503 / 429) must remain retryable remote failures, never unretryable protocol errors.
     {
-        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
-        try x.feedResponses(t.io,
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedResponses(
             \\{"type":"error","status":503,"error":{"code":503,"message":"No available upstream accounts","status":"INTERNAL"}}
         );
         const why = x.result.?.failed.why;
@@ -273,8 +274,8 @@ test "Responses error frames tolerate numeric codes, string errors, gRPC status,
 
     // WS error frame carrying headers.Retry-After enforces the retry delay floor.
     {
-        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
-        try x.feedResponses(t.io,
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedResponses(
             \\{"type":"error","status":429,"headers":{"Retry-After":"12"},"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}
         );
         const why = x.result.?.failed.why;
@@ -289,8 +290,8 @@ test "Responses error frames tolerate numeric codes, string errors, gRPC status,
 
     // Bare string error and missing top-level numeric status still decode cleanly.
     {
-        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
-        try x.feedResponses(t.io,
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedResponses(
             \\{"type":"error","status":"503","error":"upstream temporarily unavailable"}
         );
         const why = x.result.?.failed.why;
@@ -300,8 +301,8 @@ test "Responses error frames tolerate numeric codes, string errors, gRPC status,
         try t.expectEqualStrings("http 503: upstream temporarily unavailable", try why.describe(&buf, false));
     }
     {
-        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
-        try x.feedResponses(t.io,
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedResponses(
             \\{"type":"error","error":{"status":"RESOURCE_EXHAUSTED","message":"quota busy"}}
         );
         const why = x.result.?.failed.why;
@@ -315,8 +316,8 @@ test "Responses error frames tolerate numeric codes, string errors, gRPC status,
 
     // Unlisted HTTP status (402) stays non-retryable even when a transient code/status string is present.
     {
-        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .idle_timeout_ms = 1000 };
-        try x.feedResponses(t.io,
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedResponses(
             \\{"type":"error","status":402,"error":{"code":402,"status":"INTERNAL","message":"billing required"}}
         );
         const why = x.result.?.failed.why;
@@ -363,8 +364,8 @@ test "Chat and Messages error frames tolerate numeric codes and bare string erro
         var session = try Session.init(t.allocator, t.io, .{ .url = case.url, .key = "key", .api = case.api, .mode = .sse });
         defer session.deinit();
         const req = try session.prepare(a, try session.budget(true, "alias"), .{ .model = "alias" });
-        var x: Exchange = .{ .stream = req.stream, .obs = .{}, .idle_timeout_ms = 1000 };
-        try x.feedSse(t.io, .{ .event = if (case.api == .messages) "error" else null, .data = case.payload });
+        var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedSse(.{ .event = if (case.api == .messages) "error" else null, .data = case.payload });
         const why = x.result.?.failed.why;
         try t.expectEqual(.remote, why.kind);
         try t.expectEqual(@as(u16, 503), why.status);

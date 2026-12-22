@@ -82,7 +82,7 @@ test "WS requires upgrade proof and a completed event; client masks pong" {
     defer f.deinit(t.allocator);
     var buf: [128]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    try ws.write(t.io, &w, 10, (try f.next(t.allocator, &r)).ping);
+    try ws.write(t.io, &w, 10, (try f.next(t.allocator, &r)).ping, null);
     try t.expectEqualSlices(u8, "\x8a\x81", buf[0..2]);
     try t.expectEqual(@as(u8, 'x'), buf[6] ^ buf[2]);
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -274,7 +274,10 @@ fn stalledExchange(wire: Wire, stall: Stall) !void {
     var fence: tr.Fence = .{};
     var ready: Io.Event = .unset;
     const prepared = try s.prepare(ar.allocator(), budget, .{ .model = "test" });
-    var job = try io.concurrent(tr.Session.attempt, .{ &s, prepared, fence.issue(), tr.Observer{ .ptr = &ready, .notify = sawDelta } });
+    var sent = std.atomic.Value(bool).init(false);
+    var ticket = fence.issue();
+    ticket.sent = &sent;
+    var job = try io.concurrent(tr.Session.attempt, .{ &s, prepared, ticket, tr.Observer{ .ptr = &ready, .notify = sawDelta } });
     defer _ = job.cancel(io) catch {};
 
     const stream = try listener.accept(io);
@@ -340,6 +343,7 @@ fn stalledExchange(wire: Wire, stall: Stall) !void {
         var buf: [256]u8 = undefined;
         try t.expectEqualStrings("http 503", try failure.why.describe(&buf, false));
         try t.expect(failure.why.handshake);
+        try t.expect(!sent.load(.acquire) and try failure.usage == null);
         try t.expect(elapsed < 1500);
         return;
     }
@@ -569,4 +573,82 @@ test "WS live exchange: numeric 503 error retries with Retry-After, idle frame r
         try t.expectEqualStrings("protocol: responses MissingUsage (type=response.completed)", try why.describe(&buf, false));
         try t.expectEqual(seg.Decision.stop, s.afterFailure(&budget, why, false));
     }
+}
+
+const Timing = enum { headers, post_upload, ws_upload };
+
+fn timedRequest(scenario: Timing) anyerror!void {
+    errdefer std.debug.print("scenario={s}\n", .{@tagName(scenario)});
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const websocket = scenario == .ws_upload;
+    const upload = scenario == .post_upload or scenario == .ws_upload;
+    var s = try tr.Session.init(t.allocator, io, .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "test",
+        .mode = if (websocket) .ws else .sse,
+        .open_timeout_ms = 250,
+        .idle_timeout_ms = 900,
+    });
+    defer s.deinit();
+    var fence: tr.Fence = .{};
+    var prepared = try s.prepare(a, try s.budget(true, "test"), .{ .model = "test" });
+    const mib = 1024 * 1024;
+    if (upload) {
+        const large = try a.alloc(u8, 12 * mib);
+        @memset(large, ' ');
+        prepared.body = large;
+    }
+    var job = try io.concurrent(tr.Session.attempt, .{ &s, prepared, fence.issue(), tr.Observer{} });
+    defer _ = job.cancel(io) catch {};
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var in: [8192]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var reader = stream.reader(io, &in);
+    var writer = stream.writer(io, &out);
+    const w = &writer.interface;
+    var http = std.http.Server.init(&reader.interface, w);
+    var request = try http.receiveHead();
+    var socket: std.http.Server.WebSocket = undefined;
+    if (websocket) {
+        socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
+        try w.flush();
+    }
+    const body = if (websocket) socket.input else request.readerExpectNone(&.{});
+    if (upload) {
+        if (websocket) try body.discardAll(14); // masked frame with 64-bit length
+        // Total transfer exceeds idle; a blocked write can outlast open.
+        for (0..12) |_| {
+            try io.sleep(.fromMilliseconds(145), .awake);
+            try body.discardAll(mib);
+        }
+    } else if (websocket) {
+        _ = try socket.readSmallMessage();
+    } else _ = try body.discardRemaining();
+    const complete =
+        \\{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}
+    ;
+    if (scenario == .headers) try io.sleep(.fromMilliseconds(400), .awake);
+    if (!websocket) try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+    if (websocket) try socket.writeMessage(complete, .text) else try w.writeAll("data: " ++ complete ++ "\n\n");
+    try w.flush();
+    try t.expect((try job.await(io)) == .complete);
+}
+
+test "provider deadlines allow slow uploads and delayed headers" {
+    const cases = std.enums.values(Timing);
+    var jobs: [cases.len]Io.Future(anyerror!void) = undefined;
+    var started: usize = 0;
+    defer for (jobs[0..started]) |*job| job.cancel(t.io) catch {};
+    for (cases, &jobs) |scenario, *job| {
+        job.* = try t.io.concurrent(timedRequest, .{scenario});
+        started += 1;
+    }
+    for (&jobs) |*job| try job.await(t.io);
 }

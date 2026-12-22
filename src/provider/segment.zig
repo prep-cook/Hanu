@@ -80,20 +80,22 @@ pub const Failure = struct {
 
     pub fn describe(f: Failure, buf: []u8, background: bool) ![]const u8 {
         const label = if (f.code != .unknown) @tagName(f.code) else @tagName(f.kind);
-        if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}", .{ label, f.close_code });
+        const billing = if (f.partial and f.kind != .remote and f.kind != .incomplete) "; attempt may have been billed; cost unknown" else "";
+        if (f.kind == .closed) return std.fmt.bufPrint(buf, "{s} {d}{s}", .{ label, f.close_code, billing });
         const message = f.excerpt.bytes[0..f.excerpt.len];
         const sep = if (message.len == 0) "" else ": ";
         if (f.status != 0) {
             const developer = background and !f.handshake and (f.kind == .http or f.kind == .remote) and f.status == 400;
             return std.fmt.bufPrint(buf, "http {d}{s}{s}{s}", .{ f.status, sep, message, if (developer) " · developer replay" else "" });
         }
-        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ label, sep, message });
+        return std.fmt.bufPrint(buf, "{s}{s}{s}{s}", .{ label, sep, message, billing });
     }
 };
 
 pub const Decision = union(enum) { stop, incomplete, canceled, retry: u32 };
 pub const default_soft_s = 2700;
 pub const default_idle_s = 480;
+pub const default_open_timeout_ms = 20_000;
 pub const default_idle_timeout_ms = 300_000; // active request, independent of connection rollover
 
 pub const Link = struct {

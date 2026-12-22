@@ -52,10 +52,15 @@ for mode in ('ws', 'sse'):
     with Lab('cost-' + mode, retry, mode=mode) as lab:
         rows = lab.cli(*args, '--max-cost', '0.000003', '--hard-limits', code=3)
         assert len(lab.wires) == 1 and rows[-1]['result']['stop_reason'] == 'cost_limit'
-    with Lab('drop-' + mode, lambda *_: ([], True), mode=mode) as lab:
-        rows = lab.cli(*args, '--max-cost', '1', '--hard-limits', code=3)
-        assert len(lab.wires) == 1 and rows[-1]['result']['cost_total'] is None
-        assert rows[-1]['result']['stop_reason'] == 'cost_limit'
+    for hard in (False, True):
+        def drop(body, i, conn):
+            return ([], True) if i == 1 else ([complete('end', answer('ok'))], False)
+        with Lab(f'drop-{mode}-{hard}', drop, mode=mode) as lab:
+            rows = lab.cli(*args, '--max-cost', '1', *(['--hard-limits'] if hard else []), code=3 if hard else 0)
+            assert len(lab.wires) == (1 if hard else 2) and rows[-1]['result']['cost_total'] is None
+            assert rows[-1]['result']['stop_reason'] == ('cost_limit' if hard else 'done')
+            notice, = [r['limit'] for r in rows if 'limit' in r]
+            assert not notice['known'] and notice['hard'] == hard
 
 
 def tools(body, i, conn):

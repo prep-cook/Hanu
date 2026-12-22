@@ -380,7 +380,7 @@ test "Chat prefers root usage, falls back to choice zero and tracks absent cache
     }
 }
 
-test "Chat keeps the latest valid usage on drop and completion despite invalid reports" {
+test "Chat keeps the latest valid usage through completion despite invalid reports" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     var s = try stream(ar.allocator());

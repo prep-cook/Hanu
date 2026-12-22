@@ -74,7 +74,7 @@ pub const Frames = struct {
     }
 };
 
-pub fn write(io: Io, w: *Io.Writer, op: u4, p: []const u8) !void {
+pub fn write(io: Io, w: *Io.Writer, op: u4, p: []const u8, upload: ?*@import("deadline.zig")) !void {
     if (op >= 8 and p.len > 125) return error.InvalidFrame;
     var key: [4]u8 = undefined;
     try io.randomSecure(&key);
@@ -93,6 +93,7 @@ pub fn write(io: Io, w: *Io.Writer, op: u4, p: []const u8) !void {
         const n = @min(buf.len, p.len - at);
         for (buf[0..n], p[at..][0..n], at..) |*b, v, i| b.* = v ^ key[i % 4];
         try w.writeAll(buf[0..n]);
+        if (upload) |h| h.beat();
         at += n;
     }
     try w.flush();

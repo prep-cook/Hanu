@@ -306,7 +306,7 @@ def failures(model):
                 return batch + ['[DONE]'], False
             return final(profile)
 
-        failed = case in ('400', '401', '402', 'filter', 'late', 'invalid')
+        failed = case in ('400', '401', '402', 'filter', 'early', 'late', 'invalid')
         with Lab('chat-' + name, reply, mode='auto', retry={'retry_on_midstream_drop': case == 'rollback'}) as lab:
             rows = lab.cli('--model', model, *ARGS, code=int(failed))
             sd = locate(rows[0]['start']['session_id'])
@@ -328,11 +328,12 @@ def failures(model):
                     assert not turns and not events(hist, 'user_message')
                 else:
                     assert len(turns) == 1 and turns[0]['status'] == 'incomplete'
-                    assert rows[-1]['result']['cost_microusd'] == (None if case == 'invalid' else cost)
-                    assert any('tool_ready' in row for row in rows)
+                    assert rows[-1]['result']['cost_microusd'] == (cost if case == 'filter' else None)
+                    assert any('tool_ready' in row for row in rows) == (case != 'early')
             elif case == 'rollback':
                 assert marker.read_text() == 'x' and len(events(hist, 'tool_exec')) == 1
-                assert lab.posts == 3 and rows[-1]['result']['cost_microusd'] == 3 * cost
+                assert lab.posts == 3 and rows[-1]['result']['cost_microusd'] is None
+                assert 'may have been billed' in retries[0]['reason']
                 assert meta['usage']['cost_microusd'] == 2 * cost and len(turns) == 2
             else:
                 assert lab.posts == 2 and len(turns) == 1 and turns[0]['status'] == 'completed'

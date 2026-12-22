@@ -232,23 +232,17 @@ test "Messages M3: signed resume preserves ordered blocks, original inputs, resu
     try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
 }
 
-test "Messages M3: drop and cancellation retain usage, block stops only preview" {
+test "Messages M3: usage is provisional before message_stop, block stops only preview" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var s = try request(a);
     var f = try Fixture.init(a, "calls");
-    var budget = seg.Budget.init(.sse);
-    try budget.issue(.{});
     _ = try f.next(&s);
     try t.expect(!s.seen and !s.finished);
     try t.expectEqual(41, charge((try s.latest_usage).?).cost_microusd.?);
-    try t.expect(budget.failed(.{}, .{ .kind = .drop, .partial = s.seen }, false, 0) == .retry);
     while ((try f.next(&s)) != .notice) {}
     try t.expect(s.seen and !s.finished);
-    const drop: seg.Failure = .{ .kind = .drop, .partial = s.seen };
-    try t.expect(budget.failed(.{ .retry_on_midstream_drop = false }, drop, false, 0) == .incomplete);
-    try t.expect(budget.failed(.{ .retry_on_midstream_drop = true }, drop, false, 0) == .retry);
     try t.expect(s.partial().status == .incomplete and s.partial().opaque_blobs.len == 0);
     try t.expectEqual(41, charge((try s.latest_usage).?).cost_microusd.?);
 }
