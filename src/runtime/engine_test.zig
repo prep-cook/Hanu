@@ -2384,8 +2384,10 @@ test "a Bash call that never started is a failed result; one that may have run s
             ops.childWait = loseStatus;
             r.io.vtable = &ops;
         }
-        const long = try a.alloc(u8, if (builtin.os.tag == .linux) 200_000 else 1_100_000);
+        // macOS counts the environment too. A provider call is capped at 1 MiB, so pad there.
+        const long = try a.alloc(u8, if (builtin.os.tag == .linux) 200_000 else 900_000);
         @memset(long, 'x');
+        if (builtin.os.tag != .linux and fault == .command) try env.put("PAD", long[0..200_000]);
         const item = try std.json.Stringify.valueAlloc(a, .{
             .type = "function_call",
             .name = "bash",
@@ -2420,7 +2422,7 @@ test "a Bash call that never started is a failed result; one that may have run s
         try t.expect(std.mem.startsWith(u8, output, switch (fault) {
             .command => try a.print("CommandTooLong: the command is {d} bytes; ", .{long.len + 2}),
             .name, .path => "CwdTooLong: the working directory path",
-            .loop => "SymLinkLoop",
+            .loop => if (builtin.os.tag == .linux) "SymLinkLoop" else "", // posix_spawn does not name it
             .lost => unreachable,
         }));
         try t.expect(r.session.meta.intents.len == 0 and r.session.meta.status == .done);
