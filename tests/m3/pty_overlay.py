@@ -880,8 +880,10 @@ def check_tmux(fullscreen=False):
             see('Message Hanu')
             start = time.monotonic()
             for _ in range(5):
-                keys('C-o', 'Home'); see('Transcript'); see(marker)
-                keys('q', 'C-t', 'o'); see('read-only'); see('REPLAY-END')
+                if fullscreen: keys('C-f', marker.lower(), 'Enter')
+                else: keys('C-o', 'Home')
+                see('Transcript'); see(marker); keys('q')
+                keys('C-t', 'o'); see('read-only'); see('REPLAY-END')
                 keys('q'); see('Message Hanu')
             print(f'tmux: five viewer/follow round trips on 1500 rows: {time.monotonic()-start:.3f}s', flush=True)
             if fullscreen:
@@ -899,17 +901,17 @@ def check_tmux(fullscreen=False):
                 keys('-X', 'cancel')
             for panel in (False, True):
                 if panel:
-                    keys('C-o'); see('Transcript')
+                    keys('C-t'); see('Progress')
                 keys('C-z'); see('Stopped')
                 tag = 'SHELL-OUTPUT-' + str(int(panel))
                 keys('bg', 'Enter', f'echo {tag}', 'Enter'); see(tag)
                 time.sleep(.2)
                 before = screen()
                 time.sleep(.4)
-                assert before == screen() and 'Transcript' not in before
+                assert before == screen() and 'Progress' not in before
                 keys('fg', 'Enter')
                 if panel:
-                    see('Transcript'); keys('q')
+                    see('Progress'); keys('q')
                 see('Message Hanu')
                 if fullscreen: see(marker)
                 else: assert tag in mux('capture-pane', '-p', '-S', '-')

@@ -208,6 +208,16 @@ pub fn closeOverlay(s: *App) void {
     s.view.task_cursor = 0;
 }
 
+/// Under view.mutex, in fullscreen chat.
+fn toggleGroup(s: *App, serial: ?usize) !void {
+    const chat = &s.view.ui.chat;
+    try Frame.ensureTranscript(s);
+    if (!history.toggleGroup(&s.view, chat, serial)) return;
+    // Leave no blank rows below the end, and follow it again there.
+    try Frame.ensureTranscript(s);
+    history.scroll(&s.view, chat, 0);
+}
+
 pub fn event(s: *App, e: framing.Event) !void {
     // Input read together with the Enter that switched sessions belongs to
     // neither: this session has ended, and the next one has not started.
@@ -220,9 +230,15 @@ pub fn event(s: *App, e: framing.Event) !void {
                 const size = try term.size(s.tty);
                 if (map.width != size.cols or map.height != size.rows) hits.invalidate();
             }
+            const press = hits.press;
             switch (hits.mouse(e.mouse, s.view.now())) {
                 .pass => {},
                 .consume => {
+                    // A drag that leaves a chat control selects from where it began.
+                    if (s.overlay == null and e.mouse.kind == .drag) if (press) |start| {
+                        try Opener.mouseEvent(s, start);
+                        return Opener.mouseEvent(s, e.mouse);
+                    };
                     s.pointer = e.mouse;
                     return;
                 },
@@ -290,6 +306,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var picked: ?Sessions.Action = null;
             var config_request: ?Config.Request = null;
             var model_request: ?ModelChoice.Choice = null;
+            var command: ?Hit.Target = null;
             var kept = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
@@ -301,27 +318,48 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (click) |entry| {
                     const hits = s.hits.?;
                     hits.invalidate(); // no second activation before a new paint
-                    if (s.overlay == null or hits.current().opening != s.opened.load(.monotonic)) return;
-                    if (!try s.overlay.?.resolve(&s.view, entry)) return;
+                    if (hits.current().opening != s.opened.load(.monotonic)) return;
+                    if (s.overlay) |*o| if (!try o.resolve(&s.view, entry)) return;
                     hits.last = .{ .entry = entry, .cell = e.mouse, .opening = hits.current().opening, .until = s.view.now() + 500 };
                 }
+                if (s.overlay == null) if (click) |entry| switch (entry.target.control) {
+                    .slash => s.view.ui.slash.selected = entry.target.arg,
+                    .command => command = entry.target,
+                    else => {},
+                };
                 Worker.receiveEdit(s);
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
                 s.loan = null; // claim won, or this key revokes it before touching the editor
                 s.view.clearFeedback();
                 // Dismiss transient hints with the next input, without an idle timer.
                 s.view.clearHint();
+                if (s.overlay == null) s.view.ui.chat.selection.clear();
                 opening = s.opened.load(.monotonic);
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
+                    if (command != null) break :blk null;
+                    // Not through the editor: a history search keeps its state.
+                    if (click != null and click.?.target.control == .group) return toggleGroup(s, click.?.target.id);
                     // Default tmux consumes the first Ctrl+B and forwards the second.
                     if (!k.pasted and s.editor.search == null and k.k.matches('b', .{ .ctrl = true })) {
                         const info = s.view.movable orelse {
                             const text = i18n.of(s.view.lang).activity;
                             return s.view.note(if (s.engine.opts.canTask()) text.move_unavailable else text.move_unsupported);
                         };
+                        // A click moves the call its hint was painted for, or none.
+                        if (click) |entry| if (!std.meta.eql(entry.target, Hit.Target.scoped(.{}, info.token))) return;
                         move = info.token;
                         break :blk null;
+                    }
+                    if (!k.pasted and s.view.ui.fullscreen and (click != null or s.editor.search == null) and k.k.matchExact('f', .{ .ctrl = true })) {
+                        const at: ?usize = if (click) |entry| (for (s.view.blocks.items, 0..) |*b, i| {
+                            if (b.serial == entry.target.id and !b.dropped) break i;
+                        } else return) else null;
+                        s.closeOverlay();
+                        s.overlay = overlays.findView(&s.view, at);
+                        try Frame.ensureTranscript(s);
+                        history.scroll(&s.view, &s.view.ui.transcript, 0);
+                        return;
                     }
                     if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
                         if (s.view.ui.fullscreen and s.view.ui.chat.anchor != null) try Frame.ensureTranscript(s);
@@ -333,6 +371,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (o.* == .settings) o.settings.config.busy = s.busy();
                 if (!k.pasted) switch (k.k.codepoint) {
                     v.Key.up, v.Key.down, v.Key.page_up, v.Key.page_down, v.Key.home, v.Key.end => try Frame.ensureTranscript(s),
+                    v.Key.enter, 'n', 'N' => if (o.* == .transcript) try Frame.ensureTranscript(s),
                     else => {},
                 };
                 const act: overlays.Action = if (click != null and click.?.cp == 0 and o.* == .settings)
@@ -386,6 +425,14 @@ pub fn event(s: *App, e: framing.Event) !void {
                 try Worker.askWindow(s, .ask);
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
+            if (command) |target| {
+                var buf: [64]u8 = undefined;
+                return Commands.submit(s, switch (@as(Hit.Target.Command, @fromBackingInt(target.arg))) {
+                    .context => "/context",
+                    .bg => "/bg",
+                    .pager => try std.fmt.bufPrint(&buf, "/pager bg-{d}-{d}-{d}", .{ target.id, target.call, target.op }),
+                });
+            }
             if (move) |token| {
                 _ = try Worker.ctl(s, .{ .move_to_background = token });
                 return;
@@ -423,7 +470,9 @@ pub fn event(s: *App, e: framing.Event) !void {
                             _ = try s.overlay.?.key(&s.view, k.k, false);
                         },
                         .thinking => s.overlay = overlays.progressView(&s.view),
-                        .card => s.overlay = overlays.transcript(&s.view),
+                        .card => if (s.view.ui.fullscreen) try toggleGroup(s, null) else {
+                            s.overlay = overlays.transcript(&s.view);
+                        },
                         else => unreachable,
                     }
                 },

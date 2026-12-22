@@ -138,7 +138,7 @@ stopping: std.AutoHashMapUnmanaged(m.task.Id, void) = .empty,
 // an unpublished /resume preview has its own private View until handoff.
 changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close: ?Viewport.Surface = null } = .{},
 ui: struct {
-    /// Borrowed only while painting the real alternate window.
+    /// Borrowed only while painting the real window.
     hits: ?*@import("hit.zig").Map = null,
     active: theme.Active = .{},
     link_pool: Doc.LinkPool = .{},
@@ -387,7 +387,7 @@ pub fn dropHeld(s: *View) void {
 
 pub fn cellCtx(s: *const View, vp: *const Viewport, a: A, tick: i64) cells.Ctx {
     const cwd = s.shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .surface = vp.surface, .thinking = vp.thinking, .lang = s.lang, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .full = s.ui.fullscreen and vp.surface == .chat, .hits = if (vp.surface == .chat) s.ui.hits else null, .surface = vp.surface, .thinking = vp.thinking, .lang = s.lang, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",

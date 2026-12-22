@@ -11,6 +11,8 @@ const A = std.mem.Allocator;
 const View = @import("view.zig");
 const Viewport = @import("viewport.zig");
 const Anchor = Viewport.Anchor;
+const Find = @import("panel/find.zig");
+const text_viewer = @import("panel/text_viewer.zig");
 
 /// An open group's hint keeps a command on screen at least this long.
 pub const hint_ms = 700;
@@ -146,6 +148,7 @@ pub fn visibleCall(s: *const View, vp: *const Viewport) ?usize {
 }
 
 pub fn scroll(s: *View, vp: *Viewport, step: i64) void {
+    if (vp.find) |*f| f.moved();
     const p = &vp.selection.port;
     if (!ready(s, vp)) return;
     const bottom = p.total -| p.height;
@@ -157,10 +160,115 @@ pub fn scroll(s: *View, vp: *Viewport, step: i64) void {
 pub fn navigate(s: *View, vp: *Viewport, cp: u21) void {
     if (vp.surface == .chat and cp == v.Key.end) return vp.end();
     if (!ready(s, vp)) return;
+    if (cp == v.Key.home or cp == v.Key.end) if (vp.find) |*f| f.moved();
     const page = @max(vp.selection.port.height -| 1, 1);
     if (@import("list_cursor.zig").delta(cp, page)) |by| scroll(s, vp, by);
     if (cp == v.Key.home) vp.home();
     if (cp == v.Key.end) vp.end();
+}
+
+/// The match starting at `at`, else the nearest one in the same text.
+fn nearest(b: *const Block, found: []const Find.Match, at: cells.Place) ?usize {
+    var best: ?usize = null;
+    var least: usize = std.math.maxInt(usize);
+    for (found, 0..) |match, i| {
+        const here = cells.placeOf(b, match.text);
+        if (!cells.sameText(b, here, at)) continue;
+        const gap = 2 * (@max(here.byte, at.byte) - @min(here.byte, at.byte)) + @intFromBool(here.part != at.part);
+        if (gap < least) {
+            least = gap;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/// Bring a match on screen with some text above it, and all its rows if they
+/// fit. An anchor, even at the end, holds it there while output arrives.
+fn reveal(s: *View, vp: *Viewport, span: Selection.Range) void {
+    const p = &vp.selection.port;
+    const row = span.anchor.row;
+    if (row < p.top or row >= p.top + p.height) p.top = @min(row -| p.height / 3, p.total -| p.height);
+    p.top = @min(row, @max(p.top, span.focus.row + 1 -| p.height));
+    moveTo(s, vp, p.top, p.total);
+}
+
+/// After a reflow, keep the current match current and on screen.
+fn holdMatch(s: *View, vp: *Viewport) !void {
+    const f = if (vp.find) |*f| f else return;
+    const hit = if (f.hit) |*hit| hit else return;
+    const b = for (s.blocks.items) |*b| {
+        if (b.serial == hit.serial) break b;
+    } else return;
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const found = try Find.matches(ar.allocator(), &f.prompt.query, s.rows(vp), b.first_row, b.first_row + b.published.height);
+    const match = found[nearest(b, found, hit.at) orelse return];
+    hit.at = cells.placeOf(b, match.text);
+    reveal(s, vp, match.span);
+}
+
+/// Move to the next or previous match in reading order, past either end once.
+pub fn seek(s: *View, vp: *Viewport, reverse: bool) !void {
+    const f = &vp.find.?;
+    const blocks = s.blocks.items;
+    if (f.prompt.query.line.len == 0 or blocks.len == 0 or !ready(s, vp)) return;
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const p = vp.selection.port;
+    var from = s.blockAt(vp, p.top) orelse 0;
+    var hit: ?cells.Place = null;
+    if (f.hit) |h| for (blocks, 0..) |*b, i| if (b.serial == h.serial) {
+        from = i;
+        hit = h.at;
+        break;
+    };
+    // Visit the first cell again at the end, for the matches skipped there.
+    for (0..blocks.len + 1) |step| {
+        _ = ar.reset(.retain_capacity);
+        const b = &blocks[(if (reverse) from + 2 * blocks.len - step else from + step) % blocks.len];
+        const found = try Find.matches(ar.allocator(), &f.prompt.query, s.rows(vp), b.first_row, b.first_row + b.published.height);
+        // The first match ahead going down, or one past it going up.
+        var edge: usize = if (reverse) found.len else 0;
+        if (step == 0) {
+            edge = 0;
+            if (if (hit) |at| nearest(b, found, at) else null) |nth| edge = nth + @intFromBool(!reverse) else {
+                while (edge < found.len and found[edge].span.anchor.row < p.top) edge += 1;
+            }
+        }
+        if (found.len == 0 or if (reverse) edge == 0 else edge >= found.len) continue;
+        const match = found[if (reverse) @min(edge, found.len) - 1 else edge];
+        f.hit = .{ .serial = b.serial, .at = cells.placeOf(b, match.text) };
+        f.status = if (if (reverse) step > from else from + step >= blocks.len) .wrapped else .found;
+        return reveal(s, vp, match.span);
+    }
+    f.moved();
+    f.status = .missing;
+}
+
+/// Mark the matches on screen. A current match that is no longer there is dropped.
+fn highlight(s: *View, vp: *Viewport, a: A, win: v.Window) !void {
+    const f = if (vp.find) |*f| f else return;
+    const p = vp.selection.port;
+    if (f.prompt.query.line.len == 0) return;
+    const pal = s.palette();
+    // Rows a match joins hold at least a byte each, so one that reaches the
+    // viewport starts and ends within this many rows of it.
+    const reach = f.prompt.query.line.len;
+    var current: ?Selection.Range = null;
+    for (s.blocks.items[s.blockAt(vp, p.top) orelse return ..]) |*b| {
+        if (b.first_row >= p.top + p.height) break;
+        const first = @max(b.first_row, p.top -| reach);
+        const stop = @min(b.first_row + b.published.height, p.top + p.height + reach);
+        for (try Find.matches(a, &f.prompt.query, s.rows(vp), first, stop)) |match| {
+            const shown = match.span.focus.row >= p.top and match.span.anchor.row < p.top + p.height;
+            if (f.hit) |h| if (shown and h.serial == b.serial and std.meta.eql(h.at, cells.placeOf(b, match.text))) {
+                current = match.span;
+            };
+            p.mark(win, s.rows(vp), match.span, pal.tool_bg, pal.focus);
+        }
+    }
+    if (current) |span| p.mark(win, s.rows(vp), span, pal.tool_bg, pal.warning) else if (f.hit != null) f.moved();
 }
 
 pub fn atOffset(s: *const View, vp: *const Viewport, b: *const Block, p: Anchor) usize {
@@ -224,11 +332,47 @@ fn moveTo(s: *View, vp: *Viewport, offset: usize, bottom: usize) void {
     vp.anchor.?.serial = b.serial;
 }
 
+/// Open or close a group of the last measured rows in place: the one `serial`
+/// heads, else the focused one, else the last on screen. False without one.
+pub fn toggleGroup(s: *View, vp: *Viewport, serial: ?usize) bool {
+    if (!ready(s, vp)) return false;
+    const p = vp.selection.port;
+    const blocks = s.blocks.items;
+    var found: ?usize = null;
+    for (blocks, 0..) |*b, i| {
+        if (b.group.role != .head) continue;
+        const last = &blocks[i + b.group.len - 1];
+        if (b.first_row >= p.top + p.height or last.first_row + last.published.height <= p.top) continue;
+        if (b.serial == serial orelse vp.focus) {
+            found = i;
+            break;
+        }
+        if (serial == null) found = i;
+    }
+    const i = found orelse return false;
+    const b = &blocks[i];
+    // Only rows below the header move, unless it is above the viewport.
+    if (b.first_row < p.top) {
+        vp.anchor = .{ .block = i, .serial = b.serial };
+    } else moveTo(s, vp, p.top, p.total);
+    vp.focus = b.serial;
+    b.opened = !b.opened;
+    s.invalidate(i);
+    return true;
+}
+
 pub fn mouse(s: *View, vp: *Viewport, m_event: @import("decoder.zig").Mouse) !bool {
     if (!s.current(vp) or vp.selection.port.height == 0) return false;
     // Hit-test the last painted rows. Remeasuring a growing tail here would
     // move different text under the pointer before the next paint.
     const prior = vp.selection.port.top;
+    if (m_event.kind == .press) {
+        const i = s.blockAt(vp, prior + (m_event.row -| vp.selection.port.y));
+        const serial = if (i) |n| s.blocks.items[n].serial else 0;
+        // Another cell took the place of the one clicked last.
+        if (serial != vp.clicked) vp.selection.click = null;
+        vp.clicked = serial;
+    }
     const action = vp.selection.mouse(s.rows(vp), m_event, s.now(), true);
     if (s.selectionChanged(vp)) {
         vp.selection.port.top = prior;
@@ -241,6 +385,7 @@ pub fn mouse(s: *View, vp: *Viewport, m_event: @import("decoder.zig").Mouse) !bo
         .paint => {},
         .copy => try copy(s, vp),
         .scroll => {
+            if (vp.find) |*f| f.moved();
             const p = vp.selection.port;
             moveTo(s, vp, p.top, p.total -| p.height);
         },
@@ -280,6 +425,14 @@ fn cancelLayout(s: *View, vp: *Viewport) !void {
     try s.showFeedback(s.words().layout_changed);
 }
 
+/// Chat at its end follows output. Under a selection it stays put until output
+/// arrives: the copy notice takes a row and must not move the text.
+fn follow(vp: *const Viewport, p: *Selection.Viewport, prior: Selection.Viewport, tick: i64) void {
+    if (vp.surface != .chat or vp.anchor != null) return;
+    const bottom = p.total -| p.height;
+    p.top = if (vp.selection.holds(tick) and prior.total == p.total) @min(prior.top, bottom) else bottom;
+}
+
 fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: i64) !void {
     const same = s.matchesLayout(vp);
     if (s.ui.layout) |old| {
@@ -291,6 +444,7 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
     s.ui.layout = null;
     var p: Selection.Viewport = .{ .width = width, .y = y, .height = height };
     regroup(s, vp.fold);
+    if (vp.surface == .chat) cells.Bash.openGroups(s.blocks.items);
     cells.Bash.foldQueued(s.blocks.items, vp.fold);
     const until = if (vp.surface == .chat) holdHint(s, tick) else null;
     // Measure at the width an overflowing transcript is painted at, so a long
@@ -323,9 +477,17 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
     total -|= gap;
     p.total = total;
     p.top = top(s, vp, total, height);
-    if ((vp.selection.port.cols() != p.cols() or vp.selection.port.y != p.y or vp.selection.port.height != p.height) and (vp.selection.range != null or vp.selection.press != null)) try cancelLayout(s, vp);
+    follow(vp, &p, vp.selection.port, tick);
+    // Row numbers survive a change of height, which chat sees with every notice.
+    if (vp.surface == .chat) vp.selection.port.height = height;
+    if ((vp.selection.port.cols() != p.cols() or vp.selection.port.y != p.y or vp.selection.port.height != p.height) and (vp.selection.range != null or vp.selection.press != null)) {
+        // Copied text needs no notice when its highlight goes.
+        if (vp.surface == .chat and vp.selection.press == null) vp.selection.clear() else try cancelLayout(s, vp);
+    }
+    const reflowed = !same or vp.selection.port.cols() != p.cols() or vp.selection.port.height != height;
     vp.selection.place(p);
     s.ui.layout = .{ .key = vp.key(p.cols()), .count = blocks.len, .hint_until = until };
+    if (reflowed) try holdMatch(s, vp);
 }
 
 pub fn ready(s: *const View, vp: *const Viewport) bool {
@@ -352,7 +514,7 @@ pub fn prepareChat(s: *View, a: A, width: u16, height: u16, tick: i64) !void {
     if (height == 0) return s.forgetLayout();
     if (ready(s, vp) and p.width == width and p.height == height) {
         const last = s.ui.layout.?;
-        if (last.hint_until == null or tick < last.hint_until.?) return;
+        if (last.hint_until == null or tick < last.hint_until.?) return follow(vp, p, p.*, tick);
     }
     try layout(s, vp, a, width, height, 0, tick);
 }
@@ -404,12 +566,29 @@ pub fn viewer(s: *View, vp: *Viewport, a: A, win: v.Window) !void {
     vp.fold = .expanded;
     const body = win.child(.{ .y_off = 2, .height = bodyHeight(win.height) });
     try paint(s, vp, a, body, s.now());
+    try highlight(s, vp, a, win);
     vp.selection.paint(pal, win, s.rows(vp));
     const y = win.height - 1;
     const p = vp.selection.port;
     const hidden = p.total -| p.top -| p.height;
+    if (vp.find) |*find| if (find.prompt.input) |*q| {
+        var f = kit.Footer.init(pal, win, y, s.ui.hits, v.Key.escape, words.cancel);
+        return text_viewer.prompt(a, &f, words, q.line.text(), words.enter_find);
+    };
     var f = kit.Footer.init(pal, win, y, s.ui.hits, 'q', words.close);
-    if (s.feedback.items.len != 0) return @import("panel/text_viewer.zig").message(a, &f, s.feedback.items);
+    if (s.feedback.items.len != 0) return text_viewer.message(a, &f, s.feedback.items);
+    if (vp.find) |*find| {
+        if (find.status.text(words)) |state| {
+            f.add(null, state);
+            f.add(null, try kit.cut(a, try a.print("/{s}", .{try @import("render_text.zig").single(a, find.prompt.query.line.text())}), @min(24, win.width / 4)));
+        }
+        if (find.prompt.query.line.len != 0) {
+            f.key('n', words.next);
+            f.key('N', words.prev);
+        }
+        f.key('/', words.find);
+        return f.navigation();
+    }
     if (hidden != 0) {
         const count = try a.print("↑ {d}L", .{hidden});
         if (kit.hintWidth(&.{ count, "End ↓" }) <= f.end -| f.x) f.key(v.Key.end, count);

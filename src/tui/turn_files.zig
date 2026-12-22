@@ -265,7 +265,7 @@ pub fn Diff(comptime C: type) type {
                 .unavailable => |why| _ = pal.write(w, y, x, try c.a.print("{s} ({s})", .{ words.diff_missing, reason(c.lang, why) }), .{ .fg = pal.warning }),
                 .more => |n| {
                     const end = kit.dim(pal, w, y, x, try c.a.print("+{d} {s}", .{ n, if (n == 1) words.file else words.files }));
-                    _ = C.action(c, w, y, end, i18n.of(c.lang).activity.expand);
+                    _ = C.action(c, w, y, end, .fold);
                 },
                 .truncated => _ = pal.write(w, y, x, words.truncated, .{ .fg = pal.warning }),
                 .header => |file| {

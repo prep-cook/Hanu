@@ -45,7 +45,8 @@ def steady_groups(fullscreen=None):
                         assert '     104' not in lines, lines
                         if turn == 0 and len(positions) == 1:
                             os.write(term.fd, b'\x0f')
-                            wait(lambda: visible('     104'), 'live output in Ctrl+O')
+                            # Fullscreen opens the group in place, two columns in.
+                            wait(lambda: visible('  ' * bool(fullscreen) + '     104'), 'live output in Ctrl+O')
                             os.write(term.fd, b'\x0f')
                             wait(lambda: visible(line), 'running group restored')
                         (project / f'seen-{turn * 3 + int(line.split()[2])}').touch()

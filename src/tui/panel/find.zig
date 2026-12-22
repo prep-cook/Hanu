@@ -6,6 +6,8 @@ const Doc = @import("../render_text.zig");
 const Archive = @import("pager.zig");
 const theme = @import("../theme.zig");
 const i18n = @import("../i18n.zig");
+const Selection = @import("../selection.zig");
+const cells = @import("../cells.zig");
 const A = std.mem.Allocator;
 const Find = @This();
 const mem = std.mem;
@@ -82,10 +84,84 @@ pub const Prompt = struct {
         return false;
     }
 };
+
+pub const Status = enum {
+    idle,
+    found,
+    wrapped,
+    missing,
+    limited,
+
+    pub fn text(s: Status, words: *const i18n.Strings.Viewer) ?[]const u8 {
+        return switch (s) {
+            .idle => null,
+            .found => words.match,
+            .wrapped => words.wrapped,
+            .missing => words.missing,
+            .limited => words.limit,
+        };
+    }
+};
+
+/// Find across a transcript's cells. The next search starts at the hit, or at
+/// the top of the viewport once the reader has moved.
+pub const Cells = struct {
+    prompt: Prompt = .{ .input = .{} },
+    /// The cell and the place in it where the current match starts.
+    hit: ?struct { serial: usize, at: cells.Place } = null,
+    status: Status = .idle,
+
+    pub fn moved(f: *Cells) void {
+        f.hit = null;
+        f.status = .idle;
+    }
+};
+
+/// A match as the range a drag over it would select, and the text that starts it.
+pub const Match = struct { span: Selection.Range, text: []const u8 };
+
+/// The matches in rows [first, stop). Soft wraps join as in a copy. Table
+/// columns never do. Matches can overlap, so none depends on where rows start.
+pub fn matches(a: A, q: *const Query, src: anytype, first: usize, stop: usize) ![]const Match {
+    var text: std.ArrayList(u8) = .empty;
+    var glyphs: std.ArrayList(struct { start: usize, text: []const u8, row: usize, first: u16, last: u16 }) = .empty;
+    for (first..stop) |i| {
+        const row = src.selectionRow(i) orelse {
+            try text.append(a, '\n');
+            continue;
+        };
+        try text.appendSlice(a, if (row.table()) "\n" else row.join orelse "\n");
+        for (row.skipped) |gap| try text.appendSlice(a, gap.text);
+        var it = row.glyphs();
+        var next: ?u16 = null;
+        while (it.next()) |g| : (next = g.last + 1) {
+            if (next != null and g.first != next.?) try text.append(a, '\n');
+            const start = text.items.len;
+            try text.appendSlice(a, g.text);
+            try glyphs.append(a, .{ .start = start, .text = g.text, .row = i, .first = g.first, .last = g.last });
+        }
+    }
+    var out: std.ArrayList(Match) = .empty;
+    var rest = glyphs.items;
+    var pos: usize = 0;
+    while (q.find(text.items[pos..], false)) |at| {
+        const start = pos + at;
+        const end = start + q.line.len;
+        pos = start + 1;
+        while (rest.len != 0 and rest[0].start + rest[0].text.len <= start) rest = rest[1..];
+        // Whitespace a soft wrap dropped has no cell to mark.
+        if (rest.len == 0 or rest[0].start >= end) continue;
+        var last: usize = 0;
+        while (last + 1 < rest.len and rest[last + 1].start < end) last += 1;
+        try out.append(a, .{ .text = rest[0].text, .span = .{ .anchor = .{ .row = rest[0].row, .col = rest[0].first }, .focus = .{ .row = rest[last].row, .col = rest[last].last } } });
+    }
+    return out.items;
+}
+
 prompt: Prompt = .{},
 hit: ?usize = null,
 scan: ?Scan = null,
-status: enum { idle, found, wrapped, missing, limited } = .idle,
+status: Status = .idle,
 
 pub fn moved(f: *Find) void {
     f.hit = null;
@@ -187,16 +263,6 @@ pub fn seek(f: *Find, a: A, body: *Doc, archive: ?*Archive, info: *Doc, start: u
     } else {
         f.status = .missing;
     }
-}
-
-pub fn statusText(f: *const Find, words: *const i18n.Strings.Viewer) ?[]const u8 {
-    return switch (f.status) {
-        .idle => null,
-        .found => words.match,
-        .wrapped => words.wrapped,
-        .missing => words.missing,
-        .limited => words.limit,
-    };
 }
 
 pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u16, text: []const u8, row: Doc.Row) void {

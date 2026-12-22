@@ -278,7 +278,7 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     }
     var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', if (h.back) words.quit else words.close);
     if (ui.feedback.items.len != 0) return message(frame, &f, ui.feedback.items);
-    if (o.find.statusText(words)) |state| {
+    if (o.find.status.text(words)) |state| {
         f.add(null, state);
         f.add(null, try kit.cut(frame, try frame.print("/{s}", .{try Doc.single(frame, o.find.prompt.query.line.text())}), @min(24, win.width / 4)));
     }

@@ -131,7 +131,8 @@ pub fn Frame(comptime App: type) type {
             const bottom = panel(s) != null;
             if (s.overlay != null and s.overlay.? == .model) s.overlay.?.model.busy = s.busy();
             errdefer resetMouse(s, w) catch {};
-            if (!modal and !bottom) if (s.hits) |hits| hits.invalidate();
+            const chat = s.view.ui.fullscreen and s.overlay == null;
+            if (!modal and !bottom and !chat) if (s.hits) |hits| hits.invalidate();
             defer s.view.ui.hits = null;
             if (s.view.ui.fullscreen or modal) {
                 if (!vx.state.alt_screen) try enter(s, w, winsize(rows, cols));
@@ -150,6 +151,9 @@ pub fn Frame(comptime App: type) type {
                     if (o.* == .settings) o.settings.config.busy = s.busy();
                     try o.render(&s.view, a, vx.window(), s.view.palette());
                 } else {
+                    if (chat) if (s.hits) |hits| {
+                        s.view.ui.hits = hits.begin(vx.window(), s.opened.load(.monotonic));
+                    };
                     try chrome.render(&s.view, a, vx.window(), &s.editor);
                     if (bottom) if (s.hits) |hits| {
                         s.view.ui.hits = hits.begin(vx.window(), s.opened.load(.monotonic));
@@ -158,7 +162,7 @@ pub fn Frame(comptime App: type) type {
                 }
                 _ = syncPointer(s);
                 try vx.render(w);
-                if (modal or bottom) if (s.hits) |hits| {
+                if (modal or bottom or chat) if (s.hits) |hits| {
                     try w.flush();
                     hits.publish();
                 };

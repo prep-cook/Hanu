@@ -1,6 +1,7 @@
 //! TTY-owned controls. Store only cells, bindings and IDs, never a frame borrow.
 const std = @import("std");
 const v = @import("vaxis");
+const model = @import("hanu_model");
 const Mouse = @import("decoder.zig").Mouse;
 const Hit = @This();
 
@@ -12,7 +13,9 @@ pub const Target = struct {
     control: Control = .key,
     arg: u32 = 0,
 
-    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option };
+    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option, group, slash, command };
+    /// The command a `command` target submits, with the task it names.
+    pub const Command = enum(u32) { context, bg, pager };
 
     /// Qualify controls with public identities, not labels or screen positions.
     pub fn scoped(t: Target, identity: anytype) Target {
@@ -23,6 +26,11 @@ pub const Target = struct {
 
     pub fn named(t: Target, name: []const u8) Target {
         return .{ .id = std.hash.Wyhash.hash(t.id, name) };
+    }
+
+    pub fn command(which: Command, task: ?model.task.Id) Target {
+        const id = task orelse return .{ .control = .command, .arg = @backingInt(which) };
+        return .{ .id = id.epoch, .call = id.call, .op = id.op, .control = .command, .arg = @backingInt(which) };
     }
 
     pub fn pick(t: Target, control: Control, arg: usize) Target {
@@ -37,6 +45,7 @@ pub const Entry = struct {
     row: u16,
     cp: u21, // zero selects a list item directly
     ctrl: bool,
+    alt: bool = false,
 
     fn sameTarget(old: Entry, candidate: ?Entry) bool {
         const e = candidate orelse return false;
@@ -47,7 +56,7 @@ pub const Entry = struct {
     }
 
     pub fn key(e: Entry) v.Key {
-        return .{ .codepoint = e.cp, .mods = .{ .ctrl = e.ctrl } };
+        return .{ .codepoint = e.cp, .mods = .{ .ctrl = e.ctrl, .alt = e.alt } };
     }
 };
 comptime {
@@ -73,7 +82,7 @@ pub const Map = struct {
             map.overflow = true;
             return;
         }
-        map.entries[map.len] = .{ .left = @intCast(x), .right = @intCast(end), .row = @intCast(row), .cp = key.codepoint, .ctrl = key.mods.ctrl, .target = target };
+        map.entries[map.len] = .{ .left = @intCast(x), .right = @intCast(end), .row = @intCast(row), .cp = key.codepoint, .ctrl = key.mods.ctrl, .alt = key.mods.alt, .target = target };
         map.len += 1;
     }
 

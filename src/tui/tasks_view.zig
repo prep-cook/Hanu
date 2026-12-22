@@ -283,7 +283,7 @@ pub const Dock = struct {
 pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const pal = s.palette();
     const words = &i18n.of(s.lang).chat;
-    const Row = struct { cancel: bool, mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, word: []const u8, label: []const u8, out: []const u8, facts: ?m.task.Progress, color: v.Color };
+    const Row = struct { task: m.task.Id, cancel: bool, mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, word: []const u8, label: []const u8, out: []const u8, facts: ?m.task.Progress, color: v.Color };
     const overflow = d.rows != 0 and d.count > @min(d.rows, s.tasks.len);
     const shown = d.rows - @as(u16, @intFromBool(overflow));
     if (overflow) _ = kit.dim(pal, w, d.top + shown, 0, try a.print("+{d}", .{d.count - shown}));
@@ -308,6 +308,7 @@ pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
         };
         const clock = if (task.state == .unknown) "" else if (timed) try a.print(" {s}/{d}s", .{ try cells.duration(a, @intCast(elapsed)), task.timeout_s }) else try a.print(" · {s} {d}s", .{ words.timeout, task.timeout_s });
         const row: Row = .{
+            .task = task.id,
             .cancel = task.state == .running or task.state == .staged,
             .mark = if (task.state == .unknown) kit.glyph.warn else kit.glyph.task,
             .id = try task.id.text(a),
@@ -343,7 +344,7 @@ pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     // hint, which archive facts may displace.
     const reserve = cmd_x + min_cmd + 2 + state_w + tail_w + 2;
     const right = if (n != 0 and w.width >= 60 and w.width -| reserve >= theme.width(words.manage)) w.width - theme.width(words.manage) else w.width;
-    if (d.commands and right < w.width) _ = kit.hints(pal, w, d.top, right, &.{words.manage}, .default);
+    if (d.commands and right < w.width) _ = kit.keysRight(pal, w, d.top, s.ui.hits, &.{.{ .text = words.manage, .target = .command(.bg, null) }}, right, .default);
     const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
     // The command gives way first, down to 8 columns, to keep the state whole.
     const cmd_w = if (narrow) 0 else @max(@min(widths[2], 40, line.width -| (cmd_x + 2 + widths[3] + tail_w)), min_cmd);
@@ -360,18 +361,21 @@ pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
         var end = out_x;
         if (row.out.len != 0 and line.width > edge + 4 + tail_w) end = kit.dim(pal, line, y, out_x, row.out) +| 2;
         // Use only the blank space after the last output; never shrink a column.
+        // A click on the row opens the task's log, read only.
+        if (d.commands and row.facts != null) if (s.ui.hits) |hits| hits.add(line, y, 0, @min(end, line.width), .{ .codepoint = 0 }, .command(.pager, row.task));
         if (!d.commands or end >= line.width) continue;
-        var hints: [2][]const u8 = undefined;
+        var hints: [2]kit.Hint = undefined;
         var count: usize = 0;
         if (row.cancel) {
-            hints[count] = try a.print("/bg cancel {s}", .{row.id});
+            // Only typing it cancels a task.
+            hints[count] = .{ .text = try a.print("/bg cancel {s}", .{row.id}) };
             count += 1;
         }
         if (row.facts != null) {
-            hints[count] = try a.print("/pager {s}", .{row.id});
+            hints[count] = .{ .text = try a.print("/pager {s}", .{row.id}), .target = .command(.pager, row.task) };
             count += 1;
         }
-        _ = kit.hintsRight(pal, line, y, hints[0..count], end, .default);
+        _ = kit.keysRight(pal, line, y, s.ui.hits, hints[0..count], end, .default);
     }
 }
 
