@@ -349,6 +349,7 @@ pub const strings: Strings = .{
         .model_edit = "編輯模型",
         .model_fields = .{ "模型 ID", "服務商", "推理強度", "預設強度", "上下文長度", "輸出上限", "輸入", "輸出", "讀取快取", "寫入快取" },
         .efforts_hint = "用逗號分隔強度，例如 low,high。",
+        .choose_effort = "請先選擇推理強度，再暫存。",
         .choose_model = "選擇模型",
         .restart_title = "已儲存。要重新啟動這個工作階段嗎？",
         .restart_choices = .{ "稍後", "立即重新啟動" },

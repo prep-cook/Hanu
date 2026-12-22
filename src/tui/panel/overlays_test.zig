@@ -1984,9 +1984,9 @@ fn exerciseFooter(a: A, case: ClickCase, lang: i18n.Language, index: usize, clic
             try t.expectEqual(e.target, row.target);
         }
         var mouse: @import("../decoder.zig").Mouse = .{ .kind = .press, .button = .left, .col = e.right - 1, .row = e.row };
-        try t.expect(hits.mouse(mouse) == .consume);
+        try t.expect(hits.mouse(mouse, 0) == .consume);
         mouse.kind = .release;
-        const button = hits.mouse(mouse).click;
+        const button = hits.mouse(mouse, 0).click;
         try t.expect(try o.resolve(&ui, button));
         try t.expectEqualDeep(key, button.key());
         key = button.key();

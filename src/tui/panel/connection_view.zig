@@ -3,6 +3,7 @@ const std = @import("std");
 const v = @import("vaxis");
 const i18n = @import("../i18n.zig");
 const theme = @import("../theme.zig");
+const Hit = @import("../hit.zig");
 const kit = @import("../ui.zig");
 const report = @import("report.zig");
 const Viewer = @import("text_viewer.zig");
@@ -13,29 +14,14 @@ const A = std.mem.Allocator;
 const Text = []const u8;
 const Words = i18n.Strings.Config;
 
-pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i18n.Strings) !void {
+pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i18n.Strings, hits: ?*Hit.Map, port: *@import("../selection.zig").Viewport) !void {
     const w = &words.config;
     const n = &c.net;
     n.visible = false;
     const x = kit.marginAt(win.width);
     const body = theme.strip(kit.panel(win), x, win.width);
     const bottom = win.height - 1;
-    const choosing = switch (c.mode) {
-        .connect => c.focus == 0 or c.focus == 3,
-        .model_edit => n.fieldAt(c.focus) == .default_effort or (n.fieldAt(c.focus) == .provider and !n.choosing),
-        else => false,
-    };
-    const hints: []const Text = switch (c.mode) {
-        .models => if (n.state.catalog != null) &.{ w.stage, w.check, w.back, w.add, w.modify } else &.{ w.add, w.modify, w.stage, w.back, w.cycle },
-        .connect, .model_edit => if (choosing) &.{ w.stage, w.back, w.cycle, if (body.width < 70) "↑/↓" else w.navigate } else &.{ w.stage, w.back, w.navigate },
-        .summary => &.{ if (c.net.state.remote) w.proceed else w.save, w.back },
-        .http => &.{ w.http_accept, w.back },
-        .partial => &.{w.reload},
-        else => &.{ w.accept, w.navigate },
-    };
-    var count = hints.len;
-    while (count > 0 and kit.hintWidth(hints[0..count]) + 2 + theme.width(words.settings.close) > body.width) count -= 1;
-    kit.footer(pal, win, bottom, hints[0..count], &.{words.settings.close});
+    var f = kit.Footer.initTarget(pal, win, bottom, hits, c.target(), v.Key.escape, words.settings.close);
     if (bottom < 2) return;
     const note = if (c.busy) (if (c.mode == .restart) w.restart_busy else w.busy) else switch (c.notice) {
         .none, .saved => "",
@@ -64,12 +50,12 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
     switch (c.mode) {
         .models => {
             if (n.form) |*form| {
-                try form.draw(a, pal, kit.panel(win).child(.{ .y_off = 4, .height = height }), &words.picker, null, .{});
-                hint = if (form.visible) form.warning(&words.picker) else words.picker.small;
+                try form.draw(a, pal, kit.panel(win).child(.{ .y_off = 4, .height = height }), &words.picker, hits, c.modelBase());
+                hint = if (!form.visible) words.picker.small else if (form.row().disabled == null and form.effort == null) w.choose_effort else form.warning(&words.picker);
             } else hint = w.no_entries;
         },
         .model_edit, .connect => {
-            try fields(c, a, area, pal, words);
+            try fields(c, a, area, pal, words, if (c.canFocus()) hits else null);
             hint = if (c.mode == .connect) w.key_hint else if (n.fieldAt(c.focus) == .efforts) w.efforts_hint else "";
         },
         .restart => {
@@ -78,6 +64,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
                 for (w.restart_choices, 0..) |label, i| {
                     const active = i == @intFromBool(n.restart);
                     const y: u16 = @intCast(i + 2);
+                    if (hits) |map| map.add(area, y, 0, area.width, .{ .codepoint = if (i == 0) v.Key.up else v.Key.down }, c.target());
                     const bg = kit.listRow(pal, kit.panel(win), y + 4, active, .default);
                     _ = pal.write(area, y, 0, label, .{ .fg = if (active) pal.focus else pal.text, .bold = active, .bg = bg });
                 }
@@ -92,27 +79,76 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
             n.scroll.page = height;
             n.scroll.top = @min(n.scroll.top, lines.len -| height);
             for (lines[n.scroll.top..][0..@min(height, lines.len - n.scroll.top)], 0..) |line, i| report.paintLine(pal, area, @intCast(i), line);
-            var port = Viewer.viewport(win, height, lines.len, x);
+            port.* = Viewer.viewport(win, height, lines.len, x);
             port.top = n.scroll.top;
             port.y = 4;
-            if (port.thumb()) |thumb| for (thumb.y..thumb.y + thumb.len) |y| {
-                _ = pal.write(win, @intCast(y), port.bar(), kit.glyph.scrollbar, .{ .fg = pal.muted });
-            };
-            n.visible = n.scroll.top + height >= lines.len and count != 0;
-            if (!n.visible) hint = if (count == 0) words.picker.small else w.more;
+            const action = if (c.mode == .http) w.http_accept else if (n.state.remote) w.proceed else w.save;
+            const fits = theme.width(action) <= f.end -| f.x;
+            n.visible = n.scroll.top + height >= lines.len and fits;
+            if (!n.visible) hint = if (!fits) words.picker.small else w.more;
         },
         else => unreachable,
     }
+    footer(&f, c, w);
     _ = pal.write(body, bottom - 1, 0, if (note.len != 0) note else hint, .{ .fg = if (note.len != 0 or c.mode == .http) pal.warning else pal.subtle });
 }
 
-fn text(line: anytype, win: v.Window, pal: *const Palette, active: bool, bg: v.Color) void {
-    const shown = if (active) line.visible(win.width) else line.text();
-    _ = pal.write(win, 0, 0, shown, .{ .fg = pal.text, .bg = bg });
-    if (active) win.showCursor(theme.width(shown[0 .. line.cursor - (line.len - shown.len)]), 0);
+fn footer(f: *kit.Footer, c: *const Config, w: *const Words) void {
+    const n = &c.net;
+    switch (c.mode) {
+        .models => {
+            if (!c.busy) {
+                const can_review = !n.choosing and c.count() != 0;
+                if (!can_review) f.key('a', w.add);
+                if (n.form) |*form| if (form.ready()) {
+                    f.key(v.Key.enter, w.stage);
+                };
+                if (can_review) f.add(Config.review_key, w.check);
+                f.add(Config.back_key, w.back);
+                if (can_review) f.key('a', w.add);
+                if (n.form) |*form| {
+                    if (form.visible) f.key('e', w.modify);
+                    if (form.visible and (form.row().levels.count() > 1 or form.effort == null)) f.brackets(w.cycle);
+                }
+                return;
+            }
+        },
+        .connect, .model_edit => {
+            if (c.canFocus()) f.key(v.Key.enter, w.stage);
+            f.add(Config.back_key, w.back);
+            if (!c.canFocus()) return;
+            const choosing = if (c.mode == .connect) c.focus == 0 or c.focus == 3 else n.fieldAt(c.focus) == .default_effort or (n.fieldAt(c.focus) == .provider and !n.choosing);
+            if (choosing) f.brackets(w.cycle);
+            if (choosing and f.room.width < 72) f.arrows() else f.vertical(w.navigate);
+            return;
+        },
+        .summary, .http => if (n.visible and !c.busy) {
+            f.key(v.Key.enter, if (c.mode == .http) w.http_accept else if (n.state.remote) w.proceed else w.save);
+        },
+        .partial => return f.key(v.Key.enter, w.reload),
+        .restart => {
+            if (n.visible) {
+                if (!n.restart or !c.busy) f.key(v.Key.enter, w.accept);
+                f.arrows();
+            }
+            return;
+        },
+        else => unreachable,
+    }
+    f.add(Config.back_key, w.back);
 }
 
-fn choices(a: A, win: v.Window, pal: *const Palette, active: bool, items: []const Text, selected: usize) !void {
+pub fn field(line: anytype, win: v.Window, y: u16, pal: *const Palette, active: bool, bg: v.Color, hits: ?*Hit.Map, t: Hit.Target) void {
+    if (hits) |map| map.item(win, y, false, t);
+    const shown = if (@TypeOf(line) == *Config.Hidden) line.mask(win.width) else blk: {
+        const text = if (active) line.visible(win.width) else line.text();
+        break :blk .{ .text = text, .caret = if (active) theme.width(text[0 .. line.cursor - (line.len - text.len)]) else 0 };
+    };
+    _ = pal.write(win, y, 0, shown.text, .{ .fg = pal.text, .bg = bg });
+    if (active) win.showCursor(shown.caret, y);
+}
+
+fn choices(a: A, win: v.Window, pal: *const Palette, active: bool, items: []const Text, selected: usize, hits: ?*Hit.Map, base: Hit.Target) !void {
     if (!active) {
         _ = pal.write(win, 0, 0, items[selected], .{ .fg = pal.text });
         return;
@@ -121,20 +157,30 @@ fn choices(a: A, win: v.Window, pal: *const Palette, active: bool, items: []cons
     const other: v.Style = .{ .fg = pal.subtle, .bg = pal.composer_bg };
     if (kit.hintWidth(items) > win.width) {
         const compact = try a.print("{s} {s} {s} {d}/{d}", .{ kit.glyph.previous, items[selected], kit.glyph.newest, selected + 1, items.len });
-        if (theme.width(compact) <= win.width) _ = pal.write(win, 0, 0, compact, focus);
+        if (theme.width(compact) <= win.width) {
+            _ = pal.write(win, 0, 0, compact, focus);
+            if (hits) |map| {
+                const x = theme.width(kit.glyph.previous) + 2 + theme.width(items[selected]);
+                map.add(win, 0, 0, theme.width(kit.glyph.previous), .{ .codepoint = '[' }, base);
+                map.add(win, 0, x, x + theme.width(kit.glyph.newest), .{ .codepoint = ']' }, base);
+            }
+        }
         return;
     }
     var x: u16 = 0;
     for (items, 0..) |label, i| {
         if (i != 0) x = pal.write(win, 0, x, kit.glyph.sep, other);
+        const left = x;
         x = pal.write(win, 0, x, label, if (i == selected) focus else other);
+        if (hits) |map| map.add(win, 0, left, x, .{ .codepoint = 0 }, base.pick(.option, i));
     }
 }
 
-fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i18n.Strings) !void {
+fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i18n.Strings, hits: ?*Hit.Map) !void {
     const w = &words.config;
     const n = &c.net;
     const model = c.mode == .model_edit;
+    const base = c.target();
     const count = if (model) n.fieldCount() else n.controlCount();
     var labels: [10]Text = undefined;
     var longest: u16 = 0;
@@ -171,12 +217,27 @@ fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i1
         const bg = if (active) pal.composer_bg else v.Color.default;
         if (active) pal.bar(win, y, bg);
         _ = pal.write(win, y, 0, label, .{ .fg = if (active) pal.accent else pal.subtle, .bold = active, .bg = bg });
+        const label_width = theme.width(label);
+        if (hits) |map| map.add(win, y, 0, label_width, .{ .codepoint = 0 }, base.pick(.focus, i));
+        if (longest + 2 >= win.width) continue;
         const value = win.child(.{ .x_off = longest + 2, .y_off = y, .height = 1 });
+        if (!model and i == 4 and n.op.paste()) {
+            field(&c.hidden, value, 0, pal, active, bg, hits, base.pick(.focus, i));
+            continue;
+        }
+        const editable = if (model) switch (n.fieldAt(i)) {
+            .id => n.adding,
+            .provider, .default_effort => false,
+            else => true,
+        } else i == 1 or i == 2;
+        if (!editable and !active) {
+            if (hits) |map| map.item(value, 0, false, base.pick(.focus, i));
+        }
         if (if (model) n.fieldAt(i) == .provider else i == 0) {
             const providers = std.enums.values(Net.Provider);
             var items: [providers.len]Text = undefined;
             for (providers, &items) |p, *item| item.* = p.label();
-            try choices(a, value, pal, active and !n.choosing, &items, @backingInt(if (model) n.api else n.provider));
+            try choices(a, value, pal, active and !n.choosing, &items, @backingInt(if (model) n.api else n.provider), hits, base);
         } else if (model) {
             const f = n.fieldAt(i);
             if (f == .default_effort) {
@@ -191,23 +252,24 @@ fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i1
                 for (labels_effort) |*item| if (std.mem.eql(u8, item.*, "none")) {
                     item.* = words.settings.none;
                 };
-                try choices(a, value, pal, active, labels_effort, selected);
-            } else text(n.fields.getPtrConst(f), value, pal, active and (f != .id or n.adding), bg);
+                try choices(a, value, pal, active, labels_effort, selected, hits, base);
+            } else field(n.fields.getPtrConst(f), value, 0, pal, active and editable, bg, if (editable) hits else null, base.pick(.cursor, i));
         } else switch (i) {
-            1, 2 => text(if (i == 1) &c.field else &c.command, value, pal, active, bg),
+            1, 2 => field(c.lineAt(i), value, 0, pal, active, bg, hits, base.pick(.cursor, i)),
             3 => {
                 const ops = n.operations();
                 var items: [w.operations.len]Text = undefined;
                 for (ops, 0..) |op, j| items[j] = w.operations[@backingInt(op)];
-                try choices(a, value, pal, active, items[0..ops.len], std.mem.findScalar(Net.Operation, ops, n.op) orelse 0);
+                try choices(a, value, pal, active, items[0..ops.len], std.mem.findScalar(Net.Operation, ops, n.op) orelse 0, hits, base);
             },
-            else => if (i == 4 and n.op.paste()) {
-                const mask = c.hidden.mask(value.width);
-                _ = pal.write(value, 0, 0, mask.text, .{ .fg = pal.text, .bg = bg });
-                if (active) value.showCursor(mask.caret, 0);
-            } else {
+            else => {
                 _ = pal.write(value, 0, 0, if (n.clear_headers) "[x]" else "[ ]", .{ .fg = pal.text, .bg = bg });
-                if (active) _ = kit.flushRight(pal, value, 0, w.toggle, .{ .fg = pal.subtle, .bg = bg }, 5);
+                if (active) {
+                    if (hits) |map| map.add(value, 0, 0, 3, .{ .codepoint = ' ' }, base);
+                    if (kit.flushRight(pal, value, 0, w.toggle, .{ .fg = pal.subtle, .bg = bg }, 5)) |start| {
+                        if (hits) |map| map.add(value, 0, start, value.width, .{ .codepoint = ' ' }, base);
+                    }
+                }
             },
         }
     }

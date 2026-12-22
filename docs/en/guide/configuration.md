@@ -37,6 +37,8 @@ To store a key in `/config`, choose User:
 3. Press `Enter` to stage. If you changed providers, choose a model or press `a` to add one. Separate supported efforts with commas, for example `low,high`. Use `[` and `]` to choose the default effort. Press `e` to edit a model’s prices in USD per million tokens. `Ctrl+G` returns to the Config list.
 4. Press `Ctrl+S`. Check the destination, header names and key source before pressing `Enter`. Non-loopback HTTP requires a second confirmation. After saving, choose Later to keep the current connection or Restart now to reload settings and resume this session.
 
+You can also click the fields and choices. Click the key field to focus it before pasting. Choosing Save in the form does not write the key. Click the `Ctrl+S` label to review the changes, then follow the `Enter` prompts at the bottom. Clicking a row twice cannot approve HTTP, save a key or restart Hanu.
+
 Switching providers resets `api_key_env` to `HANU_API_KEY`. Unset the old variable in your shell. Commands can read it in new sessions and in resumed sessions that never used it as a key.
 
 Changing `api_key_env` does not require a new session. On resume or `--fork`, commands inherit neither the current key variables nor those recorded by this session. Hanu records the names, not the keys. [Other environment changes](sessions.md) no longer block resume.

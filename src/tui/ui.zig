@@ -329,6 +329,19 @@ pub const Footer = struct {
         };
     }
 
+    // All locales share these key prefixes: Tab/←/→, [ ] and ↑/↓.
+    pub fn tabHint(f: *Footer, text: []const u8) void {
+        f.group(text, &.{ .{ .start = 0, .end = 3, .cp = v.Key.tab }, .{ .start = 4, .end = 5, .cp = v.Key.left }, .{ .start = 6, .cp = v.Key.right } });
+    }
+
+    pub fn brackets(f: *Footer, text: []const u8) void {
+        f.group(text, &.{ .{ .start = 0, .end = 1, .cp = '[' }, .{ .start = 2, .cp = ']' } });
+    }
+
+    pub fn vertical(f: *Footer, text: []const u8) void {
+        f.group(text, &.{ .{ .start = 0, .end = 1, .cp = v.Key.up }, .{ .start = 2, .cp = v.Key.down } });
+    }
+
     /// Fit the label with the first digit. Only the digits are targets.
     pub fn jump(f: *Footer, label: []const u8, targets: []const Hit.Target) void {
         if (targets.len == 0) return;

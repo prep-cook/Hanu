@@ -4,9 +4,11 @@ const std = @import("std");
 const v = @import("vaxis");
 const i18n = @import("../i18n.zig");
 const cells = @import("../cells.zig");
+const Hit = @import("../hit.zig");
 const kit = @import("../ui.zig");
 const theme = @import("../theme.zig");
 const Doc = @import("../render_text.zig");
+const Viewport = @import("../selection.zig").Viewport;
 const Viewer = @import("text_viewer.zig");
 const connection = @import("connection_view.zig");
 const Config = @import("config.zig");
@@ -65,27 +67,61 @@ fn message(c: *const Config, a: A, w: *const Words) !Text {
     return "";
 }
 
-pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.Language) !void {
+fn footer(f: *kit.Footer, c: *const Config, words: *const i18n.Strings) void {
+    const w = &words.config;
+    if (c.rows.len == 0) return f.tabHint(words.settings.switch_tab);
+    const r = c.current();
+    switch (c.mode) {
+        .list => {
+            if (!c.busy and !r.locked(c.scope)) {
+                f.key(v.Key.enter, w.edit);
+                if (!Config.Connection.special(r) and r.target != null) f.key('r', w.reset);
+            }
+            if (!c.busy and c.count() != 0) f.add(Config.review_key, w.check);
+            f.tabHint(words.settings.switch_tab);
+        },
+        .review => {
+            if (!c.busy) f.key(v.Key.enter, w.save);
+            f.add(Config.back_key, w.back);
+        },
+        .form, .entry => {
+            if (c.canFocus()) f.key(v.Key.enter, w.stage);
+            f.add(Config.back_key, w.back);
+            if (!c.canFocus()) return;
+            if (c.mode == .entry and c.fields() > 1) f.vertical(w.navigate);
+            if (r.choices.len == 0) {
+                f.group(w.move, &.{ .{ .start = 0, .end = 6, .cp = 'b', .ctrl = true }, .{ .start = 7, .cp = 'f', .ctrl = true } });
+            } else if (r.boolean()) f.key(' ', w.toggle) else if (r.choices.len > 1) f.brackets(w.cycle);
+        },
+        .collection => {
+            if (!c.busy) {
+                f.key('a', w.add);
+                if (r.entries.len != 0) {
+                    f.key('e', w.modify);
+                    f.key('d', w.remove);
+                }
+                if (r.is("skills_dirs") and r.entries.len > 1) f.brackets(w.reorder);
+            }
+            f.add(Config.back_key, w.back);
+        },
+        else => unreachable,
+    }
+}
+
+pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.Language, controls: ?*Hit.Map, port: *Viewport) !void {
     const words = i18n.of(lang);
+    const hits = if (c.busy) null else controls;
     switch (c.mode) {
         .list, .form, .entry, .collection, .review => {},
-        else => return connection.render(c, a, win, pal, words),
+        else => return connection.render(c, a, win, pal, words, hits, port),
     }
     const w = &words.config;
     const x = kit.marginAt(win.width);
     const body = theme.strip(kit.panel(win), x, win.width);
     const bottom = win.height - 1;
-    const keys: []const Text = if (c.rows.len == 0 or c.busy) &.{words.settings.switch_tab} else switch (c.mode) {
-        .list => if (c.current().locked(c.scope)) &.{ w.check, words.settings.switch_tab } else if (Config.Connection.special(c.current())) &.{ w.edit, w.check, words.settings.switch_tab } else &.{ w.edit, w.reset, w.check, words.settings.switch_tab },
-        .form => &.{ w.stage, w.back, if (c.current().choices.len == 0) w.move else if (c.current().boolean()) w.toggle else w.cycle },
-        .collection => if (c.current().is("skills_dirs")) &.{ w.add, w.modify, w.remove, w.reorder, w.back } else &.{ w.add, w.modify, w.remove, w.back },
-        .entry => &.{ w.stage, w.back, w.navigate, w.move },
-        .review => &.{ w.save, w.back },
-        else => unreachable,
-    };
-    var n = keys.len;
-    while (n > 0 and kit.hintWidth(keys[0..n]) + 2 + theme.width(words.settings.close) > body.width) n -= 1;
-    kit.footer(pal, win, bottom, keys[0..n], &.{words.settings.close});
+    const base = c.target();
+    var f = kit.Footer.initTarget(pal, win, bottom, hits, base, v.Key.escape, words.settings.close);
+    footer(&f, c, words);
     if (bottom < 2) return;
     const split = win.width >= 96;
     const details = if (split) theme.strip(body, list_width + 3, body.width) else body;
@@ -94,10 +130,20 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     _ = pal.write(if (wide_note) body else details, bottom - 1, 0, note, .{ .fg = if (c.notice == .saved) pal.success else pal.warning });
     if (bottom <= 3 or c.rows.len == 0) return;
     const scope = w.scopes[@backingInt(c.scope)];
-    var end = pal.write(body, 2, 0, try a.print("{s}{s}", .{ w.scope, scope }), .{ .fg = pal.accent, .bold = true });
+    const label = try a.print("{s}{s}", .{ w.scope, scope });
+    var end = pal.write(body, 2, 0, label, .{ .fg = pal.accent, .bold = true });
+    if (c.mode == .list and c.count() == 0 and end == theme.width(label)) {
+        if (hits) |map| map.add(body, 2, 0, end, .{ .codepoint = ']' }, base);
+    }
     if (c.count() != 0) {
-        end = kit.separator(pal, body, 2, end, .default);
-        end = pal.write(body, 2, end, try a.print("{s}{d}", .{ w.pending, c.count() }), .{ .fg = pal.warning });
+        const pending = try a.print("{s}{d}", .{ w.pending, c.count() });
+        if (theme.width(pending) + theme.width(kit.glyph.sep) <= body.width -| end) {
+            const start = kit.separator(pal, body, 2, end, .default);
+            end = pal.write(body, 2, start, pending, .{ .fg = pal.warning });
+            if (c.mode == .list) if (hits) |map| {
+                map.add(body, 2, start, end, Config.review_key, base);
+            };
+        }
     }
     const hint = switch (c.mode) {
         .list => if (c.count() == 0) w.switch_scope else "",
@@ -106,7 +152,16 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
         .review => w.review,
         else => unreachable,
     };
-    _ = kit.flushRight(pal, body, 2, hint, .{ .fg = pal.subtle }, end +| 2);
+    if (hint.len != 0 and theme.width(hint) +| 2 <= body.width -| end) {
+        var line = kit.Footer.line(pal, win, 2, hits, base);
+        line.x = line.end - theme.width(hint);
+        switch (c.mode) {
+            .list => line.brackets(hint),
+            .form, .entry => line.tabHint(hint),
+            .collection => line.add(Config.back_key, hint),
+            else => line.add(null, hint),
+        }
+    }
     if (bottom <= list_top + 1) return;
     const room = bottom - list_top - 1;
     const stacked: u16 = switch (c.mode) {
@@ -119,9 +174,9 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     const list_height = if (split) room + @as(u16, @intFromBool(!wide_note)) else room -| (detail_height + 1);
     if (list_height > 0) {
         const list = win.child(.{ .width = if (split) list_width + 2 * x else win.width });
-        try rows(c, a, list, list_height, x, pal, words);
+        try rows(c, a, list, list_height, x, pal, words, hits, port);
     }
-    try detail(c, a, details, bottom - 1 - detail_height, detail_height, pal, words);
+    try detail(c, a, details, bottom - 1 - detail_height, detail_height, pal, words, hits);
 }
 
 fn headingRows(c: *const Config, i: usize) usize {
@@ -130,10 +185,11 @@ fn headingRows(c: *const Config, i: usize) usize {
     return if (c.rows[i - 1].group != c.rows[i].group) 2 else 0;
 }
 
-fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Palette, words: *const i18n.Strings) !void {
+fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Palette, words: *const i18n.Strings, hits: ?*Hit.Map, port: *Viewport) !void {
     const w = &words.config;
     const win = kit.panel(gutter);
     const review = c.mode == .review;
+    const base = c.target();
     const list = if (review) &c.review.list else &c.list;
     list.page = height;
     var total: usize = 0;
@@ -163,6 +219,12 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
         const line = list.at(pos, list_top);
         pos += 1;
         const y = line orelse continue;
+        if (hits) |map| {
+            if (review or c.mode == .list) {
+                const edit = on and !review and !r.locked(c.scope);
+                map.item(win, y, edit, base.named(r.key).pick(.setting, i));
+            }
+        }
         const bg = kit.listRow(pal, win, y, on, .default);
         const start = x +| @min(width / 2, 24);
         const stop = win.width -| 11;
@@ -179,15 +241,12 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
         _ = kit.flushRight(pal, win, y, sourceLabel(w, r.source), .{ .fg = pal.subtle, .bg = bg }, stop);
     }
     if (x == 0) return;
-    var port = Viewer.viewport(gutter, height, total, x);
+    port.* = Viewer.viewport(gutter, height, total, x);
     port.top = list.top;
     port.y = list_top;
-    if (port.thumb()) |thumb| {
-        for (thumb.y..thumb.y + thumb.len) |y| _ = pal.write(gutter, @intCast(y), port.bar(), kit.glyph.scrollbar, .{ .fg = pal.muted });
-    }
 }
 
-fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Palette, words: *const i18n.Strings) !void {
+fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Palette, words: *const i18n.Strings, hits: ?*Hit.Map) !void {
     const w = &words.config;
     const row = c.current();
     const timing = if (row.is("language") or row.is("theme")) w.live else if (row.is("tui")) w.next_start else w.next;
@@ -209,7 +268,7 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
         }
         return;
     }
-    if (c.mode == .collection or c.mode == .entry) return collection(c, a, win, top + 1, height - 1, pal, w);
+    if (c.mode == .collection or c.mode == .entry) return collection(c, a, win, top + 1, height - 1, pal, w, hits);
     const limit = top + height;
     var y = top + 1;
     const control = c.mode == .form;
@@ -233,10 +292,7 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
     if (y + 2 < limit) y += 1;
     if (row.choices.len == 0) {
         pal.bar(win, y, pal.composer_bg);
-        const text = c.field.visible(win.width);
-        const caret = c.field.cursor - (c.field.len - text.len);
-        _ = pal.write(win, y, 0, text, .{ .fg = pal.text, .bg = pal.composer_bg });
-        win.showCursor(theme.width(text[0..caret]), y);
+        connection.field(c.lineAt(0), win, y, pal, true, pal.composer_bg, hits, c.target().pick(.cursor, 0));
         return;
     }
     c.choice.list.page = limit - y;
@@ -244,6 +300,7 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
     for (row.choices, 0..) |item, i| {
         const line = c.choice.list.at(i, y) orelse continue;
         const active = c.choice.selected == i;
+        if (hits) |map| map.item(win, line, active, c.target().named(item).pick(.choice, i));
         const bg = if (active) pal.selection_bg else v.Color.default;
         if (active) pal.bar(win, line, bg);
         const label = if (row.is("language")) switch (std.meta.stringToEnum(i18n.Language, item).?) {
@@ -255,9 +312,10 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
     }
 }
 
-fn collection(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Palette, w: *const Words) !void {
+fn collection(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Palette, w: *const Words, hits: ?*Hit.Map) !void {
     const row = c.current();
     if (c.mode == .entry) {
+        const fields = if (c.canFocus()) hits else null;
         const labels: []const Text = switch (c.fields()) {
             1 => &.{w.path},
             2 => &.{ w.name, w.header_value },
@@ -273,26 +331,17 @@ fn collection(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *cons
             const active = i == c.focus;
             const hidden = i > 0 and i == labels.len - 1;
             if (height >= 2) {
+                if (fields) |map| map.add(win, y, 0, theme.width(label), .{ .codepoint = 0 }, c.target().pick(.focus, i));
                 const end = pal.write(win, y, 0, label, .{ .fg = if (active) pal.accent else pal.subtle });
                 if (hidden and c.operation == .edit and !c.require_secret) _ = kit.flushRight(pal, win, y, w.keep, .{ .fg = pal.subtle }, end +| 1);
                 y += 1;
             }
             const bg = if (active) pal.composer_bg else v.Color.default;
             if (active) pal.bar(win, y, bg);
-            if (hidden) {
-                const mask = c.hidden.mask(win.width);
-                _ = pal.write(win, y, 0, mask.text, .{ .fg = pal.text, .bg = bg });
-                if (active) win.showCursor(mask.caret, y);
-            } else {
-                const line = switch (i) {
-                    0 => &c.field,
-                    1 => &c.command,
-                    else => &c.bindings,
-                };
-                const text = if (active) line.visible(win.width) else line.text();
-                _ = pal.write(win, y, 0, text, .{ .fg = pal.text, .bg = bg });
-                if (active) win.showCursor(theme.width(text[0 .. line.cursor - (line.len - text.len)]), y);
-            }
+            if (hidden)
+                connection.field(&c.hidden, win, y, pal, active, bg, fields, c.target().pick(.focus, i))
+            else
+                connection.field(c.lineAt(i), win, y, pal, active, bg, fields, c.target().pick(.cursor, i));
             y += 1;
             if (y + 1 >= top + height) break;
         }
@@ -307,6 +356,7 @@ fn collection(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *cons
     for (row.entries, 0..) |entry, i| {
         const y = c.items.list.at(i, top) orelse continue;
         const active = i == c.items.selected;
+        if (hits) |map| map.item(win, y, active, c.target().named(entry.name).pick(.item, i));
         const bg = if (active) pal.selection_bg else v.Color.default;
         if (active) pal.bar(win, y, bg);
         const prefix = if (entry.missing()) "! " else "";

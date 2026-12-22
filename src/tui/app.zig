@@ -220,7 +220,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 const size = try term.size(s.tty);
                 if (map.width != size.cols or map.height != size.rows) hits.invalidate();
             }
-            switch (hits.mouse(e.mouse)) {
+            switch (hits.mouse(e.mouse, s.view.now())) {
                 .pass => {},
                 .consume => {
                     s.pointer = e.mouse;
@@ -299,6 +299,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     hits.invalidate(); // no second activation before a new paint
                     if (s.overlay == null or hits.current().opening != s.opened.load(.monotonic)) return;
                     if (!try s.overlay.?.resolve(&s.view, entry)) return;
+                    hits.last = .{ .entry = entry, .cell = e.mouse, .opening = hits.current().opening, .until = s.view.now() + 500 };
                 }
                 Worker.receiveEdit(s);
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
@@ -330,10 +331,13 @@ pub fn event(s: *App, e: framing.Event) !void {
                     v.Key.up, v.Key.down, v.Key.page_up, v.Key.page_down, v.Key.home, v.Key.end => try Frame.ensureTranscript(s),
                     else => {},
                 };
-                const act: overlays.Action = o.key(&s.view, k.k, k.pasted) catch |err| close: {
-                    try s.view.note(@errorName(err));
-                    break :close .close;
-                };
+                const act: overlays.Action = if (click != null and click.?.cp == 0 and o.* == .settings)
+                    overlays.Overlay.settingsAction(o.settings.pick(click.?, e.mouse.col))
+                else
+                    o.key(&s.view, k.k, k.pasted) catch |err| close: {
+                        try s.view.note(@errorName(err));
+                        break :close .close;
+                    };
                 switch (act) {
                     .none, .agents, .stats => {},
                     // The overlay owns the text; keep a copy past the lock.
