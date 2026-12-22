@@ -101,7 +101,7 @@ pub const Session = struct {
             s.last_model = name;
         }
         if (s.link) |l| if (l.isBroken()) s.reset();
-        if (s.preferred == .ws and s.clock.roll(Io.Clock.awake.now(s.client.io).toMilliseconds(), if (user) .user else .tools)) s.reset();
+        if (s.preferred == .ws and s.clock.roll(Io.Clock.boot.now(s.client.io).toMilliseconds(), if (user) .user else .tools)) s.reset();
         return .{ .mode = s.opts.mode, .wire = s.preferred };
     }
 
@@ -261,7 +261,7 @@ pub const Session = struct {
                     s.link = try Link.start(opened, s.client.allocator, io);
                     s.last_wire = .ws;
                     s.segment_seq += 1;
-                    s.clock.opened_ms = Io.Clock.awake.now(io).toMilliseconds();
+                    s.clock.opened_ms = Io.Clock.boot.now(io).toMilliseconds();
                 } else {
                     if (s.last_wire != .sse) s.segment_seq += 1;
                     s.last_wire = .sse;
@@ -283,7 +283,7 @@ pub const Session = struct {
         }
         const result = x.result orelse return error.MissingTerminal;
         if (result == .complete and wire == .ws) {
-            s.clock.last_ms = Io.Clock.awake.now(io).toMilliseconds();
+            s.clock.last_ms = Io.Clock.boot.now(io).toMilliseconds();
             const id = if (x.stream.responses.id) |value| try s.client.allocator.dupe(u8, value) else null;
             if (s.previous) |old| s.client.allocator.free(old);
             s.previous = id;

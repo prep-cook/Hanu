@@ -581,6 +581,64 @@ test "WS live exchange: numeric 503 error retries with Retry-After, idle frame r
     }
 }
 
+test "WebSocket age counts the time the machine sleeps" {
+    const Clock = struct {
+        var slept: std.atomic.Value(i64) = .init(0);
+
+        // Sleep advances only the boot clock.
+        fn now(ptr: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            const ts = t.io.vtable.now(ptr, clock);
+            return if (clock == .boot) ts.addDuration(.fromSeconds(slept.load(.acquire))) else ts;
+        }
+
+        fn serve(listener: *Io.net.Server) !void {
+            const stream = try listener.accept(t.io);
+            defer stream.close(t.io);
+            var in: [8192]u8 = undefined;
+            var out: [512]u8 = undefined;
+            var reader = stream.reader(t.io, &in);
+            var writer = stream.writer(t.io, &out);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try http.receiveHead();
+            var socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
+            try writer.interface.flush();
+            _ = try socket.readSmallMessage();
+            try socket.writeMessage(
+                \\{"type":"response.completed","response":{"id":"r1","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}
+            , .text);
+            try writer.interface.flush();
+            _ = reader.interface.discardRemaining() catch {}; // until the client closes
+        }
+    };
+    var ops = t.io.vtable.*;
+    ops.now = Clock.now;
+    const io: Io = .{ .userdata = t.io.userdata, .vtable = &ops };
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]struct { user: bool, sleep: i64, limit: i64 }{
+        .{ .user = true, .sleep = seg.default_idle_s, .limit = seg.default_idle_s },
+        .{ .user = false, .sleep = seg.default_soft_s + 480, .limit = seg.default_soft_s + 480 },
+    }) |case| {
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        Clock.slept.store(100_000, .release); // An earlier sleep must not age a new link.
+        var s = try tr.Session.init(t.allocator, io, .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "test", .mode = .ws });
+        defer s.deinit();
+        var peer = try t.io.concurrent(Clock.serve, .{&listener});
+        defer peer.cancel(t.io) catch {};
+        var fence: tr.Fence = .{};
+        const budget = try s.budget(true, "test");
+        try t.expect(try s.attempt(try s.prepare(a, budget, .{ .model = "test" }), fence.issue(), .{}) == .complete);
+        _ = try s.budget(case.user, "test");
+        try t.expect(s.link != null and s.previous != null);
+        _ = Clock.slept.fetchAdd(case.sleep, .release);
+        _ = try s.budget(case.user, "test");
+        try t.expect(s.link == null and s.previous == null);
+    }
+}
+
 const Timing = enum { headers, post_upload, ws_upload, comments, messages, ping };
 
 fn timedRequest(scenario: Timing) anyerror!void {

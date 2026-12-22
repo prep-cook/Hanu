@@ -156,6 +156,7 @@ pub const default_silence_timeout_ms = 30 * 60 * 1000;
 pub const default_idle_timeout_ms = 300_000; // active request, independent of connection rollover
 
 pub const Link = struct {
+    // On the boot clock: a link also ages while the machine sleeps.
     opened_ms: ?i64 = null,
     last_ms: i64 = 0,
     soft_s: u32 = default_soft_s,
