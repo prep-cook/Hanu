@@ -54,7 +54,7 @@ test "missing credential is one schema-2 start error for prompt and idle JSON" {
     defer out.deinit();
     for ([_]?[]const u8{ null, "hi" }) |prompt| {
         out.clearRetainingCapacity();
-        const code = (try agent.checkCredential("", false, true, prompt, null, false, &out.writer)).?;
+        const code = try agent.skipCredential(prompt orelse "idle", true, &out.writer);
         try t.expectEqual(77, code);
         const text = out.written();
         try t.expectEqual(1, std.mem.count(u8, text, "\n"));
@@ -63,6 +63,7 @@ test "missing credential is one schema-2 start error for prompt and idle JSON" {
         const failure = row.value.object.get("start_error").?.object;
         try t.expectEqual(2, failure.get("schema").?.integer);
         try t.expectEqualStrings("MissingCredential", failure.get("code").?.string);
+        try t.expectEqualStrings(prompt orelse "idle", failure.get("message").?.string);
     }
 }
 

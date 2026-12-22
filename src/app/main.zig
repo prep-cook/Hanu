@@ -123,11 +123,7 @@ fn probe(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8,
     const cfg = try config.resolve(init.arena.allocator(), init.io, project, init.environ_map, flags, .{ .purpose = .probe, .diagnostic = config_diagnostic });
     const key = (try config.auth.load(init.arena.allocator(), init.io, cfg, init.environ_map)).key;
     config.auth.warnHttp(cfg.urls.http, key, cfg.settings.extra_headers);
-    if (key.len == 0) {
-        try out.print("SKIP: {s} is unset or empty; no gateway request sent\n", .{cfg.settings.api_key_env});
-        try out.flush();
-        return 77;
-    }
+    if (key.len == 0) return agent.skipCredential(try agent.missingCredential(init.arena.allocator(), cfg), false, out);
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
     if (entry.api == null or entry.api == .unknown) startup.apiUnconfirmed();
     var failed = false;

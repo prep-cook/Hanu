@@ -60,6 +60,7 @@ pub const Options = struct {
     advisor_text: []const u8 = "",
     replace_advisor: bool = false,
     link: tr.Options,
+    missing_credential: []const u8 = "provider credential missing",
     model: []const u8,
     price: ?m.Price = null,
     limits: m.Limits = .{},

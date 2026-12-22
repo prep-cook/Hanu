@@ -41,7 +41,7 @@ def skip():
             for prompt in [(), ('-p', 'x')]:
                 r = invoke(env, role, *prompt, '--json-events', code=77)
                 row, = r.stdout.splitlines()
-                assert json.loads(row) == {'start_error': dict(schema=2, code='MissingCredential', message='missing credential; no request sent')}
+                assert json.loads(row) == {'start_error': dict(schema=2, code='MissingCredential', message='Responses: no gateway request sent; configure your gateway with "hanu config set base_url URL", then export HANU_API_KEY with your API key and restart Hanu')}
             assert not (P('/tmp/data') / 'hanu').exists()
     print('PASS start_error/77 before data root', flush=True)
     usage = invoke({}, '--json-events', '--resume', 'a/b', code=2, error='invalid session id')

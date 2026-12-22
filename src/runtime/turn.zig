@@ -371,7 +371,7 @@ pub fn Turn(comptime Runtime: type) type {
             var starts: []const m.task.Start = &.{};
             var finishing = false;
             if (r.opts.link.key.len == 0) {
-                try r.set(.{ .blocked = .{ .kind = .auth, .msg = "provider credential missing" } });
+                try r.set(.{ .blocked = .{ .kind = .auth, .msg = r.opts.missing_credential } });
                 return error.MissingCredential;
             }
             if (r.held and original != null) {

@@ -22,6 +22,14 @@ fn providerName(cfg: config.Config) []const u8 {
     };
 }
 
+pub fn missingCredential(a: std.mem.Allocator, cfg: config.Config) ![]const u8 {
+    const setup = if (cfg.settings.sources[comptime config.schema.keyIndex("base_url")] == .default)
+        "configure your gateway with \"hanu config set base_url URL\", then "
+    else
+        "";
+    return a.print("{s}: no gateway request sent; {s}export {f} with your API key and restart Hanu", .{ providerName(cfg), setup, output.safe(cfg.settings.api_key_env) });
+}
+
 /// Format the resolved selection for display without taking the key value.
 pub fn selection(a: std.mem.Allocator, cfg: config.Config, source: config.auth.Source) !struct { provider: []const u8, key_source: []const u8 } {
     const name = providerName(cfg);
@@ -163,7 +171,11 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .{};
     const key = credential.key;
     config.auth.warnHttp(cfg.urls.http, key, cfg.settings.extra_headers);
-    if (try checkCredential(key, interactive, json, prompt, control, parsed.fork, if (json) out else err_writer)) |code| return code;
+    const hint = if (key.len == 0) try missingCredential(arena, cfg) else "";
+    if (key.len == 0 and !interactive and control == null and (prompt != null or json)) {
+        if (parsed.fork) return reportFailure(json, out, error.MissingCredential, try sourceMessage(arena, parsed, session, hint));
+        return skipCredential(hint, json, if (json) out else err_writer);
+    }
     const idx = if (identity.role == .advisor) try config.skills.advisor(arena, init.io, cfg.home) else try config.skills.scan(arena, init.io, project, cfg.settings.skills_dirs, cfg.home);
     const lines = try idx.forPrompt(arena);
     const source = cfg.settings.worker_api_key_env;
@@ -218,6 +230,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         };
     }
     const opts: runtime.Options = .{
+        .missing_credential = hint,
         .background = cfg.settings.background,
         .record_files = true,
         .interactive = interactive,
@@ -329,10 +342,8 @@ fn sourceMessage(arena: std.mem.Allocator, parsed: cli.Args, sid: ?[]const u8, m
 pub fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     const msg = if (Issue.from(err)) |why|
         try arena.print("session {s} cannot be resumed: {s}", .{ id, why.text() })
-    else switch (err) {
-        error.MissingCredential => try arena.print("session {s}: missing credential; no request sent", .{id}),
-        else => try arena.print("session {s}: {t}", .{ id, err }),
-    };
+    else
+        try arena.print("session {s}: {t}", .{ id, err });
     return reportFailure(json, out, err, msg);
 }
 
@@ -379,13 +390,11 @@ pub fn workerKey(env: *const std.process.Environ.Map, parent: []const u8, key: [
     return value;
 }
 
-pub fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?[]const u8, control: ?runtime.Command, fork: bool, w: *std.Io.Writer) !?u8 {
-    if (key.len != 0 or interactive or control != null or (prompt == null and !json)) return null;
-    if (fork) return error.MissingCredential;
+pub fn skipCredential(hint: []const u8, json: bool, w: *std.Io.Writer) !u8 {
     if (json) {
-        try headless.writeStartError(w, error.MissingCredential);
+        try headless.writeStartMessage(w, error.MissingCredential, hint);
     } else {
-        try w.writeAll("SKIP: missing credential; no request sent\n");
+        try w.print("SKIP: {s}\n", .{hint});
         try w.flush();
     }
     return 77;

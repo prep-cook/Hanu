@@ -356,6 +356,7 @@ fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const cfg = try config.resolve(a, cx.io, cx.project, cx.env, args.flags, .{ .purpose = .models, .catalog_id = args.query.id, .diagnostic = cx.config_diagnostic });
     const r = try config.catalog.report(cx.gpa, cx.io, cfg, cx.env, args.query, cli.user_agent);
     defer r.arena.deinit();
+    if (r.code() == 77) try cx.err.print("{s}\n", .{try @import("launch.zig").missingCredential(a, cfg)});
     const json = (args.format orelse .table) == .json;
     if (json and args.columns.len == 0) {
         try r.writeJson(cx.out, r.rows);

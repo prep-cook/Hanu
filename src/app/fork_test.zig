@@ -475,3 +475,16 @@ test "project cannot enable storage or disable a hard cost limit with a zero pri
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"store\":true}" });
     try p.failure(&.{ "--json-events", "--no-store" }, 1, "InvalidConfig", "InvalidConfig");
 }
+
+test "missing credential identifies the provider, variable and gateway setup" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    _ = p.env.swapRemove("HANU_API_KEY");
+    const first = try p.run(&.{ "-p", "hello" }, 77);
+    for ([_]Text{ "Responses", "HANU_API_KEY", "config set base_url" }) |part| try t.expect(std.mem.find(u8, first.stderr, part) != null);
+    try p.env.put("HANU_API_KEY_ENV", "TEST_KEY");
+    try p.failure(&fork, 77, "MissingCredential", "export TEST_KEY");
+}
