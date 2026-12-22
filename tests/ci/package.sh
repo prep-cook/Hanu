@@ -12,7 +12,7 @@ archive="zig-out/release/hanu-${version:?}-$1.tar.gz"
 zig build --system "${HANU_ZIG_PKG_DIR:-$PWD/zig-pkg}" -p "$PWD/zig-out/$1" \
     -Dtarget="$target" -Doptimize=ReleaseSafe
 mkdir -p zig-out/release
-COPYFILE_DISABLE=1 tar -czf "$archive" LICENSE README.md -C "zig-out/$1/bin" hanu
+COPYFILE_DISABLE=1 tar -czf "$archive" LICENSE THIRD_PARTY_LICENSES README.md -C "zig-out/$1/bin" hanu
 
 if [[ ${2:-} == --smoke ]]; then
     expected="hanu $version"

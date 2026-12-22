@@ -35,6 +35,7 @@ tests/check.sh fast
 
 ## Changes and commits
 
+- When a linked dependency or the Zig version changes, update [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). Release archives include it.
 - Read [DESIGN](docs/en/DESIGN.md) before changing behavior. Update the contract in the same change: [§1 layers](docs/en/design/1-layers.md), [§5.1 config](docs/en/design/5.1-config.md), [§5.2 TUI](docs/en/design/5.2-tui.md), [§6 invariants](docs/en/design/6-invariants.md), [§7 source layout](docs/en/design/7-source-layout.md). Update resource bounds and phases in the same commit as the code.
 - Change `docs/en` and `docs/zh` together, likewise `README.md` and `README.zh-CN.md`.
 - Update callers instead of keeping compatibility shims.
