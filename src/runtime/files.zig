@@ -69,13 +69,21 @@ pub fn Files(comptime Runtime: type) type {
             }
         };
 
-        pub fn startFiles(r: *Runtime) void {
+        fn waitScan(io: Io, event: *Io.Event) Io.Cancelable!bool {
+            event.waitTimeout(io, scan_grace) catch |err| switch (err) {
+                error.Timeout => return false,
+                error.Canceled => return error.Canceled,
+            };
+            return true;
+        }
+
+        pub fn startFiles(r: *Runtime) Io.Cancelable!void {
             if (!r.opts.record_files and r.observer.files == null) return;
             const c = &r.capture;
             if (c.active) return;
             if (c.worker != null) {
                 // A canceled scan may still be releasing the single worker slot.
-                c.posted.waitTimeout(r.io, scan_grace) catch {};
+                _ = try waitScan(r.io, &c.posted);
                 r.drainFiles();
             }
             c.active = true;
@@ -90,13 +98,13 @@ pub fn Files(comptime Runtime: type) type {
             };
         }
 
-        pub fn checkBaseline(r: *Runtime) void {
+        pub fn checkBaseline(r: *Runtime) Io.Cancelable!void {
             const c = &r.capture;
             if (!c.active or c.rejected or c.ready.isSet()) return;
-            c.ready.waitTimeout(r.io, scan_grace) catch {
+            if (!try waitScan(r.io, &c.ready)) {
                 c.rejected = true;
                 c.stop.set(r.io);
-            };
+            }
         }
 
         fn deliverFiles(r: *Runtime, value: m.TurnFiles) void {
@@ -138,10 +146,10 @@ pub fn Files(comptime Runtime: type) type {
             if (!r.capture.active) deliverFiles(r, result.value);
         }
 
-        pub fn retireFiles(r: *Runtime) void {
+        pub fn retireFiles(r: *Runtime) Io.Cancelable!void {
             const c = &r.capture;
             if (!c.active and c.worker != null and c.head != null) {
-                c.posted.waitTimeout(r.io, scan_grace) catch {};
+                _ = try waitScan(r.io, &c.posted);
             }
             r.drainFiles();
             c.active = false;

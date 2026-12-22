@@ -2527,7 +2527,69 @@ test "a fork retains lineage usage but starts with a fresh cache key and run lim
     try t.expect(limits.announce.count() == 0);
 }
 
-test "turn files keep each head across immediate tool dispatch and a back-to-back turn" {
+fn testScanWait(comptime step: enum { start, dispatch, retire, reuse }) !void {
+    const t = std.testing;
+    // Deliver the previous worker's receipt only when the owner actually
+    // waits for it. For cancellation, interrupt that same wait instead.
+    const Hook = struct {
+        threadlocal var owner: ?*Runtime = null;
+
+        fn wait(ctx: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
+            const r = owner orelse return t.io.vtable.futexWait(ctx, ptr, expected, timeout);
+            const event = if (step == .dispatch) &r.capture.ready else &r.capture.posted;
+            if (@intFromPtr(ptr) != @intFromPtr(event)) return t.io.vtable.futexWait(ctx, ptr, expected, timeout);
+            owner = null;
+            if (step != .reuse) return error.Canceled;
+            r.queue.postFiles(t.io, .{ .arena = .init(t.allocator), .value = exec.TurnDiff.failure(error.Canceled) });
+            event.set(t.io);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var opts = ledgerOpts;
+    opts.record_files = true;
+    var hooks = t.io.vtable.*;
+    hooks.futexWait = Hook.wait;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    r.io.vtable = &hooks;
+    r.capture.worker = .{ .any_future = null, .result = {} };
+    r.capture.active = step == .dispatch;
+    if (step == .retire) r.capture.head = .root;
+    Hook.owner = &r;
+    defer Hook.owner = null;
+    const result: Io.Cancelable!void = switch (step) {
+        .start, .reuse => Files.startFiles(&r),
+        .dispatch => Files.checkBaseline(&r),
+        .retire => Files.retireFiles(&r),
+    };
+    try t.expect(Hook.owner == null);
+    if (step == .reuse) {
+        try result;
+        try t.expect(r.capture.active and !r.capture.rejected and r.capture.worker != null);
+        try t.expect(!r.mail().files);
+    } else try t.expectError(error.Canceled, result);
+}
+
+test "turn files propagate cancellation while starting" {
+    try testScanWait(.start);
+}
+
+test "turn files propagate cancellation before dispatch" {
+    try testScanWait(.dispatch);
+}
+
+test "turn files propagate cancellation while retiring" {
+    try testScanWait(.retire);
+}
+
+test "turn files reuse the worker slot released during startFiles" {
+    try testScanWait(.reuse);
+}
+
+test "turn files keep each head across back-to-back turns" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -2549,7 +2611,9 @@ test "turn files keep each head across immediate tool dispatch and a back-to-bac
         if (i != 0) try r.run(.human, null);
         const g = try r.session.begin(a, .human);
         defer r.session.releaseGuard(g);
-        Files.startFiles(&r);
+        try Files.startFiles(&r);
+        try t.expect(r.capture.worker != null);
+        try r.capture.ready.wait(t.io);
         var batch: Batch = .{ .guard = g, .shell = g.snapshot.shell, .planned = &.{.{
             .call_id = path,
             .args = .{ .command = try a.print("echo test > {s}", .{path}) },
@@ -2559,6 +2623,7 @@ test "turn files keep each head across immediate tool dispatch and a back-to-bac
         try Turn.reportCommit(&r, committed);
         head.* = committed.head;
         r.closeFiles();
+        try r.capture.posted.wait(t.io);
     }
     r.shutdownFiles();
     for (heads, paths) |head, path| {
@@ -2632,7 +2697,7 @@ test "turn files reject a late baseline and retire unfinished work on its origin
         defer r.session.releaseGuard(g);
         if (case == .next) try tmp.dir.writeFile(t.io, .{ .sub_path = "eof", .data = "" });
         if (case == .late) try tmp.dir.writeFile(t.io, .{ .sub_path = "slow", .data = "" });
-        Files.startFiles(&r);
+        try Files.startFiles(&r);
         if (case != .late) {
             try r.capture.ready.waitTimeout(t.io, limit);
             if (case != .idle) try tmp.dir.writeFile(t.io, .{ .sub_path = "slow", .data = "" });
@@ -2688,7 +2753,7 @@ test "turn files start no worker without a consumer and support a recorder alone
         opts.record_files = record;
         var r = try init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
         defer r.deinit();
-        Files.startFiles(&r);
+        try Files.startFiles(&r);
         try t.expectEqual(record, r.capture.active);
         try t.expectEqual(record, r.capture.worker != null);
     }
@@ -3208,7 +3273,7 @@ test "shutdownFiles awaits an active TurnCapture worker once and drainFiles hand
     defer r.deinit();
     const g = try r.session.begin(a, .human);
     defer r.session.releaseGuard(g);
-    Files.startFiles(&r);
+    try Files.startFiles(&r);
     try t.expect(r.capture.active and r.capture.worker != null and r.capture.worker.?.any_future != null);
     const committed = try r.session.commit(g, &.{.{ .model_turn = .{} }}, 1);
     try Turn.reportCommit(&r, committed);

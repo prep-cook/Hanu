@@ -210,7 +210,7 @@ pub fn Controls(comptime Runtime: type) type {
                 Tasks.refreshTasks(r);
             }
             if (navigate) {
-                Files.retireFiles(r);
+                try Files.retireFiles(r);
                 if (r.session.meta.pending_bg.len != 0) {
                     // First reconcile the foreground on its own head. The requested target
                     // was frozen when the command arrived, before the old branch's results.
