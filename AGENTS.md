@@ -27,6 +27,12 @@ tests/check.sh fast
 - `nightly` adds ReleaseSafe tests and, on Linux, long PTY cases, fixup tests and bounded fuzzing. `nightly --hard-only` runs the 482-second wait case on Linux.
 - For TUI changes, also run `tests/check.sh hc-ui` on Linux. Set `HANU_M3_HC` to a private herdr-core binary for `ui.py`.
 
+## Releasing
+
+1. Run **Release binaries** manually on `main` to test packaging. The run uploads three archives and `SHA256SUMS` without creating a release.
+2. Push a tag on a commit reachable from `main`. Use `v` followed by the exact `.version` in that commit’s `build.zig.zon`. A suffix such as `-alpha` marks the draft as a prerelease.
+3. Download the four draft assets into one directory. Run `sha256sum -c SHA256SUMS` there, review the draft and publish it on GitHub.
+
 ## Changes and commits
 
 - Read [DESIGN](docs/en/DESIGN.md) before changing behavior. Update the contract in the same change: [§1 layers](docs/en/design/1-layers.md), [§5.1 config](docs/en/design/5.1-config.md), [§5.2 TUI](docs/en/design/5.2-tui.md), [§6 invariants](docs/en/design/6-invariants.md), [§7 source layout](docs/en/design/7-source-layout.md). Update resource bounds and phases in the same commit as the code.

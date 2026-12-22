@@ -1,0 +1,89 @@
+name: Release binaries
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-linux
+            runner: ubuntu-24.04
+          - target: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - target: aarch64-macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require a matching version on main
+        if: github.event_name == 'push'
+        run: |
+          version=$(sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p' build.zig.zon)
+          [[ $GITHUB_REF_NAME == "v$version" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ||
+            { echo "Expected tag v$version" >&2; exit 1; }
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main ||
+            { echo 'Tagged commit is not on main' >&2; exit 1; }
+      - name: Build and smoke-test the archive
+        run: |
+          bash tests/ci/install-zig.sh "$RUNNER_TEMP/zig-tool"
+          export PATH="$RUNNER_TEMP/zig-tool:$PATH" HANU_ZIG_PKG_DIR="$RUNNER_TEMP/zig-pkg"
+          mkdir -p "$HANU_ZIG_PKG_DIR"
+          ZIG_LOCAL_PKG_DIR="$HANU_ZIG_PKG_DIR" zig build --fetch=all
+          tests/ci/package.sh "${{ matrix.target }}" --smoke
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ matrix.target }}
+          path: zig-out/release/*.tar.gz
+          if-no-files-found: error
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - &download
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          merge-multiple: true
+      - run: |
+          archives=(hanu-*.tar.gz)
+          test "${#archives[@]}" -eq 3
+          sha256sum "${archives[@]}" > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: checksums
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - *download
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          tag=$GITHUB_REF_NAME
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha) == "$GITHUB_SHA" ]]
+          prerelease=false
+          if [[ $tag == *-* ]]; then prerelease=true; fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "$tag" --prerelease="$prerelease" hanu-*.tar.gz SHA256SUMS
