@@ -4,6 +4,7 @@ const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
+const i18n = @import("i18n.zig");
 const Doc = @import("render_text.zig");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
@@ -62,22 +63,27 @@ pub fn settled(s: *const View, id: m.task.Id) ?*const cells.Block {
     return null;
 }
 
-/// In narrow rows retain cuts (cause and saved offset) and I/O failures;
-/// either implies an incomplete log.
-pub fn archiveText(a: A, p: m.task.Progress, brief: bool) ![]const u8 {
+/// The dock and Progress need no archive column or row for a silent task.
+pub fn visibleArchive(progress: ?m.task.Progress) ?m.task.Progress {
+    const p = progress orelse return null;
+    return if (p.observed_bytes != 0 or p.log_incomplete or p.cut != null or p.archive_error != null) p else null;
+}
+
+/// Narrow rows keep cuts and I/O failures ahead of byte counts.
+pub fn archiveText(a: A, lang: m.Language, p: m.task.Progress, brief: bool) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(a);
     const w = &text.writer;
     if (!brief or (p.cut == null and p.archive_error == null)) {
-        try m.feedback.writeArchiveStatus(w, p);
-        return text.written();
+        try @import("panel/pager.zig").writeStatus(w, lang, p);
+    } else {
+        const words = &i18n.of(lang).viewer;
+        if (p.cut) |cause| try w.print("{s} {t}@{d}", .{ words.cut, cause, p.cut_offset.? });
+        if (p.archive_error) |err| try w.print("{s}{s}: {t}", .{ if (p.cut != null) kit.glyph.sep else "", i18n.of(lang).chat.io_failure, err });
     }
-    if (p.cut) |cause| try w.print("cut {t}@{d}", .{ cause, p.cut_offset.? });
-    if (p.archive_error) |err| try w.print("{s}I/O failure: {t}", .{ if (p.cut != null) kit.glyph.sep else "", err });
     return text.written();
 }
 
-/// Archive facts in muted, a cut or incomplete log in warning, an I/O
-/// failure in error.
+/// Archive facts in muted, a cut or incomplete log in warning, an I/O failure in error.
 pub fn archiveColor(pal: *const theme.Palette, p: m.task.Progress) v.Color {
     if (p.archive_error != null) return pal.@"error";
     return if (p.cut != null or p.log_incomplete) pal.warning else pal.muted;
@@ -255,6 +261,7 @@ pub const Dock = struct {
     count: usize = 0,
     unknown: usize = 0,
     inputs: u16 = 0,
+    commands: bool = true,
 
     /// Above `edge`, keeping `keep` rows for the transcript and the status row.
     pub fn layout(edge: u16, view: *const View, queued: usize, keep: u16) Dock {
@@ -275,7 +282,8 @@ pub const Dock = struct {
 
 pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const pal = s.palette();
-    const Row = struct { mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, word: []const u8, label: []const u8, out: []const u8, facts: ?m.task.Progress, color: v.Color };
+    const words = &i18n.of(s.lang).chat;
+    const Row = struct { cancel: bool, mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, word: []const u8, label: []const u8, out: []const u8, facts: ?m.task.Progress, color: v.Color };
     const overflow = d.rows != 0 and d.count > @min(d.rows, s.tasks.len);
     const shown = d.rows - @as(u16, @intFromBool(overflow));
     if (overflow) _ = kit.dim(pal, w, d.top + shown, 0, try a.print("+{d}", .{d.count - shown}));
@@ -289,15 +297,18 @@ pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
         const live = task.state == .running or task.state == .cancel_requested;
         const timed = live and s.status == .working;
         const elapsed = if (timed) @max(0, tick - task.start_ms.?) else 0;
+        const viewer = &i18n.of(s.lang).viewer;
+        const facts = if (task.archive_pending) null else visibleArchive(task.progress);
         const label: []const u8 = switch (task.state) {
-            .staged => "staged",
-            .running => if (timed) "running" else "waiting",
-            .ready => "ready",
-            .cancel_requested => if (task.cancel_staged) "cancel staged" else "cancel requested",
-            .unknown => "unknown",
+            .staged => viewer.staged,
+            .running => if (timed) viewer.running else words.waiting,
+            .ready => words.ready,
+            .cancel_requested => if (task.cancel_staged) words.cancel_staged else words.requested,
+            .unknown => viewer.unknown,
         };
-        const clock = if (task.state == .unknown) "" else if (timed) try a.print(" {s}/{d}s", .{ try cells.duration(a, @intCast(elapsed)), task.timeout_s }) else try a.print(" · timeout {d}s", .{task.timeout_s});
+        const clock = if (task.state == .unknown) "" else if (timed) try a.print(" {s}/{d}s", .{ try cells.duration(a, @intCast(elapsed)), task.timeout_s }) else try a.print(" · {s} {d}s", .{ words.timeout, task.timeout_s });
         const row: Row = .{
+            .cancel = task.state == .running or task.state == .staged,
             .mark = if (task.state == .unknown) kit.glyph.warn else kit.glyph.task,
             .id = try task.id.text(a),
             .cmd = try Doc.single(a, mem.sliceTo(&task.command, 0)),
@@ -305,7 +316,7 @@ pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
             .word = if (timed) try a.print("{s}{s}", .{ label, clock }) else label,
             .label = label,
             .out = if (live) try Doc.single(a, taskTail(s, task.id)) else "",
-            .facts = if (task.archive_pending) null else task.progress,
+            .facts = facts,
             .color = switch (task.state) {
                 .unknown => pal.@"error",
                 .cancel_requested => pal.warning,
@@ -322,16 +333,17 @@ pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
     const min_cmd = @min(widths[2], 8);
     // Keep archive facts whole before shrinking commands below 8 columns.
     // Drop command and static timeout, abbreviate facts, then drop the live clock.
-    var facts_w = try factsWidth(a, rows[0..n], false);
+    var facts_w = try factsWidth(a, s.lang, rows[0..n], false);
     const narrow = facts_w != 0 and cmd_x + min_cmd + 2 + widths[3] + 2 + facts_w > w.width;
-    if (narrow) facts_w = try factsWidth(a, rows[0..n], true);
+    if (narrow) facts_w = try factsWidth(a, s.lang, rows[0..n], true);
     const clocked = !narrow or cmd_x + widths[4] + 2 + facts_w <= w.width;
     const state_w = if (!narrow) widths[3] else if (clocked) widths[4] else widths[5];
     const tail_w: u16 = if (facts_w == 0) 0 else facts_w + 2;
     // One layout for every row: all of them stop short of the first row's
     // hint, which archive facts may displace.
-    const reserve = if (facts_w == 0) 0 else cmd_x + min_cmd + 2 + state_w + tail_w;
-    const right = if (n != 0 and w.width >= 60) kit.hintsRight(pal, w, d.top, &.{"/bg to manage"}, reserve, .default) orelse w.width else w.width;
+    const reserve = cmd_x + min_cmd + 2 + state_w + tail_w + 2;
+    const right = if (n != 0 and w.width >= 60 and w.width -| reserve >= theme.width(words.manage)) w.width - theme.width(words.manage) else w.width;
+    if (d.commands and right < w.width) _ = kit.hints(pal, w, d.top, right, &.{words.manage}, .default);
     const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
     // The command gives way first, down to 8 columns, to keep the state whole.
     const cmd_w = if (narrow) 0 else @max(@min(widths[2], 40, line.width -| (cmd_x + 2 + widths[3] + tail_w)), min_cmd);
@@ -343,16 +355,30 @@ pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
         _ = pal.write(line, y, id_x, row.id, .{ .fg = pal.subtle });
         if (cmd_w != 0) _ = pal.write(theme.strip(line, 0, cmd_x + cmd_w), y, cmd_x, row.cmd, .{ .fg = pal.text });
         const edge = pal.write(line, y, state_x, if (!narrow) row.state else if (clocked) row.word else row.label, .{ .fg = row.color });
-        if (row.facts) |p| _ = pal.write(line, y, facts_x, try archiveText(a, p, narrow), .{ .fg = archiveColor(pal, p) });
+        if (row.facts) |p| _ = pal.write(line, y, facts_x, try archiveText(a, s.lang, p, narrow), .{ .fg = archiveColor(pal, p) });
         const out_x = @max(edge, state_x + state_w) + 2 + tail_w;
-        if (row.out.len != 0 and line.width > edge + 4 + tail_w) _ = kit.dim(pal, line, y, out_x, row.out);
+        var end = out_x;
+        if (row.out.len != 0 and line.width > edge + 4 + tail_w) end = kit.dim(pal, line, y, out_x, row.out) +| 2;
+        // Use only the blank space after the last output; never shrink a column.
+        if (!d.commands or end >= line.width) continue;
+        var hints: [2][]const u8 = undefined;
+        var count: usize = 0;
+        if (row.cancel) {
+            hints[count] = try a.print("/bg cancel {s}", .{row.id});
+            count += 1;
+        }
+        if (row.facts != null) {
+            hints[count] = try a.print("/pager {s}", .{row.id});
+            count += 1;
+        }
+        _ = kit.hintsRight(pal, line, y, hints[0..count], end, .default);
     }
 }
 
-fn factsWidth(a: A, rows: anytype, brief: bool) !u16 {
+fn factsWidth(a: A, lang: m.Language, rows: anytype, brief: bool) !u16 {
     var width: u16 = 0;
     for (rows) |row| if (row.facts) |p| {
-        width = @max(width, theme.width(try archiveText(a, p, brief)));
+        width = @max(width, theme.width(try archiveText(a, lang, p, brief)));
     };
     return width;
 }

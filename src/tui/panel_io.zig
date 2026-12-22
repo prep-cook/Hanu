@@ -132,7 +132,7 @@ pub fn PanelIO(comptime App: type) type {
             s.closeOverlay();
             // confirmModel reserved this storage before the write.
             s.view.clearFeedback();
-            s.view.hint.clearRetainingCapacity();
+            s.view.clearHint();
             s.view.hint.appendSliceAssumeCapacity(text);
         }
 

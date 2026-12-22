@@ -28,7 +28,7 @@ pub fn Commands(comptime App: type) type {
             const selected = if (call) |c| (if (c.raw < count or s.overlay.? == .logs) c.raw else 0) else history.visibleCall(&s.view, vp) orelse count -| 1;
             if (count == 0 and origin == null) {
                 s.closeOverlay();
-                try s.view.note("No Bash card in this history");
+                try s.view.note(s.view.words().no_call);
                 return false;
             }
             if (mode == .logs or (mode == .smart and count > 1)) {
@@ -84,7 +84,7 @@ pub fn Commands(comptime App: type) type {
                 if (text.len > prefix.len) return s.editor.set(s.a, text);
             };
             if (std.mem.cutPrefix(u8, prefix, "/theme ")) |partial| {
-                const names = theme.listNames(s.io, s.config_dir) catch return s.note("Cannot list themes");
+                const names = theme.listNames(s.io, s.config_dir) catch return s.note(s.view.words().list_themes);
                 for (names.items[0..names.len]) |*name| {
                     if (name.len <= partial.len or !std.mem.startsWith(u8, name.text(), partial)) continue;
                     var buf: [64]u8 = undefined;
@@ -102,7 +102,7 @@ pub fn Commands(comptime App: type) type {
                     }
                 }
             }
-            try s.note("no completion");
+            try s.note(s.view.words().completion);
         }
 
         pub fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 {
@@ -130,7 +130,7 @@ pub fn Commands(comptime App: type) type {
             const ui = &s.view;
             const b = (try ui.copyBash()) orelse return;
             const total = b.total;
-            const arc = @import("panel/pager.zig").open(s.a, s.engine, ui.lang, b.archive.?, null) catch return ui.showFeedback("Cannot open Bash log");
+            const arc = @import("panel/pager.zig").open(s.a, s.engine, ui.lang, b.archive.?, null) catch return ui.showFeedback(s.view.words().open_log);
             defer arc.close(s.a);
             var doc: @import("render_text.zig") = .{};
             defer doc.deinit(s.a);
@@ -139,10 +139,10 @@ pub fn Commands(comptime App: type) type {
             const result = arc.complete(s.a, total, &doc);
             ui.mutex.lockUncancelable(s.io);
             result catch |err| return ui.showFeedback(switch (err) {
-                error.SizeMismatch => "Cannot copy: Bash log size mismatch",
+                error.SizeMismatch => s.view.words().size_mismatch,
                 error.ClipboardTooLarge => i18n.of(ui.lang).viewer.copy_limit,
-                error.EndOfStream => "Cannot copy: short read of Bash log",
-                else => "Cannot read Bash log",
+                error.EndOfStream => s.view.words().short_read,
+                else => s.view.words().read_log,
             });
             try ui.copyDoc(&doc, doc.text.items);
         }
@@ -183,23 +183,23 @@ pub fn Commands(comptime App: type) type {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 if (std.mem.eql(u8, arg, "bash")) try copyBash(s) else s.view.copyCommand(arg) catch |err| switch (err) {
-                    error.InvalidCopyArgument => return s.view.showFeedback("Usage: /copy [code|bash]"),
+                    error.InvalidCopyArgument => return s.view.notify(.copy_usage),
                     else => return err,
                 };
             } else if (localArg(line, "/theme")) |arg| {
                 // Only the TTY owner switches themes. Do file I/O outside the view lock,
                 // including for the current name so that resubmitting reloads it.
-                const names = if (arg.len == 0) theme.listNames(s.io, s.config_dir) catch return s.note("Cannot list themes") else null;
+                const names = if (arg.len == 0) theme.listNames(s.io, s.config_dir) catch return s.note(s.view.words().list_themes) else null;
                 const name = if (names) |*list| list.next(s.view.ui.active.name.text()) else arg;
                 const active = theme.load(s.a, s.io, s.config_dir, name) catch |err| switch (err) {
-                    error.InvalidTheme => return s.note("Invalid theme; check name or JSON"),
+                    error.InvalidTheme => return s.note(s.view.words().bad_theme),
                     else => return err,
                 };
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 s.view.ui.active = active;
                 var buf: [64]u8 = undefined;
-                try s.view.note(try std.fmt.bufPrint(&buf, "theme: {s}", .{name}));
+                try s.view.note(try std.fmt.bufPrint(&buf, "{s}{s}", .{ s.view.words().theme, name }));
             } else if (std.mem.eql(u8, line, "/exit")) {
                 s.quitting = true; // as a second Ctrl+C on an empty draft
             } else if (std.mem.eql(u8, line, "/resume")) {
@@ -213,7 +213,7 @@ pub fn Commands(comptime App: type) type {
                 s.overlay = .{ .help = .{} };
             } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
                 const path = std.mem.trim(u8, line[6..], " ");
-                if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.note("Usage: /image PATH (local file)");
+                if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.notify(.image_usage);
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 try s.view.previewImage(path);
@@ -223,16 +223,16 @@ pub fn Commands(comptime App: type) type {
                 if (id.len == 0) {
                     if (!try openLog(s, .pager)) return;
                 } else {
-                    const task = m.task.Id.parse(id) catch return s.view.note("Usage: /pager bg-EPOCH-CALL-OP");
+                    const task = m.task.Id.parse(id) catch return s.view.notify(.pager_usage);
                     // A settled result reads only its verified file; a live task its
                     // own archive by full ID, never the slot's next occupant.
                     var path: [128]u8 = undefined;
                     const next = if (task_view.settled(&s.view, task)) |b|
                         overlays.backgroundPager(s.a, s.engine, s.view.lang, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
                     else if (task_view.findTask(&s.view, task)) |row| blk: {
-                        const facts = row.progress orelse return s.view.note("No archive yet: the task has not started");
+                        const facts = row.progress orelse return s.view.note(s.view.words().no_archive_yet);
                         break :blk overlays.backgroundPager(s.a, s.engine, s.view.lang, try Worker.livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
-                    } else return s.view.note("No background task or result for that ID");
+                    } else return s.view.note(s.view.words().no_task);
                     s.closeOverlay();
                     s.overlay = next;
                 }
@@ -246,24 +246,24 @@ pub fn Commands(comptime App: type) type {
                 else if (std.mem.eql(u8, line, "/context"))
                     .{ .inspect = .context }
                 else
-                    rt.control(line) catch return s.note("Invalid control; see /help");
+                    rt.control(line) catch return s.notify(.invalid);
                 var temp = std.heap.ArenaAllocator.init(s.a);
                 defer temp.deinit();
                 if (cmd == null) {
                     const msg = if (std.mem.eql(u8, line, "/skill") or std.mem.startsWith(u8, line, "/skill "))
-                        (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.note("Type /skill and press Tab to complete a skill name")
+                        (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.notify(.skill_hint)
                     else
                         (try compactPrompt(temp.allocator(), line)) orelse raw;
-                    if (msg.len > Editor.limit or raw.len > Editor.limit) return s.note("Message exceeds 64 KiB; not sent");
+                    if (msg.len > Editor.limit or raw.len > Editor.limit) return s.note(s.view.words().too_long);
                     if (s.worker != null or s.engine.steered != 0 or s.engine.mail().tail != 0) {
                         cmd = .{ .enqueue = .{ .text = msg, .raw = if (msg.ptr == raw.ptr) null else raw } };
                     } else try Worker.startTurn(s, .human, msg);
                 }
                 if (cmd) |c| {
                     const accepted = Worker.ctl(s, c) catch |err| switch (err) {
-                        error.QueueFull => return s.note("input queue full; not sent"),
-                        error.SteeringFull => return s.note("Steering queue full (16); not sent"),
-                        error.MessageTooLong => return s.note("Message exceeds 64 KiB; not sent"),
+                        error.QueueFull => return s.note(s.view.words().queue_full),
+                        error.SteeringFull => return s.note(s.view.words().steering_full),
+                        error.MessageTooLong => return s.note(s.view.words().too_long),
                         else => return err,
                     };
                     if (!accepted) {
@@ -283,15 +283,15 @@ pub fn Commands(comptime App: type) type {
             const a = ar.allocator();
             const dir = s.engine.sessionDir();
             if (arg.len == 0) {
-                const name = rt.inventory.readName(a, s.io, dir) catch return s.note("Cannot read the session name");
-                return s.note(if (name) |n| try a.print("name: {s}", .{n}) else "No name · /rename NAME sets one");
+                const name = rt.inventory.readName(a, s.io, dir) catch return s.note(s.view.words().read_name);
+                return if (name) |n| s.note(try a.print("{s}{s}", .{ s.view.words().name, n })) else s.notify(.no_name);
             }
-            if (!rt.inventory.validName(arg)) return s.note("Invalid name: use " ++ rt.inventory.name_rule);
-            rt.inventory.writeName(s.io, dir, arg) catch |err| return s.note(try a.print("Cannot rename: {t}", .{err}));
+            if (!rt.inventory.validName(arg)) return s.note(s.view.words().invalid_name);
+            rt.inventory.writeName(s.io, dir, arg) catch |err| return s.note(try a.print("{s}{t}", .{ s.view.words().rename_failed, err }));
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             try s.view.session_name.replaceRange(s.a, 0, s.view.session_name.items.len, arg);
-            try s.view.note(try a.print("renamed: {s}", .{arg}));
+            try s.view.note(try a.print("{s}{s}", .{ s.view.words().renamed, arg }));
         }
     };
 }

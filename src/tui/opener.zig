@@ -27,7 +27,7 @@ pub fn Opener(comptime App: type) type {
 
         fn copyLink(s: *App, uri: []const u8, remote: bool) !void {
             try s.view.enqueueCopy(uri);
-            try s.view.showFeedback(if (remote) "copied link (remote/no display)" else "copied link (opener unavailable)");
+            try s.view.showFeedback(if (remote) s.view.words().link_remote else s.view.words().link_fallback);
         }
 
         fn spawnOpener(s: *App, uri: []const u8) !std.process.Child {
@@ -73,7 +73,7 @@ pub fn Opener(comptime App: type) type {
                 if (id == s.view.feedback_id) {
                     if (result) |ok| {
                         s.view.clearFeedback();
-                        s.view.feedback.print(s.a, "{s} {s}", .{ if (ok) "opened" else "open failed", uri }) catch {};
+                        s.view.feedback.print(s.a, "{s} {s}", .{ if (ok) s.view.words().link_opened else s.view.words().link_failed, uri }) catch {};
                     } else copyLink(s, uri, false) catch {};
                     s.wake();
                 }
@@ -112,8 +112,8 @@ pub fn Opener(comptime App: type) type {
                     if (!proto.isUrl(uri)) return;
                     s.repaint = true;
                     if (copyOnly(s.engine.base)) return copyLink(s, uri, true);
-                    if (s.opening >= 4) return s.view.showFeedback("Link opener busy");
-                    try s.view.feedback.print(s.a, "opening {s}", .{uri});
+                    if (s.opening >= 4) return s.view.showFeedback(s.view.words().link_busy);
+                    try s.view.feedback.print(s.a, "{s} {s}", .{ s.view.words().link_opening, uri });
                     s.openers.concurrent(s.io, launch, .{ s, uri, s.view.feedback_id }) catch return copyLink(s, uri, false);
                     s.opening += 1;
                 },

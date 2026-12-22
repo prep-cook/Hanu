@@ -43,7 +43,7 @@ def main():
     with Lab('progress', reply) as lab, Terminal('progress') as term:
         at = term.submit('make a plan', end='working')
         row = status(term, 'todo 1/3')
-        assert re.search(r'esc to interrupt · todo 1/3 ▸ write exporter tests$', row), row
+        assert re.search(r'Esc to interrupt · todo 1/3 ▸ write exporter tests$', row), row
         print('status row after call two:', row, flush=True)
         time.sleep(1.1)
         pathlib.Path(f'{gate}-2').touch()

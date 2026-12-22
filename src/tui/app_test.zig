@@ -214,7 +214,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
     try s.decoder.feed(&s, "\r");
     try t.expectEqualStrings(draft, s.editor.bytes.items);
     try t.expectEqual(@as(usize, "排队".len), s.editor.cursor);
-    try t.expectEqualStrings("input queue full; not sent", s.view.hint.items);
+    try t.expectEqualStrings("Input queue full; try again", s.view.hint.items);
     try t.expectEqual(1, s.editor.history.items.len);
     try t.expectEqualStrings("/skill sample", s.editor.history.items[0]);
     try s.editor.set(s.a, "/help");
@@ -2143,16 +2143,16 @@ test "real layout commits published cells once and paints the live chrome on the
     try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 13), "◆ Hanu  m · low"));
     try t.expectEqualStrings("❯ Queue another message…", try screenRow(a, win, 11));
     const status = try screenRow(a, win, 9);
-    try t.expect(std.mem.find(u8, status, "echo hello") == null and std.mem.endsWith(u8, status, " · esc to interrupt"));
+    try t.expect(std.mem.find(u8, status, "echo hello") == null and std.mem.endsWith(u8, status, " · Esc to interrupt"));
     try t.expectEqualStrings("❯ request", try screenRow(a, win, 0));
-    try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
+    try t.expectEqualStrings("● Running 1 shell command… (Ctrl+O to expand)", try screenRow(a, win, 2));
     try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
     for (4..9) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
     try projection.update(&app.view, .{ .tool_summary = .{ .id = "x", .output = "hello\n", .code = 0, .failed = false, .bytes = 6, .ms = 3 } });
     try projection.update(&app.view, .{ .published = @fromBackingInt(1) });
     try Frame.paint(&app, a, &out.writer, 14, 60, null);
     try t.expectEqual(2, app.region.tail.items.len);
-    try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
+    try t.expectEqualStrings("● Running 1 shell command… (Ctrl+O to expand)", try screenRow(a, win, 2));
     try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
     for (4..9) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
     try projection.update(&app.view, .{ .answer = "done." });
@@ -3169,7 +3169,7 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     const footer = try screenRow(a, win, 15);
     try s.editor.set(s.a, "/");
     try chrome.render(&s.view, a, win, &s.editor);
-    try t.expectEqualStrings(footer, try screenRow(a, win, 15));
+    try t.expectEqualStrings(std.mem.trimEnd(u8, footer[0..std.mem.find(u8, footer, "Enter send").?], " "), try screenRow(a, win, 15));
     try t.expectEqualStrings("❯ /", try screenRow(a, win, 13));
     // Ten rows: the list fills rows 2..11 above the rule on row 12, starting at its first group.
     // The first row carries the keys flush right.
@@ -3467,7 +3467,7 @@ test "/resume is a bottom panel on the primary screen: the header stays above it
         for (0..cols) |x| try t.expectEqualStrings(kit.glyph.edge, w.readCell(@intCast(x), top).?.char.grapheme);
         try t.expectEqualStrings("  Resume session", try screenRow(a, w, top + 1));
         try t.expectEqualStrings("  ⌕ type to search", try screenRow(a, w, top + 3));
-        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, rows - 1), "esc to close"));
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, rows - 1), "Esc to close"));
         // As many entries as fit: both here.
         var found: usize = 0;
         for (0..rows) |y| {
@@ -4200,21 +4200,21 @@ test "Ctrl+B hint starts strictly after two seconds from spawn without output" {
         s.view.tmux = elapsed == 3000;
         try chrome.render(&s.view, a, w, &.{});
         try t.expectEqual(3, s.view.ui.live_rows);
-        try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, w, 0));
+        try t.expectEqualStrings("● Running 1 shell command… (Ctrl+O to expand)", try screenRow(a, w, 0));
         try t.expectEqualStrings("  ⎿  $ sleep 30", try screenRow(a, w, 1));
         try t.expectEqualStrings("❯ Queue another message…", try screenRow(a, w, 9));
         const status = try screenRow(a, w, 7);
         if (elapsed <= 2000) {
-            try t.expect(std.mem.endsWith(u8, status, " Wait (↓ 0 tokens) · esc to interrupt"));
+            try t.expect(std.mem.endsWith(u8, status, " Wait (↓ 0 tokens) · Esc to interrupt"));
         } else {
-            try t.expect(std.mem.endsWith(u8, status, "ctrl+b to run in background · esc to interrupt"));
-            try t.expectEqual(@as(usize, if (s.view.tmux) 2 else 1), std.mem.count(u8, status, "ctrl+b"));
+            try t.expect(std.mem.endsWith(u8, status, "Ctrl+B to run in background · Esc to interrupt"));
+            try t.expectEqual(@as(usize, if (s.view.tmux) 2 else 1), std.mem.count(u8, status, "Ctrl+B"));
             try t.expect(std.mem.find(u8, status, "tokens") == null);
         }
     }
     const wide = try Frame.sheet(a, 100, 12);
     try chrome.render(&s.view, a, wide, &.{});
-    try t.expect(std.mem.endsWith(u8, try screenRow(a, wide, 7), " Wait (↓ 0 tokens) · ctrl+b ctrl+b to run in background · esc to interrupt"));
+    try t.expect(std.mem.endsWith(u8, try screenRow(a, wide, 7), " Wait (↓ 0 tokens) · Ctrl+B Ctrl+B to run in background · Esc to interrupt"));
     try projection.update(&s.view, .rollback);
     try t.expect(s.view.movable == null);
 }
@@ -4564,7 +4564,7 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     const w = try Frame.sheet(a, 120, 2);
     try projection.update(&s.view, .{ .status = .{ .working = .{} } });
     try projection.update(&s.view, .{ .reasoning = "thinking" });
-    try chrome.statusLine(&s.view, a, w, 0, s.view.began + 3000, .{});
+    try chrome.statusLine(&s.view, a, w, 0, s.view.began + 3000, .{}, .{});
     try t.expect(std.mem.find(u8, try screenRow(a, w, 0), "thinking with high effort") != null);
 }
 
@@ -4891,12 +4891,12 @@ test "fullscreen keeps a running group just below the prompt and Ctrl+B on statu
         try chrome.render(view, a, win, &s.editor);
         try t.expectEqualStrings("❯ request", try screenRow(a, win, 0));
         try t.expectEqualStrings("", try screenRow(a, win, 1));
-        try t.expectEqualStrings("● Running 1 shell command… (ctrl+o to expand)", try screenRow(a, win, 2));
+        try t.expectEqualStrings("● Running 1 shell command… (Ctrl+O to expand)", try screenRow(a, win, 2));
         try t.expectEqualStrings("  ⎿  $ echo hello", try screenRow(a, win, 3));
         for (4..7) |y| try t.expectEqualStrings("", try screenRow(a, win, @intCast(y)));
         const status = try screenRow(a, win, 7);
         try t.expect(std.mem.find(u8, status, "echo hello") == null);
-        try t.expectEqual(output, std.mem.find(u8, status, "ctrl+b") != null);
+        try t.expectEqual(output, std.mem.find(u8, status, "Ctrl+B") != null);
     }
 }
 
@@ -5170,4 +5170,61 @@ test "logs: the original serial must survive, first click picks and the second o
     try paintHits(&app, a, w);
     try app.decoder.feed(&app, down ++ up);
     try t.expectEqualStrings("one", app.overlay.?.pager.text.body.text.items);
+}
+
+test "chat command labels match Enter completion, /help and the open transcript" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    defer s.closeOverlay();
+    for ([_]u16{ 60, 120 }) |cols| {
+        var screen = try v.Screen.init(a, .{ .cols = cols, .rows = 20, .x_pixel = 0, .y_pixel = 0 });
+        const w: v.Window = .{ .screen = &screen, .width = cols, .height = 20, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+        try chrome.render(&s.view, a, w, &s.editor);
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 17), "/help for keys") != null);
+        try s.decoder.feed(&s, "/help\r");
+        try t.expect(s.overlay.? == .help);
+        try s.decoder.feed(&s, "q/br");
+        try chrome.render(&s.view, a, w, &s.editor);
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 14), "Enter complete") != null);
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings("/branch ", s.editor.bytes.items);
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, "\x0f");
+        try t.expect(s.overlay.? == .transcript);
+        try s.decoder.feed(&s, "q");
+    }
+}
+
+test "Chinese chat notices localize only UI text, never a command or a reply" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| for ([_]u16{ 60, 120 }) |cols| {
+        var s = testApp(undefined);
+        s.view.lang = lang;
+        defer s.view.deinit();
+        defer s.editor.deinit(s.a);
+        var screen = try v.Screen.init(a, .{ .cols = cols, .rows = 20, .x_pixel = 0, .y_pixel = 0 });
+        const w: v.Window = .{ .screen = &screen, .width = cols, .height = 20, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+        try s.decoder.feed(&s, "\x03");
+        try chrome.render(&s.view, a, w, &s.editor);
+        const exit = try screenRow(a, w, 15);
+        try t.expect(std.mem.find(u8, exit, "Ctrl+C") != null and std.mem.find(u8, exit, "again") == null);
+        try s.decoder.feed(&s, "/copy\r");
+        try t.expect(std.mem.find(u8, s.view.feedback.items, "answer") == null);
+        try s.decoder.feed(&s, "/logs\r");
+        s.editor.clear(s.a);
+        try t.expect(std.mem.find(u8, s.view.hint.items, "history") == null);
+        const data = "Message Hanu… (ctrl+o to expand)";
+        try projection.update(&s.view, .{ .answer = data });
+        try t.expectEqualStrings(data, s.view.blocks.items[0].doc.text.items);
+        try s.decoder.feed(&s, "/copy\r");
+        try t.expect(std.mem.find(u8, s.view.feedback.items, "copied") == null);
+    };
 }

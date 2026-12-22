@@ -205,7 +205,7 @@ def handover():
     with Lab('move', reply) as lab, Terminal('move', ['advisor']) as term:
         at = term.submit('start a long command', end='working')
         # The file barrier keeps Bash alive through the model's next request.
-        until(term, lambda: shown('ctrl+b to run in background'), 'silent command hint')
+        until(term, lambda: shown('Ctrl+B to run in background'), 'silent command hint')
         os.write(term.fd, b'\x02')
         term.until(at, [term.osc('done')])
         until(term, lambda: shown('Continuing'), 'model continued before exit')

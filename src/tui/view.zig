@@ -21,7 +21,8 @@ const mem = std.mem;
 const View = @This();
 
 /// A held log line, worded as std.log words it.
-pub const Notice = struct { level: std.log.Level, text: []const u8 };
+pub const Notice = struct { level: std.log.Level, text: []const u8, kind: enum { text, api_unconfirmed } = .text };
+pub const Prompt = enum { exit_again, editor_limit, verify, invalid, no_name, skill_hint, pager_usage, image_usage, copy_usage };
 pub const frame_ms = @import("ui.zig").frame_ms;
 const Bytes = std.ArrayList(u8);
 
@@ -88,6 +89,7 @@ cwd: Bytes = .empty,
 cwd_dirty: bool = false,
 pending: Bytes = .empty,
 hint: Bytes = .empty,
+prompt: ?Prompt = null,
 problem: Bytes = .empty,
 done_msg: Bytes = .empty,
 unknown_effects: usize = 0,
@@ -255,16 +257,38 @@ pub fn callAt(s: *const View, ordinal: usize) *const Block {
 pub fn clearFeedback(s: *View) void {
     s.feedback_id +%= 1;
     s.feedback.clearRetainingCapacity();
+    if (s.prompt == .copy_usage) s.prompt = null;
+}
+
+pub fn words(s: *const View) *const i18n.Strings.Chat {
+    return &i18n.of(s.lang).chat;
 }
 
 pub fn note(s: *View, text: []const u8) !void {
     s.clearFeedback();
+    s.prompt = null;
     try put(s.a, &s.hint, text);
+}
+
+pub fn clearHint(s: *View) void {
+    s.hint.clearRetainingCapacity();
+    s.prompt = null;
+}
+
+pub fn notify(s: *View, key: Prompt) !void {
+    const message = switch (key) {
+        inline else => |k| @field(s.words(), @tagName(k)),
+    };
+    if (key == .copy_usage) try s.showFeedback(message) else try s.note(message);
+    s.prompt = key;
 }
 
 /// A log line as a transcript cell.
 pub fn logLine(s: *View, n: Notice) !void {
-    const i = try s.block(.effects, n.text, false);
+    const i = try s.block(.effects, switch (n.kind) {
+        .text => n.text,
+        .api_unconfirmed => s.words().api_warning,
+    }, false);
     s.blocks.items[i].level = n.level;
 }
 
@@ -330,11 +354,11 @@ pub fn copyBash(s: *View) !?*const Block {
     if (s.calls.getLastOrNull()) |i| {
         const b = &s.blocks.items[i];
         if (b.state == .running or b.state == .queued or b.state == .not_started or b.state == .unknown) {
-            try s.showFeedback("Cannot copy: latest Bash has no result");
+            try s.showFeedback(s.words().no_result);
         } else if (b.log_incomplete) {
-            try s.showFeedback("Cannot copy: incomplete Bash output");
+            try s.showFeedback(s.words().copy_incomplete);
         } else if (b.archive != null) return b else try s.copyDoc(&b.doc, b.doc.text.items);
-    } else try s.showFeedback("No Bash output to copy");
+    } else try s.showFeedback(s.words().no_bash);
     return null;
 }
 
@@ -346,9 +370,9 @@ pub fn copyCommand(s: *View, arg: []const u8) !void {
         const text = b.doc.text.items;
         if (mem.trim(u8, text, " \n").len == 0) continue;
         if (arg.len == 0) return s.copyDoc(&b.doc, text);
-        return s.copyDoc(&b.doc, @import("markdown.zig").lastCode(text) orelse return s.showFeedback("No fenced code in last answer"));
+        return s.copyDoc(&b.doc, @import("markdown.zig").lastCode(text) orelse return s.showFeedback(s.words().no_code));
     }
-    return s.showFeedback("No assistant answer to copy");
+    return s.showFeedback(s.words().no_answer);
 }
 
 pub fn emitStatus(s: *View) !void {
@@ -363,7 +387,7 @@ pub fn dropHeld(s: *View) void {
 
 pub fn cellCtx(s: *const View, vp: *const Viewport, a: A, tick: i64) cells.Ctx {
     const cwd = s.shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .running_expand = vp.surface == .chat, .thinking = vp.thinking, .lang = s.lang, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .surface = vp.surface, .thinking = vp.thinking, .lang = s.lang, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",
@@ -438,7 +462,7 @@ pub fn syncUi(s: *View) !void {
     const owner = s.surface(layout.key.surface);
     if (s.selectionChanged(owner)) {
         owner.selection.clear();
-        try s.showFeedback("Selection cancelled: output changed");
+        try s.showFeedback(s.words().selection_changed);
     }
 }
 

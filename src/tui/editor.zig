@@ -9,6 +9,7 @@ const mem = std.mem;
 pub const Action = enum { none, submit, recall, cancel, exit, hint, complete, page_up, page_down, home, end, thinking, card, too_long };
 
 pub const Editor = struct {
+    pub const exit_ms = 1500;
     pub const limit = 64 * 1024;
     pub const undo_depth = 64;
     pub const undo_budget = 1024 * 1024;
@@ -310,19 +311,20 @@ pub const Editor = struct {
     }
 
     /// What the composer shows for paste `slot`.
-    pub fn label(e: *const Editor, buf: *[32]u8, slot: usize) []const u8 {
+    pub fn label(e: *const Editor, buf: *[32]u8, slot: usize, lang: m.Language) []const u8 {
         const text = e.pastes.items[slot];
         const n = lines(text);
+        const words = &@import("i18n.zig").of(lang).chat;
         return (if (n > 1)
-            std.fmt.bufPrint(buf, "[pasted {d} lines]", .{n})
+            std.fmt.bufPrint(buf, "[{s}{s}{d} {s}]", .{ words.pasted_lines, if (lang == .en) " " else "", n, words.lines })
         else
-            std.fmt.bufPrint(buf, "[pasted {d} KiB]", .{(text.len + 1023) / 1024})) catch unreachable;
+            std.fmt.bufPrint(buf, "[{s} {d} KiB]", .{ words.pasted, (text.len + 1023) / 1024 })) catch unreachable;
     }
 
-    // Placeholders are as wide as their labels.
+    // Each translation takes the same columns as the ASCII label (input_test).
     fn cells(e: *const Editor, glyph: []const u8) usize {
         var buf: [32]u8 = undefined;
-        return if (e.token(glyph, 0)) |slot| e.label(&buf, slot).len else v.gwidth.gwidth(glyph, .unicode);
+        return if (e.token(glyph, 0)) |slot| e.label(&buf, slot, .en).len else v.gwidth.gwidth(glyph, .unicode);
     }
 
     /// Marks where a bracketed paste begins; `endPaste` may fold it.
@@ -550,6 +552,11 @@ pub const Editor = struct {
         };
     }
 
+    pub fn exitWait(e: *const Editor, now: i64) i32 {
+        const elapsed = now - (e.armed orelse return 0);
+        return if (elapsed < 0 or elapsed > exit_ms) 0 else @intCast(exit_ms + 1 - elapsed);
+    }
+
     pub fn press(e: *Editor, a: A, k: v.Key, pasted: bool, busy: bool, now: i64) !Action {
         const prev = e.chain;
         e.chain = .none;
@@ -578,7 +585,7 @@ pub const Editor = struct {
                 e.clear(a);
                 return .none;
             }
-            if (e.armed) |ms| if (now - ms >= 0 and now - ms <= 1500) return .exit;
+            if (e.exitWait(now) != 0) return .exit;
             e.armed = now;
             return .hint;
         }

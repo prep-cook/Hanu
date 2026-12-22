@@ -383,20 +383,20 @@ fn renameKey(s: *Sessions, k: v.Key, pasted: bool) Action {
 /// The footer's key hints, in Claude Code's words, built in `buf`.
 fn hintItems(s: *const Sessions, buf: *[7][]const u8) []const []const u8 {
     return switch (s.mode) {
-        .list => if (s.index.visible.items.len == 0 and s.query.len != 0) &.{"esc to clear"} else list: {
+        .list => if (s.index.visible.items.len == 0 and s.query.len != 0) &.{"Esc to clear"} else list: {
             buf.* = .{
-                "space to preview",
-                "enter to resume",
-                if (s.index.filter.range == .projects) "ctrl+a to show this directory" else "ctrl+a to show all projects",
-                if (s.index.filter.branch) "ctrl+b to show all branches" else "ctrl+b to only show current branch",
-                if (s.index.filter.range == .worktrees) "ctrl+w to show this worktree" else "ctrl+w to show all worktrees",
-                "ctrl+r to rename",
-                if (s.query.len != 0) "esc to clear" else "esc to close",
+                "Space to preview",
+                "Enter to resume",
+                if (s.index.filter.range == .projects) "Ctrl+A to show this directory" else "Ctrl+A to show all projects",
+                if (s.index.filter.branch) "Ctrl+B to show all branches" else "Ctrl+B to only show current branch",
+                if (s.index.filter.range == .worktrees) "Ctrl+W to show this worktree" else "Ctrl+W to show all worktrees",
+                "Ctrl+R to rename",
+                if (s.query.len != 0) "Esc to clear" else "Esc to close",
             };
             break :list buf;
         },
-        .preview => &.{ "↑/↓ to scroll", "enter to resume", "esc to go back" },
-        .rename => &.{ "enter to save", "esc to cancel" },
+        .preview => &.{ "↑/↓ to scroll", "Enter to resume", "Esc to go back" },
+        .rename => &.{ "Enter to save", "Esc to cancel" },
     };
 }
 

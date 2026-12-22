@@ -4,6 +4,8 @@ Run `hanu status` in the project directory to preview the model, provider, reaso
 
 `hanu agent --help` and `hanu advisor --help` list all flags (`--effort` is an alias for `--reasoning-effort`); `hanu help OBJECT` covers `session`, `model`, `skill`, `mcp` and `config`; `hanu help mcp [ACTION]` lists the MCP commands or explains one action; `hanu help task` covers background tasks. Every `list` and `show` prints a table; `-f json` suits scripts, and repeatable `-c COLUMN` chooses columns. `hanu config set KEY VALUE` writes the user config; `--project` writes `.hanu/config.json` and refuses the user-only keys listed under Configuration.
 
+In an empty composer, type `/` to browse commands or `/help` to see the keys. Chat shows `Message Hanu… (/ for commands, /help for keys)` when the line fits. The footer shows `Enter send` for a message and `Enter queue` during a turn. Hanu leaves out hints that do not fit.
+
 | Goal | In the TUI |
 |---|---|
 | Send or steer | `Enter` submits (queues as steering while busy); `Alt+Enter` / `Shift+Enter` inserts a newline; `Tab` completes; supports multiline navigation, word editing and input history. `Ctrl+Y` / `Alt+Y` yank text erased by `Ctrl+U/K/W`, `Ctrl+_` undoes, `Ctrl+R` searches input history (type to narrow, `Ctrl+R` or `↑` for older, `Enter` edits the match, `Esc` or `Ctrl+G` keeps the draft). Multi-line paste submits once on `Enter`; a paste of 20+ lines or 2 KiB shows as one `[pasted N lines]` or `[pasted N KiB]` token sent in full. |

@@ -121,7 +121,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
             keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('Message Hanu…')
             assert 'Bash log pager' not in txt and not any(hint in txt for hint in ('^O', '^P', '● idle', '● done'))
-            assert '● Bash(cd known' in txt and 'lines' in txt and '(ctrl+o to expand)' in txt and '╭─ Bash' not in txt and 'PAGER-END' not in txt
+            assert '● Bash(cd known' in txt and 'lines' in txt and '(Ctrl+O to expand)' in txt and '╭─ Bash' not in txt and 'PAGER-END' not in txt
             # Idle: no status row, a breathing row, the composer between rules, the footer.
             rows=txt.splitlines();c=max(i for i,line in enumerate(rows) if line.startswith('❯'))
             assert not rows[c-2].strip(), 'missing transcript breathing row'

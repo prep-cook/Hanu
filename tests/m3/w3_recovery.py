@@ -137,7 +137,7 @@ def crash(lab):
 
 
 def cancel(lab):
-    for name, hint in [('single', 'esc to interrupt'), ('movable', 'ctrl+b to run in background')]:
+    for name, hint in [('single', 'Esc to interrupt'), ('movable', 'Ctrl+B to run in background')]:
         with Terminal(name, ['advisor']) as t:
             t.submit('SINGLE', 'working')
             wait(lambda: (project / 'started').exists(), 'single Bash running')
@@ -251,7 +251,7 @@ def failure(lab):
         at = t.submit('FAIL')
         assert t.osc('done') + b':msg=' in t.raw[at:]
         screen = frame(t)
-        assert '● Bash(printf x >> kept; exit 7) ⎿ exit 7' in screen and ' · 1 exit≠0' in screen, screen
+        assert '● Bash(printf x >> kept; exit 7) (Ctrl+P logs) ⎿ exit 7' in screen and ' · 1 exit≠0' in screen, screen
         t.submit('/rewind root', 'idle')
         screen = frame(t)
         assert WORKSPACE in screen and 'Message Hanu…' in screen and not any(x in screen for x in (SUMMARY, '1 exit≠0', '⎿ exit 7')), screen

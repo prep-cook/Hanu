@@ -73,11 +73,11 @@ def main():
         term.submit('/config', None)
         see(term, 'Write to: User')
         keys(END + UP + b'\r]\r\x13\r', '已儲存')
-        close(term)
+        close(term, '傳訊息給 Hanu')
         term.submit('/status', None)
         see(term, '狀態 · 設定 · 用量 · 統計')
         assert json.loads(user.read_bytes())['language'] == 'zh-TW'
-        close(term)
+        close(term, '傳訊息給 Hanu')
         assert not lab.wires and not lab.posts and not lab.gets
         assert b'fixture-only' not in term.raw
     print('PASS config: staged scalars, CLI parity, scopes, reset, preview and stale save')

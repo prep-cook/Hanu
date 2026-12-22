@@ -274,14 +274,14 @@ test "resume picker: two-line entries, the title, the search and scope lines and
     try testing.expectEqualStrings("    billing split", try rowText(a, w, 21));
     try testing.expectEqualStrings("    5h ago · 667.2KB · bg", try rowText(a, w, 22));
     try testing.expectEqualStrings("    Dec 13 · 20.4MB", try rowText(a, w, 25));
-    try testing.expectEqualStrings("  space to preview · enter to resume · ctrl+a to show all projects · ctrl+b to only show current branch", try rowText(a, w, 28));
-    try testing.expectEqualStrings("  ctrl+w to show all worktrees · ctrl+r to rename · esc to close", try rowText(a, w, 29));
+    try testing.expectEqualStrings("  Space to preview · Enter to resume · Ctrl+A to show all projects · Ctrl+B to only show current branch", try rowText(a, w, 28));
+    try testing.expectEqualStrings("  Ctrl+W to show all worktrees · Ctrl+R to rename · Esc to close", try rowText(a, w, 29));
     // At 80 columns the hints wrap at whole pairs.
     const narrow = try testWindow(a, 80, 30);
     try s.render(a, narrow, pal, "");
-    try testing.expectEqualStrings("  space to preview · enter to resume · ctrl+a to show all projects", try rowText(a, narrow, 27));
-    try testing.expectEqualStrings("  ctrl+b to only show current branch · ctrl+w to show all worktrees", try rowText(a, narrow, 28));
-    try testing.expectEqualStrings("  ctrl+r to rename · esc to close", try rowText(a, narrow, 29));
+    try testing.expectEqualStrings("  Space to preview · Enter to resume · Ctrl+A to show all projects", try rowText(a, narrow, 27));
+    try testing.expectEqualStrings("  Ctrl+B to only show current branch · Ctrl+W to show all worktrees", try rowText(a, narrow, 28));
+    try testing.expectEqualStrings("  Ctrl+R to rename · Esc to close", try rowText(a, narrow, 29));
     // A search shows on its line.
     _ = try s.key(.{ .codepoint = 'r', .text = "readme" }, true);
     try s.render(a, w, pal, "");
@@ -385,7 +385,7 @@ test "resume picker: Space previews the whole transcript in the main view's cell
     try testing.expect(mem.find(u8, text, "All 48 tests pass.") != null);
     try testing.expectEqualStrings(kit.glyph.rule, w.readCell(0, 17).?.char.grapheme);
     try testing.expectEqualStrings("  5h ago · 4 messages", try rowText(a, w, 18));
-    try testing.expectEqualStrings("  ↑/↓ to scroll · enter to resume · esc to go back", try rowText(a, w, 19));
+    try testing.expectEqualStrings("  ↑/↓ to scroll · Enter to resume · Esc to go back", try rowText(a, w, 19));
     try s.render(a, try testWindow(a, 80, 6), pal, "");
     try testing.expect(tv.ui.transcript.selection.port.top > 0);
     _ = try press(&s, v.Key.home);
@@ -432,7 +432,7 @@ test "resume picker: Ctrl+R renames the selection in place; Enter saves a valid 
     const w = try testWindow(a, 80, 20);
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("  " ++ kit.glyph.select ++ " billingv2", try rowText(a, w, 6));
-    try testing.expectEqualStrings("  enter to save · esc to cancel", try rowText(a, w, 19));
+    try testing.expectEqualStrings("  Enter to save · Esc to cancel", try rowText(a, w, 19));
     const act = try press(&s, v.Key.enter);
     try testing.expectEqualStrings("named567", act.rename.pick.id);
     try testing.expectEqualStrings("billingv2", act.rename.name);
@@ -483,7 +483,7 @@ test "resume picker: Ctrl+A asks for every project; entries elsewhere show their
     try testing.expectEqualStrings("    all projects", try rowText(a, w, 4));
     try testing.expectEqualStrings("    1h ago · ~/code/Hanu", try rowText(a, w, 10));
     try testing.expectEqualStrings("    2h ago · ~/work/a-very-long-project-directory-name/sub", try rowText(a, w, 13));
-    try testing.expect(mem.find(u8, try rowText(a, w, 18), "ctrl+a to show this directory") != null);
+    try testing.expect(mem.find(u8, try rowText(a, w, 18), "Ctrl+A to show this directory") != null);
     const narrow = try testWindow(a, 40, 20);
     try s.render(a, narrow, pal, "");
     const cut_row = try rowText(a, narrow, 13);
@@ -519,7 +519,7 @@ test "resume picker: an empty list, a search that matches nothing, and a tiny wi
     try testing.expectEqualStrings("  " ++ kit.glyph.search ++ " qqq", try rowText(a, wide, 3));
     try testing.expectEqualStrings("", try rowText(a, wide, 4));
     try testing.expectEqualStrings("  No sessions match \"qqq\".", try rowText(a, wide, 5));
-    try testing.expectEqualStrings("  esc to clear", try rowText(a, wide, 13));
+    try testing.expectEqualStrings("  Esc to clear", try rowText(a, wide, 13));
     for ([_]u16{ 1, 2, 3, 5, 8 }) |rows| try t2.render(a, try testWindow(a, 20, rows), pal, "");
 }
 
@@ -729,7 +729,7 @@ fn expectHints(a: A, w: v.Window, ctrl_a: []const u8, ctrl_w: []const u8) !void 
     const text = try screenText(a, w);
     for ([_][]const u8{ ctrl_a, ctrl_w }) |hint| try testing.expect(mem.find(u8, text, hint) != null);
     var other: u8 = 0;
-    for ([_][]const u8{ "ctrl+a to show this directory", "ctrl+a to show all projects", "ctrl+w to show this worktree", "ctrl+w to show all worktrees" }) |hint| {
+    for ([_][]const u8{ "Ctrl+A to show this directory", "Ctrl+A to show all projects", "Ctrl+W to show this worktree", "Ctrl+W to show all worktrees" }) |hint| {
         if (mem.find(u8, text, hint) != null) other += 1;
     }
     try testing.expectEqual(2, other);
@@ -768,14 +768,14 @@ test "resume picker: Ctrl+B shows only the current branch and names it on the sc
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("    app · main", try rowText(a, w, 4));
     try testing.expectEqualStrings("    1h ago · main · 2.0KB", try rowText(a, w, 10));
-    try testing.expectEqualStrings("  space to preview · enter to resume · ctrl+a to show all projects · ctrl+b to show all branches · ctrl+w to show all worktrees · ctrl+r to rename", try rowText(a, w, 18));
-    try testing.expectEqualStrings("  esc to close", try rowText(a, w, 19));
+    try testing.expectEqualStrings("  Space to preview · Enter to resume · Ctrl+A to show all projects · Ctrl+B to show all branches · Ctrl+W to show all worktrees · Ctrl+R to rename", try rowText(a, w, 18));
+    try testing.expectEqualStrings("  Esc to close", try rowText(a, w, 19));
     // A search within the branch; no match reads as before.
     try typeText(&s, "topic");
     try testing.expectEqualStrings("", try ids(&s, a));
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("  No sessions match \"topic\".", try rowText(a, w, 5));
-    try testing.expectEqualStrings("  esc to clear", try rowText(a, w, 19));
+    try testing.expectEqualStrings("  Esc to clear", try rowText(a, w, 19));
     // Ctrl+B again shows every branch, keeping the search.
     try testing.expectEqual(Action.none, try ctrl(&s, 'b'));
     try testing.expectEqualStrings("topic1", try ids(&s, a));
@@ -804,7 +804,7 @@ test "resume picker: Ctrl+W shows this repository's worktrees, Ctrl+A every proj
     // Every entry ends with its launch directory, as under Ctrl+A.
     try testing.expectEqualStrings("    1h ago · main · 2.0KB · /r/app", try rowText(a, w, 10));
     try testing.expectEqualStrings("    3h ago · main · 1.0KB · /r/app-wt", try rowText(a, w, 16));
-    try testing.expect(mem.find(u8, try screenText(a, w), "ctrl+w to show this worktree") != null);
+    try testing.expect(mem.find(u8, try screenText(a, w), "Ctrl+W to show this worktree") != null);
     // Ctrl+B and Ctrl+A act on the list already read.
     try testing.expectEqual(Action.none, try ctrl(&s, 'b'));
     try testing.expectEqualStrings("me mainA wt1", try ids(&s, a));
@@ -812,21 +812,21 @@ test "resume picker: Ctrl+W shows this repository's worktrees, Ctrl+A every proj
     try testing.expectEqualStrings("me mainA wt1 other", try ids(&s, a));
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("    all projects · main", try rowText(a, w, 4));
-    try expectHints(a, w, "ctrl+a to show this directory", "ctrl+w to show all worktrees");
+    try expectHints(a, w, "Ctrl+A to show this directory", "Ctrl+W to show all worktrees");
     // Ctrl+W from every project shows the worktrees, and the footer says so.
     try testing.expectEqual(Action.none, try ctrl(&s, 'w'));
     try testing.expectEqual(Range.worktrees, s.index.filter.range);
     try testing.expectEqualStrings("me mainA wt1", try ids(&s, a));
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("    app · main", try rowText(a, w, 4));
-    try expectHints(a, w, "ctrl+a to show all projects", "ctrl+w to show this worktree");
+    try expectHints(a, w, "Ctrl+A to show all projects", "Ctrl+W to show this worktree");
     // Ctrl+A twice: every project, then this directory, from the list already read.
     try testing.expectEqual(Action.none, try ctrl(&s, 'a'));
     try testing.expectEqual(Action.none, try ctrl(&s, 'a'));
     try testing.expectEqual(Range.directory, s.index.filter.range);
     try testing.expectEqualStrings("me mainA", try ids(&s, a));
     try s.render(a, w, pal, "");
-    try expectHints(a, w, "ctrl+a to show all projects", "ctrl+w to show all worktrees");
+    try expectHints(a, w, "Ctrl+A to show all projects", "Ctrl+W to show all worktrees");
     try testing.expectEqualStrings("    1h ago · main · 2.0KB", try rowText(a, w, 10));
     // Ctrl+W on again reads nothing: the list already holds every project.
     try testing.expectEqual(Action.none, try ctrl(&s, 'w'));
@@ -857,7 +857,7 @@ test "resume picker: Ctrl+B and Ctrl+W do nothing outside a repository or on a d
     // The next key clears the reason.
     _ = try press(&s, v.Key.down);
     try s.render(a, w, pal, "");
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 14), "  ctrl+b to only show current branch"));
+    try testing.expect(mem.startsWith(u8, try rowText(a, w, 14), "  Ctrl+B to only show current branch"));
     // A detached HEAD has no branch, but its repository has worktrees.
     const detached = [_]Session{ .{ .id = "me", .first = "this one", .last_ms = noon, .git_worktree = "/r/app", .git_common_dir = "/r/app/.git" }, .{ .id = "x", .first = "older", .last_ms = noon - hour } };
     var t2 = try init(testing.allocator, &detached, .{ .current = "me", .now_ms = noon });
@@ -890,9 +890,9 @@ test "resume picker: line 2 shows a clean branch, and none without one; the foot
     try s.render(a, w, pal, "");
     try testing.expectEqualStrings("    app · main", try rowText(a, w, 4));
     // At 40 columns each pair takes its own row, and none is cut.
-    try testing.expectEqualStrings("  ctrl+b to show all branches", try rowText(a, w, 21));
-    try testing.expectEqualStrings("  ctrl+w to show all worktrees", try rowText(a, w, 22));
-    try testing.expectEqualStrings("  ctrl+r to rename · esc to close", try rowText(a, w, 23));
+    try testing.expectEqualStrings("  Ctrl+B to show all branches", try rowText(a, w, 21));
+    try testing.expectEqualStrings("  Ctrl+W to show all worktrees", try rowText(a, w, 22));
+    try testing.expectEqualStrings("  Ctrl+R to rename · Esc to close", try rowText(a, w, 23));
     for (0..w.height) |y| try testing.expect(theme.width(try rowText(a, w, @intCast(y))) <= 40);
 }
 

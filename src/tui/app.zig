@@ -141,6 +141,12 @@ pub fn note(s: *App, msg: []const u8) !void {
     try s.view.note(msg);
 }
 
+pub fn notify(s: *App, key: View.Prompt) !void {
+    try s.view.mutex.lock(s.io);
+    defer s.view.mutex.unlock(s.io);
+    try s.view.notify(key);
+}
+
 /// Take a copy while the TTY owns the view. A worker never changes selection.
 pub fn modelCatalog(s: *App, a: A) !ModelChoice.Catalog {
     const service = s.selection.?;
@@ -299,7 +305,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 s.loan = null; // claim won, or this key revokes it before touching the editor
                 s.view.clearFeedback();
                 // Dismiss transient hints with the next input, without an idle timer.
-                s.view.hint.clearRetainingCapacity();
+                s.view.clearHint();
                 opening = s.opened.load(.monotonic);
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
@@ -392,10 +398,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                 },
                 .recall => try Worker.recall(s),
                 .exit => s.quitting = true,
-                .hint => try s.note("Ctrl-C again within 1.5s to exit"),
+                .hint => try s.notify(.exit_again),
                 .cancel => _ = try Worker.ctl(s, .cancel),
                 .complete => try Commands.complete(s),
-                .too_long => try s.note("editor limit: 64 KiB"),
+                .too_long => try s.notify(.editor_limit),
                 else => {
                     try s.view.mutex.lock(s.io);
                     defer s.view.mutex.unlock(s.io);
@@ -565,6 +571,12 @@ pub fn loop(s: *App, initial: ?[]const u8) !void {
                 s.repaint = true;
                 continue;
             }
+        }
+        // Even an otherwise idle terminal needs one frame when Ctrl+C expires.
+        if (s.editor.armed != null) {
+            const left = s.editor.exitWait(s.view.now());
+            if (left == 0) s.editor.armed = null;
+            timeout = if (timeout < 0) left else @min(left, timeout);
         }
         if (s.decoder.len != 0 and !s.decoder.pasting) {
             const left: i32 = @intCast(std.math.clamp(s.esc_at - Io.Clock.awake.now(s.io).toMilliseconds(), 0, 1000));

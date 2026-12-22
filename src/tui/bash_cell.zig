@@ -7,6 +7,7 @@ const command = @import("command.zig");
 const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
+const substitute = @import("turn_status.zig").substitute;
 const activity = @import("bash_activity.zig");
 const i18n = @import("i18n.zig");
 const A = std.mem.Allocator;
@@ -145,35 +146,36 @@ pub fn Bash(comptime C: type) type {
             var p = try outputBody(b, c);
             // The viewer shows retained output; the archive opens from /logs.
             if (b.archive != null and b.finished() and c.fold == .expanded)
-                p.fold = .{ .text = try c.a.print(kit.glyph.ellipsis ++ " full log · {s} (ctrl+p for logs)", .{try C.bytes(c.a, b.total)}), .style = .{ .fg = c.pal.muted } };
+                p.fold = .{ .text = try c.a.print(kit.glyph.ellipsis ++ " {s} · {s}", .{ i18n.of(c.lang).chat.full_log, try C.bytes(c.a, b.total) }), .style = .{ .fg = c.pal.muted } };
             return p;
         }
 
         fn outputBody(b: *const Block, c: Ctx) !C.Body {
             const pal = c.pal;
             const n = b.lines();
+            const words = &i18n.of(c.lang).chat;
             const quiet: v.Style = .{ .fg = pal.subtle };
             const fold = c.fold;
             switch (b.state) {
                 .queued => return .{},
-                .not_started => return .{ .label = .{ .text = "not started", .style = .{ .fg = pal.muted } } },
+                .not_started => return .{ .label = .{ .text = words.not_started, .style = .{ .fg = pal.muted } } },
                 .running => return .{ .head = if (fold == .expanded) n else 0, .text = quiet },
                 .handed_to_background => return .{
                     .tail = if (fold == .expanded) n else @min(n, C.ok_lines),
-                    .fold = if (fold != .expanded and n > C.ok_lines) .{ .text = try C.expand(c.a, n - C.ok_lines, true, ""), .style = .{ .fg = pal.muted } } else null,
+                    .fold = if (fold != .expanded and n > C.ok_lines) try C.expand(c, n - C.ok_lines, true, "") else null,
                     .text = quiet,
                 },
                 else => {},
             }
             const hard_style: v.Style = .{ .fg = pal.@"error", .bold = true };
             const issue: ?[]const u8 = switch (b.state) {
-                .timed_out => try c.a.print("timed out after {d}s", .{b.timeout}),
-                .unknown => "outcome unknown",
-                .failed => if (b.code) |code| try c.a.print("exit {d}", .{code}) else "no exit code",
+                .timed_out => try substitute(c.a, words.timed_out, try c.a.print("{d}s", .{b.timeout})),
+                .unknown => words.outcome,
+                .failed => if (b.code) |code| try c.a.print("{s} {d}", .{ i18n.of(c.lang).viewer.exit, code }) else words.no_exit,
                 else => null,
             };
             const label: ?[]const u8 = if (b.log_incomplete)
-                (if (issue) |text| try c.a.print("{s} · output incomplete", .{text}) else "output incomplete")
+                (if (issue) |text| try c.a.print("{s} · {s}", .{ text, words.incomplete_output }) else words.incomplete_output)
             else
                 issue;
             const cancelled = b.state == .cancelled;
@@ -182,20 +184,20 @@ pub fn Bash(comptime C: type) type {
                 const nonzero = !b.hard();
                 const keep: usize = if (cancelled) cancel_lines else if (nonzero) fail_lines else hard_lines;
                 const style: v.Style = if (cancelled) muted else if (nonzero) .{ .fg = pal.@"error" } else quiet;
-                const text = if (!cancelled) label.? else try c.a.print("cancelled after {s}{s}", .{ try C.secs(c.a, b.ms), if (n == 0) "" else " · partial output" });
+                const text = if (!cancelled) label.? else try c.a.print("{s}{s}{s}", .{ try substitute(c.a, words.cancelled, try C.secs(c.a, b.ms)), if (n == 0) "" else kit.glyph.sep, if (n == 0) "" else words.partial });
                 var body: C.Body = .{ .label = .{ .text = text, .style = if (cancelled) muted else hard_style }, .text = style };
                 if (fold == .expanded) body.head = n else {
                     body.tail = @min(n, keep);
-                    if (n > keep) body.fold = .{ .text = try C.expand(c.a, n - keep, true, ""), .style = muted };
+                    if (n > keep) body.fold = try C.expand(c, n - keep, true, "");
                 }
                 return body;
             }
-            if (n == 0) return .{ .label = .{ .text = try c.a.print("(no output) · {s}", .{try C.secs(c.a, b.ms)}), .style = .{ .fg = pal.muted } } };
+            if (n == 0) return .{ .label = .{ .text = try c.a.print("({s}) · {s}", .{ words.empty_output, try C.secs(c.a, b.ms) }), .style = .{ .fg = pal.muted } } };
             if (fold == .expanded or (n <= C.ok_lines and b.archive == null)) return .{ .head = n, .text = quiet };
             const head = @min(n, C.ok_lines);
             const size = if (b.archive != null) try c.a.print(" · {s}", .{try C.bytes(c.a, b.total)}) else "";
-            const more = if (n > head) try C.expand(c.a, n - head, false, size) else try c.a.print(kit.glyph.ellipsis ++ " {s} (ctrl+o to expand)", .{size[kit.glyph.sep.len..]});
-            return .{ .head = head, .fold = .{ .text = more, .style = .{ .fg = pal.muted } }, .text = quiet };
+            const more = if (n > head) try C.expand(c, n - head, false, size) else C.folded(c, try c.a.print(kit.glyph.ellipsis ++ " {s}", .{size[kit.glyph.sep.len..]}));
+            return .{ .head = head, .fold = more, .text = quiet };
         }
 
         /// A group keeps handover receipts and labelled failure tails.
@@ -204,6 +206,7 @@ pub fn Bash(comptime C: type) type {
             if (!b.exceptional()) return .{};
             var p = try bashBody(b, c);
             const label = p.label orelse return p;
+            if (b.failure()) p.label.?.hint = i18n.of(c.lang).viewer.logs;
             const room = b.width -| C.body_x -| theme.width(kit.glyph.sep) -| theme.width(label.text);
             if (room < 8) return p;
             const name = if (b.description.len != 0)
@@ -273,7 +276,8 @@ pub fn Bash(comptime C: type) type {
         pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
             const pal = c.pal;
             if (b.more != 0) {
-                _ = kit.dim(pal, w, y, 2, try c.a.print("+{d} queued", .{b.more}));
+                const x = kit.dim(pal, w, y, 2, try c.a.print("+{d} {s}", .{ b.more, i18n.of(c.lang).chat.queued }));
+                _ = C.action(c, w, y, x, i18n.of(c.lang).activity.expand);
                 return;
             }
             if (b.group.role != .none) return paintGroup(b, c, w, y, j);
@@ -290,6 +294,12 @@ pub fn Bash(comptime C: type) type {
                     x = pal.write(w, y, x, "(", .{ .fg = pal.muted });
                     x = pal.write(w, y, x, b.preview.items, .{ .fg = if (live) pal.muted else pal.tool_cmd });
                     x = pal.write(w, y, x, ")", .{ .fg = pal.muted });
+                }
+                if (c.fold != .expanded and !live) {
+                    const words = i18n.of(c.lang);
+                    if (C.docLines(&b.cmd_doc) > cmd_lines or (b.description.len == 0 and !mem.eql(u8, b.preview.items, b.cmd)))
+                        x = C.action(c, w, y, x, words.activity.expand);
+                    if (b.failure()) _ = C.action(c, w, y, x, words.viewer.logs);
                 }
                 return;
             }
@@ -354,8 +364,7 @@ pub fn Bash(comptime C: type) type {
                 x = kit.separator(pal, w, y, x, .default);
                 x = pal.write(w, y, x, failure, .{ .fg = pal.@"error" });
             }
-            if ((!g.open or c.running_expand) and w.width -| x >= theme.width(text.expand) + 3)
-                _ = kit.dim(pal, w, y, x, try c.a.print(" ({s})", .{text.expand}));
+            _ = C.action(c, w, y, x, text.expand);
         }
 
         /// `● Stop task`, then the task's command and what became of it.

@@ -109,15 +109,13 @@ test "progress: running first, then waiting and failed; finished lines fold into
     try t.expect(mem.startsWith(u8, rows[2], kit.glyph.select ++ " 1  " ++ kit.glyph.call ++ "  main      split the billing module"));
     try t.expect(mem.endsWith(u8, rows[2], "1m50s"));
     try t.expect(mem.startsWith(u8, rows[3], "  2  " ++ kit.glyph.call ++ "  bg-4-1-2  zig build"));
-    // A settled result keeps its archive facts on the row under its own.
-    try t.expectEqualStrings("saved 0/0 B", mem.trim(u8, rows[7], " "));
-    try t.expectEqualStrings("3 done", mem.trim(u8, rows[8], " "));
+    // A silent result has no archive row.
+    try t.expectEqualStrings("3 done", mem.trim(u8, rows[7], " "));
     // Every row puts its title, cell and time in the same columns.
     const title = column(rows[3], "zig build");
     try t.expectEqual(title, column(rows[2], "split"));
     try t.expectEqual(title, column(rows[4], "update the docs"));
-    try t.expectEqual(title, column(rows[7], "saved"));
-    try t.expectEqual(title, column(rows[8], "3 done"));
+    try t.expectEqual(title, column(rows[7], "3 done"));
     const cell = column(rows[4], "staged");
     try t.expectEqual(cell, column(rows[5], "unknown"));
     try t.expectEqual(cell, column(rows[6], "exit 1"));

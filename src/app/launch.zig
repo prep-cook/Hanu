@@ -198,7 +198,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         }
         return error.BaseEnvironmentMismatch;
     } else null;
-    if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
+    if (entry.api == null or entry.api == .unknown) startup.apiUnconfirmed();
     const creating = session == null or parsed.fork;
     const id = if (creating) parsed.new_id orelse try runtime.inventory.newId(arena, init.io) else session.?;
     launch.sid = id;
