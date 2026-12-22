@@ -1,5 +1,5 @@
 """Drive the same painted targets through a PTY and a tmux pane."""
-import os, pathlib, shutil, subprocess, sys
+import os, pathlib, shutil, subprocess, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, click, complete, exe, project, setup, tool, wait
 
@@ -11,12 +11,15 @@ def exercise(send, screen, task):
             return rows if any(needle in row for row in rows) else None
         return wait(found, needle)
 
-    def hit(label, result, *, row=False):
+    def hit(label, result, *, row=False, transition=True):
         rows = screen()
         y = next(i for i, line in enumerate(rows) if label in line) if row else len(rows) - 1
         assert label in rows[y], (label, rows)
         send(click(rows, y, label))
-        return see(result)
+        rows = see(result)
+        if transition and result != chat:
+            time.sleep(.55)
+        return rows
 
     chat = 'Message Hanu'
     close = 'q close'
@@ -30,7 +33,7 @@ def exercise(send, screen, task):
     hit('/ filter', 'Enter apply')
     hit('Enter apply', 'Enter log')
     # The list opens on the last call. The first click must not open the pager.
-    rows = hit('#1 ', '1/3', row=True)
+    rows = hit('#1 ', '1/3', row=True, transition=False)
     assert 'Bash calls' in rows[0] and rows[2].startswith('❯'), rows
     hit('#1 ', 'Bash log pager', row=True)
     hit('c command', 'Bash command')

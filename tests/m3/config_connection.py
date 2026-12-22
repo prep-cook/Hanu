@@ -1,7 +1,7 @@
 """Offline Config: catalog, exact destinations, key lifecycle and relaunch."""
-import base64, json, os, pathlib, re, stat, subprocess, sys
+import base64, json, os, pathlib, re, stat, subprocess, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, exe, project, records, setup
+from fixture import Lab, Terminal, click, exe, project, records, setup
 from settings import close, see
 from config import DOWN, UP, HOME, END
 
@@ -99,6 +99,20 @@ def route_matrix():
     print('PASS #84 trusted profile and normalized URL: control and three mismatches')
 
 
+def click_through(t, first, second, path, result):
+    before = path.read_bytes()
+    rows = see(t, first)
+    button = click(rows, len(rows) - 1, first)
+    rows = keys(t, button, second)
+    assert click(rows, len(rows) - 1, second) == button
+    time.sleep(.06)
+    os.write(t.fd, button)
+    time.sleep(.55)
+    assert second in see(t, second)[-1] and path.read_bytes() == before
+    keys(t, button, result)
+    assert path.read_bytes() != before
+
+
 def http():
     remote = 'http://gateway.invalid/proxy/v1'
     CONFIG.write_text(json.dumps(dict(model='atlas', base_url=remote, extra_headers={'X-Example':'fixture-header'})))
@@ -121,8 +135,7 @@ def http():
         assert before == KEYS.read_bytes()
         assert json.loads(CONFIG.read_bytes())['extra_headers'] == {}
         keys(t, b'/config\r' + KEY + b'\r]]' + DOWN + paste(SECOND) + b'\r' + REVIEW, 'Enter continue')
-        keys(t, b'\r', 'Confirm unencrypted HTTP')
-        keys(t, b'\r', 'Restart now')
+        click_through(t, 'Enter continue', 'Enter allow and save', KEYS, 'Restart now')
         assert json.loads(KEYS.read_bytes())['providers']['responses']['base'] == remote
         assert 'env CUSTOM_TOKEN' in cli('status')
         assert b'env-only-value' not in KEYS.read_bytes() + CONFIG.read_bytes() + t.raw
@@ -227,6 +240,40 @@ def variable_change():
     print('PASS key variable changes: Restart now, Later, resume, fork and private Bash environment')
 
 
+def click_connection(t):
+    def pick(label, expected, *, rapid=False):
+        rows = see(t, label)
+        y = next(i for i, row in enumerate(rows) if label in row and (label != 'Later' or row.strip() == 'Later'))
+        keys(t, click(rows, y, label), expected)
+        if not rapid:
+            time.sleep(.55)
+
+    keys(t, b'/status\r', 'Setting sources')
+    pick('Config', 'Write to: User')
+    pick('API key', 'A nonempty environment', rapid=True)
+    pick('❯ API key', 'Use environment')
+    pick('Save', 'Paste key', rapid=True)
+    pick('Paste key', 'Paste key', rapid=True)
+    keys(t, paste(FIRST), '*****')
+    pick('Enter stage', 'Pending:')
+    pick('Ctrl+S review', 'Enter save')
+    assert not KEYS.exists()
+    pick('Enter save', 'Restart now')
+    pick('Restart now', 'Restart now')
+    pick('Restart now', 'Restart now')
+    pick('Later', 'Later')
+    pick('Enter select', 'Write to: User', rapid=True)
+    assert json.loads(KEYS.read_bytes())['providers']['responses']['key'].encode() == FIRST
+    close(t)
+    assert not t.screen.mouse_modes
+    # In Project the first row is locked, so review and save share a cell.
+    path = project/'.hanu/config.json'
+    keys(t, b'/config\r]' + END + UP * 7 + b'\ra/tmp/skills\r' + BACK + HOME, 'User only')
+    click_through(t, 'Ctrl+S review', 'Enter save', path, 'Saved')
+    close(t)
+    scan(t)
+
+
 def main():
     setup()
     del os.environ['HANU_API_KEY']
@@ -234,6 +281,10 @@ def main():
         (project/'.hanu/config.json').write_text('{}')
         CONFIG.write_text(json.dumps(dict(model='atlas', base_url=lab.base_url)))
         CATALOG.write_text('{"version":1,"models":{"atlas":{"api":"responses","context_budget":0.2500,"context_window":1000}}}')
+        with Terminal('click-connection') as t:
+            click_connection(t)
+        scan(t)
+        KEYS.unlink()
         with Terminal('connection', ['--session-id', 'key-test']) as t:
             keys(t, b'/config\r', 'API key')
             keys(t, KEY + b'\r]]' + DOWN, 'Paste key')

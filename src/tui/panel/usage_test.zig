@@ -1478,3 +1478,32 @@ test "Config choice rows show whole options and cycling hints above a labeled pr
         try testing.expect(!has(try rowText(a, win, win.height - 2), w.price_units));
     };
 }
+
+test "settings clicks: localized Stats range, copy and close fit as whole hints" {
+    const Hit = @import("../hit.zig");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try sessionLog(a, tmp.dir, "p/0", "模型", &.{response(now, 4, 0, 2, 1)}, "");
+    var s: Settings = .{ .tab = .stats };
+    defer s.deinit();
+    s.stats.loaded(try rt.stats.load(testing.allocator, testing.io, tmp.dir, null, now));
+    var h: Hit = .{};
+    for (std.enums.values(m.Language)) |lang| for ([_]u16{ 60, 120 }) |width| {
+        const w = try testWindow(a, width, 20);
+        const words = &@import("../i18n.zig").of(lang).settings;
+        const map = h.begin(w, 1);
+        try s.render(a, w, theme.palette(.main), .{ .lang = lang, .hits = map });
+        const footer = try rowText(a, w, 19);
+        for ([_][]const u8{ words.range, words.stats_copy, words.close }, [_]u21{ 'r', 's', v.Key.escape }) |label, cp| {
+            const i = mem.find(u8, footer, label) orelse return error.MissingHint;
+            const x = theme.width(footer[0..i]);
+            const e = map.at(.{ .kind = .press, .button = .left, .row = 19, .col = x + theme.width(label) - 1 }) orelse return error.MissingTarget;
+            try testing.expect(s.valid(e) and e.cp == cp and e.ctrl == (cp == 's'));
+            try testing.expectEqual(x, e.left);
+            try testing.expectEqual(x + theme.width(label), e.right);
+        }
+    };
+}

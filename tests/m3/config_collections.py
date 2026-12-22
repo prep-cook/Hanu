@@ -76,7 +76,8 @@ def main():
         type_secret(TOKEN)
         keys(b'\r', 'Name already in use')
         assert user.read_bytes() == before
-        keys(BACK + BACK, 'Ctrl+S review')
+        lines = keys(BACK + BACK, 'Enter edit')
+        assert 'Ctrl+S review' not in lines[-1]  # no pending changes
         keys(END + UP * 9 + b'\rademo' + DOWN + b'/never/start' + DOWN + b'PATH=MCP_TEST\r', 'Invalid binding')
         assert user.read_bytes() == before
         keys(HOME + b'\x1b[3~' * 4 + b'KEY' + DOWN, 'KEY=MCP_TEST')

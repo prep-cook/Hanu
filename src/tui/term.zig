@@ -17,9 +17,9 @@ pub fn recover() void {
         Handback.recovered = true;
         const w = tty.writer();
         w.writeAll(v.ctlseqs.csi_u_pop ++ v.ctlseqs.mouse_reset ++ v.ctlseqs.bp_reset) catch {};
-        if (Handback.fullscreen) w.writeAll(v.ctlseqs.sync_reset ++ v.ctlseqs.sgr_reset ++ "\x1b]22;default\x1b\\") catch {};
+        if (Handback.fullscreen) w.writeAll(v.ctlseqs.sync_reset ++ v.ctlseqs.sgr_reset) catch {};
         // Inline reprints also hide the cursor before painting.
-        w.writeAll(v.ctlseqs.rmcup ++ v.ctlseqs.show_cursor) catch {};
+        w.writeAll("\x1b]22;default\x1b\\" ++ v.ctlseqs.rmcup ++ v.ctlseqs.show_cursor) catch {};
         w.flush() catch {};
         if (comptime @hasField(v.Tty, "termios")) posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
     }
@@ -251,14 +251,10 @@ pub fn Terminal(comptime App: type) type {
                     _ = posix.system.fcntl(fd, posix.F.SETFL, flags | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")));
                 }
             };
-            if (!s.view.ui.fullscreen) Frame.finishScreen(s);
             const vx = s.terminal;
             const w = s.tty.writer();
-            if (vx.screen_last.mouse_shape != .default) w.print(v.ctlseqs.osc22_mouse_shape, .{"default"}) catch {};
-            vx.screen.mouse_shape = .default;
-            vx.screen_last.mouse_shape = .default;
-            s.pointer = null;
-            if (s.hits) |hits| hits.invalidate();
+            Frame.resetMouse(s, w) catch {};
+            if (!s.view.ui.fullscreen) Frame.finishScreen(s);
             const unicode = vx.caps.unicode == .unicode and !vx.caps.explicit_width;
             // A failed fullscreen startup before entry enabled no modes.
             // resetState outside alternate would erase primary rows.

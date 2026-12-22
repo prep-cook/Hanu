@@ -5255,3 +5255,393 @@ test "Chinese chat notices localize only UI text, never a command or a reply" {
         try t.expect(std.mem.find(u8, s.view.feedback.items, "copied") == null);
     };
 }
+
+test "primary model and effort clicks address terminal rows, change drafts only and hand back the mouse" {
+    const t = std.testing;
+    const Model = @import("panel/model.zig");
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    var vx = try v.init(t.io, t.allocator, &env, .{});
+    defer vx.deinit(t.allocator, &out.writer);
+    var rows = [_]App.ModelChoice.Row{ .{ .model = "atlas", .effort = .low, .levels = .initMany(&.{ .low, .high }), .context_window = 0, .context_budget = 0, .price = null, .notes = null, .max_tokens = null }, undefined };
+    rows[1] = rows[0];
+    rows[1].model = "月亮";
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.region.deinit();
+    defer app.closeOverlay();
+    app.terminal = &vx;
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    try app.region.start(&vx, &out.writer, 30, 60, 3);
+    for ([_]Model.Mode{ .model, .effort }) |mode| {
+        app.overlay = .{ .model = .{ .form = try Model.Form.init(&rows, "atlas", "atlas", .low, mode), .arena = .init(t.allocator), .versions = @splat(null) } };
+        const f = &app.overlay.?.model.form;
+        for ([_][]const u8{ "月亮", "月亮", "high", "high", "Esc cancel" }) |label| {
+            const model_row = std.mem.eql(u8, label, "月亮");
+            if (mode == .effort and model_row) continue;
+            try Frame.paint(&app, a, &out.writer, 30, 60, null);
+            try t.expect(!vx.state.alt_screen and vx.state.mouse and app.region.origin != 0);
+            var m_: @import("decoder.zig").Mouse = .{ .row = 0, .col = 0, .button = .left, .kind = .press };
+            var found = false;
+            for (0..vx.window().height) |y| {
+                const line = try screenRow(a, vx.window(), @intCast(y));
+                const i = std.mem.find(u8, line, label) orelse continue;
+                m_.row = @intCast(y + app.region.origin);
+                m_.col = theme.width(line[0..i]);
+                found = true;
+                break;
+            }
+            try t.expect(found);
+            try app.event(.{ .mouse = m_ });
+            m_.kind = .release;
+            try app.event(.{ .mouse = m_ });
+            if (model_row) try t.expectEqual(1, f.picker.selected);
+            if (std.mem.eql(u8, label, "high")) try t.expect(f.effort == .high);
+        }
+        try t.expect(app.overlay == null);
+        try Frame.paint(&app, a, &out.writer, 30, 60, null);
+        try t.expect(!vx.state.mouse and hits.current().len == 0);
+    }
+}
+const PanelClicks = struct {
+    app: *App,
+    a: A,
+    win: v.Window,
+
+    threadlocal var ms: i64 = 0;
+
+    fn init(app: *App, a: A, width: u16, height: u16) !PanelClicks {
+        const clock = try a.create(Io.VTable);
+        clock.* = app.view.io.vtable.*;
+        clock.now = struct {
+            fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+                return .fromNanoseconds(ms * std.time.ns_per_ms);
+            }
+        }.now;
+        app.view.io.vtable = clock;
+        return .{ .app = app, .a = a, .win = try Frame.sheet(a, width, height) };
+    }
+
+    fn noWrite(_: *const anyopaque, _: A, _: App.Config.Request) !App.Config.Result {
+        return error.UnexpectedConfigRequest;
+    }
+
+    fn press(p: PanelClicks, label: []const u8, offset: u16) !@import("decoder.zig").Mouse {
+        ms += 500; // Allow time to read the next label.
+        try paintHits(p.app, p.a, p.win);
+        for (0..p.win.height) |row| {
+            const y: u16 = @intCast(row);
+            const line = try screenRow(p.a, p.win, y);
+            const i = std.mem.find(u8, line, label) orelse continue;
+            const x = theme.width(line[0..i]) + offset;
+            var m_: @import("decoder.zig").Mouse = .{ .button = .left, .kind = .press, .row = y, .col = x };
+            if (p.app.hits.?.current().at(m_) == null) continue;
+            try p.app.event(.{ .mouse = m_ });
+            m_.kind = .release;
+            return m_;
+        }
+        std.debug.print("Missing painted label: {s}\n", .{label});
+        return error.MissingControl;
+    }
+    fn click(p: PanelClicks, label: []const u8, offset: u16) !void {
+        const release = try p.press(label, offset);
+        try p.app.event(.{ .mouse = release });
+    }
+};
+
+test "settings clicks: current tab, row, scalar preview, collection selection and review" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    app.config = .{ .ctx = &app, .apply = PanelClicks.noWrite };
+    var rows = [_]App.Config.Row{
+        .{ .group = .appearance, .key = "language", .value = "en", .source = "user", .changed = true, .choices = &.{ "en", "zh-TW", "zh-CN" } },
+        .{ .group = .tools, .key = "skills_dirs", .value = "", .source = "user", .collection = true, .changed = true, .entries = &.{ .{ .name = "/one" }, .{ .name = "/two" } } },
+    };
+    for ([_]u16{ 60, 120 }) |width| {
+        const p = try PanelClicks.init(&app, a, width, 30);
+        app.overlay = .{ .settings = .{ .config = .{ .rows = &rows } } };
+        defer app.closeOverlay();
+        const s = &app.overlay.?.settings;
+        const c = &s.config;
+        try p.click("Config", 1);
+        try t.expect(s.tab == .config);
+        const release = try p.press("skills_dirs", 0);
+        s.tab = .usage;
+        try app.event(.{ .mouse = release });
+        try t.expect(c.selected == 0);
+        s.tab = .config;
+        const old = try p.press("skills_dirs", 0);
+        std.mem.swap(App.Config.Row, &rows[0], &rows[1]);
+        try app.event(.{ .mouse = old });
+        std.mem.swap(App.Config.Row, &rows[0], &rows[1]);
+        try t.expect(c.selected == 0 and c.mode == .list);
+        try p.click("skills_dirs", 0);
+        try t.expect(c.selected == 1 and c.mode == .list);
+        try p.click("skills_dirs", 0);
+        try p.click("/two", 0);
+        try t.expect(c.items.selected == 1 and c.mode == .collection);
+        try p.click("/two", 0);
+        try t.expect(c.mode == .entry);
+        try p.click("/two", 2);
+        try t.expectEqual(2, c.field.cursor);
+        try p.click("Ctrl+B/F", 0);
+        try t.expectEqual(1, c.field.cursor);
+        try p.click("Ctrl+B/F", 7);
+        try t.expectEqual(2, c.field.cursor);
+        try p.click("Ctrl+G", 0);
+        // An action on the old item may not remove the new selection.
+        const drop = try p.press("d remove", 0);
+        c.items.selected = 0;
+        try app.event(.{ .mouse = drop });
+        try t.expect(c.operation == .edit);
+        try p.click("Ctrl+G", 0);
+        try p.click("language", 0);
+        try p.click("Enter edit", 0);
+        try p.click("繁體中文", 3);
+        try t.expect(c.choice.selected == 1);
+        try p.click("Ctrl+G", 0);
+        try p.click("Pending:", 0);
+        try p.click("skills_dirs", 0);
+        try p.click("skills_dirs", 0);
+        try t.expect(c.mode == .review and c.review.selected == 1);
+        const save = try p.press("Enter save", 1);
+        c.review.selected = 0;
+        try app.event(.{ .mouse = save });
+        try t.expect(c.mode == .review and c.notice == .none);
+        try p.click("Ctrl+G", 0);
+        try p.click("Tab/", 1);
+        try t.expect(s.tab == .usage);
+        s.usage.mode = .agents;
+        try p.click("Session", 0);
+        try t.expect(s.usage.mode == .session);
+        s.stats.state = .failed;
+        try p.click("Stats", 0);
+        try p.click("Models", 0);
+        try t.expect(s.stats.mode == .models);
+        try p.click("Esc close", 0);
+        try t.expect(app.overlay == null);
+    }
+}
+
+test "settings clicks: focus only for hidden input, CJK cursor, operations, HTTP and restart" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    app.config = .{ .ctx = &app, .apply = PanelClicks.noWrite };
+    for ([_]u16{ 60, 120 }) |width| {
+        const p = try PanelClicks.init(&app, a, width, 30);
+        app.overlay = .{ .settings = .{ .tab = .config, .config = .{ .rows = &.{.{ .key = "api_key", .source = "", .value = "" }} } } };
+        defer app.closeOverlay();
+        const c = &app.overlay.?.settings.config;
+        try p.click("API key", 0);
+        try p.click("Save", 1);
+        try t.expect(c.net.op == .save);
+        try p.click("Save", 1);
+        try t.expect(c.mode == .connect and c.net.op == .save);
+        try p.click("Paste key", 1);
+        try app.decoder.feed(&app, "\x1b[200~invented\x1b[201~");
+        try p.click("*****", 1);
+        try t.expectEqual(8, c.hidden.line.cursor);
+        try p.click("base_url", 0);
+        try app.decoder.feed(&app, "a台e\u{301}b");
+        try t.expect(c.hidden.line.len == 0 and c.net.op == .keep);
+        try p.click("a台", 2);
+        try t.expectEqual(1, c.field.cursor);
+        try p.click("a台", 4);
+        try t.expectEqual(7, c.field.cursor);
+        App.Config.Connection.edit(c, true);
+        try p.click("Context window", 0);
+        try t.expect(c.net.fieldAt(c.focus) == .context_window);
+        try p.click("Efforts", 0);
+        try app.decoder.feed(&app, "low,high");
+        try p.click("Default effort", 0);
+        try p.click("low" ++ kit.glyph.sep ++ "high", 0);
+        try t.expectEqualStrings("low", c.net.fields.getPtrConst(.default_effort).text());
+        c.mode = .summary;
+        c.net.state.remote = true;
+        try p.click("Enter continue", 0);
+        try t.expect(c.mode == .http);
+        try paintHits(&app, a, p.win);
+        var actions: usize = 0;
+        for (hits.current().entries[0..hits.current().len]) |e| if (e.cp == v.Key.enter) {
+            try t.expect(e.row == 29);
+            actions += 1;
+        };
+        try t.expectEqual(1, actions);
+        // Clicking report text twice cannot approve HTTP.
+        for (0..2) |_| {
+            try app.decoder.feed(&app, "\x1b[<0;3;5M\x1b[<0;3;5m");
+            try paintHits(&app, a, p.win);
+        }
+        try t.expect(c.mode == .http and c.notice == .none);
+        c.busy = true;
+        try paintHits(&app, a, p.win);
+        for (hits.current().entries[0..hits.current().len]) |e| try t.expect(e.cp != v.Key.enter);
+        c.busy = false;
+        c.mode = .restart;
+        try p.click("Restart now", 0);
+        try p.click("Restart now", 0);
+        try t.expect(c.net.restart and c.mode == .restart);
+        const start = try p.press("Enter select", 1);
+        c.net.restart = false;
+        try app.event(.{ .mouse = start });
+        try t.expect(c.mode == .restart);
+        c.net.restart = true;
+        try p.click("Later", 0);
+        try p.click("Enter select", 0);
+        try t.expect(c.mode == .list);
+    }
+}
+
+test "settings clicks: a press at 499 ms cannot approve HTTP or save, one at 500 ms can" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    app.config = .{ .ctx = &app, .apply = PanelClicks.noWrite };
+    const p = try PanelClicks.init(&app, a, 100, 30);
+    for ([_]bool{ true, false }) |http| {
+        app.overlay = .{ .settings = .{ .tab = .config } };
+        defer app.closeOverlay();
+        const c = &app.overlay.?.settings.config;
+        c.rows = &.{
+            .{ .key = "model", .source = "env", .env = "HANU_MODEL", .value = "atlas" },
+            .{ .key = "skills_dirs", .group = .tools, .source = "user", .value = "", .changed = true },
+        };
+        c.mode = if (http) .summary else .list;
+        c.net.state.remote = http;
+        const up = try p.press(if (http) "Enter continue" else "Ctrl+S review", 0);
+        try app.event(.{ .mouse = up });
+        try t.expect(c.mode == if (http) App.Config.Mode.http else App.Config.Mode.review);
+        try paintHits(&app, a, p.win);
+        try t.expectEqual(v.Key.enter, hits.current().at(up).?.cp);
+        var down = up;
+        down.kind = .press;
+        PanelClicks.ms += 499;
+        try app.event(.{ .mouse = down });
+        PanelClicks.ms += 1;
+        try app.event(.{ .mouse = up });
+        try t.expect(c.notice == .none);
+        try app.event(.{ .mouse = down });
+        try app.event(.{ .mouse = up });
+        // The stub rejects the save request.
+        try t.expect(c.notice == .failed);
+    }
+}
+
+test "settings clicks: the collection mask focuses the hidden field without moving its cursor" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    const p = try PanelClicks.init(&app, ar.allocator(), 100, 30);
+    app.overlay = .{ .settings = .{ .tab = .config } };
+    defer app.closeOverlay();
+    const c = &app.overlay.?.settings.config;
+    c.rows = &.{.{ .key = "extra_headers", .source = "user", .value = "", .collection = true }};
+    c.mode = .entry;
+    c.hidden.line.set("invented");
+    const release = try p.press("*****", 1);
+    try t.expect(hits.current().at(release).?.target.control == .focus);
+    try app.event(.{ .mouse = release });
+    try t.expectEqual(1, c.focus);
+    try t.expectEqual(8, c.hidden.line.cursor);
+}
+
+test "settings clicks: localized tabs and scrollbars follow the painted viewport" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    for (std.enums.values(m.Language)) |lang| for ([_]u16{ 60, 120 }) |width| {
+        app.view.lang = lang;
+        const words = &i18n.of(lang).settings;
+        const p = try PanelClicks.init(&app, a, width, 8);
+        app.overlay = .{ .settings = .{ .tab = .usage, .config = .{ .rows = &.{.{ .key = "model", .value = "", .source = "user" }} } } };
+        defer app.closeOverlay();
+        const s = &app.overlay.?.settings;
+        try p.click(words.tabs[0], theme.width(words.tabs[0]) - 1);
+        try t.expect(s.tab == .status);
+        try p.click(words.scroll, 2);
+        try t.expectEqual(1, s.cursor().top);
+        try p.click(words.scroll, 0);
+        try t.expectEqual(0, s.cursor().top);
+        try paintHits(&app, a, p.win);
+        try app.event(.{ .mouse = .{ .button = .left, .kind = .press, .col = width - 1, .row = 2 } });
+        try app.event(.{ .mouse = .{ .button = .left, .kind = .drag, .col = width - 1, .row = 6 } });
+        try app.event(.{ .mouse = .{ .button = .left, .kind = .release, .col = width - 1, .row = 6 } });
+        try t.expect(s.cursor().top > 0);
+        try p.click(words.tabs[2], 0);
+        try t.expect(s.tab == .usage);
+        try p.click(words.switch_tab, 4);
+        try t.expect(s.tab == .config);
+    };
+}
+
+test "settings clicks: scope and embedded model use public IDs, never a screen row" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Fixture = struct {
+        fn apply(_: *const anyopaque, arena: A, req: App.Config.Request) !App.Config.Result {
+            if (req.action != .scope) return error.UnexpectedConfigRequest;
+            const rows = try arena.alloc(App.ModelChoice.Row, 2);
+            rows[0] = .{ .model = "atlas", .effort = .low, .levels = .initMany(&.{ .low, .high }), .context_window = 0, .context_budget = 0, .price = null, .notes = null, .max_tokens = null };
+            rows[1] = rows[0];
+            rows[1].model = "月亮";
+            return .{ .version = null, .rows = &.{.{ .key = "model", .value = "atlas", .source = "user" }}, .state = .{ .models = rows, .model = "atlas" } };
+        }
+    };
+    var app = testApp(undefined);
+    defer app.view.deinit();
+    defer app.closeOverlay();
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    app.config = .{ .ctx = &app, .apply = Fixture.apply };
+    app.overlay = .{ .settings = .{ .tab = .config, .config = .{ .rows = &.{.{ .key = "model", .value = "atlas", .source = "user" }} } } };
+    const c = &app.overlay.?.settings.config;
+    const p = try PanelClicks.init(&app, a, 60, 20);
+    try p.click("Write to:", 0);
+    try t.expect(c.scope == .project);
+    try p.click("[ ] scope", 0);
+    try t.expect(c.scope == .user);
+    try p.click("model", 0);
+    const old = try p.press("月亮", 3);
+    c.net.state.models[1].model = "other";
+    try app.event(.{ .mouse = old });
+    try t.expect(c.net.form.?.picker.selected == 0);
+    try p.click("other", 1);
+    try p.click("other", 1);
+    try p.click("high", 1);
+    try p.click("high", 1);
+    try t.expect(c.mode == .models and c.net.form.?.effort == .high and c.notice == .none);
+    try p.click("e edit", 1);
+    try t.expect(c.mode == .model_edit);
+}

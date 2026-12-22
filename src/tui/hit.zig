@@ -4,8 +4,31 @@ const v = @import("vaxis");
 const Mouse = @import("decoder.zig").Mouse;
 const Hit = @This();
 
-/// Node ID, call serial, immutable context file index or complete task ID.
-pub const Target = struct { id: u64 = 0, call: u16 = 0, op: u8 = 0 };
+/// Public identity plus a direct pick or a task ID. Never borrow the row.
+pub const Target = struct {
+    id: u64 = 0,
+    call: u16 = 0,
+    op: u8 = 0,
+    control: Control = .key,
+    arg: u32 = 0,
+
+    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option };
+
+    /// Qualify controls with public identities, not labels or screen positions.
+    pub fn scoped(t: Target, identity: anytype) Target {
+        var h = std.hash.Wyhash.init(t.id);
+        std.hash.autoHash(&h, identity);
+        return .{ .id = h.final() };
+    }
+
+    pub fn named(t: Target, name: []const u8) Target {
+        return .{ .id = std.hash.Wyhash.hash(t.id, name) };
+    }
+
+    pub fn pick(t: Target, control: Control, arg: usize) Target {
+        return .{ .id = t.id, .control = control, .arg = @intCast(arg) };
+    }
+};
 
 pub const Entry = struct {
     target: Target,
@@ -14,6 +37,14 @@ pub const Entry = struct {
     row: u16,
     cp: u21, // zero selects a list item directly
     ctrl: bool,
+
+    fn sameTarget(old: Entry, candidate: ?Entry) bool {
+        const e = candidate orelse return false;
+        // Selecting a row can change both the draft ID and the Enter binding.
+        if (old.cp == 0 and old.target.control != .key)
+            return old.target.control == e.target.control and old.target.arg == e.target.arg;
+        return std.meta.eql(old.target, e.target) and (old.cp == 0 or (old.cp == e.cp and old.ctrl == e.ctrl));
+    }
 
     pub fn key(e: Entry) v.Key {
         return .{ .codepoint = e.cp, .mods = .{ .ctrl = e.ctrl } };
@@ -64,6 +95,7 @@ pub const Map = struct {
 maps: [2]Map = .{ .{}, .{} },
 front: u1 = 0,
 press: ?Mouse = null,
+last: ?struct { entry: Entry, cell: Mouse, opening: u64, until: i64 } = null,
 
 pub fn current(h: *const Hit) *const Map {
     return &h.maps[h.front];
@@ -71,6 +103,7 @@ pub fn current(h: *const Hit) *const Map {
 
 pub fn invalidate(h: *Hit) void {
     h.maps[h.front].len = 0;
+    h.last = null;
     h.press = null;
 }
 
@@ -96,12 +129,19 @@ pub fn publish(h: *Hit) void {
 
 pub const Result = union(enum) { pass, consume, click: Entry };
 
-pub fn mouse(h: *Hit, m: Mouse) Result {
+pub fn mouse(h: *Hit, m: Mouse, now: i64) Result {
     const p = h.press;
     h.press = null;
     if (m.kind == .wheel_up or m.kind == .wheel_down) h.invalidate();
     if (m.button != .left or m.shift or m.alt or m.ctrl) return .pass;
-    if (m.kind == .press and h.current().at(m) != null) {
+    if (m.kind == .press) {
+        const map = h.current();
+        const entry = map.at(m) orelse return .pass;
+        if (h.last) |last| {
+            // A repaint alone is not a transition: check what replaced the clicked control.
+            if (now < last.until and (last.opening != map.opening or
+                (!last.entry.sameTarget(entry) and !last.entry.sameTarget(map.at(last.cell))))) return .consume;
+        }
         h.press = m;
         return .consume;
     }
@@ -128,9 +168,25 @@ test "nested half-open spans, last paint wins, overflow drops even underlying ta
     other.col += 1;
     try t.expect(map.at(other) == null);
     hits.publish();
-    try t.expect(hits.mouse(m) == .consume);
+    try t.expect(hits.mouse(m, 0) == .consume);
     const next = hits.begin(win, 0);
     for (0..257) |_| next.item(w, 0, true, .{});
     hits.publish();
     try t.expect(next.overflow and next.at(m) == null and hits.press == null);
+}
+
+test "a quick click can change controls on the same screen but not in a new panel" {
+    const t = std.testing;
+    var hits: Hit = .{};
+    const map = &hits.maps[0];
+    map.entries[0] = .{ .row = 0, .left = 0, .right = 1, .target = .{}, .cp = 'a', .ctrl = false };
+    map.entries[1] = .{ .row = 0, .left = 1, .right = 2, .target = .{}, .cp = 'b', .ctrl = false };
+    map.len = 2;
+    var m: Mouse = .{ .kind = .press, .button = .left, .row = 0, .col = 0 };
+    hits.last = .{ .entry = map.entries[0], .cell = m, .opening = 0, .until = 500 };
+    m.col = 1;
+    try t.expect(hits.mouse(m, 499) == .consume and hits.press != null);
+    map.opening += 1;
+    try t.expect(hits.mouse(m, 499) == .consume and hits.press == null);
+    try t.expect(hits.mouse(m, 500) == .consume and hits.press != null);
 }

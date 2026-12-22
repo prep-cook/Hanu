@@ -123,7 +123,8 @@ pub const Overlay = union(enum) {
     pub fn mouse(o: *Overlay, ui: *View, event: Mouse) !bool {
         return switch (o.*) {
             .transcript => history.mouse(ui, &ui.ui.transcript, event),
-            .progress, .sessions, .settings, .model => false,
+            .settings => |*s| s.mouse(event),
+            .progress, .sessions, .model => false,
             .tree => |*p| p.picker.mouse(ui, event),
             .logs => |*p| blk: {
                 if (p.remap != null) {
@@ -142,6 +143,11 @@ pub const Overlay = union(enum) {
     pub fn resolve(o: *Overlay, ui: *View, e: @import("../hit.zig").Entry) !bool {
         const id = e.target.id;
         switch (o.*) {
+            .settings => |*s| return s.valid(e),
+            .model => |*p| {
+                if (e.cp != 0) return p.form.target(.{}).id == id;
+                if (p.form.pick(.{}, e.target)) p.notice = .none;
+            },
             .logs => |*p| {
                 if (p.remap != null and e.cp != 'q') return false;
                 if (e.cp == 0) {
@@ -170,6 +176,16 @@ pub const Overlay = union(enum) {
         return e.cp != 0;
     }
 
+    pub fn settingsAction(action: Settings.Action) Action {
+        return switch (action) {
+            .none => .none,
+            .close => .close,
+            .agents => .agents,
+            .stats => .stats,
+            .config => |request| .{ .config = request },
+        };
+    }
+
     pub fn key(o: *Overlay, ui: *View, k: v.Key, pasted: bool) !Action {
         const esc = k.codepoint == v.Key.escape;
         switch (o.*) {
@@ -189,13 +205,7 @@ pub const Overlay = union(enum) {
                     .outer, .review => unreachable,
                 };
             },
-            .settings => |*u| return switch (try u.keyWithView(ui, k, pasted)) {
-                .none => .none,
-                .close => .close,
-                .agents => .agents,
-                .stats => .stats,
-                .config => |action| .{ .config = action },
-            },
+            .settings => |*u| return settingsAction(try u.keyWithView(ui, k, pasted)),
             .sessions => |*c| return switch (try c.key(k, pasted)) {
                 .none => .none,
                 .close => .close,
@@ -251,9 +261,10 @@ pub const Overlay = union(enum) {
             .transcript => try history.viewer(ui, &ui.ui.transcript, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
             .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items),
-            .model => |*p| try p.render(frame, win, pal, &i18n.of(ui.lang).picker),
+            .model => |*p| try p.render(frame, win, pal, i18n.of(ui.lang), ui.ui.hits),
             .settings => |*p| try p.render(frame, win, pal, .{
                 .lang = ui.lang,
+                .hits = ui.ui.hits,
                 .status = ui.selection_info,
                 .version = ui.version,
                 .name = ui.session_name.items,

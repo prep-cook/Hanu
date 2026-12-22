@@ -4,6 +4,7 @@ const std = @import("std");
 const v = @import("vaxis");
 const i18n = @import("../i18n.zig");
 const theme = @import("../theme.zig");
+const Hit = @import("../hit.zig");
 const Picker = @import("picker.zig");
 const ListCursor = @import("../list_cursor.zig");
 const Line = @import("../line_input.zig").LineInput(4096);
@@ -127,6 +128,9 @@ pub const Service = struct {
     ctx: *const anyopaque,
     apply: *const fn (*const anyopaque, A, Request) anyerror!Result,
 };
+
+pub const back_key: v.Key = .{ .codepoint = 'g', .mods = .{ .ctrl = true } };
+pub const review_key: v.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
 
 pub const Mode = enum { list, form, review, collection, entry, connect, models, model_edit, summary, http, restart, partial };
 pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, bad_paste, duplicate, need_key, bad_key, binding, bad_price, bad_model, unsafe, no_env, no_store };
@@ -298,17 +302,17 @@ pub fn accept(c: *Config, arena: std.heap.ArenaAllocator, req: Request, result: 
     c.form_palette = null;
     c.staged_palette = if (req.action == .save) null else result.palette;
     c.staged_language = if (req.action == .save) null else result.language;
-    if (req.picker) |pick| {
+    if (req.picker) |requested| {
         for (c.rows, 0..) |r, i| if (r.is("model")) {
             c.selected = i;
             break;
         };
-        Connection.models(c, false, pick.id);
-        if (!pick.add and (c.net.form == null or !std.mem.eql(u8, pick.id, c.net.form.?.row().model))) {
+        Connection.models(c, false, requested.id);
+        if (!requested.add and (c.net.form == null or !std.mem.eql(u8, requested.id, c.net.form.?.row().model))) {
             c.notice = .stale;
             return;
         }
-        Connection.edit(c, pick.add);
+        Connection.edit(c, requested.add);
     }
 }
 
@@ -364,6 +368,106 @@ pub fn back(c: *Config) Action {
     return .none;
 }
 
+pub fn modelBase(c: *const Config) Hit.Target {
+    return (Hit.Target{}).scoped(.{ c.scope, c.mode }).named(c.current().key).scoped(c.net.choosing);
+}
+
+/// A key hint addresses the active draft, including its selected item.
+/// Do not inspect hidden input, even to distinguish two edits.
+pub fn target(c: *const Config) Hit.Target {
+    const n = &c.net;
+    const base = (Hit.Target{}).scoped(.{ c.scope, c.mode });
+    if (c.rows.len == 0) return base;
+    const r = c.current();
+    const row = base.named(r.key);
+    return switch (c.mode) {
+        .form => if (r.choices.len > 0) row.named(c.input()) else row,
+        .entry, .collection => if (c.items.selected < r.entries.len) row.scoped(.{ c.focus, c.operation, c.items.selected }).named(r.entries[c.items.selected].name) else row.scoped(c.focus),
+        .models => if (n.form) |*form| form.target(c.modelBase()) else row,
+        .model_edit => row.scoped(.{ c.focus, n.api, n.adding, n.choosing }).named(n.fields.getPtrConst(.id).text()),
+        .connect => row.scoped(.{ c.focus, n.provider, n.op, n.clear_headers, n.controlCount() }),
+        .restart => row.scoped(n.restart),
+        .http, .summary => row.scoped(.{ n.state.provider, n.state.remote, n.state.op() }).named(n.state.destination),
+        else => row,
+    };
+}
+
+/// The argument is a lookup hint, never sufficient to identify a row.
+pub fn valid(c: *const Config, e: Hit.Entry) bool {
+    const base = c.target();
+    const t = e.target;
+    const i = t.arg;
+    return switch (t.control) {
+        .setting => i < c.rows.len and (c.mode == .list or (c.mode == .review and c.rows[i].pending())) and base.named(c.rows[i].key).id == t.id,
+        .choice => c.mode == .form and i < c.current().choices.len and base.named(c.current().choices[i]).id == t.id,
+        .item => c.mode == .collection and i < c.current().entries.len and base.named(c.current().entries[i].name).id == t.id,
+        .model => c.mode == .models and c.net.form != null and i < c.net.form.?.rows.len and base.named(c.net.form.?.rows[i].model).id == t.id,
+        else => base.id == t.id,
+    };
+}
+
+pub fn canFocus(c: *const Config) bool {
+    return !c.busy and !c.rejected() and c.notice != .too_long;
+}
+
+fn selectedChoice(c: *Config) Action {
+    c.choice.list.reveal = true;
+    c.choice.sync(c.current().choices.len);
+    c.notice = .none;
+    return if (c.current().is("theme")) .preview else .none;
+}
+
+/// Public text fields start after the provider in the connection form.
+pub fn lineAt(c: *Config, i: usize) *Line {
+    const lines = [_]*Line{ &c.field, &c.command, &c.bindings };
+    return lines[if (c.mode == .connect) i - 1 else i];
+}
+
+pub fn pick(c: *Config, e: Hit.Entry, col: u16) Action {
+    const i = e.target.arg;
+    const n = &c.net;
+    switch (e.target.control) {
+        .setting => if (c.mode == .review) {
+            var at: usize = 0;
+            for (c.rows[0..i]) |r| at += @intFromBool(r.pending());
+            c.review.selected = at;
+            c.review.list.reveal = true;
+        } else {
+            c.selected = i;
+            c.notice = .none;
+            c.list.reveal = true;
+        },
+        .choice => if (!c.busy) {
+            c.choice.selected = i;
+            return c.selectedChoice();
+        },
+        .item => {
+            c.items.selected = i;
+            c.items.list.reveal = true;
+            c.notice = .none;
+        },
+        .focus, .cursor => if (c.canFocus()) {
+            const active = c.mode == .form or c.focus == i;
+            if (c.mode != .form) c.focus = i;
+            n.scroll.reveal = true;
+            if (e.target.control == .cursor) {
+                const width = e.right - e.left;
+                const x = col - e.left;
+                if (c.mode == .model_edit)
+                    n.fields.getPtr(n.fieldAt(i)).place(active, width, x)
+                else
+                    c.lineAt(i).place(active, width, x);
+            }
+        },
+        .option => if (c.canFocus()) Connection.choose(c, i),
+        .model, .effort => if (!c.busy) {
+            _ = n.form.?.pick(c.modelBase(), e.target);
+        },
+        else => {},
+    }
+    return .none;
+}
+
 pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
     if (c.rows.len == 0) return .none;
     const cp = k.codepoint;
@@ -391,11 +495,8 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
         const n = r.choices.len;
         if (cp == '[' or cp == ']' or (cp == ' ' and r.boolean())) {
             c.choice.selected = (c.choice.selected + (if (cp == '[') n - 1 else 1)) % n;
-            c.choice.list.reveal = true;
-            c.choice.sync(n);
         } else if (!flat(&c.choice, n, cp)) return .none;
-        c.notice = .none;
-        return if (r.is("theme")) .preview else .none;
+        return c.selectedChoice();
     }
     if (pasted) return .none;
     if (c.mode == .review) {
@@ -587,9 +688,8 @@ fn collectionKey(c: *Config, k: v.Key, pasted: bool) Action {
         }
         return .stage;
     }
-    if (c.focus == 0) return c.textKey(&c.field, k, pasted, false);
-    if (c.focus == fields_len - 1) return c.textKey(&c.hidden.line, k, pasted, true);
-    return c.textKey(if (c.focus == 1) &c.command else &c.bindings, k, pasted, false);
+    if (c.focus != 0 and c.focus == fields_len - 1) return c.textKey(&c.hidden.line, k, pasted, true);
+    return c.textKey(c.lineAt(c.focus), k, pasted, false);
 }
 
 pub fn recover(c: *Config, k: v.Key, pasted: bool) Action {

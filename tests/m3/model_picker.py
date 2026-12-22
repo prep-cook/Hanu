@@ -2,7 +2,7 @@
 import json, os, pathlib, subprocess, sys, threading
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Reject, Terminal, answer, complete, exe, locate, project, setup, tool, users, wait
+from fixture import Lab, Reject, Terminal, answer, click, complete, exe, locate, project, setup, tool, users, wait
 from settings import close, see
 
 USER = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/config.json'
@@ -64,6 +64,12 @@ def idle():
                 press(t, command + b'\r', 'without arguments')
             press(t, b'/m\t', '❯ /model')
             lines = press(t, b'\r', MODEL)
+            assert t.screen.mouse_modes and t.screen.primary is None
+            for label, expected in [('second', '❯ second'), ('high', '[high]'), ('Esc cancel', 'Message Hanu')]:
+                y = next(i for i, row in enumerate(lines) if label in row and (label != 'high' or '[low]' in row))
+                lines = press(t, click(lines, y, label), expected)
+            assert not t.screen.mouse_modes
+            lines = press(t, b'/model\r', MODEL)
             assert not lines[-4], lines
             lines = press(t, b'\x1b[6~', '❯ test-3')
             assert lines[-4].strip() == 'Switching models re-reads the context once.', lines
@@ -123,8 +129,14 @@ def wire(mode):
             journal = locate(mode) / 'session.jsonl'
             t.submit('one')
             prefix = settled(journal, 1)
-            press(t, b'/effort\r', 'Reasoning effort')
-            press(t, b']s', SESSION)
+            lines = press(t, b'/effort\r', 'Reasoning effort')
+            if mode == 'ws':
+                y = next(i for i, row in enumerate(lines) if '[low]' in row and 'high' in row)
+                lines = press(t, click(lines, y, 'high'), '[high]')
+                press(t, click(lines, len(lines) - 1, 's session only'), SESSION)
+                assert not t.screen.mouse_modes
+            else:
+                press(t, b']s', SESSION)
             assert json.loads(USER.read_bytes()) == user and journal.read_bytes() == prefix
             t.submit('two')
             pick(t, DOWN * 2 + b's', SESSION)

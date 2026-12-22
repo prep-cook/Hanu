@@ -274,7 +274,6 @@ pub const strings: Strings = .{
     },
     .picker = .{
         .none = "none",
-        .model_keys = "a add   e edit",
         .switch_model = "Switch model",
         .title = "Model",
         .level = "Reasoning effort",
@@ -350,6 +349,7 @@ pub const strings: Strings = .{
         .model_edit = "Edit model",
         .model_fields = .{ "Model ID", "Provider", "Efforts", "Default effort", "Context window", "Max output", "Input", "Output", "Cache read", "Cache write" },
         .efforts_hint = "Separate levels with commas: low,high.",
+        .choose_effort = "Choose an effort before staging.",
         .choose_model = "Choose a model",
         .restart_title = "Saved. Choose when to restart",
         .restart_choices = .{ "Later", "Restart now" },

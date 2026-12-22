@@ -105,9 +105,12 @@ pub fn Opener(comptime App: type) type {
                         s.repaint = true;
                     }
                     if (s.overlay) |*o| if (try o.mouse(&s.view, mouse)) {
+                        if (o.* == .settings) if (s.hits) |hits| {
+                            hits.invalidate();
+                        };
                         s.repaint = true;
                     };
-                    if (!mouse.ctrl or mouse.kind != .press) return;
+                    if (!mouse.ctrl or mouse.kind != .press or (s.overlay != null and s.overlay.? == .model)) return;
                     const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else return;
                     if (!proto.isUrl(uri)) return;
                     s.repaint = true;

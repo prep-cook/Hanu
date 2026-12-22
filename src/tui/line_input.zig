@@ -79,6 +79,22 @@ pub fn LineInput(comptime capacity: usize) type {
             return l.text()[l.cursor..];
         }
 
+        /// Hit-test the same slice the field painted. Both cells of a wide
+        /// grapheme point at its start. Padding belongs to the end of the line.
+        pub fn place(l: *Line, active: bool, width: u16, col: u16) void {
+            const shown = if (active) l.visible(width) else l.text();
+            var x: u16 = 0;
+            var it = v.unicode.graphemeIterator(shown);
+            while (it.next()) |g| {
+                x +|= v.gwidth.gwidth(g.bytes(shown), .unicode);
+                if (col < x) {
+                    l.cursor = l.len - shown.len + g.start;
+                    return;
+                }
+            }
+            l.cursor = l.len;
+        }
+
         pub fn erase(l: *Line) void {
             var it = v.unicode.graphemeIterator(l.text());
             while (it.next()) |g| l.len = g.start;

@@ -267,9 +267,42 @@ fn step(index: usize, count: usize, back: bool) usize {
     return (index + (if (back) count - 1 else 1)) % count;
 }
 
-fn cycle(current: Provider, back: bool) Provider {
-    const values = std.enums.values(Provider);
-    return values[step(@backingInt(current), values.len, back)];
+/// A click and a cycle key both choose directly. In particular, changing
+/// provider or key operation must run the same draft invalidation.
+pub fn choose(c: *Config, index: usize) void {
+    const n = &c.net;
+    const providers = std.enums.values(Provider);
+    if (c.mode == .model_edit) {
+        switch (n.fieldAt(c.focus)) {
+            .provider => {
+                if (n.choosing or index >= providers.len or providers[index] == n.api) return;
+                if (!n.adding and eql(u8, n.state.model, n.fields.getPtrConst(.id).text())) n.state.wipe();
+                n.api = providers[index];
+                for ([_]Field{ .efforts, .default_effort, .max_tokens }) |field| n.fields.getPtr(field).set("");
+            },
+            .default_effort => {
+                var options: EffortOptions = undefined;
+                const values = n.efforts(&options);
+                if (index >= values.len) return;
+                n.fields.getPtr(.default_effort).set(values[index]);
+            },
+            else => return,
+        }
+    } else if (c.focus == 0) {
+        if (index >= providers.len or providers[index] == n.provider) return;
+        invalidate(c);
+        n.provider = providers[index];
+        c.field.set(if (n.provider == n.state.provider) n.state.url else "");
+        c.command.set(if (n.provider == n.state.provider) n.state.variable else "HANU_API_KEY");
+    } else if (c.focus == 3) {
+        const ops = n.operations();
+        if (index >= ops.len or ops[index] == n.op) return;
+        n.state.wipe();
+        c.hidden.wipe();
+        c.require_secret = false;
+        n.op = ops[index];
+    }
+    c.notice = .none;
 }
 
 pub fn operations(n: *const Connection) []const Operation {
@@ -382,19 +415,13 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
         if (plain and move(c, cp, n.fieldCount())) return .none;
         const f = n.fieldAt(c.focus);
         if (f == .provider) {
-            if (change and !n.choosing) {
-                if (!n.adding and eql(u8, n.state.model, n.fields.getPtrConst(.id).text())) n.state.wipe();
-                n.api = cycle(n.api, cp == '[');
-                for ([_]Field{ .efforts, .default_effort, .max_tokens }) |field| n.fields.getPtr(field).set("");
-                c.notice = .none;
-            }
+            if (change) choose(c, step(@backingInt(n.api), std.enums.values(Provider).len, cp == '['));
         } else if (f == .default_effort) {
             if (change) {
                 var options: EffortOptions = undefined;
                 const values = n.efforts(&options);
                 const i = step(n.effortIndex(values) orelse 0, values.len, cp == '[');
-                n.fields.getPtr(f).set(values[i]);
-                c.notice = .none;
+                choose(c, i);
             }
         } else if (f != .id or n.adding) return c.textKey(n.fields.getPtr(f), k, pasted, false);
         return .none;
@@ -417,7 +444,7 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
         return action;
     }
     if (c.focus == 1 or c.focus == 2) {
-        const line = if (c.focus == 1) &c.field else &c.command;
+        const line = c.lineAt(c.focus);
         const len = line.len;
         _ = c.textKey(line, k, pasted, false);
         if (line.len != len) invalidate(c);
@@ -431,17 +458,11 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
     if (change) {
         c.notice = .none;
         if (c.focus == 0) {
-            invalidate(c);
-            n.provider = cycle(n.provider, cp == '[');
-            c.field.set(if (n.provider == n.state.provider) n.state.url else "");
-            c.command.set(if (n.provider == n.state.provider) n.state.variable else "HANU_API_KEY");
+            choose(c, step(@backingInt(n.provider), std.enums.values(Provider).len, cp == '['));
         } else if (c.focus == 3) {
-            n.state.wipe();
-            c.hidden.wipe();
-            c.require_secret = false;
             const ops = n.operations();
             const i = std.mem.findScalar(Operation, ops, n.op) orelse 0;
-            n.op = ops[step(i, ops.len, cp == '[')];
+            choose(c, step(i, ops.len, cp == '['));
         } else n.clear_headers = !n.clear_headers;
     }
     return .none;

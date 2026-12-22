@@ -235,7 +235,6 @@ pub const Sessions = struct {
 pub const Picker = struct {
     none: []const u8,
     switch_model: []const u8,
-    model_keys: []const u8,
     title: []const u8,
     level: []const u8,
     running: []const u8,
@@ -558,6 +557,7 @@ pub const Config = struct {
     model_edit: []const u8,
     model_fields: [10][]const u8,
     efforts_hint: []const u8,
+    choose_effort: []const u8,
     choose_model: []const u8,
     restart_title: []const u8,
     restart_choices: [2][]const u8,

@@ -274,7 +274,6 @@ pub const strings: Strings = .{
     },
     .picker = .{
         .none = "无",
-        .model_keys = "a 添加   e 编辑",
         .switch_model = "切换模型",
         .title = "模型",
         .level = "推理强度",
@@ -350,6 +349,7 @@ pub const strings: Strings = .{
         .model_edit = "编辑模型",
         .model_fields = .{ "模型 ID", "服务商", "推理强度", "默认强度", "上下文长度", "输出上限", "输入", "输出", "读取缓存", "写入缓存" },
         .efforts_hint = "用逗号分隔强度，例如 low,high。",
+        .choose_effort = "请先选择推理强度，再暂存。",
         .choose_model = "选择模型",
         .restart_title = "已保存。要重启当前会话吗？",
         .restart_choices = .{ "稍后", "立即重启" },
