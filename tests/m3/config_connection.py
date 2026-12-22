@@ -10,7 +10,7 @@ ROOT = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu'
 KEYS = pathlib.Path.home() / '.config/hanu/credentials'
 CONFIG, CATALOG = ROOT/'config.json', ROOT/'models.json'
 REVIEW, BACK = b'\x13', b'\x07'
-KEY, MODEL = HOME + DOWN * 3, HOME + DOWN * 11
+KEY, MODEL = HOME + DOWN * 3, HOME + DOWN * 12
 
 
 def scan(term):

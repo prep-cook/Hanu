@@ -2,7 +2,7 @@
 import json, os, pathlib, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from settings import close, see
-from config_connection import KEY, DOWN, REVIEW, keys, paste
+from config_connection import KEY, DOWN, HOME, REVIEW, UP, keys, paste
 from fixture import Gateway, Lab, Terminal, answer, complete, exe, outputs, project, setup, tool, users, wait
 
 
@@ -374,3 +374,60 @@ touch $1.ok
     os.environ['BLUE_KEY'] = blue.key
     red.reply = reply
     print('PASS a missing key and a running turn refuse the switch and change nothing', flush=True)
+
+    class Plain(Strict):
+        def guard(self):
+            self.server.env.seen.append(self.path)
+            assert self.headers.get_all('Authorization') == ['Bearer green-token']
+            assert 'X-Route' not in self.headers and 'X-Other' not in self.headers
+
+    ADD = HOME + DOWN * 6
+    with Lab('green', reply) as green:
+        green.srv.RequestHandlerClass = Plain
+        green.model, green.seen = 'x', []
+        config.write_bytes(before)  # Lab wrote its own
+        repo.write_text('{}')
+        (user/'models.json').write_text(json.dumps(dict(version=1, models=models)))
+        with Terminal('add', []) as t:
+            keys(t, b'/config\r' + ADD, 'Add provider')
+            keys(t, b'\r\r', 'Fill in the name')
+            keys(t, b'Third\x1b[B' + green.base_url.encode() + DOWN + b'GREEN_KEY\r', 'Start with a letter')
+            fields = b'\x7f' * 5
+            keys(t, UP * 2 + fields + b'third' + DOWN * 3 + b']]' + DOWN * 2 + paste(b'green-token') + b'\r', 'Pending: 1')
+            keys(t, REVIEW, 'third (Responses)')
+            see(t, green.base_url)
+            assert not credentials.exists() and config.read_bytes() == before
+            keys(t, b'\r', 'Restart now')
+            close(t)
+            keys(t, b'/model\r', 'No models listed for third. Type /model third/ID.')
+            keys(t, b'q/model third/x\r', 'Choosing it restarts Hanu')
+            restarts(t, b's')
+            t.submit('hello')
+            assert sent(green) == ['hello']
+            private(t)
+
+            # A new URL leaves the saved key behind.
+            kept = credentials.read_bytes()
+            keys(t, b'/config\r' + HOME + DOWN * 6 + b'\r/moved\r', 'Pending: 1')
+            rows = keys(t, REVIEW, green.base_url + '/moved')
+            assert any('Source' in row and 'none' in row for row in rows), rows
+            keys(t, b'\r', 'Restart now')
+            close(t)
+            assert credentials.read_bytes() == kept
+            keys(t, b'/model x\r', 'Choosing it restarts Hanu')
+            restarts(t, b's')
+            keys(t, b'/model third/x\r', 'Choosing it restarts Hanu')
+            keys(t, b's', 'third has no key. Set GREEN_KEY')
+            keys(t, b'\x1b', 'Message Hanu')
+            assert sent(green) == ['hello']
+    # The default model's gateway: its URL changes, the flat one stays.
+    config.write_text(json.dumps(cfg))
+    with Terminal('edit-default', []) as t:
+        keys(t, b'/config\r' + HOME + DOWN + b'\r', 'local')
+        keys(t, b'/moved\r' + REVIEW, blue.base_url + '/moved')
+        keys(t, b'\r', 'Restart now')
+        close(t)
+    after = json.loads(config.read_text())
+    assert after['base_url'] == red.base_url and after['providers']['local'] == dict(providers['local'], base_url=blue.base_url + '/moved')
+    assert after['providers']['other'] == providers['other']
+    print('PASS adding and editing providers; a saved key never follows a new URL', flush=True)

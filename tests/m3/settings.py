@@ -146,7 +146,7 @@ def main():
             # The shell moved, but Project still means the launch directory.
             term.submit('/config', None)
             see(term, 'Write to: User')
-            os.write(term.fd, b']' + b'\x1b[B' * 7 + b'\r]\r\x13')
+            os.write(term.fd, b']' + b'\x1b[B' * 8 + b'\r]\r\x13')
             see(term, 'Enter save')
             os.write(term.fd, b'\r')
             see(term, 'Restart now')

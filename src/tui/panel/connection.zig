@@ -61,6 +61,19 @@ pub const Binding = struct {
     }
 };
 
+/// One staged named provider. Its header values stay in the file.
+pub const Edit = struct {
+    add: bool,
+    name: Text,
+    url: Text,
+    variable: Text,
+    clear_headers: bool = false,
+
+    pub fn clone(e: Edit, a: A) !Edit {
+        return .{ .add = e.add, .name = try a.dupe(u8, e.name), .url = try a.dupe(u8, e.url), .variable = try a.dupe(u8, e.variable), .clear_headers = e.clear_headers };
+    }
+};
+
 pub const Field = enum { id, provider, efforts, default_effort, context_window, max_tokens, input, output, cached_input, cache_write };
 pub const Fields = std.EnumArray(Field, Text);
 pub const Patch = struct {
@@ -76,6 +89,7 @@ pub const Update = struct {
     revision: ?Revision = null,
     catalog: ?Text = null,
     patch: ?Patch = null,
+    edit: ?Edit = null,
     binding: ?Binding = null,
     confirmed_base: ?Text = null,
 };
@@ -85,7 +99,12 @@ pub const State = struct {
     project: bool = false,
     revision: ?Revision = null,
     catalog: ?Text = null,
+    edit: ?Edit = null,
     binding: ?Binding = null,
+    /// Every named provider in file order. These hold no draft of their own.
+    gateways: []const State = &.{},
+    /// The gateway the draft changes, when the next launch does not use it.
+    other: ?usize = null,
     provider: Provider = .responses,
     url: Text = "",
     base: Text = "",
@@ -109,12 +128,28 @@ pub const State = struct {
     pub fn op(s: *const State) Operation {
         return if (s.binding) |b| b.op else .keep;
     }
+    /// The gateway to review before saving.
+    pub fn reviewed(s: *const State) *const State {
+        return if (s.other) |i| &s.gateways[i] else s;
+    }
+    fn index(s: *const State, name: Text) ?usize {
+        for (s.gateways, 0..) |g, i| if (eql(u8, g.name, name)) return i;
+        return null;
+    }
+    /// The gateway with staged changes. The flat one has no name.
+    fn drafted(s: *const State) ?Text {
+        if (s.edit) |e| return e.name;
+        if (s.binding) |b| if (b.op.writes()) return b.name;
+        return null;
+    }
     pub fn wipe(s: *State) void {
         if (s.binding) |b| if (b.secret) |secret| secret.wipe();
     }
 };
 
 state: State = .{},
+/// What the open form edits.
+at: union(enum) { launch, saved: usize, new } = .launch,
 provider: Provider = .responses,
 op: Operation = .keep,
 clear_headers: bool = false,
@@ -137,8 +172,13 @@ pub fn publicText(bytes: Text) bool {
     return true;
 }
 
+/// A named provider's row has its model prefix as the key. No setting contains a slash.
+pub const add_row = "/";
+pub fn gatewayRow(row: Config.Row) bool {
+    return std.mem.endsWith(u8, row.key, "/");
+}
 pub fn special(row: Config.Row) bool {
-    return row.is("provider") or row.is("api_key");
+    return row.is("provider") or row.is("api_key") or gatewayRow(row);
 }
 pub fn connectionRow(row: Config.Row) bool {
     return special(row) or row.is("base_url") or row.is("api_key_env");
@@ -153,24 +193,37 @@ pub fn review(c: *const Config) bool {
 
 pub fn open(c: *Config) void {
     const n = &c.net;
-    if (n.state.mask_url) {
+    const row = c.current();
+    const name = if (gatewayRow(row)) row.key[0 .. row.key.len - 1] else n.state.name;
+    n.at = if (row.is(add_row)) .new else if (n.state.index(name)) |i| .{ .saved = i } else .launch;
+    const s = n.subject();
+    if (n.state.drafted()) |draft| if (n.at == .new or !eql(u8, draft, s.name)) {
+        c.notice = .dirty;
+        return;
+    };
+    if (s.mask_url) {
         c.notice = .unsafe;
         return;
     }
     n.choosing = false;
-    n.provider = n.state.provider;
-    n.op = n.state.op();
+    n.provider = s.provider;
+    n.op = if (n.state.binding) |b| (if (eql(u8, b.name, s.name)) b.op else .keep) else .keep;
     n.clear_headers = false;
-    if (n.state.variable.len > c.command.buf.len) {
+    if (@max(s.variable.len, s.url.len) > c.command.buf.len) {
         c.notice = .too_long;
         return;
     }
-    c.field.set(n.state.url);
-    c.command.set(n.state.variable);
-    c.focus = if (c.current().is("base_url")) 1 else if (c.current().is("api_key_env")) 2 else if (c.current().is("api_key")) 3 else 0;
+    c.bindings.set(s.name);
+    c.field.set(s.url);
+    c.command.set(s.variable);
+    c.focus = 0;
+    const control: Control = if (row.is("api_key_env")) .variable else if (row.is("api_key")) .operation else if (row.is("base_url") or n.at == .saved) .url else if (n.at == .new) .name else .provider;
+    for (0..n.controlCount()) |i| if (n.controlAt(i) == control) {
+        c.focus = i;
+    };
     c.mode = .connect;
     c.hidden.wipe();
-    c.require_secret = n.state.missing();
+    c.require_secret = n.op.paste() and n.state.missing();
     n.scroll = .{};
 }
 
@@ -227,19 +280,31 @@ pub fn update(c: *const Config, a: A, action: Config.Action) !Update {
     const n = &c.net;
     var out: Update = .{ .revision = n.state.revision };
     if (n.state.catalog) |raw| out.catalog = try a.dupe(u8, raw);
-    if (c.mode == .http) out.confirmed_base = try a.dupe(u8, n.state.base);
+    if (c.mode == .http) out.confirmed_base = try a.dupe(u8, n.state.reviewed().base);
     if (c.mode == .model_edit) {
         var patch: Patch = .{ .add = n.adding, .provider = n.api, .values = undefined };
         for (std.enums.values(Field)) |f| patch.values.set(f, try a.dupe(u8, n.fields.getPtrConst(f).text()));
         out.patch = patch;
     }
+    if (n.state.edit) |e| out.edit = try e.clone(a);
     if (stagingConnection(c, action)) {
-        var b: Binding = .{ .name = try a.dupe(u8, n.state.name), .provider = n.provider, .url = try a.dupe(u8, c.field.text()), .variable = try a.dupe(u8, c.command.text()), .op = n.op };
+        const name = if (n.at == .launch) n.state.name else c.bindings.text();
+        if (n.at != .launch) out.edit = .{
+            // A provider that is staged but not saved is still an addition.
+            .add = n.at == .new or (n.state.edit != null and n.state.edit.?.add),
+            .name = try a.dupe(u8, name),
+            .url = try a.dupe(u8, c.field.text()),
+            .variable = try a.dupe(u8, c.command.text()),
+            .clear_headers = n.clear_headers or (n.state.edit != null and n.state.edit.?.clear_headers),
+        };
+        var b: Binding = .{ .name = try a.dupe(u8, name), .provider = n.provider, .url = try a.dupe(u8, c.field.text()), .variable = try a.dupe(u8, c.command.text()), .op = n.op };
         if (n.op.paste()) {
             b.secret = try a.create(Config.Secret);
             b.secret.?.* = .{ .bytes = try a.dupe(u8, c.hidden.line.text()) };
         }
         out.binding = b;
+    } else if (action == .reset and gatewayRow(c.current())) {
+        out.edit = null;
     } else if (action == .reset and (connectionRow(c.current()) or c.current().is("model"))) {
         // Reset can expose another layer's URL, profile or variable.
         out.binding = null;
@@ -291,25 +356,35 @@ pub fn choose(c: *Config, index: usize) void {
             },
             else => return,
         }
-    } else if (c.focus == 0) {
-        if (index >= providers.len or providers[index] == n.provider) return;
-        invalidate(c);
-        n.provider = providers[index];
-        c.field.set(if (n.provider == n.state.provider) n.state.url else "");
-        c.command.set(if (n.provider == n.state.provider) n.state.variable else "HANU_API_KEY");
-    } else if (c.focus == 3) {
-        const ops = n.operations();
-        if (index >= ops.len or ops[index] == n.op) return;
-        n.state.wipe();
-        c.hidden.wipe();
-        c.require_secret = false;
-        n.op = ops[index];
+    } else switch (n.controlAt(c.focus)) {
+        .provider => {
+            if (index >= providers.len or providers[index] == n.provider) return;
+            invalidate(c);
+            n.provider = providers[index];
+            c.field.set(if (n.provider == n.state.provider) n.state.url else "");
+            c.command.set(if (n.provider == n.state.provider) n.state.variable else "HANU_API_KEY");
+        },
+        .api => {
+            if (index >= providers.len or providers[index] == n.provider) return;
+            n.state.wipe();
+            c.hidden.wipe();
+            n.provider = providers[index];
+        },
+        .operation => {
+            const ops = n.operations();
+            if (index >= ops.len or ops[index] == n.op) return;
+            n.state.wipe();
+            c.hidden.wipe();
+            c.require_secret = false;
+            n.op = ops[index];
+        },
+        else => {},
     }
     c.notice = .none;
 }
 
 pub fn operations(n: *const Connection) []const Operation {
-    return if (n.state.saved.contains(n.provider)) &.{ .keep, .environment, .replace, .remove } else &.{ .keep, .environment, .save };
+    return if (n.subject().saved.contains(n.provider)) &.{ .keep, .environment, .replace, .remove } else &.{ .keep, .environment, .save };
 }
 
 pub const EffortOptions = [std.enums.values(Effort).len + 2]Text; // Inherit and a possibly stale draft.
@@ -350,11 +425,42 @@ pub fn fieldCount(n: *const Connection) usize {
     const end: usize = if (n.state.project) @backingInt(Field.input) else std.enums.values(Field).len;
     return end - @as(usize, @intFromBool(n.api != .messages));
 }
+
+/// The connection form in display order.
+pub const Control = enum { name, provider, url, variable, operation, api, key, headers };
+const Controls = std.EnumSet(Control);
+
+/// The gateway the form edits. A new one starts empty.
+pub fn subject(n: *const Connection) *const State {
+    return switch (n.at) {
+        .launch => &n.state,
+        .saved => |i| &n.state.gateways[i],
+        .new => &.{},
+    };
+}
+
+fn controls(n: *const Connection) Controls {
+    const s = n.subject();
+    const paste = n.op.paste();
+    var out: Controls = .initMany(&.{ .url, .variable, .operation });
+    out.setPresent(.name, n.at != .launch);
+    out.setPresent(.provider, n.at == .launch);
+    // A saved key belongs to one API. The next launch's model already fixes its own.
+    out.setPresent(.api, paste and n.at != .launch and (n.at == .new or !eql(u8, s.name, n.state.name)));
+    out.setPresent(.key, paste);
+    out.setPresent(.headers, s.headers.len != 0);
+    return out;
+}
 pub fn controlCount(n: *const Connection) usize {
-    return 4 + @as(usize, @intFromBool(n.op.paste())) + @as(usize, @intFromBool(n.state.headers.len != 0));
+    return n.controls().count();
+}
+pub fn controlAt(n: *const Connection, pos: usize) Control {
+    var it = n.controls().iterator();
+    for (0..pos) |_| _ = it.next();
+    return it.next() orelse .headers;
 }
 pub fn hidden(c: *const Config) bool {
-    return c.mode == .connect and c.focus == 4 and c.net.op.paste();
+    return c.mode == .connect and c.net.controlAt(c.focus) == .key;
 }
 
 fn move(c: *Config, cp: u21, count: usize) bool {
@@ -376,7 +482,7 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
         if (!plain) return .none;
         if (c.mode == .partial) return if (enter) .load else .none;
         if (enter and n.visible and !c.busy) {
-            if (c.mode == .summary and n.state.remote) {
+            if (c.mode == .summary and n.state.reviewed().remote) {
                 c.mode = .http;
                 n.scroll = .{};
                 n.visible = false;
@@ -435,7 +541,12 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
             c.notice = if (c.require_secret) .reenter else .need_key;
             return .none;
         }
-        if (n.provider != n.state.provider) {
+        if (n.at != .launch) {
+            if (c.bindings.len == 0 or c.field.len == 0 or c.command.len == 0) {
+                c.notice = .need_fields;
+                return .none;
+            }
+        } else if (n.provider != n.state.provider) {
             models(c, true, null);
             return .none;
         }
@@ -447,7 +558,8 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
         if (c.hidden.line.len != 0) n.state.wipe();
         return action;
     }
-    if (c.focus == 1 or c.focus == 2) {
+    const control = n.controlAt(c.focus);
+    if (control == .url or control == .variable or (control == .name and n.at == .new)) {
         const line = c.lineAt(c.focus);
         const len = line.len;
         _ = c.textKey(line, k, pasted, false);
@@ -461,13 +573,16 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
     }
     if (change) {
         c.notice = .none;
-        if (c.focus == 0) {
-            choose(c, step(@backingInt(n.provider), std.enums.values(Provider).len, cp == '['));
-        } else if (c.focus == 3) {
-            const ops = n.operations();
-            const i = std.mem.findScalar(Operation, ops, n.op) orelse 0;
-            choose(c, step(i, ops.len, cp == '['));
-        } else n.clear_headers = !n.clear_headers;
+        switch (control) {
+            .provider, .api => choose(c, step(@backingInt(n.provider), std.enums.values(Provider).len, cp == '[')),
+            .operation => {
+                const ops = n.operations();
+                const i = std.mem.findScalar(Operation, ops, n.op) orelse 0;
+                choose(c, step(i, ops.len, cp == '['));
+            },
+            .headers => n.clear_headers = !n.clear_headers,
+            else => {},
+        }
     }
     return .none;
 }
@@ -498,6 +613,56 @@ test "key drafts wipe on dependent edits, tab switches, cancellation and teardow
     try t.expect(c.hidden.line.insert("example-only"));
     c.deinit();
     try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
+}
+
+test "a named provider form: fields, one draft at a time and no flat fields in the request" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const gateways = [_]State{ .{ .name = "one", .url = "https://one.invalid", .variable = "ONE" }, .{ .name = "two", .url = "https://two.invalid", .variable = "TWO" } };
+    var c: Config = .{ .rows = &.{
+        .{ .key = "base_url", .value = "https://one.invalid", .source = "user" },
+        .{ .key = "one/", .value = "", .source = "user" },
+        .{ .key = "two/", .value = "", .source = "user" },
+        .{ .key = add_row, .value = "", .source = "" },
+    } };
+    c.net.state.name = "one";
+    c.net.state.gateways = &gateways;
+    // The default model's provider opens from both of its rows.
+    for (0..2) |i| {
+        c.selected = i;
+        open(&c);
+        try t.expectEqualStrings("one", c.net.subject().name);
+        try t.expectEqual(Control.url, c.net.controlAt(c.focus));
+    }
+    // Its name and API are fixed.
+    c.focus = 0;
+    _ = c.key(.{ .codepoint = 'x' }, false);
+    try t.expectEqualStrings("one", c.bindings.text());
+    c.net.op = .save;
+    try t.expect(!c.net.controls().contains(.api));
+    _ = c.back();
+    c.selected = 3;
+    open(&c);
+    try t.expectEqual(Config.Action.none, c.key(.{ .codepoint = v.Key.enter }, false));
+    try t.expectEqual(Config.Notice.need_fields, c.notice);
+    for ([_]*@TypeOf(c.field){ &c.bindings, &c.field, &c.command }, [_]Text{ "new", "https://new.invalid", "NEW" }) |line, text| line.set(text);
+    c.net.op = .save;
+    try t.expect(c.net.controls().contains(.api));
+    try t.expect(c.hidden.line.insert("example-only"));
+    try t.expectEqual(Config.Action.stage, c.key(.{ .codepoint = v.Key.enter }, false));
+    const req = try c.request(ar.allocator(), .stage);
+    try t.expectEqual(0, req.changes.len);
+    try t.expectEqualDeep(Edit{ .add = true, .name = "new", .url = "https://new.invalid", .variable = "NEW" }, req.connection.edit.?);
+    try t.expectEqualStrings("new", req.connection.binding.?.name);
+    // Another provider waits until this draft is saved or dropped.
+    _ = c.back();
+    c.net.state.edit = req.connection.edit;
+    c.selected = 2;
+    open(&c);
+    try t.expect(c.mode == .list and c.notice == .dirty);
+    c.net.state.edit = null;
+    c.deinit();
 }
 
 test "leaving the filtered picker cannot use a wiped key or a price offset as the key field" {

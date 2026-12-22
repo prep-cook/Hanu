@@ -110,14 +110,70 @@ fn catalog(state: *Net.State, a: A, inputs: *const config.Inputs, s: schema.Sett
     }
 }
 
+/// The raw `providers` object with this edit applied. Fields the form does not show stay as they are.
+pub fn providers(a: A, raw: Text, root: std.json.Value, e: Net.Edit) !struct { text: Text, old_variable: ?Text } {
+    if (!schema.validNamePart(e.name)) return error.InvalidName;
+    var user: schema.Settings = .{};
+    var layer: schema.Layer = .{};
+    try user.apply(a, raw, &layer, true, .models);
+    if (eql(u8, e.variable, user.api_key_env) or std.mem.startsWith(u8, e.variable, "MCP_")) return error.ReservedVariable;
+    var map: std.json.Value = root.object.get("providers") orelse .null;
+    if (map == .null) map = .{ .object = .empty };
+    const slot = try map.object.getOrPut(a, e.name);
+    if (e.add and slot.found_existing) return error.DuplicateEntry;
+    if (!e.add and !slot.found_existing) return error.FileChanged;
+    if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
+    const obj = &slot.value_ptr.object;
+    try obj.put(a, "base_url", .{ .string = e.url });
+    try obj.put(a, "api_key_env", .{ .string = e.variable });
+    if (e.clear_headers) _ = obj.orderedRemove("extra_headers");
+    return .{ .text = try std.json.Stringify.valueAlloc(a, map, .{}), .old_variable = if (user.providers.get(e.name)) |p| p.api_key_env else null };
+}
+
 pub const Batch = struct {
     inputs: config.Inputs,
     writes: files.Writes = .initFill(null),
     versions: [4]?[32]u8,
     raw: ?Text,
     edited: Text = "",
+    /// The key variable a staged provider edit replaces.
+    old_variable: ?Text = null,
     cfg: config.Config,
 };
+
+/// The connection of one named provider, whichever model the next launch uses.
+fn gateway(a: A, batch: *const Batch, name: Text, api_: transport.Api) !config.Config {
+    var cfg = batch.cfg;
+    var s = batch.inputs.settings;
+    // Launch overrides and a parent's worker key belong to the flat gateway.
+    s.sources[comptime schema.keyIndex("base_url")] = .default;
+    s.worker_base = null;
+    s.model = try a.print("{s}/any", .{name});
+    cfg.urls = try s.connection(a, .models, api_);
+    cfg.settings = s;
+    cfg.api = api_;
+    cfg.trusted_api = api_;
+    return cfg;
+}
+
+/// The API of this provider's first model in the user catalog, else of its saved key.
+fn apiOf(inputs: *const config.Inputs, store: config.credentials.Store, name: Text) transport.Api {
+    var first: ?Text = null;
+    var ids = inputs.trusted.user.?.keyIterator();
+    while (ids.next()) |id| if (eql(u8, inputs.settings.providerOf(id.*) orelse "", name)) {
+        if (first == null or std.mem.lessThan(u8, id.*, first.?)) first = id.*;
+    };
+    if (first) |id| if (inputs.trusted.user.?.get(id).?.trustedApi()) |found| return found;
+    return store.savedApi(name) orelse .responses;
+}
+
+/// Where one gateway's key comes from.
+const Key = struct { live: Text = "", matching: ?Text = null, paste: Text = "" };
+
+fn keyFor(ctx: *const Adapter, cfg: config.Config, store: config.credentials.Store) !Key {
+    const found = try config.auth.environment(cfg, ctx.env);
+    return .{ .live = if (found) |cred| cred.key else "", .matching = if (found == null) store.matchingKey(cfg) else null };
+}
 
 fn preview(ctx: *const Adapter, a: A, opts: config.ExplainOptions) !config.Inputs {
     var staged: schema.Preview = .{ .options = opts };
@@ -144,7 +200,7 @@ fn editedIds(a: A, original: ?Text, bytes: Text) !Text {
 pub fn prepare(ctx: *const Adapter, tmp: A, req: Panel.Request, options: config.ExplainOptions, edit: ?config.Edit) !Batch {
     const target = options.target;
     const net = req.connection;
-    if (target == .project and net.binding != null) return error.UserOnlyKey;
+    if (target == .project and (net.binding != null or net.edit != null)) return error.UserOnlyKey;
     var opts = options;
     var inputs = try preview(ctx, tmp, opts);
     const original = inputs.trusted.catalogs.get(target);
@@ -206,103 +262,146 @@ fn checkReflection(store: config.credentials.Store, secrets: transport.Secrets, 
     if (!Net.publicText(text) or store.reflected(text) or secrets.reflected(text) or (live.len != 0 and std.mem.find(u8, text, live) != null)) return error.ReflectedSecret;
 }
 
-pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Batch) !Net.State {
-    const cfg = batch.cfg;
+/// One gateway's public half. `bound` is set while its key is being changed.
+fn describe(tmp: A, a: A, cfg: config.Config, store: config.credentials.Store, key: Key, bound: bool) !Net.State {
     const s = cfg.settings;
+    var state: Net.State = .{ .provider = kind(cfg.api), .name = try a.dupe(u8, s.providerName() orelse "") };
+    for (std.enums.values(Net.Provider)) |k| if (store.has(s.providerName(), api(k))) {
+        state.saved.insert(k);
+    };
+    // Never render a credential as part of the reviewed route. Reject a
+    // misleading review instead of allowing a masked destination to be saved.
+    const secrets = transport.Secrets{ .key = key.paste, .headers = s.extra_headers };
+    state.mask_url = secrets.reflected(cfg.urls.http) or secrets.reflected(s.base_url);
+    if (state.mask_url and bound) return error.ReflectedSecret;
+    const hidden = if (bound) secrets else transport.Secrets{ .key = key.paste, .headers = &.{} };
+    for ([_]Text{ cfg.urls.http, s.base_url, s.api_key_env, s.model }) |text| try checkReflection(store, hidden, key.live, text);
+    var names: std.ArrayList(Text) = .empty;
+    for (s.extra_headers) |h| {
+        try checkReflection(store, hidden, key.live, h.name);
+        try names.append(tmp, try tmp.print("{s}: *****", .{h.name}));
+    }
+    state.headers = try std.mem.join(a, ", ", names.items);
+    if (!state.mask_url) {
+        state.url = try a.dupe(u8, s.base_url);
+        state.base = try a.dupe(u8, cfg.urls.base);
+        state.destination = try a.dupe(u8, cfg.urls.http);
+    }
+    state.variable = try a.dupe(u8, s.api_key_env);
+    state.source_kind = if (key.live.len != 0) .env else if (key.matching != null) .saved else .none;
+    state.remote = (state.source_kind != .none or s.extra_headers.len != 0) and config.credentials.insecureHttp(cfg.urls.base);
+    return state;
+}
+
+pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Batch) !Net.State {
+    const launch = batch.cfg;
     const net = req.connection;
     const saving = req.action == .save;
-    const p = kind(cfg.api);
-    const nested = config.auth.nested(ctx.env) or eql(u8, s.api_key_env, "HANU_WORKER_KEY");
-    const environment = try config.auth.environment(cfg, ctx.env);
-    const live = if (environment) |cred| cred.key else "";
-    const store = if (nested) config.credentials.Store{} else config.credentials.read(tmp, ctx.io, cfg.home) catch |err| blk: {
+    const nested = config.auth.nested(ctx.env) or eql(u8, launch.settings.api_key_env, "HANU_WORKER_KEY");
+    const store = if (nested) config.credentials.Store{} else config.credentials.read(tmp, ctx.io, launch.home) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
         if (net.binding) |b| if (b.op.writes()) return error.UnsafeCredentials;
         break :blk config.credentials.Store{};
     };
     const old = config.version(store.original);
     if (net.revision) |rev| if (!std.meta.eql(rev.credentials, old)) return error.FileChanged;
-    const revision = Net.Revision{ .files = if (saving) batch.inputs.versions() else batch.versions, .credentials = old };
-    var state: Net.State = .{ .revision = revision, .provider = p, .project = req.scope == .project, .name = try a.dupe(u8, s.providerName() orelse "") };
-    for (std.enums.values(Net.Provider)) |k| if (store.has(s.providerName(), api(k))) {
-        state.saved.insert(k);
+    const name = launch.settings.providerName() orelse "";
+    const target = if (net.edit) |e| e.name else if (net.binding) |b| b.name else name;
+    // One review covers one destination: the next launch's gateway or another provider.
+    const other = !eql(u8, target, name);
+    if (net.binding) |b| if (!eql(u8, b.name, target)) return error.Unsaved;
+    if (other) for (req.changes) |change| for ([_]Text{ "model", "base_url", "api_key_env", "extra_headers" }) |key| {
+        if (eql(u8, change.key, key)) return error.Unsaved;
     };
-    var matching = if (environment == null) store.matchingKey(cfg) else null;
-    var paste: Text = "";
+    const cfg = if (other) try gateway(tmp, batch, target, if (net.binding) |b| api(b.provider) else apiOf(&batch.inputs, store, target)) else launch;
+    const s = cfg.settings;
+    var key = try keyFor(ctx, cfg, store);
+    var revision = Net.Revision{ .files = if (saving) batch.inputs.versions() else batch.versions, .credentials = old };
     if (net.binding) |b| {
-        if (!eql(u8, b.name, state.name) or b.provider != p or !eql(u8, b.url, s.base_url) or !eql(u8, b.variable, s.api_key_env)) return error.BindingConflict;
-        if (b.op == .environment and live.len == 0) return error.MissingEnvironment;
+        if (b.provider != kind(cfg.api) or !eql(u8, b.url, s.base_url) or !eql(u8, b.variable, s.api_key_env)) return error.BindingConflict;
+        if (b.op == .environment and key.live.len == 0) return error.MissingEnvironment;
         if (b.op.writes()) {
             if (nested or !std.meta.eql(cfg.trusted_api orelse return error.BindingConflict, cfg.api)) return error.BindingConflict;
-            if (net.revision == null or store.has(s.providerName(), cfg.api) != (b.op != .save)) return error.FileChanged;
+            // A new provider may take over a key left under its name.
+            const leftover = net.edit != null and net.edit.?.add and b.op == .save;
+            if (net.revision == null or (!leftover and store.has(s.providerName(), cfg.api) != (b.op != .save))) return error.FileChanged;
             if (b.op.paste()) {
                 const secret = b.secret orelse return error.MissingSecret;
                 if (secret.missing) {
                     if (saving) return error.MissingSecret;
                 } else {
-                    paste = secret.bytes;
-                    try provider.catalog.validateKey(paste);
+                    key.paste = secret.bytes;
+                    try provider.catalog.validateKey(key.paste);
                 }
             }
             if (saving) {
-                const write = try config.credentials.prepare(tmp, ctx.io, cfg.home, cfg.settings.providerName(), cfg.api, cfg.urls.base, if (b.op == .remove) null else paste, net.confirmed_base);
+                const write = try config.credentials.prepare(tmp, ctx.io, cfg.home, s.providerName(), cfg.api, cfg.urls.base, if (b.op == .remove) null else key.paste, net.confirmed_base);
                 if (!std.meta.eql(config.version(write.original), old)) return error.FileChanged;
                 batch.writes.set(.credentials, write);
-                state.revision.?.credentials = config.version(write.bytes);
-                if (b.op == .remove) state.saved.remove(p) else state.saved.insert(p);
+                revision.credentials = config.version(write.bytes);
             }
-            matching = if (b.op.paste()) paste else null;
+            key.matching = if (b.op.paste()) key.paste else null;
         }
-        if (!saving) state.binding = try b.clone(a);
     }
-    if (saving and s.worker_api_key_env != null) {
-        const parent = if (live.len != 0) live else matching orelse "";
-        _ = try config.auth.workerKey(ctx.env, &s, parent);
-    }
-    if (!saving) if (batch.writes.get(.@"models.json")) |w| {
-        state.catalog = try a.dupe(u8, w.bytes);
-        state.edited = try a.dupe(u8, batch.edited);
+    var reviewed = try describe(tmp, a, cfg, store, key, net.binding != null);
+    if (saving) if (net.binding) |b| if (b.op.writes()) {
+        if (b.op == .remove) reviewed.saved.remove(b.provider) else reviewed.saved.insert(b.provider);
     };
-    // Never render a credential as part of the reviewed route. Reject a
-    // misleading review instead of allowing a masked destination to be saved.
-    const secrets = transport.Secrets{ .key = paste, .headers = s.extra_headers };
+    const launch_key = if (other) try keyFor(ctx, launch, store) else key;
+    var state = if (other) try describe(tmp, a, launch, store, launch_key, false) else reviewed;
+    if (saving and launch.settings.worker_api_key_env != null) {
+        const parent = if (launch_key.live.len != 0) launch_key.live else launch_key.matching orelse "";
+        _ = try config.auth.workerKey(ctx.env, &launch.settings, parent);
+    }
+    const names = launch.settings.providers.keys();
+    const gateways = try a.alloc(Net.State, names.len);
+    for (names, gateways, 0..) |id, *out, i| {
+        if (eql(u8, id, target)) {
+            out.* = reviewed;
+            if (other) state.other = i;
+        } else if (eql(u8, id, name)) {
+            out.* = state;
+        } else {
+            const named = gateway(tmp, batch, id, apiOf(&batch.inputs, store, id)) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => try gateway(tmp, batch, id, .responses),
+            };
+            // A bad key in an unused variable must not close Config.
+            out.* = try describe(tmp, a, named, store, keyFor(ctx, named, store) catch .{}, false);
+        }
+    }
+    state.gateways = gateways;
+    state.revision = revision;
+    state.project = req.scope == .project;
+    if (!saving) {
+        if (net.binding) |b| state.binding = try b.clone(a);
+        if (net.edit) |e| state.edit = try e.clone(a);
+        if (batch.writes.get(.@"models.json")) |w| {
+            state.catalog = try a.dupe(u8, w.bytes);
+            state.edited = try a.dupe(u8, batch.edited);
+        }
+    }
+    try checkReflection(store, .{ .key = key.paste, .headers = &.{} }, key.live, batch.edited);
     // Compare the original file (or inherited default) with the entire
     // draft. A name still used by another credential stays private.
     var exposed: std.ArrayList(Text) = .empty;
-    if (!saving) for (req.changes) |change| {
-        const name = if (eql(u8, change.key, "api_key_env"))
-            change.original orelse (schema.Settings{}).api_key_env
-        else if (eql(u8, change.key, "worker_api_key_env") or eql(u8, change.key, "aa_api_key_env"))
-            change.original orelse continue
-        else
-            continue;
-        if (s.privateVariable(name) or !ctx.env.contains(name)) continue;
-        try checkReflection(store, secrets, live, name);
-        try exposed.append(a, try a.dupe(u8, name));
+    var replaced: std.ArrayList(Text) = .empty;
+    if (batch.old_variable) |old_name| try replaced.append(tmp, old_name);
+    for (req.changes) |change| {
+        if (eql(u8, change.key, "api_key_env")) {
+            try replaced.append(tmp, change.original orelse (schema.Settings{}).api_key_env);
+        } else if (eql(u8, change.key, "worker_api_key_env") or eql(u8, change.key, "aa_api_key_env")) {
+            try replaced.append(tmp, change.original orelse continue);
+        }
+    }
+    if (!saving) for (replaced.items) |variable| {
+        if (launch.settings.privateVariable(variable) or !ctx.env.contains(variable)) continue;
+        try checkReflection(store, .{ .key = key.paste, .headers = s.extra_headers }, key.live, variable);
+        try exposed.append(a, try a.dupe(u8, variable));
     };
     state.exposed = exposed.items;
-    const url_masked = secrets.reflected(cfg.urls.http) or secrets.reflected(s.base_url);
-    if (url_masked and net.binding != null) return error.ReflectedSecret;
-    state.mask_url = url_masked;
-    const keys_only = transport.Secrets{ .key = paste, .headers = &.{} };
-    try checkReflection(store, keys_only, live, batch.edited);
-    for ([_]Text{ cfg.urls.http, s.base_url, s.api_key_env, s.model }) |text| try checkReflection(store, if (net.binding != null) secrets else keys_only, live, text);
-    var names: std.ArrayList(Text) = .empty;
-    for (s.extra_headers) |h| {
-        try checkReflection(store, if (net.binding != null) secrets else keys_only, live, h.name);
-        try names.append(tmp, try tmp.print("{s}: *****", .{h.name}));
-    }
-    state.headers = try std.mem.join(a, ", ", names.items);
-    if (!url_masked) {
-        state.url = try a.dupe(u8, s.base_url);
-        state.base = try a.dupe(u8, cfg.urls.base);
-        state.destination = try a.dupe(u8, cfg.urls.http);
-    }
-    state.variable = try a.dupe(u8, s.api_key_env);
-    state.model = try a.dupe(u8, s.model);
-    state.source_kind = if (live.len != 0) .env else if (matching != null) .saved else .none;
-    state.remote = (state.source_kind != .none or s.extra_headers.len != 0) and config.credentials.insecureHttp(cfg.urls.base);
-    try catalog(&state, a, &batch.inputs, s);
+    state.model = try a.dupe(u8, launch.settings.model);
+    try catalog(&state, a, &batch.inputs, launch.settings);
     return state;
 }
 

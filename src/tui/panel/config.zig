@@ -133,7 +133,7 @@ pub const back_key: v.Key = .{ .codepoint = 'g', .mods = .{ .ctrl = true } };
 pub const review_key: v.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
 
 pub const Mode = enum { list, form, review, collection, entry, connect, models, model_edit, summary, http, restart, partial };
-pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, bad_paste, duplicate, need_key, bad_key, binding, bad_price, bad_model, unsafe, no_env, no_store };
+pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, bad_name, need_fields, taken, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, bad_paste, duplicate, need_key, bad_key, binding, bad_price, bad_model, unsafe, no_env, no_store };
 net: Connection = .{},
 partial: Text = "",
 arena: ?std.heap.ArenaAllocator = null,
@@ -243,7 +243,7 @@ pub fn request(c: *const Config, a: A, action: Action) !Request {
             if (!r.locked(c.scope)) try changes.append(a, .{ .key = try a.dupe(u8, r.key), .text = try copy(a, text), .original = try copy(a, r.original) });
             continue;
         }
-        if (connecting) {
+        if (connecting and c.net.at == .launch) {
             if (r.is("extra_headers") and c.net.clear_headers) {
                 try changes.append(a, .{ .key = "extra_headers", .entries = &.{}, .original = try copy(a, r.original) });
                 continue;
@@ -385,9 +385,9 @@ pub fn target(c: *const Config) Hit.Target {
         .entry, .collection => if (c.items.selected < r.entries.len) row.scoped(.{ c.focus, c.operation, c.items.selected }).named(r.entries[c.items.selected].name) else row.scoped(c.focus),
         .models => if (n.form) |*form| form.target(c.modelBase()) else row,
         .model_edit => row.scoped(.{ c.focus, n.api, n.adding, n.choosing }).named(n.fields.getPtrConst(.id).text()),
-        .connect => row.scoped(.{ c.focus, n.provider, n.op, n.clear_headers, n.controlCount() }),
+        .connect => row.scoped(.{ c.focus, n.at, n.provider, n.op, n.clear_headers, n.controlCount() }),
         .restart => row.scoped(n.restart),
-        .http, .summary => row.scoped(.{ n.state.provider, n.state.remote, n.state.op() }).named(n.state.destination),
+        .http, .summary => row.scoped(.{ n.state.provider, n.state.reviewed().remote, n.state.op() }).named(n.state.reviewed().destination),
         else => row,
     };
 }
@@ -417,10 +417,14 @@ fn selectedChoice(c: *Config) Action {
     return if (c.current().is("theme")) .preview else .none;
 }
 
-/// Public text fields start after the provider in the connection form.
 pub fn lineAt(c: *Config, i: usize) *Line {
-    const lines = [_]*Line{ &c.field, &c.command, &c.bindings };
-    return lines[if (c.mode == .connect) i - 1 else i];
+    if (c.mode == .connect) return switch (c.net.controlAt(i)) {
+        .name => &c.bindings,
+        .url => &c.field,
+        .variable => &c.command,
+        else => unreachable,
+    };
+    return ([_]*Line{ &c.field, &c.command, &c.bindings })[i];
 }
 
 pub fn pick(c: *Config, e: Hit.Entry, col: u16) Action {
@@ -509,7 +513,7 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
         if (c.busy) return .none;
         if (c.missing()) {
             c.notice = .reenter;
-        } else if (c.net.state.mask_url and Connection.review(c)) {
+        } else if (c.net.state.reviewed().mask_url and Connection.review(c)) {
             c.notice = .unsafe;
         } else if (c.count() == 0) {
             c.notice = .empty;
@@ -538,6 +542,7 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
             const r = c.current();
             if (c.busy or r.locked(c.scope)) return .none;
             if (cp == 'r') {
+                if (Connection.gatewayRow(r)) return if (r.pending()) .reset else .none;
                 if (Connection.special(r)) return .none;
                 if (r.target != null and (r.is("base_url") or r.is("api_key_env") or r.is("model"))) c.net.state.wipe();
                 return if (r.target != null) .reset else .none;

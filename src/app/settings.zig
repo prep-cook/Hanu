@@ -168,10 +168,27 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
     var options: config.ExplainOptions = .{ .target = target, .flags = self.flags, .target_bytes = &raw };
     var edit: ?config.Edit = null;
     var changed: [config.keys.len]bool = @splat(false);
-    if (req.changes.len != 0) {
-        const changes = try tmp.alloc(config.Edit.Change, req.changes.len);
+    var old_variable: ?Text = null;
+    var net = req.connection;
+    if (req.changes.len != 0 or net.edit != null) {
+        if (target == .project and net.edit != null) return error.UserOnlyKey;
+        var changes = try tmp.alloc(config.Edit.Change, req.changes.len + @intFromBool(net.edit != null));
         var original: ?Value = null;
-        for (changes, req.changes) |*dst, change| {
+        if (net.edit) |staged| {
+            _ = try config.explain(tmp, self.io, self.project, self.env, options);
+            if (!std.meta.eql(req.version, version(raw))) return error.FileChanged;
+            original = try json(tmp, raw orelse "{}");
+            const before = try std.json.Stringify.valueAlloc(tmp, original.?.object.get("providers"), .{});
+            const after = try connection.providers(tmp, raw orelse "{}", original.?, staged);
+            changes[req.changes.len] = .{ .name = "providers", .text = after.text };
+            old_variable = after.old_variable;
+            // Changing only the key leaves the file alone.
+            if (eql(u8, before, after.text)) {
+                net.edit = null;
+                changes = changes[0..req.changes.len];
+            }
+        }
+        for (changes[0..req.changes.len], req.changes) |*dst, change| {
             const key = schema.findKey(change.key) orelse return error.UnknownKey;
             if (target == .project and key.user_only) return error.UserOnlyKey;
             dst.* = .{
@@ -198,23 +215,29 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                 };
             }
         }
-        edit = try config.Edit.prepare(tmp, self.io, self.project, self.env, target, changes);
-        // files.publish also checks under lock. This check extends that protection
-        // back to the first displayed snapshot, across staging and review.
-        if (!std.meta.eql(req.version, version(edit.?.write.original))) return error.FileChanged;
-        options.config_json = edit.?.write.bytes;
+        if (changes.len != 0) {
+            edit = try config.Edit.prepare(tmp, self.io, self.project, self.env, target, changes);
+            // files.publish also checks under lock. This check extends that protection
+            // back to the first displayed snapshot, across staging and review.
+            if (!std.meta.eql(req.version, version(edit.?.write.original))) return error.FileChanged;
+            options.config_json = edit.?.write.bytes;
+        }
     }
-    var batch = try connection.prepare(self, tmp, req, options, edit);
+    var staged = req;
+    staged.connection = net;
+    var batch = try connection.prepare(self, tmp, staged, options, edit);
+    batch.old_variable = old_variable;
     raw = batch.raw;
     const items = try config.describe(tmp, batch.cfg.settings, raw);
     const saving = req.action == .save;
     const root = try json(tmp, raw orelse "{}");
-    // Two connection rows replace the raw providers map.
-    const rows = try a.alloc(Panel.Row, items.len + 1);
+    const state = try connection.project(self, tmp, a, staged, &batch);
+    // Provider, API key, one row per named provider and Add provider replace the raw map.
+    const rows = try a.alloc(Panel.Row, items.len + 2 + state.gateways.len);
     var result: Panel.Result = .{
         .rows = rows,
         .version = if (edit != null and !saving) req.version else version(raw),
-        .state = try connection.project(self, tmp, a, req, &batch),
+        .state = state,
     };
     const local = batch.inputs.directory.get(result.state.model) orelse config.models.Entry{};
     const named = result.state.name.len != 0;
@@ -225,7 +248,6 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
         for (items, config.keys, 0..) |item, key, key_index| {
             if (key.kind == .providers or group(item.key) != section) continue;
             if (std.mem.eql(u8, item.key, "worker_api_key_env")) {
-                const state = &result.state;
                 const live = state.source_kind == .env;
                 const saved = state.source_kind == .saved;
                 rows[index] = .{
@@ -233,14 +255,29 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                     .source = if (live) "env" else if (saved) "saved" else "",
                     .value = if (live) state.variable else if (saved) provider_label else "none",
                     .user_only = true,
-                    .changed = state.op().writes(),
+                    .changed = state.other == null and state.op().writes(),
                 };
+                index += 1;
+                for (state.gateways, 0..) |g, i| {
+                    const edited = if (state.edit) |e| eql(u8, e.name, g.name) else false;
+                    rows[index] = .{
+                        .key = try a.print("{s}/", .{g.name}),
+                        .source = "user",
+                        .value = if (g.mask_url) "*****" else g.url,
+                        .user_only = true,
+                        .changed = edited or (state.other == i and state.op().writes()),
+                    };
+                    index += 1;
+                }
+                rows[index] = .{ .key = Panel.Connection.add_row, .source = "", .value = "", .user_only = true };
                 index += 1;
             }
             const row = &rows[index];
             index += 1;
             const masked = result.state.mask_url and std.mem.eql(u8, item.key, "base_url");
-            const field = if (item.target) |s| if (masked) "*****" else try scalar(a, s) else null;
+            // These rows show the named provider's values. Its own form edits them.
+            const flat = !named or !Panel.Connection.connectionRow(.{ .key = key.name, .source = "", .value = "" });
+            const field = if (!flat) null else if (item.target) |s| if (masked) "*****" else try scalar(a, s) else null;
             row.* = .{
                 .group = section,
                 .key = key.name,
@@ -291,12 +328,13 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
         }
     }
     if (saving) {
-        result.restart = batch.writes.get(.@"models.json") != null or batch.writes.get(.credentials) != null;
+        result.restart = net.edit != null or batch.writes.get(.@"models.json") != null or batch.writes.get(.credentials) != null;
         for (req.changes) |change| {
             if (group(change.key) == .connection or std.mem.eql(u8, change.key, "model")) result.restart = true;
         }
-        if (result.state.mask_url and result.restart) return error.ReflectedSecret;
-        if (result.state.remote and result.restart and !std.mem.eql(u8, req.connection.confirmed_base orelse return error.InsecureHttp, result.state.base)) return error.InsecureHttp;
+        const reviewed = state.reviewed();
+        if (reviewed.mask_url and result.restart) return error.ReflectedSecret;
+        if (reviewed.remote and result.restart and !std.mem.eql(u8, req.connection.confirmed_base orelse return error.InsecureHttp, reviewed.base)) return error.InsecureHttp;
         try connection.publish(self, tmp, &batch, &result);
     }
     return result;
@@ -542,7 +580,7 @@ test "project locks follow the schema, including collections; environment locks 
     try env.put("HANU_EXTRA_HEADERS", "{\"x-token\":\"not-for-the-panel\"}");
     const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
     const data = try apply(&adapter, a, .{ .scope = .project });
-    try t.expectEqual(config.keys.len + 1, data.rows.len);
+    try t.expectEqual(config.keys.len + 2, data.rows.len);
     var locks: usize = 0;
     var seen: [config.keys.len]bool = @splat(false);
     for (data.rows, 0..) |r, i| {
@@ -973,6 +1011,141 @@ test "HTTP confirmation for one gateway cannot authorize another with an environ
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".config/hanu/config.json", .{}));
     req.connection.confirmed_base = changes[0].text;
     try t.expect((try apply(&adapter, a, req)).restart);
+}
+
+const Providers = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    env: std.process.Environ.Map,
+    adapter: Adapter,
+
+    const path = ".config/hanu/config.json";
+    const keys = ".config/hanu/credentials";
+
+    fn init(f: *Providers, data: Text) !void {
+        const t = std.testing;
+        f.tmp = t.tmpDir(.{});
+        f.arena = .init(t.allocator);
+        const a = f.arena.allocator();
+        f.env = .init(a);
+        try f.env.put("HOME", try f.tmp.dir.realPathFileAlloc(t.io, ".", a));
+        f.adapter = .{ .gpa = t.allocator, .io = t.io, .project = f.tmp.dir, .env = &f.env, .config_dir = null, .flags = &.{} };
+        try f.tmp.dir.createDirPath(t.io, ".config/hanu");
+        try f.tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+    }
+    fn deinit(f: *Providers) void {
+        f.arena.deinit();
+        f.tmp.cleanup();
+    }
+    fn bytes(f: *Providers, name: Text) !Text {
+        return f.tmp.dir.readFileAlloc(std.testing.io, name, f.arena.allocator(), .unlimited);
+    }
+    /// Stage this form as the panel does, then save what the review holds.
+    fn run(f: *Providers, edit: Panel.Connection.Edit, op: Panel.Connection.Operation, paste: Text) !Panel.Result {
+        const a = f.arena.allocator();
+        const loaded = try apply(&f.adapter, a, .{});
+        var typed: Panel.Secret = .{ .bytes = try a.dupe(u8, paste) };
+        var req: Panel.Request = .{ .action = .stage, .version = loaded.version, .connection = .{
+            .revision = loaded.state.revision,
+            .edit = edit,
+            .binding = .{ .name = edit.name, .provider = .responses, .url = edit.url, .variable = edit.variable, .op = op, .secret = if (op.paste()) &typed else null },
+        } };
+        const staged = try apply(&f.adapter, a, req);
+        req.action = .save;
+        req.connection.edit = staged.state.edit;
+        return apply(&f.adapter, a, req);
+    }
+};
+
+test "a provider is added and edited in place; its hidden fields, the flat gateway and other keys stay" {
+    const t = std.testing;
+    var f: Providers = undefined;
+    try f.init(
+        \\{"base_url":"https://flat.invalid/v1","model":"x","providers":{"one":{"base_url":"https://one.invalid","api_key_env":"ONE","store":true,"extra_headers":{"X-Route":"header-fixture"}}}}
+    );
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const loaded = try apply(&f.adapter, a, .{});
+    for (loaded.rows) |row| {
+        if (row.is("one/")) break try t.expectEqualStrings("https://one.invalid", row.value);
+    } else return error.MissingRow;
+
+    const saved = try f.run(.{ .add = true, .name = "local", .url = "http://127.0.0.1:1/v1", .variable = "LOCAL" }, .save, "fixture-local");
+    try t.expect(saved.restart and saved.state.other == 1);
+    try t.expect(saved.state.gateways[1].source_kind == .saved);
+    try t.expectEqualStrings("https://flat.invalid/v1", saved.state.url);
+    _ = try f.run(.{ .add = false, .name = "one", .url = "https://two.invalid", .variable = "TWO" }, .keep, "");
+    const all = (try json(a, try f.bytes(Providers.path))).object.get("providers").?.object;
+    const one = all.get("one").?.object;
+    try t.expectEqualStrings("https://two.invalid", one.get("base_url").?.string);
+    try t.expectEqualStrings("header-fixture", one.get("extra_headers").?.object.get("X-Route").?.string);
+    try t.expect(one.get("store").?.bool);
+    try t.expectEqualStrings("LOCAL", all.get("local").?.object.get("api_key_env").?.string);
+    try t.expect(std.mem.find(u8, try f.bytes(Providers.keys), "local/") != null);
+
+    const before = try f.bytes(Providers.path);
+    const Case = struct { Panel.Connection.Edit, anyerror };
+    for ([_]Case{
+        .{ .{ .add = true, .name = "one", .url = "https://x.invalid", .variable = "X" }, error.DuplicateEntry },
+        .{ .{ .add = false, .name = "gone", .url = "https://x.invalid", .variable = "X" }, error.FileChanged },
+        .{ .{ .add = true, .name = "Bad/name", .url = "https://x.invalid", .variable = "X" }, error.InvalidName },
+        .{ .{ .add = true, .name = "new", .url = "https://x.invalid", .variable = "HANU_API_KEY" }, error.ReservedVariable },
+        .{ .{ .add = true, .name = "new", .url = "https://x.invalid", .variable = "MCP_X" }, error.ReservedVariable },
+        .{ .{ .add = true, .name = "new", .url = "nowhere", .variable = "X" }, error.InvalidConfig },
+    }) |case| try t.expectError(case[1], f.run(case[0], .keep, ""));
+    const edit: Panel.Connection.Edit = .{ .add = false, .name = "one", .url = "https://x.invalid", .variable = "X" };
+    try t.expectError(error.UserOnlyKey, apply(&f.adapter, a, .{ .action = .stage, .scope = .project, .connection = .{ .edit = edit } }));
+    // One review never covers two destinations.
+    try t.expectError(error.Unsaved, apply(&f.adapter, a, .{ .action = .stage, .version = config.version(before), .changes = &.{.{ .key = "model", .text = "local/x", .original = "x" }}, .connection = .{ .edit = edit } }));
+    try t.expectEqualStrings(before, try f.bytes(Providers.path));
+}
+
+test "the default model's provider is edited, not the flat gateway; a new URL leaves its saved key behind" {
+    const t = std.testing;
+    var f: Providers = undefined;
+    try f.init(
+        \\{"base_url":"https://flat.invalid/v1","model":"one/x","providers":{"one":{"base_url":"https://one.invalid/v1","api_key_env":"ONE"}}}
+    );
+    defer f.deinit();
+    const edit: Panel.Connection.Edit = .{ .add = false, .name = "one", .url = "https://one.invalid/v1", .variable = "ONE" };
+    // Only the key changes: config.json stays byte for byte.
+    const original = try f.bytes(Providers.path);
+    try t.expect((try f.run(edit, .save, "fixture-one")).state.source_kind == .saved);
+    try t.expectEqualStrings(original, try f.bytes(Providers.path));
+    const record = try f.bytes(Providers.keys);
+
+    var moved = edit;
+    moved.url = "https://moved.invalid/v1";
+    const kept = try f.run(moved, .keep, "");
+    try t.expect(kept.state.other == null and kept.state.source_kind == .none);
+    try t.expectEqualStrings("https://moved.invalid/v1", kept.state.url);
+    try t.expectEqualStrings(record, try f.bytes(Providers.keys));
+    try t.expect(std.mem.find(u8, try f.bytes(Providers.path), "https://flat.invalid/v1") != null);
+    _ = try f.run(moved, .replace, "fixture-two");
+    try t.expect(std.mem.find(u8, try f.bytes(Providers.keys), "https://moved.invalid/v1") != null);
+
+    // Plain HTTP asks for its own approval.
+    moved.url = "http://moved.invalid/v1";
+    try f.env.put("ONE", "fixture-env");
+    try t.expectError(error.InsecureHttp, f.run(moved, .keep, ""));
+}
+
+test "a provider is edited beside null settings, which mean the defaults" {
+    const t = std.testing;
+    for ([_][2]Text{
+        .{ "{\"model\":\"one/x\",\"api_key_env\":null,\"providers\":{\"one\":{\"base_url\":\"https://one.invalid\",\"api_key_env\":\"ONE\",\"extra_headers\":null}}}", "one" },
+        .{ "{\"api_key_env\":null,\"providers\":null}", "new" },
+    }) |c| {
+        var f: Providers = undefined;
+        try f.init(c[0]);
+        defer f.deinit();
+        const add = eql(u8, c[1], "new");
+        var edit: Panel.Connection.Edit = .{ .add = add, .name = c[1], .url = "https://moved.invalid", .variable = "HANU_API_KEY" };
+        try t.expectError(error.ReservedVariable, f.run(edit, .keep, ""));
+        edit.variable = "MOVED";
+        const saved = try f.run(edit, .keep, "");
+        try t.expectEqualStrings("https://moved.invalid", saved.state.gateways[0].url);
+    }
 }
 
 test "Config rows mask a base URL containing a header secret" {

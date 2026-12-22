@@ -32,7 +32,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
         return;
     }
     const title = switch (c.mode) {
-        .connect => w.groups[0],
+        .connect => if (n.at == .new) w.add_provider else w.groups[0],
         .models => w.choose_model,
         .model_edit => if (n.adding) w.model_add else w.model_edit,
         .summary => w.review,
@@ -82,7 +82,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
             port.* = Viewer.viewport(win, height, lines.len, x);
             port.top = n.scroll.top;
             port.y = 4;
-            const action = if (c.mode == .http) w.http_accept else if (n.state.remote) w.proceed else w.save;
+            const action = if (c.mode == .http) w.http_accept else if (n.state.reviewed().remote) w.proceed else w.save;
             const fits = theme.width(action) <= f.end -| f.x;
             n.visible = n.scroll.top + height >= lines.len and fits;
             if (!n.visible) hint = if (!fits) words.picker.small else w.more;
@@ -117,13 +117,16 @@ fn footer(f: *kit.Footer, c: *const Config, w: *const Words) void {
             if (c.canFocus()) f.key(v.Key.enter, w.stage);
             f.add(Config.back_key, w.back);
             if (!c.canFocus()) return;
-            const choosing = if (c.mode == .connect) c.focus == 0 or c.focus == 3 else n.fieldAt(c.focus) == .default_effort or (n.fieldAt(c.focus) == .provider and !n.choosing);
+            const choosing = if (c.mode == .connect) switch (n.controlAt(c.focus)) {
+                .provider, .operation, .api => true,
+                else => false,
+            } else n.fieldAt(c.focus) == .default_effort or (n.fieldAt(c.focus) == .provider and !n.choosing);
             if (choosing) f.brackets(w.cycle);
             if (choosing and f.room.width < 72) f.arrows() else f.vertical(w.navigate);
             return;
         },
         .summary, .http => if (n.visible and !c.busy) {
-            f.key(v.Key.enter, if (c.mode == .http) w.http_accept else if (n.state.remote) w.proceed else w.save);
+            f.key(v.Key.enter, if (c.mode == .http) w.http_accept else if (n.state.reviewed().remote) w.proceed else w.save);
         },
         .partial => return f.key(v.Key.enter, w.reload),
         .restart => {
@@ -189,16 +192,19 @@ fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i1
     var prices: ?usize = null;
     var total: usize = 0;
     for (0..count) |i| {
-        labels[i] = if (model) w.model_fields[@backingInt(n.fieldAt(i))] else switch (i) {
-            0 => w.provider,
-            1 => "base_url",
-            2 => "api_key_env",
-            3 => w.key_action,
-            4 => if (n.op.paste()) w.key_paste else w.clear_headers,
-            else => w.clear_headers,
+        const control = if (model) .name else n.controlAt(i);
+        labels[i] = if (model) w.model_fields[@backingInt(n.fieldAt(i))] else switch (control) {
+            .name => w.name,
+            .provider => w.provider,
+            .url => "base_url",
+            .variable => "api_key_env",
+            .operation => w.key_action,
+            .api => "API",
+            .key => w.key_paste,
+            .headers => w.clear_headers,
         };
         longest = @max(longest, theme.width(labels[i]));
-        if (spaced and (if (model) i == 2 or n.fieldAt(i) == .input else i == 1 or i == 3 or (i + 1 == count and n.state.headers.len != 0))) total += 1;
+        if (spaced and (if (model) i == 2 or n.fieldAt(i) == .input else i == 1 or control == .operation or control == .headers)) total += 1;
         if (model and n.fieldAt(i) == .input) {
             prices = total;
             total += 1;
@@ -221,7 +227,8 @@ fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i1
         if (hits) |map| map.add(win, y, 0, label_width, .{ .codepoint = 0 }, base.pick(.focus, i));
         if (longest + 2 >= win.width) continue;
         const value = win.child(.{ .x_off = longest + 2, .y_off = y, .height = 1 });
-        if (!model and i == 4 and n.op.paste()) {
+        const control: Net.Control = if (model) .name else n.controlAt(i);
+        if (!model and control == .key) {
             field(&c.hidden, value, 0, pal, active, bg, hits, base.pick(.focus, i));
             continue;
         }
@@ -229,11 +236,11 @@ fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i1
             .id => n.adding,
             .provider, .default_effort => false,
             else => true,
-        } else i == 1 or i == 2;
+        } else control == .url or control == .variable or (control == .name and n.at == .new);
         if (!editable and !active) {
             if (hits) |map| map.item(value, 0, false, base.pick(.focus, i));
         }
-        if (if (model) n.fieldAt(i) == .provider else i == 0) {
+        if (if (model) n.fieldAt(i) == .provider else control == .provider or control == .api) {
             const providers = std.enums.values(Net.Provider);
             var items: [providers.len]Text = undefined;
             for (providers, &items) |p, *item| item.* = p.label();
@@ -254,9 +261,9 @@ fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i1
                 };
                 try choices(a, value, pal, active, labels_effort, selected, hits, base);
             } else field(n.fields.getPtrConst(f), value, 0, pal, active and editable, bg, if (editable) hits else null, base.pick(.cursor, i));
-        } else switch (i) {
-            1, 2 => field(c.lineAt(i), value, 0, pal, active, bg, hits, base.pick(.cursor, i)),
-            3 => {
+        } else switch (control) {
+            .name, .url, .variable => field(c.lineAt(i), value, 0, pal, active and editable, bg, if (editable) hits else null, base.pick(.cursor, i)),
+            .operation => {
                 const ops = n.operations();
                 var items: [w.operations.len]Text = undefined;
                 for (ops, 0..) |op, j| items[j] = w.operations[@backingInt(op)];
@@ -297,15 +304,17 @@ pub fn valueLabel(words: *const i18n.Strings, row: Config.Row, text_value: Text)
 }
 
 fn review(c: *const Config, a: A, width: u16, words: *const i18n.Strings) ![]const report.Line {
-    const s = &c.net.state;
+    const launch = &c.net.state;
+    const s = launch.reviewed();
     const w = &words.config;
-    const op = s.op();
+    const op = launch.op();
     var lines = report.Lines{ .a = a };
     const labels = [_]Text{ w.provider, "base_url", w.destination, w.variable, w.headers, w.key_action, words.settings.source, w.file };
     var longest: u16 = 0;
     for (labels) |label| longest = @max(longest, theme.width(label));
     const values = [_]Text{
-        if (s.name.len != 0) try a.print("{s} ({s})", .{ s.name, s.provider.label() }) else s.provider.label(),
+        // Another gateway's API matters only to a new key.
+        if (launch.other != null and !op.paste()) s.name else if (s.name.len != 0) try a.print("{s} ({s})", .{ s.name, s.provider.label() }) else s.provider.label(),
         s.base,
         s.destination,
         s.variable,
@@ -326,17 +335,17 @@ fn review(c: *const Config, a: A, width: u16, words: *const i18n.Strings) ![]con
         for (c.rows) |r| if (r.pending()) {
             key_width = @max(key_width, theme.width(r.key));
         };
-        if (s.catalog != null) try lines.pair(width, key_width, "models.json", s.edited);
-        try lines.pair(width, key_width, "model", s.model);
+        if (launch.catalog != null) try lines.pair(width, key_width, "models.json", launch.edited);
+        if (launch.other == null) try lines.pair(width, key_width, "model", launch.model);
         for (c.rows) |r| {
             if (!r.pending() or Net.connectionRow(r)) continue;
-            if (r.is("model") and std.mem.eql(u8, r.target orelse "", s.model)) continue;
+            if (r.is("model") and std.mem.eql(u8, r.target orelse "", launch.model)) continue;
             const value = if (r.collection) try a.print("{d} {s}", .{ r.entries.len, if (r.entries.len == 1) w.item else w.items }) else valueLabel(words, r, r.target orelse w.inherits);
             try lines.pair(width, key_width, if (r.is("model")) w.target else r.key, value);
         }
     }
-    if (s.exposed.len != 0) try lines.blank();
-    for (s.exposed) |name| {
+    if (launch.exposed.len != 0) try lines.blank();
+    for (launch.exposed) |name| {
         const warning = try a.print("{s}{s}{s}", .{ w.visible_variable[0], name, w.visible_variable[1] });
         try lines.wrapped(width, 0, warning, .warning);
     }
