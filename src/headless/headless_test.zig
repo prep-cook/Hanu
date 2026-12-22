@@ -1659,7 +1659,7 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
 test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdout/stderr" {
     const t = std.testing;
     const SlowPeer = struct {
-        fn reply(listener: *Io.net.Server, delay_ms: i64, response: TestPeer.Reply) !void {
+        fn reply(listener: *Io.net.Server, heartbeat: posix.fd_t, response: TestPeer.Reply) !void {
             var fds = [_]posix.pollfd{.{ .fd = listener.socket.handle, .events = posix.POLL.IN }};
             if (try posix.poll(&fds, 5000) == 0) return error.Timeout;
             const stream = try listener.accept(t.io);
@@ -1671,7 +1671,9 @@ test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdo
             var server = std.http.Server.init(&reader.interface, &writer.interface);
             var request = try server.receiveHead();
             _ = try request.readerExpectNone(&.{}).discardRemaining();
-            try Io.sleep(t.io, .fromMilliseconds(delay_ms), .awake);
+            // Hold the response until a heartbeat arrives, however slow the host is.
+            var beat = [_]posix.pollfd{.{ .fd = heartbeat, .events = posix.POLL.IN }};
+            if (try posix.poll(&beat, 5000) == 0) return error.NoHeartbeat;
             try request.respond(response.body, .{
                 .status = response.status,
                 .keep_alive = false,
@@ -1693,7 +1695,7 @@ test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdo
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try addr.listen(t.io, .{});
         defer listener.deinit(t.io);
-        var peer = try t.io.concurrent(SlowPeer.reply, .{ &listener, 120, TestPeer.complete("") });
+        var peer = try t.io.concurrent(SlowPeer.reply, .{ &listener, hb[0], TestPeer.complete("") });
         defer peer.cancel(t.io) catch {};
         var env = std.process.Environ.Map.init(a);
         const out_file = try tmp.dir.createFile(t.io, "out.log", .{});
