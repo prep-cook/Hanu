@@ -487,12 +487,12 @@ pub const EditSummary = struct {
     tools_altered: usize = 0,
 };
 
-/// Preserve existing nulls in journal hashes and JSONL, but omit absent descriptions and task IDs.
+/// Preserve existing nulls in journal hashes and JSONL, but omit absent fields added later.
 pub fn writeCallFields(value: anytype, j: *std.json.Stringify) !void {
     try j.beginObject();
     inline for (@typeInfo(@TypeOf(value.*)).@"struct".field_names) |name| {
         const field = @field(value, name);
-        const omit_null = !j.options.emit_null_optional_fields or comptime (std.mem.eql(u8, name, "description") or std.mem.eql(u8, name, "task_id"));
+        const omit_null = !j.options.emit_null_optional_fields or comptime (std.mem.eql(u8, name, "description") or std.mem.eql(u8, name, "task_id") or std.mem.eql(u8, name, "saved_bytes"));
         if (@typeInfo(@TypeOf(field)) != .optional or field != null or !omit_null) {
             try j.objectField(name);
             try j.write(field);
@@ -693,6 +693,8 @@ pub const ToolExec = struct {
     total_bytes: u64 = 0,
     spill_path: ?[]const u8 = null,
     log_incomplete: bool = false,
+    /// Archive size when log_incomplete. Older records lack it.
+    saved_bytes: ?u64 = null,
     duration_ms: u64 = 0,
     next_shell: ?ShellSnapshot = null,
     task_id: ?[]const u8 = null,

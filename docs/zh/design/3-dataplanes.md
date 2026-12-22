@@ -90,7 +90,7 @@
 1. 读取一次 `meta.json` 作为快照。即使 `head` 更早，也校验直到 `record_tip` 的每一批。
 2. 短暂以共享模式锁定源目录以固定文件末尾。注解写入者在追加和同步或回滚期间持有排他目录锁。在 tip 之后，加入完整注解，直到下一个节点批次、无法解析的行或固定的文件末尾。没有水位时，复制到最后一条完整行。绝不复制残缺尾部或 Git 临时文件。
 3. 保留所有分支 head、选中的分支和 head、epoch、`context_hash`、`record_tip` 和 `unpublished`。不可变 blob 尽可能用硬链接，否则复制。校验其哈希。缺少基线 blob 时，从历史重建基线。
-4. 创建归档条目前，先检查目标文件系统的剩余空间和 inode 数能否容纳日志、元数据、blob 和克隆开销。用 reflink 为各分支已结算的归档创建独立副本，每个文件只有一个硬链接。若文件系统不支持 reflink，先确认空间足够完整复制，再用固定大小的缓冲区逐段复制。核对源文件身份和大小、目标文件长度，并确认同步成功。TUI 能打开这些副本，但 Hanu 不改写带校验和的日志。因此，模型在副本历史中看到的前台命令归档路径（`[archive: /abs/...]`）仍指向原会话的文件。删除原会话后，这些路径就会失效，即使归档副本还在。
+4. 创建归档条目前，先检查目标文件系统的剩余空间和 inode 数能否容纳日志、元数据、blob 和克隆开销。用 reflink 为各分支已结算的归档创建独立副本，每个文件只有一个硬链接。若文件系统不支持 reflink，先确认空间足够完整复制，再用固定大小的缓冲区逐段复制。核对源文件身份和大小、目标文件长度，并确认同步成功。后台归档和不完整的前台归档应与 `saved_bytes` 等长，其他归档应与 `total_bytes` 等长。旧记录中不完整的前台归档没有 `saved_bytes`，只要文件不超过 `total_bytes` 就按现状复制。大小不符时返回 `ArchiveSizeMismatch`。TUI 能打开这些副本，但 Hanu 不改写带校验和的日志。因此，模型在副本历史中看到的前台命令归档路径（`[archive: /abs/...]`）仍指向原会话的文件。删除原会话后，这些路径就会失效，即使归档副本还在。
 5. 跳过 `working/`，包括 `working/todo.md`。正常恢复前校验副本，恢复流程会从选定历史重建 `working/context.jsonl`。继承谱系用量，但不复制原运行的 `agents/` 账本。
 
 分叉获得新的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 作用于新会话。重新探测 Git，并在 `meta.json` 中记录 `fork: {"session":"SID"}`。
@@ -166,7 +166,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 - 对 HTTP POST，普通 `400` 和 `401/403/404/422` 立即失败，不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
 - 报告 HTTP 和流式请求错误时，附上[限制长度的错误消息](6-invariants.md#61-resource-limits)。HTTP 错误响应体最多读取 `64 KiB`。对于 `401/403/404/422`，只在响应体已随响应头完整到达时提取错误消息。错误消息不影响重试判断。流式错误帧容忍数值型 `code`/`status` 和字符串形式的 `error`；协议错误在摘要中附带经脱敏与限长的阶段名和错误名。
 - 连接被拒绝、打开连接超时、DNS 解析失败或 TLS 出错时，显示失败阶段和脱敏后的网关 URL。上下文超限时，提示用 `/rewind` 回到较早的轮次或用 `/branch` 从该轮创建分支，因为 `/compact` 也要发送完整历史。Messages 因 `max_tokens` 停止时，提示调高该模型的 `max_tokens`。
-- SSE 和 WS 共用[超时与计费规则](../guide/headless.md#provider-deadlines-and-billing)。取消立即生效。请求间的 `ws_idle_ttl_s` 不影响正在进行的请求。
+- SSE 和 WS 共用[超时与计费规则](../guide/headless.md#provider-deadlines-and-billing)。取消立即生效。请求间的 `ws_idle_ttl_s` 不影响正在进行的请求。段龄和空闲时间都计入系统睡眠时间。
 - [Anthropic Messages 的 `ping`](https://platform.claude.com/docs/en/build-with-claude/streaming#ping-events)、[SSE 注释（如 DeepSeek 的 `: keep-alive`）](https://api-docs.deepseek.com/quick_start/rate_limit)和收到的 [WS Ping 帧](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2)都会重置空闲计时，空行和 WS Pong 不会。
 - 可重试的错误包括断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）和 WS 关闭码 `1001/1006/1011/1012/1013`。瞬态错误码不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。
 - 若当前响应有未结算的副作用，不得重试。重试时只丢弃当前响应，保留此前已提交的调用和结果。发完请求后若断连且不再重试，则提交 `model_turn(status = .incomplete)`。
@@ -185,7 +185,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 1. 从 `base_env` 移除顶层网关和所有命名服务商的密钥变量、worker 密钥来源变量、`HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_EXTRA_HEADERS`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。计算指纹前，同时移除默认和配置的 AA 密钥变量。Bash 从不接收这些变量。
 2. 每次调用合并 `base_env` 与 `snapshot.env_delta`，排除上述名称。只在前台调用中添加宿主上下文、任务、待办和交接说明路径。只有父进程使用顶层网关且已配置 worker 密钥时，前台和后台调用才会获得 `HANU_API_KEY_ENV=HANU_WORKER_KEY`、`HANU_WORKER_KEY` 中的 worker 密钥、`HANU_BASE_URL` 中的实际基础 URL 和 `HANU_MODEL` 中的模型全名。若父进程使用命名服务商且 worker 密钥非空，则只传递 `HANU_AGENT_WORKER_KEY_WITHHELD=1`，以便子进程说明未收到密钥的原因。
-3. `spawn` 使用原生 `chdir` 和 `execve`。它以 `chdir(effective_cwd)`、`setpgid(0, 0)` 和 `stdin = /dev/null` 运行 `bash -c`。使用非登录 shell 可防止 `bash -lc` 覆盖 `.venv` 的 `PATH`。显式 `cwd` 仅作用于一次调用。
+3. `spawn` 使用原生 `chdir` 和 `execve`。它以 `chdir(effective_cwd)`、`setpgid(0, 0)` 和 `stdin = /dev/null` 运行 `bash -c`。使用非登录 shell 可防止 `bash -lc` 覆盖 `.venv` 的 `PATH`。显式 `cwd` 仅作用于一次调用。若子进程未创建，该调用记为失败结果并写明原因，本轮继续。`CommandTooLong` 给出命令大小和系统上限：Linux 上单个参数最多 32 页（页大小为 4 KiB 时即 128 KiB），macOS 上参数和环境变量合计最多 1 MiB。`CwdTooLong` 表示路径或其中某一级名称过长。
 4. 用绝对路径静默探测 `env -0`。若不支持，在执行命令前以 `126` 退出。否则安装 `EXIT` trap，将 `pwd -P` 和 `env -0` 的结果写入私有文件描述符，与命令输出分开。安装此 trap 后，Bash 3.2 可能在变量展开出错并终止时误报成功。在 Bash 4 之前的版本中，若启用了 `errexit` 且 `BASH_COMMAND` 显示的命令不是 `exit`、`\exit`、`builtin exit` 或 `command exit`，包装脚本会将退出码 `0` 改为 `1`。`eval` 返回后，包装脚本自身用 `builtin exit` 退出。
 5. 过滤私有密钥和瞬态变量（`PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）以形成 `env_delta`。局部变量和函数不持久化。只在正常退出时提交有效捕获，即使退出码非零。超时、取消或缺少捕获时保留上一份快照。若命令覆盖 trap 或调用 `exec`，绝不尝试第二次捕获。若命令已执行且 Bash 正常退出，但未能获取有效快照，Hanu 在工具结果中追加一行，说明工作目录和环境变量的更改未保存。
 
@@ -204,7 +204,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 Linux 后台 Bash 在运行命令前尝试将 `oom_score_adj` 设为当前值与 500 中较大者。所有后代进程（包括守护进程）都会继承此值。读写失败不影响启动。进程若收到 `SIGKILL`，结果记录信号 9，不推断原因。
 
-**前台输出。** `exec/sink.zig` 读取合并后的输出。达到任一溢出阈值时，刷新之前的字节，并将后续原始字节流式写入 `artifacts/<epoch>-<sha256(call_id)>.log`。绝不把模型 ID 用作路径组成部分。最多保存 `background.archive_max` 字节。丢弃第一个字节时，设置 `log_incomplete`，并在工具结果中报告 `cut archive_max` 和字节偏移量。继续读取管道，更新预览和尾部输出。交接到后台后才计入后台任务的归档总量。
+**前台输出。** `exec/sink.zig` 读取合并后的输出。达到任一溢出阈值时，刷新之前的字节，并将后续原始字节流式写入 `artifacts/<epoch>-<sha256(call_id)>.log`。绝不把模型 ID 用作路径组成部分。最多保存 `background.archive_max` 字节。丢弃第一个字节时，设置 `log_incomplete`，并在工具结果中报告 `cut archive_max` 和字节偏移量。写入失败时同样设置 `log_incomplete`，并停止归档。只要归档不完整，就用 `saved_bytes` 记录已写入的字节数，包括部分写入。继续读取管道，更新预览和尾部输出。交接到后台后才计入后台任务的归档总量。
 
 对两类归档，写入失败时继续排空并设置 `log_incomplete`。
 

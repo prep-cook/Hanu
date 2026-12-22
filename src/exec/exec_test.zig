@@ -620,6 +620,30 @@ test "inherited output descriptors cannot keep a finished shell waiting for EOF"
     try t.expectEqualStrings("ended", r.head_tail_output);
 }
 
+test "the longest command Linux accepts runs; one more byte proves that nothing started" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = "/" };
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    var spawned = false;
+    var opts = options(tmp.dir, &w, &stop);
+    opts.spawned = &spawned;
+    const command = try a.alloc(u8, 32 * std.heap.pageSize());
+    @memset(command, 'x');
+    command[0..2].* = ": ".*;
+    try t.expectError(error.CommandTooLong, bash.run(a, t.io, &env, shell, .{ .command = command }, opts));
+    try t.expect(!spawned);
+    command[1..3].* = ": ".*;
+    const r = try bash.run(a, t.io, &env, shell, .{ .command = command[1..] }, opts);
+    try t.expect(spawned and r.exit_code == 0);
+}
+
 test "foreground archive_max keeps the prefix, drains to exit and reports only discarded bytes" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -639,6 +663,7 @@ test "foreground archive_max keeps the prefix, drains to exit and reports only d
         try t.expectEqual(limit, writer.written().len);
         try t.expectEqualStrings("abc", writer.written()[0..3]);
         try t.expectEqual(limit == 3, r.log_incomplete);
+        try t.expectEqual(@as(?u64, if (limit == 3) 3 else null), r.saved_bytes);
         if (limit == 3) {
             try t.expect(mem.endsWith(u8, r.head_tail_output, "end\n[archive: saved 3/200003 B · cut archive_max at byte 3 (incomplete)]"));
         } else {
@@ -654,10 +679,25 @@ test "real stdout and stderr continue draining after archive write failure" {
     defer ar.deinit();
     const a = ar.allocator();
     const env = try baseEnv(a);
-    var writer = Io.Writer.failing;
+    // A full disk accepts part of a write, then fails.
+    const Full = struct {
+        const capacity = 20_001;
+        writer: Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+        used: usize = 0,
+
+        fn drain(w: *Io.Writer, data: []const []const u8, _: usize) Io.Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+            const n = @min(data[0].len, capacity - self.used);
+            if (n == 0) return error.WriteFailed;
+            self.used += n;
+            return n;
+        }
+    };
+    var disk: Full = .{};
     var stop = bash.Cancellation.init(false);
-    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "printf '%0200000d' 0; printf '%0200000d' 0 >&2", .timeout_s = 5 }, options(tmp.dir, &writer, &stop));
+    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "printf '%0200000d' 0; printf '%0200000d' 0 >&2", .timeout_s = 5 }, options(tmp.dir, &disk.writer, &stop));
     try t.expectEqual(@as(?u8, 0), r.exit_code);
+    try t.expectEqual(Full.capacity, r.saved_bytes);
     try t.expect(r.log_incomplete and !r.timed_out and r.next_shell != null);
     try t.expectEqual(@as(u64, 400000), r.total_bytes);
 }

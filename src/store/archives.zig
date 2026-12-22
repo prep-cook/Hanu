@@ -194,14 +194,22 @@ pub const ForkFailure = struct {
     len: usize = 0,
 };
 
-pub fn copyArchive(io: Io, src: Io.Dir, dst: Io.Dir, path: []const u8, size: u64, failure: *ForkFailure, remaining: usize, meta_bytes: u64) !void {
+/// The recorded archive size. An older record of an incomplete log gives only
+/// the bytes observed, so any shorter file matches it.
+pub const Size = union(enum) { exact: u64, at_most: u64 };
+
+pub fn copyArchive(io: Io, src: Io.Dir, dst: Io.Dir, path: []const u8, recorded: Size, failure: *ForkFailure, remaining: usize, meta_bytes: u64) !void {
     const ref = try Ref.parse(path);
     const input = try ref.open(io, src);
     defer input.close(io);
     const sub = if (ref.bg) "artifacts/bg" else "artifacts";
     const before = try input.stat(io);
     failure.len = (try std.fmt.bufPrint(&failure.path, "{s}/{s}", .{ sub, ref.leaf })).len;
-    if (before.size != size) return error.ArchiveSizeMismatch;
+    const size = before.size;
+    if (switch (recorded) {
+        .exact => |n| size != n,
+        .at_most => |n| size > n,
+    }) return error.ArchiveSizeMismatch;
     const root = try dst.createDirPathOpen(io, "artifacts", fs.create_dirs);
     defer root.close(io);
     const dir = if (ref.bg) try root.createDirPathOpen(io, "bg", fs.create_dirs) else root;

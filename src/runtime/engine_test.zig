@@ -419,7 +419,7 @@ const TestPeer = struct {
         var writer = stream.writer(t.io, &out);
         var server = std.http.Server.init(&reader.interface, &writer.interface);
         var request = try server.receiveHead();
-        const body = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(64 * 1024));
+        const body = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(4 * 1024 * 1024));
         if (status != .ok) {
             try request.respond("{\"error\":{\"code\":\"fixture\"}}", .{ .status = status, .keep_alive = false });
             return body;
@@ -1480,6 +1480,29 @@ test "lost background evidence frees joined storage but retains unknown until hu
     try t.expect(!r.session.unknown() and r.session.meta.pending_bg.len == 0 and r.session.meta.head == head);
 }
 
+test "a watch that ran and then lost its status is unknown, not spawn_failed" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var ops = t.io.vtable.*;
+    ops.childWait = loseStatus;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    defer r.deinit();
+    r.session.io.vtable = &ops;
+    try testWatches(&r, &.{try a.print(": > '{s}/marker'", .{try tmp.dir.realPathFileAlloc(t.io, ".", a)})});
+    const slot = r.slots.get(0).?;
+    slot.awaitWorker();
+    try tmp.dir.access(t.io, "marker", .{});
+    try t.expect(slot.result == null);
+    try t.expectError(error.EffectsUnknown, r.drainBackground());
+    try t.expect(r.session.unknown() and r.session.meta.pending_bg.len == 1);
+}
+
 const test_advisor: Options = .{
     .link = .{ .url = "http://fixture.invalid", .key = "" },
     .model = "fixture",
@@ -2325,6 +2348,88 @@ test "interactive model exec and retry cancellation park A B until C resumes FIF
             try t.expect(node.kind.user_message.source == .steer);
         }
         try t.expect(!r.held and r.steered == 0 and trace.attempts == 1 and r.session.meta.auto_used == 0);
+    }
+}
+
+/// The command ran and was reaped, but its status was lost.
+fn loseStatus(ptr: ?*anyopaque, child: *std.process.Child) std.process.Child.WaitError!std.process.Child.Term {
+    _ = try std.testing.io.vtable.childWait(ptr, child);
+    return error.Unexpected;
+}
+
+test "a Bash call that never started is a failed result; one that may have run still blocks" {
+    const t = std.testing;
+    const Fault = enum { command, name, path, loop, lost };
+    for (std.enums.values(Fault)) |fault| {
+        errdefer std.debug.print("fault={t}\n", .{fault});
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PATH", t.environ.getPosix("PATH").?);
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{
+            .model = "fixture",
+            .session_id = "local",
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse },
+        }, false, .{});
+        defer r.deinit();
+        if (fault == .loop) try tmp.dir.symLink(t.io, "loop", "loop", .{});
+        var ops = t.io.vtable.*;
+        if (fault == .lost) {
+            ops.childWait = loseStatus;
+            r.io.vtable = &ops;
+        }
+        // macOS counts the environment too. A provider call is capped at 1 MiB, so pad there.
+        const long = try a.alloc(u8, if (builtin.os.tag == .linux) 200_000 else 900_000);
+        @memset(long, 'x');
+        if (builtin.os.tag != .linux and fault == .command) try env.put("PAD", long[0..200_000]);
+        const item = try std.json.Stringify.valueAlloc(a, .{
+            .type = "function_call",
+            .name = "bash",
+            .call_id = "call",
+            .arguments = try std.json.Stringify.valueAlloc(a, .{
+                .command = if (fault == .command) try a.print(": {s}", .{long}) else "true",
+                .cwd = switch (fault) {
+                    .command, .lost => "/",
+                    .name => try a.print("/{s}", .{long[0..300]}),
+                    .path => try std.mem.replaceOwned(u8, a, long[0..5000], "xx", "/x"),
+                    .loop => try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "loop" }),
+                },
+            }, .{}),
+        }, .{});
+        const Peer = struct {
+            fn serve(l: *Io.net.Server, mem: A, call: []const u8) ![]const u8 {
+                _ = try TestPeer.receive(l, mem, call);
+                return TestPeer.receive(l, mem, "");
+            }
+        };
+        var peer = try t.io.concurrent(Peer.serve, .{ &listener, a, item });
+        defer _ = peer.cancel(t.io) catch {};
+        if (fault == .lost) {
+            try t.expectError(error.Unexpected, r.run(.human, "go"));
+            try t.expectEqual(1, r.session.meta.intents.len);
+            try t.expectError(error.EffectsUnknown, r.run(.human, "again"));
+            continue;
+        }
+        try r.run(.human, "go");
+        const input = (try std.json.parseFromSliceLeaky(std.json.Value, a, try peer.await(t.io), .{})).object.get("input").?.array.items;
+        const output = input[input.len - 1].object.get("output").?.string;
+        try t.expect(std.mem.startsWith(u8, output, switch (fault) {
+            .command => try a.print("CommandTooLong: the command is {d} bytes; ", .{long.len + 2}),
+            .name, .path => "CwdTooLong: the working directory path",
+            .loop => if (builtin.os.tag == .linux) "SymLinkLoop" else "", // posix_spawn does not name it
+            .lost => unreachable,
+        }));
+        try t.expect(r.session.meta.intents.len == 0 and r.session.meta.status == .done);
+        const tool = for (r.session.tree().nodes) |node| {
+            if (node.kind == .tool_exec) break node.kind.tool_exec;
+        } else return error.MissingResult;
+        try t.expect(tool.state() == .failed and tool.exit_code == null);
     }
 }
 

@@ -333,7 +333,7 @@ pub fn Replay(comptime Session: type) type {
             _ = try scanJournal(&source, dest.gpa, meta.record_tip, dest.journal);
             if (meta.record_tip) |tip| if (endIndex(&source, tip) == null) return error.InvalidMeta;
             try dest.journal.sync(dest.io);
-            const Archive = struct { path: []const u8, size: u64 };
+            const Archive = struct { path: []const u8, size: archives.Size };
             var files: std.ArrayList(Archive) = .empty;
             defer files.deinit(dest.gpa);
             var start: usize = 0;
@@ -343,8 +343,11 @@ pub fn Replay(comptime Session: type) type {
                 for (batch) |node| switch (node.kind) {
                     .model_turn => |turn| for (turn.opaque_blobs) |h| try linkBlob(&source, dest, h),
                     .context_edit => |edit| try linkBlob(&source, dest, edit.snapshot_blob),
-                    .tool_exec => |tool| if (tool.spill_path) |path| if (meta.published(end)) try files.append(dest.gpa, .{ .path = path, .size = tool.total_bytes }),
-                    .background_result => |bg| if (bg.archive) |path| if (meta.published(end)) try files.append(dest.gpa, .{ .path = path, .size = bg.saved_bytes }),
+                    .tool_exec => |tool| if (tool.spill_path) |path| if (meta.published(end)) try files.append(dest.gpa, .{
+                        .path = path,
+                        .size = if (tool.saved_bytes) |n| .{ .exact = n } else if (tool.log_incomplete) .{ .at_most = tool.total_bytes } else .{ .exact = tool.total_bytes },
+                    }),
+                    .background_result => |bg| if (bg.archive) |path| if (meta.published(end)) try files.append(dest.gpa, .{ .path = path, .size = .{ .exact = bg.saved_bytes } }),
                     else => {},
                 };
             }

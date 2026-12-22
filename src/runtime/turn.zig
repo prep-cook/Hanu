@@ -258,16 +258,19 @@ pub fn Turn(comptime Runtime: type) type {
                     try r.report(.{ .tool_finished = call.call_id });
                     continue;
                 }
-                const result = job.result(a, call, cwd, dest) catch |err| switch (err) {
-                    error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => m.ToolExec{
+                const result = job.result(a, call, cwd, dest) catch |err| blk: {
+                    if (job.started) switch (err) {
+                        error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => {},
+                        else => return err, // its effects are unknown
+                    };
+                    break :blk m.ToolExec{
                         .call_id = call.call_id,
                         .command = call.args.command,
                         .description = call.args.description,
                         .effective_cwd = cwd,
                         .cancelled = err == error.Canceled,
-                        .head_tail_output = @errorName(err),
-                    },
-                    else => return err,
+                        .head_tail_output = try exec.launchError(a, err, call.args),
+                    };
                 };
                 b.results.appendAssumeCapacity(result);
                 if (result.spill_path == null) try r.session.dir.deleteFile(r.io, artifact);

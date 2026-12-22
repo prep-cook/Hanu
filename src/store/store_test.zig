@@ -1921,6 +1921,47 @@ test "fork identifies a short archive and refuses a missing blob" {
     try t.expectError(error.FileNotFound, S.fork(t.allocator, t.io, src, "source", other, &failure));
 }
 
+test "fork copies a cut foreground log as it is and refuses a damaged one" {
+    for ([_]struct { disk: []const u8, total: u64, saved: ?u64 = null, incomplete: bool = true, ok: bool }{
+        .{ .disk = "short", .total = 9, .saved = 5, .ok = true },
+        .{ .disk = "short", .total = 9, .saved = 6, .ok = false },
+        .{ .disk = "short", .total = 9, .ok = true },
+        .{ .disk = "", .total = 9, .ok = true },
+        .{ .disk = "short", .total = 4, .ok = false },
+        .{ .disk = "short", .total = 9, .incomplete = false, .ok = false },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const src = try tmp.dir.createDirPathOpen(t.io, "source", .{});
+        defer src.close(t.io);
+        var s = try S.create(t.allocator, t.io, src, .{}, init(), .agent);
+        defer s.close();
+        const path = try a.print("artifacts/2-{s}.log", .{m.BlobHash.of("tool").hex()});
+        try src.createDirPath(t.io, "artifacts");
+        try src.writeFile(t.io, .{ .sub_path = path, .data = case.disk });
+        const g = try s.begin(a, .human);
+        try s.markIntent(g, .{ .call_id = "tool" });
+        _ = try s.commit(g, &.{
+            .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }} } },
+            .{ .tool_exec = .{ .call_id = "tool", .exit_code = 0, .spill_path = path, .total_bytes = case.total, .log_incomplete = case.incomplete, .saved_bytes = case.saved } },
+        }, 0);
+        const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+        defer dst.close(t.io);
+        var failure: S.ForkFailure = .{};
+        const result = S.fork(t.allocator, t.io, src, "source", dst, &failure);
+        if (!case.ok) {
+            try t.expectError(error.ArchiveSizeMismatch, result);
+            continue;
+        }
+        try result;
+        try t.expectEqualStrings(case.disk, try dst.readFileAlloc(t.io, path, a, .unlimited));
+        try S.verify(t.allocator, t.io, dst);
+    }
+}
+
 test "fork without a watermark keeps all complete records but still verifies their hashes" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
