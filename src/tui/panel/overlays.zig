@@ -71,6 +71,11 @@ pub const Overlay = union(enum) {
         return if (i < ui.calls.items.len) ui.callAt(i).serial else null;
     }
 
+    fn canListCalls(o: *const Overlay, ui: *const View) bool {
+        const c = o.call(ui) orelse return false;
+        return c.raw < ui.calls.items.len and (o.* == .command or c.back != null or ui.calls.items.len > 1);
+    }
+
     pub fn followCall(o: *Overlay, ui: *const View, serial: ?usize) void {
         var raw = (o.call(ui) orelse return).raw;
         if (serial != null and o.focusedCall(ui) != serial) {
@@ -224,7 +229,7 @@ pub const Overlay = union(enum) {
                 if (o.call(ui)) |c| {
                     if (tag == .pager and k.matches('c', .{}) and c.raw < ui.calls.items.len) return o.showCommand(ui, c);
                     if (esc and c.back != null) return .logs;
-                    if ((tag == .command or c.back != null or ui.calls.items.len > 1) and (k.matches('b', .{}) or k.matches(v.Key.backspace, .{}))) return .logs;
+                    if (o.canListCalls(ui) and (k.matches('b', .{}) or k.matches(v.Key.backspace, .{}))) return .logs;
                 }
             },
         }
@@ -264,7 +269,7 @@ pub const Overlay = union(enum) {
                 .row => try p.text.render(ui, frame, win, pal, .{ .title = "Context", .badge = try p.ledger.rowFacts(frame), .back = true }),
                 .raw => try p.text.render(ui, frame, win, pal, .{ .title = "Context · working/context.jsonl (read only)", .badge = "snapshot", .back = true }),
             },
-            .command => |*p| try p.text.render(ui, frame, win, pal, .{ .title = "Bash command", .serial = o.focusedCall(ui) orelse 0, .calls = true, .back = p.call.back != null }),
+            .command => |*p| try p.text.render(ui, frame, win, pal, .{ .title = "Bash command", .serial = o.focusedCall(ui) orelse 0, .calls = o.canListCalls(ui), .back = p.call.back != null }),
             .help => |*p| try p.text.render(ui, frame, win, pal, .{ .title = i18n.of(ui.lang).help_title, .marks = &p.marks }),
             .pager => |*p| {
                 const bg = p.source == .background;
@@ -272,7 +277,7 @@ pub const Overlay = union(enum) {
                 try p.text.render(ui, frame, win, pal, .{
                     .title = if (bg) "Background log pager" else "Bash log pager",
                     .badge = if (p.archive != null) "archive" else if (bg) "no file" else "inline",
-                    .calls = back or (!bg and ui.calls.items.len > 1),
+                    .calls = o.canListCalls(ui),
                     .command = !bg and o.focusedCall(ui) != null,
                     .serial = o.focusedCall(ui) orelse 0,
                     .back = back,

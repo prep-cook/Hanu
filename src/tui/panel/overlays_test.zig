@@ -1940,6 +1940,8 @@ fn exerciseFooter(a: A, case: ClickCase, lang: i18n.Language, index: usize, clic
             try viewer(&o).body.replace(a, "one\ntwo\none\ntwo\nthree\nfour\nfive\nsix\nseven\n");
         },
         .progress => {
+            ui.status = .working;
+            try ui.todo.update(a, "- [ ] task\n", 0);
             var tasks: [8]rt.TaskView = undefined;
             for (&tasks, 1..) |*task, i| task.* = .{ .id = .{ .epoch = 3, .call = 1, .op = @intCast(i) }, .state = .staged, .timeout_s = 30 };
             try task_view.setTasks(&ui, .{ .rows = &tasks, .total = tasks.len });
@@ -1952,7 +1954,7 @@ fn exerciseFooter(a: A, case: ClickCase, lang: i18n.Language, index: usize, clic
     for (case.setup) |cp| _ = try o.key(&ui, .{ .codepoint = cp }, false);
     var hits: Hit = .{};
     // For each list also reach the second item directly and by Down.
-    if (case.setup.len == 0 and case.keys[index] == v.Key.enter) {
+    if (case.panel != .progress and case.setup.len == 0 and case.keys[index] == v.Key.enter) {
         if (click) {
             ui.ui.hits = hits.begin(w, 0);
             try o.render(&ui, a, w, ui.palette());
@@ -1977,8 +1979,9 @@ fn exerciseFooter(a: A, case: ClickCase, lang: i18n.Language, index: usize, clic
     if (click) {
         const e = buttons.items[index];
         if (case.setup.len == 0 and cp == v.Key.enter) {
-            try t.expectEqual(v.Key.enter, map.entries[1].cp);
-            try t.expectEqual(e.target, map.entries[1].target);
+            const row = map.entries[@intFromBool(case.panel != .progress)];
+            try t.expectEqual(v.Key.enter, row.cp);
+            try t.expectEqual(e.target, row.target);
         }
         var mouse: @import("../decoder.zig").Mouse = .{ .kind = .press, .button = .left, .col = e.right - 1, .row = e.row };
         try t.expect(hits.mouse(mouse) == .consume);
@@ -2018,4 +2021,53 @@ test "every painted footer button equals its key, including find, follow and hid
         defer ar.deinit();
         try t.expectEqualStrings(try exerciseFooter(ar.allocator(), case, lang, i, false), try exerciseFooter(ar.allocator(), case, lang, i, true));
     };
+}
+
+test "stale row and footer clicks cannot open another log or rewind to another node" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    for ([_][]const u8{ "first", "second" }) |id| {
+        try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    }
+    for ([_]Kind{ .logs, .tree }) |kind| {
+        var o = try fixture(a, kind);
+        if (kind == .tree) for (1..3) |i| try o.tree.entries.append(a, .{ .id = @fromBackingInt(i), .label = "same label" });
+        const w = try testScreen(a, 100, 10);
+        var hits: @import("../hit.zig") = .{};
+        const map = hits.begin(w, 0);
+        ui.ui.hits = map;
+        try o.render(&ui, a, w, ui.palette());
+        ui.ui.hits = null;
+        // Change the selected identity without republishing the painted targets.
+        _ = try o.key(&ui, .{ .codepoint = v.Key.down }, false);
+        try t.expectEqual(1, pick(&o).?.selected);
+        var checked: usize = 0;
+        for (map.entries[0..map.len]) |e| {
+            if (e.cp != v.Key.enter and e.cp != 'c') continue;
+            try t.expect(!try o.resolve(&ui, e));
+            checked += 1;
+        }
+        try t.expectEqual(@as(usize, if (kind == .tree) 2 else 3), checked);
+    }
+}
+
+test "a missing call disables b and Backspace and removes the calls button" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    for ([_][]const u8{ "first", "second" }) |id| try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    for ([_]Kind{ .pager, .command }) |kind| {
+        var o = try fixture(a, kind);
+        try t.expectEqual(Action.logs, try o.key(&ui, .{ .codepoint = 'b' }, false));
+        o.followCall(&ui, 999);
+        for ([_]u21{ 'b', v.Key.backspace }) |cp| try t.expectEqual(Action.none, try o.key(&ui, .{ .codepoint = cp }, false));
+        const w = try testScreen(a, 100, 10);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 9), "b calls") == null);
+    }
 }

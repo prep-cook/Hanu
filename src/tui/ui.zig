@@ -306,6 +306,21 @@ pub const Footer = struct {
         f.add(.{ .codepoint = cp }, text);
     }
 
+    /// Fit the label with the first digit. Only the digits are targets.
+    pub fn jump(f: *Footer, label: []const u8, targets: []const Hit.Target) void {
+        if (targets.len == 0) return;
+        const gap = if (f.started) theme.width(glyph.sep) else 0;
+        if (gap + theme.width(label) + 2 > f.end -| f.x) return;
+        f.add(null, label);
+        for (targets, 0..) |target, i| {
+            if (f.end -| f.x < 2) break;
+            f.target = target;
+            const digit = "123456789"[i..][0..1];
+            f.write(f.x + 1, digit, .{ .codepoint = digit[0] });
+            f.x += 2;
+        }
+    }
+
     /// Opposite directions fit as a pair but the slash is not a target.
     fn pair(f: *Footer, first: u21, a: []const u8, second: u21, b: []const u8) void {
         const n = theme.width(a) + 1 + theme.width(b);

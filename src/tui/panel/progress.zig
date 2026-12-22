@@ -404,7 +404,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', words.close);
     if (p.selected < all.list.len) {
         f.target = all.list[p.selected].target();
-        f.key(v.Key.enter, words.todos);
+        if (all.list[p.selected].todo != null) f.key(v.Key.enter, words.todos);
         f.key('o', words.follow);
     }
     if (ui.window_next == null and p.depth == 0) f.pages() else {
@@ -412,12 +412,10 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         f.key(v.Key.page_up, if (p.depth != 0) words.previous_page else "PgUp");
     }
     f.arrows();
-    for (all.list[0..@min(9, all.list.len)], 0..) |line, i| {
-        f.target = line.target();
-        const x = f.x;
-        f.key(@intCast('1' + i), if (i == 0) words.jump else "123456789"[i..][0..1]);
-        if (f.x == x) break;
-    }
+    var targets: [9]Hit.Target = undefined;
+    const digits = targets[0..@min(targets.len, all.list.len)];
+    for (digits, all.list[0..digits.len]) |*target, line| target.* = line.target();
+    f.jump(words.jump, digits);
 }
 
 /// Read only and live: main's recent cells, or a task's command and the end

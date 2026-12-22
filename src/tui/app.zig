@@ -208,7 +208,6 @@ pub fn event(s: *App, e: framing.Event) !void {
     if (s.next != null) return;
     var click: ?Hit.Entry = null;
     if (e == .mouse) {
-        if (s.decoder.pasting) return;
         if (s.hits) |hits| {
             const map = hits.current();
             if (s.held and map.len != 0 and (e.mouse.kind == .press or e.mouse.kind == .release)) {
@@ -225,9 +224,6 @@ pub fn event(s: *App, e: framing.Event) !void {
             }
         }
         if (click == null) return Opener.mouseEvent(s, e.mouse);
-    } else if (e == .focus_out) {
-        if (s.hits) |hits| hits.press = null;
-        return;
     } else if (e == .key or e == .paste_start) {
         if (s.hits) |hits| hits.invalidate();
     }
@@ -271,7 +267,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 try s.terminal.enableDetectedFeatures(s.tty.writer());
             }
         },
-        .unbound, .focus_out => unreachable,
+        .unbound => unreachable,
         .mouse, .key => {
             const k: @FieldType(framing.Event, "key") = if (click) |entry| .{ .k = entry.key(), .pasted = false } else e.key;
             // A key that never reaches the editor still ends its edit chains.

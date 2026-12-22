@@ -174,6 +174,12 @@ test "progress keys: 1-9 jump, arrows select, enter opens one line at a time wit
     try t.expectEqual(ui.palette().muted, w.readCell(@intCast(title), 3).?.style.fg);
     try t.expect(w.readCell(@intCast(title), 4).?.style.bold);
     try t.expect(mem.find(u8, rows[6], "bg-4-1-2") != null);
+    try t.expect(mem.find(u8, rows[13], "Jump to 1 2 3 4 5 ") != null);
+    // A background task has no todo list.
+    _ = p.key(.{ .codepoint = '2' }, &ids, null);
+    const task_win = try testWindow(a, 100, 14);
+    try p.paint(a, task_win, &ui, all, 110_000);
+    try t.expect(mem.find(u8, (try screenRows(a, task_win))[13], "Enter") == null);
     // Opening another line closes the first.
     _ = p.key(.{ .codepoint = '2' }, &ids, null);
     _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
@@ -336,7 +342,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     var p: Progress = .{};
     try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
     const footer = (try screenRows(a, w))[23];
-    try t.expect(mem.startsWith(u8, footer, "  Enter todos · o follow · PgDn next 100"));
+    try t.expect(mem.startsWith(u8, footer, "  o follow · PgDn next 100"));
     try t.expect(mem.endsWith(u8, footer, " Esc/q close"));
     try t.expectEqual(w.width - kit.margin, theme.width(footer));
     // PgDn to the end of the window, then once more for the next 100.

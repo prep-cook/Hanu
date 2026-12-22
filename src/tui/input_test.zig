@@ -32,7 +32,7 @@ const Capture = struct {
                 if (mouse.kind == .wheel_up or mouse.kind == .wheel_down) s.pages += 1;
             },
             .query => s.queries += 1,
-            .keyboard, .focus_out => {},
+            .keyboard => {},
             .paste_start => s.e.startPaste(),
             .paste_end => try s.e.endPaste(s.a),
             .invalid_text => {},
@@ -103,6 +103,15 @@ test "malformed, oversized and incomplete SGR mouse frames never become editor t
     try d.feed(&h, "ok");
     try t.expect(h.mouse == null);
     try t.expectEqualStrings("ok", h.e.bytes.items);
+}
+
+test "bracketed paste never emits mouse events for SGR clicks" {
+    var h: Capture = .{ .a = std.testing.allocator };
+    defer h.e.deinit(h.a);
+    var d: Decoder = .{};
+    for ("\x1b[200~\x1b[<0;78;12M\x1b[<0;78;12m\x1b[201~") |b| try d.feed(&h, &.{b});
+    try std.testing.expect(h.mouse == null);
+    try std.testing.expect(std.mem.find(u8, h.e.bytes.items, "[<0;78;12M") != null);
 }
 
 test "fragmented paste and CRLF produce one multiline submit only after Enter" {

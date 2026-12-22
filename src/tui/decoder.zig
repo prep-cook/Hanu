@@ -49,7 +49,6 @@ pub const Mouse = struct {
 pub const Event = union(enum) {
     key: struct { k: v.Key, pasted: bool },
     mouse: Mouse,
-    focus_out,
     keyboard,
     paste_start,
     paste_end,
@@ -104,7 +103,6 @@ pub const Decoder = struct {
             try h.event(.keyboard);
             return;
         }
-        if (mem.eql(u8, b, "\x1b[O")) return h.event(.focus_out);
         if (b.len < 3) return;
         const last = b[b.len - 1];
         if (last == 'R' and b[1] == '[' and s.cpr_pending != 0) {

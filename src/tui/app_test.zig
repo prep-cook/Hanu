@@ -5113,7 +5113,7 @@ test "painted clicks require a current same-cell release and survive cosmetic fr
     const up = "\x1b[<0;78;12m";
     try paintHits(&app, a, w);
     try app.decoder.feed(&app, down ++ "\x1b[<0;77;12m" ++ down ++ "\x1b[<32;79;12M" ++ up);
-    try app.decoder.feed(&app, down ++ "\x1b[O" ++ up);
+    try paintHits(&app, a, w);
     try app.decoder.feed(&app, down ++ "\x1b[200~" ++ down ++ up ++ "\x1b[201~" ++ up);
     try t.expect(app.overlay.? == .help);
     try paintHits(&app, a, w);
@@ -5121,6 +5121,13 @@ test "painted clicks require a current same-cell release and survive cosmetic fr
     try paintHits(&app, a, w.child(.{ .height = 10 }));
     try paintHits(&app, a, w);
     try app.decoder.feed(&app, up ++ down);
+    app.closeOverlay();
+    app.overlay = .{ .help = .{} };
+    // Release before the new opening publishes a replacement map.
+    try app.decoder.feed(&app, up);
+    try t.expect(app.overlay != null and app.overlay.? == .help);
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, down);
     app.closeOverlay();
     app.overlay = .{ .help = .{} };
     try paintHits(&app, a, w);
