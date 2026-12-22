@@ -10,7 +10,7 @@
 | `user_message` | Text plus source `prompt` or `steer` |
 | `model_turn` | `model` (the full reference used for pricing), `provider` when named, `effort`, assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` / `interrupted` |
 | `bash_handover` | Closed, non-projecting receipt: call ID, task ID (epoch and ordinal), slot, branch, command hash, timeout, byte count, frozen output and `handed_to_background` |
-| `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status or `task_id` on handover, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
+| `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status or `task_id` on handover, head/tail text, byte count, archive path/completeness, `saved_bytes` for an incomplete archive, duration, optional next shell snapshot |
 | `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |
 | `background_result` | Host ID, origin head, branch SHA-256, terminal state/exit code, duration, observed/saved bytes, optional relative archive path, `log_incomplete`, limit (`cut`), first discarded byte (`cut_offset`, zero-based) and separate I/O fault (`archive_error`); excludes command, output, and shell state |
 

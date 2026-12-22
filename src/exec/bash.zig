@@ -417,6 +417,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     };
     const flags = try drained;
     if (task == null) sink.?.finish(opts.spill);
+    const log_incomplete = flags.cut_short or if (task) |bg| bg.archive.progress.log_incomplete else sink.?.write_failed or sink.?.cut();
     var next: ?m.ShellSnapshot = null;
     if (task == null and ended == .exited) {
         const len = try state.?.length(io);
@@ -446,7 +447,8 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
             .head_tail_output = if (task != null) "" else try sink.?.headTail(arena),
             .total_bytes = if (task) |bg| bg.archive.progress.observed_bytes else sink.?.total,
             .spill_path = if (task != null or sink.?.spilled) opts.spill_path else null,
-            .log_incomplete = flags.cut_short or if (task) |bg| bg.archive.progress.log_incomplete else sink.?.write_failed or sink.?.cut(),
+            .log_incomplete = log_incomplete,
+            .saved_bytes = if (task == null and sink.?.spilled and log_incomplete) sink.?.saved else null,
             .duration_ms = @intCast(now(io) - start),
         },
         .candidate = next,

@@ -663,6 +663,7 @@ test "foreground archive_max keeps the prefix, drains to exit and reports only d
         try t.expectEqual(limit, writer.written().len);
         try t.expectEqualStrings("abc", writer.written()[0..3]);
         try t.expectEqual(limit == 3, r.log_incomplete);
+        try t.expectEqual(@as(?u64, if (limit == 3) 3 else null), r.saved_bytes);
         if (limit == 3) {
             try t.expect(mem.endsWith(u8, r.head_tail_output, "end\n[archive: saved 3/200003 B · cut archive_max at byte 3 (incomplete)]"));
         } else {
@@ -678,10 +679,25 @@ test "real stdout and stderr continue draining after archive write failure" {
     defer ar.deinit();
     const a = ar.allocator();
     const env = try baseEnv(a);
-    var writer = Io.Writer.failing;
+    // A full disk accepts part of a write, then fails.
+    const Full = struct {
+        const capacity = 20_001;
+        writer: Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+        used: usize = 0,
+
+        fn drain(w: *Io.Writer, data: []const []const u8, _: usize) Io.Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+            const n = @min(data[0].len, capacity - self.used);
+            if (n == 0) return error.WriteFailed;
+            self.used += n;
+            return n;
+        }
+    };
+    var disk: Full = .{};
     var stop = bash.Cancellation.init(false);
-    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "printf '%0200000d' 0; printf '%0200000d' 0 >&2", .timeout_s = 5 }, options(tmp.dir, &writer, &stop));
+    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "printf '%0200000d' 0; printf '%0200000d' 0 >&2", .timeout_s = 5 }, options(tmp.dir, &disk.writer, &stop));
     try t.expectEqual(@as(?u8, 0), r.exit_code);
+    try t.expectEqual(Full.capacity, r.saved_bytes);
     try t.expect(r.log_incomplete and !r.timed_out and r.next_shell != null);
     try t.expectEqual(@as(u64, 400000), r.total_bytes);
 }

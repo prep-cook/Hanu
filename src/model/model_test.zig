@@ -461,3 +461,14 @@ test "space separators and single-line controls differ from blank input" {
     }
     try t.expect(!m.isBlank("\x00") and m.isBlank("\t\u{2029}"));
 }
+
+test "a tool record without saved_bytes keeps its original bytes" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const old =
+        \\{"call_id":"x","command":"true","effective_cwd":"/","exit_code":0,"timed_out":false,"cancelled":false,"head_tail_output":"ok","total_bytes":9,"spill_path":"artifacts/x.log","log_incomplete":true,"duration_ms":1,"next_shell":null}
+    ;
+    const tool = try std.json.parseFromSliceLeaky(m.ToolExec, a, old, .{});
+    try t.expectEqualStrings(old, try std.json.Stringify.valueAlloc(a, tool, .{}));
+}

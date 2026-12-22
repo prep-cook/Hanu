@@ -49,13 +49,18 @@ pub fn cut(s: *const Sink) bool {
 }
 
 fn write(s: *Sink, w: *Writer, b: []const u8) void {
-    if (s.write_failed or s.saved == s.archive_max) return;
-    const n = @min(b.len, s.archive_max - s.saved);
-    w.writeAll(b[0..n]) catch {
-        s.write_failed = true;
-        return;
-    };
-    s.saved += n;
+    if (s.write_failed) return;
+    var rest = b[0..@min(b.len, s.archive_max - s.saved)];
+    // Count each short write: the file keeps it even when the next one fails.
+    while (rest.len != 0) {
+        const n = w.write(rest) catch 0;
+        if (n == 0) {
+            s.write_failed = true;
+            return;
+        }
+        s.saved += n;
+        rest = rest[n..];
+    }
 }
 
 pub fn rawPrefix(s: *const Sink) [3][]const u8 {

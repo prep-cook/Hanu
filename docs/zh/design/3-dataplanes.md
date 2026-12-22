@@ -90,7 +90,7 @@
 1. 读取一次 `meta.json` 作为快照。即使 `head` 更早，也校验直到 `record_tip` 的每一批。
 2. 短暂以共享模式锁定源目录以固定文件末尾。注解写入者在追加和同步或回滚期间持有排他目录锁。在 tip 之后，加入完整注解，直到下一个节点批次、无法解析的行或固定的文件末尾。没有水位时，复制到最后一条完整行。绝不复制残缺尾部或 Git 临时文件。
 3. 保留所有分支 head、选中的分支和 head、epoch、`context_hash`、`record_tip` 和 `unpublished`。不可变 blob 尽可能用硬链接，否则复制。校验其哈希。缺少基线 blob 时，从历史重建基线。
-4. 创建归档条目前，先检查目标文件系统的剩余空间和 inode 数能否容纳日志、元数据、blob 和克隆开销。用 reflink 为各分支已结算的归档创建独立副本，每个文件只有一个硬链接。若文件系统不支持 reflink，先确认空间足够完整复制，再用固定大小的缓冲区逐段复制。核对源文件身份和大小、目标文件长度，并确认同步成功。TUI 能打开这些副本，但 Hanu 不改写带校验和的日志。因此，模型在副本历史中看到的前台命令归档路径（`[archive: /abs/...]`）仍指向原会话的文件。删除原会话后，这些路径就会失效，即使归档副本还在。
+4. 创建归档条目前，先检查目标文件系统的剩余空间和 inode 数能否容纳日志、元数据、blob 和克隆开销。用 reflink 为各分支已结算的归档创建独立副本，每个文件只有一个硬链接。若文件系统不支持 reflink，先确认空间足够完整复制，再用固定大小的缓冲区逐段复制。核对源文件身份和大小、目标文件长度，并确认同步成功。后台归档和不完整的前台归档应与 `saved_bytes` 等长，其他归档应与 `total_bytes` 等长。旧记录中不完整的前台归档没有 `saved_bytes`，只要文件不超过 `total_bytes` 就按现状复制。大小不符时返回 `ArchiveSizeMismatch`。TUI 能打开这些副本，但 Hanu 不改写带校验和的日志。因此，模型在副本历史中看到的前台命令归档路径（`[archive: /abs/...]`）仍指向原会话的文件。删除原会话后，这些路径就会失效，即使归档副本还在。
 5. 跳过 `working/`，包括 `working/todo.md`。正常恢复前校验副本，恢复流程会从选定历史重建 `working/context.jsonl`。继承谱系用量，但不复制原运行的 `agents/` 账本。
 
 分叉获得新的 SID 和 `prompt_cache_key`。`-n` 和 `--session-id` 作用于新会话。重新探测 Git，并在 `meta.json` 中记录 `fork: {"session":"SID"}`。
@@ -204,7 +204,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 Linux 后台 Bash 在运行命令前尝试将 `oom_score_adj` 设为当前值与 500 中较大者。所有后代进程（包括守护进程）都会继承此值。读写失败不影响启动。进程若收到 `SIGKILL`，结果记录信号 9，不推断原因。
 
-**前台输出。** `exec/sink.zig` 读取合并后的输出。达到任一溢出阈值时，刷新之前的字节，并将后续原始字节流式写入 `artifacts/<epoch>-<sha256(call_id)>.log`。绝不把模型 ID 用作路径组成部分。最多保存 `background.archive_max` 字节。丢弃第一个字节时，设置 `log_incomplete`，并在工具结果中报告 `cut archive_max` 和字节偏移量。继续读取管道，更新预览和尾部输出。交接到后台后才计入后台任务的归档总量。
+**前台输出。** `exec/sink.zig` 读取合并后的输出。达到任一溢出阈值时，刷新之前的字节，并将后续原始字节流式写入 `artifacts/<epoch>-<sha256(call_id)>.log`。绝不把模型 ID 用作路径组成部分。最多保存 `background.archive_max` 字节。丢弃第一个字节时，设置 `log_incomplete`，并在工具结果中报告 `cut archive_max` 和字节偏移量。写入失败时同样设置 `log_incomplete`，并停止归档。只要归档不完整，就用 `saved_bytes` 记录已写入的字节数，包括部分写入。继续读取管道，更新预览和尾部输出。交接到后台后才计入后台任务的归档总量。
 
 对两类归档，写入失败时继续排空并设置 `log_incomplete`。
 
