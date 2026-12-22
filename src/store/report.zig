@@ -71,7 +71,7 @@ pub fn exportOf(a: A, id: []const u8, sv: *const scan.Salvage) !Export {
                 try commands.append(a, row);
             },
             .model_turn => |turn| {
-                if (turn.assistant_text.len != 0) answer = turn.assistant_text;
+                if (turn.assistant_text.len != 0) answer = try turn.projectedText(a);
                 if (turn.status == .completed) {
                     const row = try usage_by_model.map.getOrPutValue(a, turn.model, .{});
                     row.value_ptr.include(turn.usage, true);

@@ -185,7 +185,9 @@ test "stats: verified branches, duplicate IDs, unknown price and model, torn tai
     paid.kind.model_turn.usage = .{ .input = 5, .cached = 3, .output = 2, .cost_microusd = 4, .cost_estimated = true };
     var partial = turn(3, now, "skip", 40);
     partial.kind.model_turn.status = .incomplete;
-    const bytes = try f.write("a/id", &.{ root_node, paid, turn(2, now, "", 50), partial }, "{torn");
+    var stopped = turn(4, now, "skip", 0);
+    stopped.kind.model_turn.status = .interrupted;
+    const bytes = try f.write("a/id", &.{ root_node, paid, turn(2, now, "", 50), partial, stopped }, "{torn");
     const other = try f.write("b/id", &.{ root_node, turn(1, now, "m", 1) }, "");
     const bad = try f.write("a/bad", &.{ root_node, paid }, "bad\n");
     const unrooted = try f.write("a/none", &.{paid}, "");

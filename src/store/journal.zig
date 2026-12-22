@@ -518,6 +518,11 @@ pub fn Replay(comptime Session: type) type {
                 switch (n.kind) {
                     .model_turn => |turn| {
                         if (turn.status == .completed) pending = turn.tool_calls;
+                        if (turn.status == .interrupted) {
+                            if (i + 1 != batch.len or m.isBlank(turn.assistant_text) or turn.tool_calls.len != 0 or
+                                turn.opaque_blobs.len != 0 or turn.reasoning_summary.len != 0) return error.InvalidBatch;
+                            for (batch[0..i]) |prev| if (prev.kind != .user_message) return error.InvalidBatch;
+                        }
                     },
                     .bash_handover => |h| {
                         if (s.meta.role != .advisor) return error.InvalidBatch;

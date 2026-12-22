@@ -649,7 +649,13 @@ pub const ModelTurn = struct {
     tool_calls: []const Call = &.{},
     opaque_blobs: []const BlobHash = &.{},
     usage: MeterSnapshot = .{},
-    status: enum { completed, incomplete } = .completed,
+    status: enum { completed, incomplete, interrupted } = .completed,
+
+    pub fn projectedText(turn: ModelTurn, a: std.mem.Allocator) ![]const u8 {
+        const suffix = "\n\n[The user interrupted this response here.]";
+        if (turn.status == .interrupted) return a.print("{s}" ++ suffix, .{turn.assistant_text});
+        return turn.assistant_text;
+    }
 
     // Do not add null fields to the bytes covered by old journal hashes.
     pub fn jsonStringify(turn: ModelTurn, j: *std.json.Stringify) !void {

@@ -8,7 +8,7 @@
 |---|---|
 | `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, excluded key variable names (new sessions only), model name, and system prompt hash |
 | `user_message` | Text plus source `prompt` or `steer` |
-| `model_turn` | `model` (the full reference used for pricing), `provider` when named, `effort`, assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` |
+| `model_turn` | `model` (the full reference used for pricing), `provider` when named, `effort`, assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` / `interrupted` |
 | `bash_handover` | Closed, non-projecting receipt: call ID, task ID (epoch and ordinal), slot, branch, command hash, timeout, byte count, frozen output and `handed_to_background` |
 | `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status or `task_id` on handover, head/tail text, byte count, archive path/completeness, duration, optional next shell snapshot |
 | `context_edit` | `prev_hash` and new baseline `snapshot_blob` (which is also the post-edit hash) |
@@ -29,6 +29,8 @@ Each line holds one JSON object:
 - Responses, Chat and Messages replay `note` as an assistant message prefixed with `[context note]`, never as user input. Chat sends `reasoning_content` only if available. Missing reasoning does not block notes or edited rows.
 - At closed boundaries, read-only references such as `{"kind":"background_result","id":"bg-41-2-1"}` may appear. Edits may keep only an ordered subsequence from the immediately preceding projection. Never add or duplicate references, borrow across branches, add fields, insert into an open turn or restore deleted references. Deletion leaves the event and archive intact.
 - During recovery, each edit is validated against its parent projection, never authorizing the past with future nodes. Before accepting an edit or registration, reserve `82 B` per pending ID in the `8 MiB` closed projection (`5.125 MiB` for 65,536 IDs). The longest canonical result row takes 69 bytes plus at most two line feeds.
+
+An `incomplete` response drops its staged user messages and answer from model context. An `interrupted` response closes those messages with the text the user stopped. Append `\n\n[The user interrupted this response here.]` only to the projected answer. Count the users and update file sizes without changing the last measurement, its freshness or cumulative usage.
 
 ### From preview to commit
 

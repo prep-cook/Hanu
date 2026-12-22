@@ -589,3 +589,31 @@ test "environment notice has identical bytes on send and replay across codecs" {
         try t.expectEqualStrings(sent, restored);
     }
 }
+
+test "interrupted history sends exact next request messages on all three APIs" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const nodes = [_]m.EventNode{
+        .{ .id = .root, .parent_id = null, .kind = .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .model = "m", .base_env_hash = m.BlobHash.of(""), .prompt_hash = m.BlobHash.of("") } } },
+        .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .user_message = .{ .text = "ask" } } },
+        .{ .id = @fromBackingInt(2), .parent_id = @fromBackingInt(1), .kind = .{ .model_turn = .{ .assistant_text = "part", .status = .interrupted } } },
+    };
+    const snap = try m.context.materialize(a, .{ .nodes = &nodes }, nodes[2].id, &.{});
+    const in: common.Input = .{ .model = "m", .history = try c.rows(a, snap.bytes, null), .messages = &.{"continue"} };
+    const plain =
+        \\[{"role":"user","content":"ask"},{"role":"assistant","content":"part\n\n[The user interrupted this response here.]"},{"role":"user","content":"continue"}]
+    ;
+    const blocks =
+        \\[{"role":"user","content":[{"type":"text","text":"ask"}]},{"role":"assistant","content":[{"type":"text","text":"part\n\n[The user interrupted this response here.]"}]},{"role":"user","content":[{"type":"text","text":"continue"}]}]
+    ;
+    for ([_][]const u8{
+        try c.encode(a, .sse, in, null),
+        (try @import("chat.zig").encode(a, .deepseek, "https://a/chat/completions", in)).body,
+        (try @import("messages.zig").encode(a, "https://a/messages", in)).body,
+    }, 0..) |body, i| {
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+        const rows = obj.get(if (i == 0) "input" else "messages").?;
+        try t.expectEqualStrings(if (i == 2) blocks else plain, try std.json.Stringify.valueAlloc(a, rows, .{}));
+    }
+}
