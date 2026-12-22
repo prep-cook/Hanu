@@ -123,7 +123,7 @@ pub fn read(a: A, io: Io, home: Text, hint: files.Hint) !Store {
 
 fn warn(err: anyerror) void {
     if (err == error.ReadableCredentials) {
-        std.log.warn("ignoring " ++ files.readable, .{});
+        std.log.warn("ignoring {f}", .{files.readable});
     } else std.log.warn("ignoring credentials: {t}; check $HOME/.config/hanu/credentials", .{err});
 }
 
@@ -138,10 +138,10 @@ pub fn checkPermissions(io: Io, home: Text) void {
 /// read validates every record, including its key, before selection.
 pub fn get(a: A, io: Io, cfg: Config) !?Text {
     if (cfg.home.len == 0) return null;
-    var hint: ?Text = null;
+    var hint: ?files.Refusal = null;
     const store = read(a, io, cfg.home, &hint) catch |err| {
         if (err == error.OutOfMemory) return err;
-        if (hint) |message| std.log.warn("ignoring credentials: {s}", .{message}) else warn(err);
+        if (hint) |message| std.log.warn("ignoring credentials: {f}", .{message}) else warn(err);
         return null;
     };
     if (store.providers.count() == 0) return null;

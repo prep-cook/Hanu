@@ -351,6 +351,7 @@ test "setup explains a refused credentials directory before connecting or saving
     var draft = f.draft(.compatible, "orion");
     draft.url = "http://127.0.0.1:1/v1";
     const trouble = Self.connect(&f.s, f.arena.allocator(), &draft).trouble;
-    try t.expectEqualStrings("~/.config is a symbolic link; use a real directory", trouble.detail);
-    try f.refuses(draft, trouble.why, trouble.detail);
+    const want: config.files.Refusal = .{ .cause = .symlink, .path = "~/.config" };
+    try t.expectEqualDeep(want, trouble.refusal.?);
+    try t.expectEqualDeep(trouble, (try f.save(draft)).?);
 }

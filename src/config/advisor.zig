@@ -18,7 +18,7 @@ pub fn load(a: mem.Allocator, io: Io, home: Text) !Override {
 fn read(a: mem.Allocator, io: Io, home: Text) !Override {
     const dir = try fs.directory(io, .cwd(), .{ .root = home, .relative = ".config/hanu" }, false, null);
     defer dir.close(io);
-    try fs.checkDir(io, dir, .user, null);
+    try fs.checkDir(io, dir, .user);
     const raw = try fs.read(a, io, dir, "advisor.md", .user, 16384, null);
     const bytes = try mem.replaceOwned(u8, a, raw, "\r\n", "\n");
     var it = (try std.unicode.Utf8View.init(bytes)).iterator();

@@ -165,9 +165,10 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     const user = schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
     if (user != null) {
-        var hint: ?[]const u8 = null;
+        var hint: ?files.Refusal = null;
         s.read(arena, io, project, user, layers.getPtr(.user), options, &hint) catch |err| {
-            if (hint) |text| if (options.diagnostic) |out| {
+            if (hint) |refusal| if (options.diagnostic) |out| {
+                const text = try arena.print("{f}", .{refusal});
                 out.* = .{ .raw = text, .escaped = text };
             };
             return err;

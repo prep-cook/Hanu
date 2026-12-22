@@ -287,7 +287,7 @@ fn route(s: *Self, a: A, d: *const Setup.Draft) !config.Inputs {
 pub fn connect(ctx: *anyopaque, a: A, d: *const Setup.Draft) Setup.Hooks.Reply {
     const s: *Self = @ptrCast(@alignCast(ctx));
     var failure: provider.catalog.Failure = .{};
-    var hint: ?Text = null;
+    var hint: ?config.files.Refusal = null;
     const found = s.list(a, d, &failure, &hint) catch |err| return .{
         .trouble = s.trouble(a, d, err, failure.status, hint),
     };
@@ -342,7 +342,7 @@ fn host(base: Text) Text {
 
 pub fn save(ctx: *anyopaque, a: A, d: *const Setup.Draft) ?Setup.Trouble {
     const s: *Self = @ptrCast(@alignCast(ctx));
-    var hint: ?Text = null;
+    var hint: ?config.files.Refusal = null;
     const result = s.write(a, d, &hint) catch |err| return s.trouble(a, d, err, 0, hint);
     if (result.partial.len != 0) return .{ .why = .partial, .detail = result.partial };
     if (result.dir_sync_failed) std.log.warn("settings saved, but the directory could not be synced to disk", .{});
@@ -372,8 +372,8 @@ fn write(s: *Self, a: A, d: *const Setup.Draft, hint: config.files.Hint) !Panel.
 }
 
 /// Never the response, and an error's name only when nothing better is known.
-fn trouble(s: *Self, a: A, d: *const Setup.Draft, err: anyerror, status: u16, hint: ?Text) Setup.Trouble {
-    if (hint) |msg| return .{ .why = .failed, .detail = msg };
+fn trouble(s: *Self, a: A, d: *const Setup.Draft, err: anyerror, status: u16, hint: ?config.files.Refusal) Setup.Trouble {
+    if (hint) |refusal| return .{ .why = .failed, .refusal = refusal };
     const at = host(s.baseOf(a, d));
     return switch (err) {
         error.HttpStatus => switch (status) {

@@ -1,6 +1,7 @@
 //! Public projection of one config layer. The TTY owns the form and previews;
 //! requests carry no references to the overlay past the view lock.
 const std = @import("std");
+const m = @import("hanu_model");
 const v = @import("vaxis");
 const i18n = @import("../i18n.zig");
 const theme = @import("../theme.zig");
@@ -105,8 +106,8 @@ pub const Row = struct {
 
 pub const Change = struct { key: Text, text: ?Text = null, original: ?Text = null, entries: ?[]const Entry = null };
 pub const Request = struct {
-    /// Static repair advice on a refused file.
-    hint: ?*?Text = null,
+    /// Receives why a file was refused.
+    hint: ?*?m.Refusal = null,
     action: Action = .load,
     scope: Scope = .user,
     version: ?[32]u8 = null,
@@ -146,7 +147,8 @@ version: ?[32]u8 = null,
 scope: Scope = .user,
 mode: Mode = .list,
 notice: Notice = .none,
-repair: Text = "",
+/// Set when `notice` is `.repair`.
+repair: m.Refusal = undefined,
 busy: bool = false,
 selected: usize = 0,
 list: ListCursor = .{},

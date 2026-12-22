@@ -5,6 +5,7 @@ const std = @import("std");
 pub const context = @import("context.zig");
 pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
+pub const Refusal = @import("refusal.zig").Refusal;
 pub const task = @import("task.zig");
 
 pub const BackgroundResult = task.Result;

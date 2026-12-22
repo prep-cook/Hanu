@@ -472,3 +472,23 @@ test "a tool record without saved_bytes keeps its original bytes" {
     const tool = try std.json.parseFromSliceLeaky(m.ToolExec, a, old, .{});
     try t.expectEqualStrings(old, try std.json.Stringify.valueAlloc(a, tool, .{}));
 }
+
+test "a refusal prints its English text with the path in place" {
+    const place = "~/.config/hanu";
+    const file = place ++ "/config.json";
+    inline for (comptime std.enums.values(m.Refusal.Cause), .{
+        .{ place, place ++ " is a symbolic link; use a real directory" },
+        .{ place, place ++ " is not a directory; use a real directory" },
+        .{ place, place ++ " is not yours; use a directory you own" },
+        .{ place, place ++ " is writable by its group; run chmod g-w " ++ place },
+        .{ place, place ++ " is writable by others; run chmod o-w " ++ place },
+        .{ place, place ++ " is writable by everyone; run chmod go-w " ++ place },
+        .{ place, place ++ ": permission denied; check ownership and access permissions" },
+        .{ file, "config.json: Hanu does not write through a symbolic link; edit its target directly" },
+        .{ file, file ++ " is not yours; use a file you own" },
+        .{ file, "config.json is writable by others; run chmod go-w " ++ file },
+        .{ file, "config.json: Hanu does not replace a file with several hard links; edit it directly" },
+        .{ file, file ++ " is a symbolic link; use a regular file" },
+        .{ "\"$HOME/x\"", "readable credentials; run chmod 600 \"$HOME/x\"" },
+    }) |cause, case| try t.expectFmt(case[1], "{f}", .{m.Refusal{ .cause = cause, .path = case[0] }});
+}

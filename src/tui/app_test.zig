@@ -4494,6 +4494,30 @@ test "Config suspends previews on tab switch and discards without touching live 
     try t.expectEqualStrings("main", s.view.ui.active.name.text());
 }
 
+test "/config words a refused file in the interface language" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    defer s.closeOverlay();
+    s.view.lang = .@"zh-TW";
+    const Fixture = struct {
+        fn apply(_: *const anyopaque, _: A, req: App.Config.Request) !App.Config.Result {
+            req.hint.?.* = .{ .cause = .hard_links, .path = "~/.config/hanu/config.json" };
+            return error.UnsafeFile;
+        }
+    };
+    s.config = .{ .ctx = &s, .apply = Fixture.apply };
+    try s.decoder.feed(&s, "/config\r");
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    const win = try Frame.sheet(frame.allocator(), 120, 24);
+    try s.overlay.?.render(&s.view, frame.allocator(), win, s.view.palette());
+    for (0..24) |y| {
+        if (std.mem.find(u8, try screenRow(frame.allocator(), win, @intCast(y)), "config.json 有多個硬連結，Hanu 不會取代它，請直接編輯") != null) break;
+    } else return error.TestUnexpectedResult;
+}
+
 test "hidden header typing stays out of composer, undo, history, clipboard and viewers" {
     const t = std.testing;
     var s = testApp(undefined);
@@ -4832,7 +4856,7 @@ test "a model on another gateway reopens this session with the pick; a refusal k
         fn confirm(ctx: *const anyopaque, _: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
             const f: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
             if (f.fail) |err| {
-                if (err == error.UnsafeFile) req.hint.?.* = "run chmod go-w config.json";
+                if (err == error.UnsafeFile) req.hint.?.* = .{ .cause = .owner, .path = "~/.config" };
                 return err;
             }
             if (!f.key) return .{ .install = null, .no_key = .{ .provider = "gw", .variable = "GW_KEY" } };
@@ -4888,10 +4912,13 @@ test "a model on another gateway reopens this session with the pick; a refusal k
     try refuse(&s, a, win, words.tui.queued);
     r.clearInputs();
     try refuse(&s, a, win, "gw has no key. Set GW_KEY and restart Hanu.");
-    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey, error.UnsafeFile }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key, "run chmod go-w config.json" }) |err, why| {
+    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey, error.UnsafeFile }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key, "~/.config is not yours; use a directory you own" }) |err, why| {
         gateways.fail = err;
         try refuse(&s, a, win, why);
     }
+    s.view.lang = .@"zh-TW";
+    try refuse(&s, a, win, "~/.config 不屬於目前的使用者，請改用自己的目錄");
+    s.view.lang = .en;
     gateways.fail = null;
     try t.expectEqual(0, gateways.saves);
     gateways.key = true;

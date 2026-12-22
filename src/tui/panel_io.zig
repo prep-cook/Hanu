@@ -124,7 +124,7 @@ pub fn PanelIO(comptime App: type) type {
                 if (s.opened.load(.monotonic) == opening and s.overlay != null and s.overlay.? == .model) s.overlay.?.model.notice = .{ .text = text };
                 return;
             }
-            var hint: ?[]const u8 = null;
+            var hint: ?m.Refusal = null;
             var choice = req;
             choice.hint = &hint;
             const result = s.confirmModel(a, opening, choice);
@@ -143,7 +143,7 @@ pub fn PanelIO(comptime App: type) type {
             const p = &s.overlay.?.model;
             const words = &i18n.of(s.view.lang).picker;
             const done = result catch |err| {
-                p.notice = if (hint) |message| .{ .apply = message } else switch (err) {
+                p.notice = if (hint) |refusal| .{ .refused = refusal } else switch (err) {
                     error.NotDefaultModel => .not_default,
                     error.Busy => .{ .text = words.busy },
                     error.FileChanged => .{ .text = words.stale },
@@ -203,7 +203,7 @@ pub fn PanelIO(comptime App: type) type {
             var taken = false;
             defer if (!taken) ar.deinit();
             const preview = req.action == .preview;
-            var hint: ?[]const u8 = null;
+            var hint: ?m.Refusal = null;
             var request = req;
             request.hint = &hint;
             const result: anyerror!Config.Result = if (preview) previewTheme(s, req.preview) else service.apply(service.ctx, ar.allocator(), request);
@@ -213,8 +213,8 @@ pub fn PanelIO(comptime App: type) type {
             const c = &s.overlay.?.settings.config;
             const data = result catch |err| {
                 if (req.action == .save) c.suspendSecrets();
-                if (hint) |message| {
-                    c.repair = message;
+                if (hint) |refusal| {
+                    c.repair = refusal;
                     c.notice = .repair;
                     return;
                 }

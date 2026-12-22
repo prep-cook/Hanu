@@ -76,6 +76,8 @@ pub const Review = struct { drops: Text = "", exposed: Text = "" };
 pub const Trouble = struct {
     why: std.meta.FieldEnum(@FieldType(i18n.Strings.Setup, "trouble")),
     detail: Text = "",
+    /// The file at fault, named in place of `detail`.
+    refusal: ?m.Refusal = null,
 
     /// The request failed, but the choices may still be right.
     fn skippable(t: Trouble) bool {
@@ -908,10 +910,11 @@ fn notes(s: *Setup, a: A) ![]const Note {
     const words = s.words;
     var out: std.ArrayList(Note) = .empty;
     if (s.trouble) |t| {
+        const detail = if (t.refusal) |r| try r.text(a, &i18n.of(s.opts.language).config.refusal) else t.detail;
         const text = switch (t.why) {
             inline else => |why| @field(words.trouble, @tagName(why)),
         };
-        try out.append(a, .{ .text = try a.print(kit.glyph.warn ++ " {s}", .{if (t.detail.len == 0) text else try substitute(a, text, t.detail)}), .fg = pal.@"error" });
+        try out.append(a, .{ .text = try a.print(kit.glyph.warn ++ " {s}", .{if (detail.len == 0) text else try substitute(a, text, detail)}), .fg = pal.@"error" });
     } else if (s.step == .key) {
         if (s.work != null) {
             try out.append(a, .{ .text = try a.print(kit.glyph.still ++ " {s}", .{if (s.stopping) words.stopping else words.connecting}), .fg = pal.warning });

@@ -59,7 +59,7 @@ L3 解析并保存用户在 `/model` 和 `/effort` 中的选择。这两个命�
 
 将 API 字段（`response_id`、`segment_id`、`previous_response_id`、`prompt_cache_key`、`encrypted_content`、`reasoning_content`）、HTTP/WS 细节、`libvaxis` 类型和终端转义符排除在 L0 和 L2 之外。`tui` 与 `headless` 共享运行时和 `term_proto`。核心没有 `if (is_tui)` 分支。
 
-L0 定义 Unicode 空格分隔符和影响单行显示的控制字符，由调用方决定拒绝哪些字符。`hanu_ownership` 共享描述符所有者校验、私有权限和目录同步，数据面无需同级互导。
+L0 定义 Unicode 空格分隔符和影响单行显示的控制字符，由调用方决定拒绝哪些字符。`hanu_ownership` 共享描述符所有者校验、私有权限和目录同步，数据面无需同级互导。`Refusal` 记录用户文件被拒绝的原因和要显示的路径，由 `config` 填写。命令行用英文输出，TUI 按界面语言从字符串表取词。
 
 在 `hanu_store` 内，`session.zig` 负责发布，`journal.zig` 负责日志分行和重放。`scan.zig` 复用同一分行器，供会话清单和统计只读扫描。只有恢复流程修复残缺尾行。清单和归档模块都不反向导入写入方。见[源码布局](7-source-layout.md)。
 

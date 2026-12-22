@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
 
+pub const Refusal = @import("hanu_model").Refusal;
 const owner = @import("hanu_ownership");
 pub const private = owner.private_file;
 pub const syncDir = owner.syncDir;
@@ -52,7 +53,7 @@ pub fn readUser(arena: A, io: Io, base: Io.Dir, path: Path, dest: Destination, l
     const file = follow(io, dir, @tagName(dest)) catch |err| return if (err == error.FileNotFound) null else err;
     defer file.close(io);
     if (exposure(owner.stat(file.handle), owner.euid())) |cause| {
-        explainFile(dest, .of(path), hint, if (cause == .owner) .owner else .writable);
+        Place.of(path).explainFile(dest, hint, if (cause == .owner) .file_owner else .file_writable);
         return error.UnsafeFile;
     }
     return try contents(arena, io, file, limit);
@@ -89,9 +90,9 @@ fn contents(arena: A, io: Io, file: Io.File, limit: usize) ![]const u8 {
 /// owned by Hanu are walked one component at a time with NOFOLLOW.
 pub const Path = struct { root: []const u8 = ".", relative: []const u8 };
 
-// Only static paths and repair instructions cross into the settings UI.
-pub const Hint = ?*?Text;
-const Cause = enum { symlink, not_dir, owner, group, other, both, denied };
+/// Receives why an entry was refused, as static data.
+pub const Hint = ?*?Refusal;
+const Cause = Refusal.Cause;
 const Place = enum {
     home,
     config,
@@ -117,17 +118,18 @@ const Place = enum {
 
     fn explain(place: Place, hint: Hint, cause: Cause) void {
         const out = hint orelse return;
-        out.* = switch (place) {
-            inline else => |p| switch (cause) {
-                .symlink => p.label() ++ " is a symbolic link; use a real directory",
-                .not_dir => p.label() ++ " is not a directory; use a real directory",
-                .owner => p.label() ++ " is not yours; use a directory you own",
-                .group => p.label() ++ " is writable by its group; run chmod g-w " ++ p.label(),
-                .other => p.label() ++ " is writable by others; run chmod o-w " ++ p.label(),
-                .both => p.label() ++ " is writable by everyone; run chmod go-w " ++ p.label(),
-                .denied => p.label() ++ ": permission denied; check ownership and access permissions",
+        out.* = .{ .cause = cause, .path = switch (place) {
+            inline else => |p| p.label(),
+        } };
+    }
+
+    fn explainFile(place: Place, dest: Destination, hint: Hint, cause: Cause) void {
+        const out = hint orelse return;
+        out.* = .{ .cause = cause, .path = switch (place) {
+            inline else => |p| switch (dest) {
+                inline else => |d| p.label() ++ "/" ++ @tagName(d),
             },
-        };
+        } };
     }
 };
 
@@ -203,19 +205,18 @@ fn reject(reason: ?*?[]const u8, text: []const u8, err: anytype) @TypeOf(err) {
     return err;
 }
 
-pub fn checkDir(io: Io, dir: Io.Dir, access: Access, reason: Hint) !void {
-    return checkAt(io, dir, access, reason, null);
+pub fn checkDir(io: Io, dir: Io.Dir, access: Access) !void {
+    return checkAt(io, dir, access, null, .config); // the place only fills a hint
 }
 
-fn checkAt(io: Io, dir: Io.Dir, access: Access, reason: Hint, place: ?Place) !void {
+fn checkAt(io: Io, dir: Io.Dir, access: Access, reason: Hint, place: Place) !void {
     const mode = (try dir.stat(io)).permissions.toMode();
     if (access != .project and !owned(dir.handle)) {
-        if (place) |p| p.explain(reason, .owner);
+        place.explain(reason, .owner);
         return error.UnsafeDirectory;
     }
     if (writable(mode)) |cause| {
-        const p = place orelse return reject(reason, "directory is writable by other users", error.UnsafeDirectory);
-        p.explain(reason, cause);
+        place.explain(reason, cause);
         return error.UnsafeDirectory;
     }
     if (access == .cache and mode & 0o777 != owner.private_dir.toMode()) return error.UnsafeDirectory;
@@ -286,36 +287,21 @@ pub const Destination = enum { @"models.json", credentials, @"config.json" };
 pub const Writes = std.EnumArray(Destination, ?Write);
 pub const Completed = std.EnumSet(Destination);
 
-pub const readable = "readable credentials; run chmod 600 \"$HOME/.config/hanu/credentials\"";
+pub const readable: Refusal = .{ .cause = .credentials_readable, .path = "\"$HOME/.config/hanu/credentials\"" };
 
 pub fn snapshot(a: A, io: Io, dir: Io.Dir, dest: Destination, access: Access, limit: usize, path: Path, hint: Hint) !?Text {
     return read(a, io, dir, @tagName(dest), access, limit, null) catch |err| {
         if (err == error.FileNotFound) return null;
         const out = hint orelse return err;
+        const place: Place = .of(path);
         if (err == error.ReadableCredentials) out.* = readable;
-        if (err == error.SymLinkLoop) out.* = switch (dest) {
-            .credentials => "~/.config/hanu/credentials is a symbolic link; use a regular file",
-            inline else => |d| @tagName(d) ++ ": Hanu does not write through a symbolic link; edit its target directly",
-        };
+        if (err == error.SymLinkLoop) place.explainFile(dest, hint, if (dest == .credentials) .credentials_symlink else .file_symlink);
         if (err == error.UnsafeFile and access != .credentials) {
             const st = dir.statFile(io, @tagName(dest), .{ .follow_symlinks = false }) catch return err;
             if (st.kind != .file) return err;
-            explainFile(dest, .of(path), hint, if (writable(st.permissions.toMode()) != null) .writable else if (st.nlink != 1) .links else .owner);
+            place.explainFile(dest, hint, if (writable(st.permissions.toMode()) != null) .file_writable else if (st.nlink != 1) .hard_links else .file_owner);
         }
         return err;
-    };
-}
-
-fn explainFile(dest: Destination, place: Place, hint: Hint, cause: enum { owner, writable, links }) void {
-    const out = hint orelse return;
-    out.* = switch (place) {
-        inline else => |p| switch (dest) {
-            inline else => |d| switch (cause) {
-                .owner => p.label() ++ "/" ++ @tagName(d) ++ " is not yours; use a file you own",
-                .writable => @tagName(d) ++ " is writable by others; run chmod go-w " ++ p.label() ++ "/" ++ @tagName(d),
-                .links => @tagName(d) ++ ": Hanu does not replace a file with several hard links; edit it directly",
-            },
-        },
     };
 }
 
