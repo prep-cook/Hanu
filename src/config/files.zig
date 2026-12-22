@@ -1,4 +1,4 @@
-//! Config/cache are not session files. Walk by descriptor; never open a FIFO or follow a leaf link.
+//! Config/cache are not session files. Walk writes and private files by descriptor.
 
 const std = @import("std");
 const Io = std.Io;
@@ -9,11 +9,72 @@ pub const private = owner.private_file;
 pub const syncDir = owner.syncDir;
 pub const owned = owner.owned;
 
+pub fn readSettings(arena: A, io: Io, dir: Io.Dir, path: Text, limit: usize) !?[]const u8 {
+    // Nonblocking open avoids hanging on a FIFO before stat checks the file kind,
+    // while preserving symlinked dotfiles (e.g. NixOS or GNU Stow).
+    const fd = std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.UnsafeFile;
+    if (st.size > limit) return error.FileTooLarge;
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(arena, .limited(limit + 1)) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        error.StreamTooLong => return error.FileTooLarge,
+        error.OutOfMemory => |e| return e,
+    };
+}
+
 /// The caller supplies the trusted root (including OS aliases). Only descendants
 /// owned by Hanu are walked one component at a time with NOFOLLOW.
 pub const Path = struct { root: []const u8 = ".", relative: []const u8 };
 
-pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: ?*?[]const u8) !Io.Dir {
+// Only static paths and repair instructions cross into the settings UI.
+pub const Hint = ?*?Text;
+const Place = enum {
+    home,
+    config,
+    user,
+    xdg,
+    project,
+
+    inline fn label(comptime place: Place) Text {
+        return switch (place) {
+            .home => "~",
+            .config => "~/.config",
+            .user => "~/.config/hanu",
+            .xdg => "\"$XDG_CONFIG_HOME/hanu\"",
+            .project => ".hanu",
+        };
+    }
+
+    fn of(path: Path) Place {
+        if (std.mem.eql(u8, path.relative, "hanu")) return .xdg;
+        if (std.mem.eql(u8, path.relative, ".hanu")) return .project;
+        return .user;
+    }
+
+    fn explain(place: Place, hint: Hint, cause: enum { symlink, not_dir, owner, group, other, both, denied }) void {
+        const out = hint orelse return;
+        out.* = switch (place) {
+            inline else => |p| switch (cause) {
+                .symlink => p.label() ++ " is a symbolic link; use a real directory",
+                .not_dir => p.label() ++ " is not a directory; use a real directory",
+                .owner => p.label() ++ " is not yours; use a directory you own",
+                .group => p.label() ++ " is writable by its group; run chmod g-w " ++ p.label(),
+                .other => p.label() ++ " is writable by others; run chmod o-w " ++ p.label(),
+                .both => p.label() ++ " is writable by everyone; run chmod go-w " ++ p.label(),
+                .denied => p.label() ++ ": permission denied; check ownership and access permissions",
+            },
+        };
+    }
+};
+
+pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: Hint) !Io.Dir {
     var dir = base.openDir(io, path.root, .{ .iterate = true }) catch |err| missing: {
         // The XDG root may not exist yet. Never create HOME itself.
         if (err != error.FileNotFound or !create or !std.mem.eql(u8, path.relative, "hanu")) return err;
@@ -26,10 +87,23 @@ pub fn directory(io: Io, base: Io.Dir, path: Path, create: bool, reason: ?*?[]co
         if (std.mem.eql(u8, part, "..")) return error.UnsafePath;
         if (std.mem.eql(u8, part, ".")) continue;
         if (create) dir.createDir(io, part, owner.private_dir) catch |err| if (err != error.PathAlreadyExists) return err;
-        const next = try dir.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
+        const place: Place = if (it.peek() != null) .config else .of(path);
+        const next = dir.openDir(io, part, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+            // Linux also returns NotDir for O_DIRECTORY | O_NOFOLLOW on a link.
+            if (reason != null) switch (err) {
+                error.NotDir => {
+                    const st = dir.statFile(io, part, .{ .follow_symlinks = false }) catch return err;
+                    place.explain(reason, if (st.kind == .sym_link) .symlink else .not_dir);
+                },
+                error.SymLinkLoop => place.explain(reason, .symlink),
+                error.AccessDenied => place.explain(reason, .denied),
+                else => {},
+            };
+            return err;
+        };
         dir.close(io);
         dir = next;
-        if (it.peek() != null) try checkDir(io, dir, .user, reason);
+        if (it.peek() != null) try checkAt(io, dir, .user, reason, place);
     }
     return dir;
 }
@@ -38,7 +112,7 @@ pub const Target = enum { user, project };
 pub const Access = enum { project, user, cache, credentials };
 
 /// Resolve system aliases through HOME, never below it. Never create HOME.
-pub fn credentialDirectory(io: Io, home: []const u8, create: bool) !Io.Dir {
+pub fn credentialDirectory(io: Io, home: []const u8, create: bool, hint: Hint) !Io.Dir {
     if (!Io.Dir.path.isAbsolute(home)) return error.MissingHome;
     var parts = std.mem.tokenizeScalar(u8, home, '/');
     while (parts.next()) |part| {
@@ -48,10 +122,14 @@ pub fn credentialDirectory(io: Io, home: []const u8, create: bool) !Io.Dir {
     const len = try Io.Dir.realPathFileAbsolute(io, home, &buf);
     const dir = try Io.Dir.openDirAbsolute(io, buf[0..len], .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    try checkDir(io, dir, .user, null);
-    const child = try directory(io, dir, .{ .relative = ".config/hanu" }, create, null);
+    try checkAt(io, dir, .user, hint, .home);
+    return checkedDirectory(io, dir, .{ .relative = ".config/hanu" }, create, .user, hint);
+}
+
+pub fn checkedDirectory(io: Io, base: Io.Dir, path: Path, create: bool, access: Access, hint: Hint) !Io.Dir {
+    const child = try directory(io, base, path, create, hint);
     errdefer child.close(io);
-    try checkDir(io, child, .user, null);
+    try checkAt(io, child, access, hint, .of(path));
     return child;
 }
 
@@ -68,10 +146,25 @@ fn reject(reason: ?*?[]const u8, text: []const u8, err: anytype) @TypeOf(err) {
     return err;
 }
 
-pub fn checkDir(io: Io, dir: Io.Dir, access: Access, reason: ?*?[]const u8) !void {
+pub fn checkDir(io: Io, dir: Io.Dir, access: Access, reason: Hint) !void {
+    return checkAt(io, dir, access, reason, null);
+}
+
+fn checkAt(io: Io, dir: Io.Dir, access: Access, reason: Hint, place: ?Place) !void {
     const mode = (try dir.stat(io)).permissions.toMode();
-    if (access != .project and !owned(dir.handle)) return reject(reason, "directory is not owned by the current user", error.UnsafeDirectory);
-    if (mode & 0o022 != 0) return reject(reason, "directory is writable by other users", error.UnsafeDirectory);
+    if (access != .project and !owned(dir.handle)) {
+        if (place) |p| p.explain(reason, .owner);
+        return error.UnsafeDirectory;
+    }
+    if (mode & 0o022 != 0) {
+        const p = place orelse return reject(reason, "directory is writable by other users", error.UnsafeDirectory);
+        p.explain(reason, switch (mode & 0o022) {
+            0o020 => .group,
+            0o002 => .other,
+            else => .both,
+        });
+        return error.UnsafeDirectory;
+    }
     if (access == .cache and mode & 0o777 != owner.private_dir.toMode()) return error.UnsafeDirectory;
 }
 
@@ -140,10 +233,26 @@ pub const Destination = enum { @"models.json", credentials, @"config.json" };
 pub const Writes = std.EnumArray(Destination, ?Write);
 pub const Completed = std.EnumSet(Destination);
 
-pub fn snapshot(a: A, io: Io, dir: Io.Dir, name: Text, access: Access, limit: usize) !?Text {
-    return read(a, io, dir, name, access, limit, null) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
+pub const readable = "readable credentials; run chmod 600 \"$HOME/.config/hanu/credentials\"";
+
+pub fn snapshot(a: A, io: Io, dir: Io.Dir, dest: Destination, access: Access, limit: usize, path: Path, hint: Hint) !?Text {
+    return read(a, io, dir, @tagName(dest), access, limit, null) catch |err| {
+        if (err == error.FileNotFound) return null;
+        const out = hint orelse return err;
+        if (err == error.ReadableCredentials) out.* = readable;
+        if (err == error.SymLinkLoop) out.* = switch (dest) {
+            .credentials => "~/.config/hanu/credentials is a symbolic link; use a regular file",
+            inline else => |d| @tagName(d) ++ ": Hanu does not write through a symbolic link; edit its target directly",
+        };
+        if (err == error.UnsafeFile and access != .credentials) {
+            const st = dir.statFile(io, @tagName(dest), .{ .follow_symlinks = false }) catch return err;
+            if (st.kind == .file and st.permissions.toMode() & 0o022 != 0) out.* = switch (Place.of(path)) {
+                inline else => |p| switch (dest) {
+                    inline else => |d| @tagName(d) ++ " is writable by others; run chmod go-w " ++ p.label() ++ "/" ++ @tagName(d),
+                },
+            };
+        }
+        return err;
     };
 }
 
@@ -159,8 +268,8 @@ const Pending = struct {
     }
 };
 
-fn checkOriginal(a: A, io: Io, dir: Io.Dir, name: Text, w: Write) !void {
-    const current = try snapshot(a, io, dir, name, w.access, w.limit);
+fn checkOriginal(a: A, io: Io, dir: Io.Dir, dest: Destination, w: Write, hint: Hint) !void {
+    const current = try snapshot(a, io, dir, dest, w.access, w.limit, w.path, hint);
     if (current) |bytes| {
         if (!std.mem.eql(u8, bytes, w.original orelse return error.FileChanged)) return error.FileChanged;
     } else if (w.original != null) return error.FileChanged;
@@ -170,7 +279,7 @@ pub threadlocal var fail_sync_at_for_test: ?Destination = null;
 
 /// Prepare every destination before the first rename. A directory sync can fail
 /// after replacement, so record the name as soon as the file becomes visible.
-pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Completed) !void {
+pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Completed, hint: Hint) !void {
     completed.* = .empty;
     var pending = std.EnumArray(Destination, ?Pending).initFill(null);
     defer for (&pending.values) |*slot| if (slot.*) |*p| p.deinit(io);
@@ -180,13 +289,13 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         const name = @tagName(dest);
         const dir = if (dest == .credentials) blk: {
             if (w.access != .credentials or !std.mem.eql(u8, w.path.relative, ".config/hanu")) return error.UnsafePath;
-            break :blk try credentialDirectory(io, w.path.root, true);
-        } else try directory(io, project, w.path, true, null);
+            break :blk try credentialDirectory(io, w.path.root, true, hint);
+        } else try checkedDirectory(io, project, w.path, true, w.access, hint);
         errdefer dir.close(io);
-        try checkDir(io, dir, w.access, null);
+        if (dest == .credentials) try checkAt(io, dir, w.access, hint, .user);
         const guard = try lock(io, dir, try a.print("{s}.lock", .{name}));
         errdefer guard.close(io);
-        try checkOriginal(a, io, dir, name, w);
+        try checkOriginal(a, io, dir, dest, w, hint);
         var tmp = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = private });
         errdefer tmp.deinit(io);
         if (dest == .credentials) try checkCredentialFile(io, tmp.file);
@@ -197,9 +306,9 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
     for (std.enums.values(Destination)) |dest| {
         const p = if (pending.getPtr(dest).*) |*p| p else continue;
         const w = writes.get(dest).?;
-        try checkOriginal(a, io, p.dir, @tagName(dest), w);
+        try checkOriginal(a, io, p.dir, dest, w, hint);
         if (dest == .credentials) {
-            try checkDir(io, p.dir, .user, null);
+            try checkAt(io, p.dir, .user, hint, .user);
             try checkCredentialFile(io, p.tmp.file);
         }
         if (w.original == null) try p.tmp.link(io) else try p.tmp.replace(io);
@@ -222,9 +331,9 @@ test "credentialDirectory accepts symlinks at HOME and above it" {
     defer t.allocator.free(alias);
     const nested = try t.allocator.print("{s}/ancestor/home", .{root});
     defer t.allocator.free(nested);
-    const dir = try credentialDirectory(t.io, alias, true);
+    const dir = try credentialDirectory(t.io, alias, true, null);
     dir.close(t.io);
-    const reopened = try credentialDirectory(t.io, nested, false);
+    const reopened = try credentialDirectory(t.io, nested, false, null);
     reopened.close(t.io);
 }
 
@@ -240,7 +349,7 @@ test "credentialDirectory refuses symlinks at .config and .config/hanu" {
         defer t.allocator.free(target);
         try tmp.dir.rename(path, tmp.dir, target, t.io);
         try tmp.dir.symLink(t.io, Io.Dir.path.basename(target), path, .{ .is_directory = true });
-        const dir = credentialDirectory(t.io, home, false) catch |err| switch (err) {
+        const dir = credentialDirectory(t.io, home, false, null) catch |err| switch (err) {
             error.NotDir, error.SymLinkLoop => continue,
             else => return err,
         };

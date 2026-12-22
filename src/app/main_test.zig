@@ -221,7 +221,7 @@ test "status identifies the running provider and key source" {
     var writes = config.files.Writes.initFill(null);
     writes.set(.credentials, try config.credentials.prepare(a, t.io, cfg.home, cfg.settings.providerName(), cfg.api, cfg.urls.base, "fixture-saved", null));
     var done: config.files.Completed = .empty;
-    try config.files.publish(a, t.io, tmp.dir, writes, &done);
+    try config.files.publish(a, t.io, tmp.dir, writes, &done, null);
     const saved = try config.auth.load(a, t.io, cfg, &env);
     const text = try app.selectionText(a, cfg, saved.source);
     try t.expectEqualStrings("Model: m\nProvider: GLM\nEffort: high\nKey: saved (GLM)", text);

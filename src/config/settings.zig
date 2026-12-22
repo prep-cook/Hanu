@@ -303,30 +303,10 @@ pub const Settings = struct {
         return patch;
     }
 
-    fn readFile(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8) !?[]const u8 {
-        // Nonblocking open avoids hanging on a FIFO before stat checks the file kind,
-        // while preserving symlinked dotfiles (e.g. NixOS or GNU Stow).
-        const fd = std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-        defer file.close(io);
-        const st = try file.stat(io);
-        if (st.kind != .file) return error.UnsafeFile;
-        if (st.size > max_file) return error.FileTooLarge;
-        var reader = file.reader(io, &.{});
-        return reader.interface.allocRemaining(arena, .limited(max_file + 1)) catch |err| switch (err) {
-            error.ReadFailed => return reader.err.?,
-            error.StreamTooLong => return error.FileTooLarge,
-            error.OutOfMemory => |e| return e,
-        };
-    }
-
     pub fn read(s: *Settings, arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, layer: *Layer, target: Target, options: ResolveOptions) !void {
         const preview = if (options.preview != null and options.preview.?.options.target == target) options.preview else null;
         const staged = if (preview) |p| p.options.config_json else null;
-        const bytes = staged orelse (try readFile(arena, io, dir, path)) orelse return;
+        const bytes = staged orelse (try files.readSettings(arena, io, dir, path, max_file)) orelse return;
         if (bytes.len > max_file) return error.InvalidConfig;
         if (preview) |p| p.raw = bytes;
         try s.apply(arena, bytes, layer, target == .user, options.purpose);

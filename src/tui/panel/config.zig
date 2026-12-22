@@ -105,6 +105,8 @@ pub const Row = struct {
 
 pub const Change = struct { key: Text, text: ?Text = null, original: ?Text = null, entries: ?[]const Entry = null };
 pub const Request = struct {
+    /// Static repair advice on a refused file.
+    hint: ?*?Text = null,
     action: Action = .load,
     scope: Scope = .user,
     version: ?[32]u8 = null,
@@ -135,7 +137,7 @@ pub const back_key: v.Key = .{ .codepoint = 'g', .mods = .{ .ctrl = true } };
 pub const review_key: v.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
 
 pub const Mode = enum { list, form, review, collection, entry, connect, models, model_edit, summary, http, restart, partial };
-pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, bad_name, need_fields, taken, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, bad_paste, duplicate, need_key, bad_key, binding, bad_price, bad_model, unsafe, no_env, no_store };
+pub const Notice = enum { none, invalid, dirty, stale, failed, read_failed, saved, saved_unsynced, empty, too_long, bad_theme, bad_name, need_fields, taken, reserved, header_limit, bad_binding, bad_args, reenter, hidden_limit, bad_paste, duplicate, need_key, bad_key, binding, bad_price, bad_model, unsafe, no_env, no_store, repair };
 net: Connection = .{},
 partial: Text = "",
 arena: ?std.heap.ArenaAllocator = null,
@@ -144,6 +146,7 @@ version: ?[32]u8 = null,
 scope: Scope = .user,
 mode: Mode = .list,
 notice: Notice = .none,
+repair: Text = "",
 busy: bool = false,
 selected: usize = 0,
 list: ListCursor = .{},

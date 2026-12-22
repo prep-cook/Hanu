@@ -43,7 +43,7 @@ pub fn Edit(comptime config: type) type {
                 .config_json = edit.write.bytes,
                 .models_json = if (catalog) |c| c.bytes else null,
             });
-            try files.publish(a, io, project, writes, completed);
+            try files.publish(a, io, project, writes, completed, null);
         }
 
         pub const Saved = struct {
@@ -100,18 +100,18 @@ pub fn Edit(comptime config: type) type {
             var writes = files.Writes.initFill(null);
             writes.set(.@"config.json", edit.write);
             var completed: files.Completed = undefined;
-            try files.publish(a, io, project, writes, &completed);
+            try files.publish(a, io, project, writes, &completed, null);
         }
 
         /// Stage a single layer without creating any files or directories.
-        pub fn prepare(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, target: Target, changes: []const Change) !Self {
+        pub fn prepare(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, target: Target, changes: []const Change, hint: files.Hint) !Self {
             const home = schema.absolute(env, "HOME") orelse "";
             const path: files.Path = switch (target) {
                 .user => schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu") orelse return error.MissingConfigHome,
                 .project => .{ .relative = ".hanu" },
             };
             const access: files.Access = if (target == .user) .user else .project;
-            const old = try original(arena, io, project, path, access);
+            const old = try original(arena, io, project, path, access, hint);
             var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old orelse "{}", .{ .parse_numbers = false });
             if (root != .object) return error.InvalidConfig;
             var preserve = false;
@@ -165,14 +165,13 @@ pub fn Edit(comptime config: type) type {
     };
 }
 
-fn original(a: Allocator, io: Io, project: Io.Dir, path: files.Path, access: files.Access) !?[]const u8 {
-    const dir = files.directory(io, project, path, false, null) catch |err| switch (err) {
+fn original(a: Allocator, io: Io, project: Io.Dir, path: files.Path, access: files.Access, hint: files.Hint) !?[]const u8 {
+    const dir = files.checkedDirectory(io, project, path, false, access, hint) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer dir.close(io);
-    try files.checkDir(io, dir, access, null);
-    return files.snapshot(a, io, dir, "config.json", access, max_file);
+    return files.snapshot(a, io, dir, .@"config.json", access, max_file, path, hint);
 }
 
 fn parseValue(a: Allocator, k: schema.Key, text: []const u8) !std.json.Value {

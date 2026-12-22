@@ -334,6 +334,15 @@ const project_file = project_dir ++ "/" ++ filename;
 pub const file_limit = 256 * 1024;
 
 fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
+    if (d.source == .user) {
+        const file = try Io.Dir.path.join(d.a, &.{ path.root, path.relative, filename });
+        return (files.readSettings(d.a, io, project, file, file_limit) catch |err| return d.readFailure(err, switch (err) {
+            error.AccessDenied => "permission denied reading file",
+            error.UnsafeFile => "not a regular file",
+            error.FileTooLarge => "file exceeds 256 KiB",
+            else => null,
+        })) orelse error.FileNotFound;
+    }
     var reason: ?Text = null;
     const dir = files.directory(io, project, path, false, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
         error.AccessDenied => "permission denied opening catalog directory",
@@ -342,15 +351,14 @@ fn readFile(d: Diagnostic, io: Io, project: Io.Dir, path: files.Path) !Text {
         else => null,
     });
     defer dir.close(io);
-    const access: files.Access = if (d.source == .user) .user else .project;
-    const raw = files.read(d.a, io, dir, filename, access, file_limit, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
+    const raw = files.read(d.a, io, dir, filename, .project, file_limit, &reason) catch |err| return d.readFailure(err, reason orelse switch (err) {
         error.AccessDenied => "permission denied reading file",
         error.SymLinkLoop => "file must not be a symbolic link",
         error.FileTooLarge => "file exceeds 256 KiB",
         error.FileChanged => "file changed while being read",
         else => null,
     });
-    files.checkDir(io, dir, access, &reason) catch |err| return d.readFailure(err, reason);
+    files.checkDir(io, dir, .project, &reason) catch |err| return d.readFailure(err, reason);
     return raw;
 }
 

@@ -298,9 +298,10 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
     const net = req.connection;
     const saving = req.action == .save;
     const nested = config.auth.nested(ctx.env) or eql(u8, launch.settings.api_key_env, "HANU_WORKER_KEY");
-    const store = if (nested) config.credentials.Store{} else config.credentials.read(tmp, ctx.io, launch.home) catch |err| blk: {
+    const writing_key = if (net.binding) |b| b.op.writes() else false;
+    const store = if (nested) config.credentials.Store{} else config.credentials.read(tmp, ctx.io, launch.home, if (writing_key) req.hint else null) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
-        if (net.binding) |b| if (b.op.writes()) return error.UnsafeCredentials;
+        if (writing_key) return error.UnsafeCredentials;
         break :blk config.credentials.Store{};
     };
     const old = config.version(store.original);
@@ -407,9 +408,9 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
 
 /// Never allocate or re-read a file after publication. Even an allocation
 /// failure at that point must report the complete set of visible renames.
-pub fn publish(ctx: *const Adapter, tmp: A, batch: *const Batch, result: *Panel.Result) !void {
+pub fn publish(ctx: *const Adapter, tmp: A, batch: *const Batch, result: *Panel.Result, hint: files.Hint) !void {
     var completed: files.Completed = .empty;
-    files.publish(tmp, ctx.io, ctx.project, batch.writes, &completed) catch |err| {
+    files.publish(tmp, ctx.io, ctx.project, batch.writes, &completed, hint) catch |err| {
         if (completed.count() == 0) return err;
         var all = true;
         for (std.enums.values(files.Destination)) |dest| if (batch.writes.get(dest) != null and !completed.contains(dest)) {

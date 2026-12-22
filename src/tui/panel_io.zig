@@ -200,13 +200,21 @@ pub fn PanelIO(comptime App: type) type {
             var taken = false;
             defer if (!taken) ar.deinit();
             const preview = req.action == .preview;
-            const result: anyerror!Config.Result = if (preview) previewTheme(s, req.preview) else service.apply(service.ctx, ar.allocator(), req);
+            var hint: ?[]const u8 = null;
+            var request = req;
+            request.hint = &hint;
+            const result: anyerror!Config.Result = if (preview) previewTheme(s, req.preview) else service.apply(service.ctx, ar.allocator(), request);
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
             if (s.opened.load(.monotonic) != opening or s.overlay == null or s.overlay.? != .settings) return;
             const c = &s.overlay.?.settings.config;
             const data = result catch |err| {
                 if (req.action == .save) c.suspendSecrets();
+                if (hint) |message| {
+                    c.repair = message;
+                    c.notice = .repair;
+                    return;
+                }
                 c.notice = switch (err) {
                     error.InvalidCredential => .bad_key,
                     error.MissingEnvironment => .no_env,

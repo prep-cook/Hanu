@@ -88,6 +88,66 @@ class Credentials(unittest.TestCase):
         self.assertIn(b'Key: ' + label.encode(), result.stdout)
         return result.stderr
 
+    def test_home_layouts(self):
+        self.env.update(XDG_CONFIG_HOME='', XDG_DATA_HOME=str(self.root / 'data'))
+        for directory in [self.path.parent.parent, self.path.parent]:
+            name = '~/' + str(directory.relative_to(self.root))
+            for link in [True, False]:
+                if link:
+                    directory.rename(self.root / 'dotfiles')
+                    directory.symlink_to(self.root / 'dotfiles')
+                    hint = name + ' is a symbolic link'
+                else:
+                    directory.chmod(0o775)
+                    hint = f'{name} is writable by its group; run chmod g-w {name}'
+                catalog = self.path.with_name('models.json')
+                for present in [False, True]:
+                    with self.subTest(path=name, link=link, catalog=present):
+                        if present:
+                            catalog.write_text('{"version":1,"models":{"m":{"api":"responses"}}}')
+                            catalog.chmod(0o664)
+                        start = self.invoke('--json-events', HANU_API_KEY=live)
+                        self.assertEqual(start.returncode, 0, start.stderr)
+                        self.assertIn(b'"start":', start.stdout)
+                        self.assertNotIn(b'credentials', start.stderr)
+                catalog.unlink()
+                for args in [('-p', 'test'), ('config', 'set', 'model', 'm')]:
+                    with self.subTest(path=name, link=link, args=args):
+                        result = self.invoke(*args)
+                        self.assertEqual(result.returncode, 77 if args[0] == '-p' else 1)
+                        self.assertIn(hint.encode(), result.stderr)
+                        if link:
+                            self.assertIn(b'real directory', result.stderr)
+                self.assertFalse(self.server.received)
+                if link:
+                    directory.unlink()
+                    (self.root / 'dotfiles').rename(directory)
+                else:
+                    directory.chmod(0o755)
+
+    def test_dotfiles(self):
+        for name, content in [('config.json', '{}'), ('models.json', '{"version":1,"models":{"m":{"api":"messages"}}}')]:
+            (self.root / name).write_text(content)
+            (self.user / name).symlink_to(self.root / name)
+        with self.subTest(read=True):
+            self.assertIn(b'Provider: Messages', self.invoke('status', HANU_API_KEY=live).stdout)
+            self.assertEqual(self.invoke('--json-events', HANU_API_KEY=live).returncode, 0)
+        result = self.invoke('config', 'set', 'model', 'new')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'config.json', result.stderr)
+        self.assertIn(b'does not write through a symbolic link', result.stderr)
+        self.assertEqual((self.root / 'config.json').read_text(), '{}')
+
+    def test_group_writable_config(self):
+        config = self.user / 'config.json'
+        config.write_text('{}')
+        config.chmod(0o664)
+        result = self.invoke('config', 'set', 'model', 'new')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'config.json', result.stderr)
+        self.assertIn(b'chmod', result.stderr)
+        self.assertEqual(config.read_text(), '{}')
+
     def test_bad_skills(self):
         skills = self.project / 'skills'
         self.env['HANU_API_KEY'] = live

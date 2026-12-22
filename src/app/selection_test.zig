@@ -324,7 +324,7 @@ test "selection stale: recheck other inputs after staging" {
     defer f.deinit();
     try f.start();
     const versions = (try f.load()).versions;
-    const edit = try config.Edit.prepare(f.a(), t.io, f.tmp.dir, &f.env, .user, &.{.{ .name = "reasoning_effort", .text = "high" }});
+    const edit = try config.Edit.prepare(f.a(), t.io, f.tmp.dir, &f.env, .user, &.{.{ .name = "reasoning_effort", .text = "high" }}, null);
     try f.write(overlay, "{\"version\":1,\"models\":{}}");
     try t.expectError(error.FileChanged, edit.saveSelection(f.a(), t.io, f.tmp.dir, &f.env, &.{}, versions, false));
     try t.expectError(error.FileNotFound, f.bytes(user));

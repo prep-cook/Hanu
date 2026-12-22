@@ -436,7 +436,7 @@ fn valueText(a: Allocator, s: schema.Settings, comptime name: []const u8) ![]con
 }
 
 pub fn set(a: Allocator, io: Io, project: Io.Dir, env: *const Env, target: files.Target, changes: []const Edit.Change) !void {
-    const edit = try Edit.prepare(a, io, project, env, target, changes);
+    const edit = try Edit.prepare(a, io, project, env, target, changes, null);
     try edit.publish(a, io, project);
 }
 
