@@ -263,10 +263,19 @@ const Pending = struct {
     tool: m.ToolExec,
     candidate: ?m.ShellSnapshot,
 
-    fn commit(p: Pending, cancel: *const Cancellation) m.ToolExec {
+    fn commit(p: Pending, arena: A, cancel: *const Cancellation) !m.ToolExec {
         var result = p.tool;
         result.cancelled = result.cancelled or cancel.load(.acquire);
-        if (!result.cancelled and !result.timed_out) result.next_shell = p.candidate;
+        if (result.cancelled or result.timed_out or result.exit_code == null) return result;
+        result.next_shell = p.candidate;
+        if (p.candidate == null) {
+            const text = result.head_tail_output;
+            // Only the wrapper's preflight failure predates eval. A command
+            // can also exit 126 after replacing the trap.
+            if (result.exit_code == 126 and std.mem.eql(u8, text, "NoExecutable: env -0 required\n")) return result;
+            const newline = if (text.len == 0 or text[text.len - 1] == '\n') "" else "\n";
+            result.head_tail_output = try arena.print("{s}{s}[host: shell capture missing; working directory and environment changes were not saved]", .{ text, newline });
+        }
         return result;
     }
 };
@@ -292,7 +301,7 @@ else
 pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !m.ToolExec {
     const pending = try capture(arena, io, base, shell, spec, opts);
     // A cancellation racing an already exited background child cannot rewrite its status.
-    return if (opts.task() != null) pending.tool else pending.commit(opts.cancel);
+    return if (opts.task() != null) pending.tool else pending.commit(arena, opts.cancel);
 }
 
 fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !Pending {
@@ -431,7 +440,7 @@ test "cancel after real capture: next real shell must observe old cwd and env" {
     const staged = try capture(a, t.io, &env, old, .{ .command = "cd changed; export VALUE=dirty" }, opts);
     try t.expect(staged.candidate != null);
     stop.store(true, .release);
-    const cancelled = staged.commit(&stop);
+    const cancelled = try staged.commit(a, &stop);
     try t.expect(cancelled.cancelled);
     var fresh = Cancellation.init(false);
     const next = try run(a, t.io, &env, cancelled.next_shell orelse old, .{ .command = "printf '%s:%s' \"$PWD\" \"$VALUE\"" }, fixture.options(tmp.dir, &w, &fresh));

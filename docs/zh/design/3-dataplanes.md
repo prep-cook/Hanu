@@ -180,7 +180,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 2. 每次调用合并 `base_env` 与 `snapshot.env_delta`，排除上述名称。只在前台调用中添加宿主上下文、任务、待办和交接说明路径。若已配置，前台和后台调用都获得 `HANU_API_KEY_ENV=HANU_WORKER_KEY`，并在 `HANU_WORKER_KEY` 中提供 worker 密钥。
 3. `spawn` 使用原生 `chdir` 和 `execve`。它以 `chdir(effective_cwd)`、`setpgid(0, 0)` 和 `stdin = /dev/null` 运行 `bash -c`。使用非登录 shell 可防止 `bash -lc` 覆盖 `.venv` 的 `PATH`。显式 `cwd` 仅作用于一次调用。
 4. 用绝对路径静默探测 `env -0`。若不支持，在执行命令前以 `126` 退出。否则安装 `EXIT` trap，将 `pwd -P` 和 `env -0` 的结果写入私有文件描述符，与命令输出分开。安装此 trap 后，Bash 3.2 可能在变量展开出错并终止时误报成功。在 Bash 4 之前的版本中，若启用了 `errexit` 且 `BASH_COMMAND` 显示的命令不是 `exit`、`\exit`、`builtin exit` 或 `command exit`，包装脚本会将退出码 `0` 改为 `1`。`eval` 返回后，包装脚本自身用 `builtin exit` 退出。
-5. 过滤私有密钥和瞬态变量（`PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）以形成 `env_delta`。局部变量和函数不持久化。只在正常退出时提交有效捕获，即使退出码非零。超时、取消或缺少捕获时保留上一份快照。若命令覆盖 trap 或调用 `exec`，绝不尝试第二次捕获。
+5. 过滤私有密钥和瞬态变量（`PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）以形成 `env_delta`。局部变量和函数不持久化。只在正常退出时提交有效捕获，即使退出码非零。超时、取消或缺少捕获时保留上一份快照。若命令覆盖 trap 或调用 `exec`，绝不尝试第二次捕获。若命令已执行且 Bash 正常退出，但未能获取有效快照，Hanu 在工具结果中追加一行，说明工作目录和环境变量的更改未保存。
 
 <a id="output-capture"></a>
 ### 输出采集

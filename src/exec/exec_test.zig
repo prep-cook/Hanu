@@ -338,6 +338,8 @@ test "history cannot restore a worker key, its source or the parent; trusted hos
     for (result.next_shell.?.env_delta) |entry| try t.expect(!std.mem.eql(u8, entry.key, "SOURCE") and !std.mem.eql(u8, entry.key, "PARENT"));
 }
 
+const missing_capture = "[host: shell capture missing; working directory and environment changes were not saved]";
+
 test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal exit" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -371,7 +373,13 @@ test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal 
     for ([_][]const u8{ "export DIRTY=1; exec true", "trap ':' EXIT; export DIRTY=1; exit 9", "trap ':' EXIT; export DIRTY=1" }) |cmd| {
         const r = try bash.run(a, t.io, &env, shell, .{ .command = cmd }, opts);
         try t.expect(r.next_shell == null);
+        try t.expectEqualStrings(missing_capture, r.head_tail_output);
     }
+    const own = try bash.run(a, t.io, &env, shell, .{ .command = "trap 'printf cleanup' EXIT; cd /usr; export HX=1" }, opts);
+    try t.expectEqual(@as(?u8, 0), own.exit_code);
+    try t.expect(own.next_shell == null);
+    try t.expectEqualStrings("cleanup\n" ++ missing_capture, own.head_tail_output);
+    try t.expectEqual(7, own.total_bytes);
     const errexit = try bash.run(a, t.io, &env, shell, .{ .command = "set -e; export SAVED=yes; false; echo never" }, opts);
     try t.expectEqual(@as(?u8, 1), errexit.exit_code);
     try t.expect(errexit.next_shell != null);
@@ -510,6 +518,8 @@ test "EXIT alone captures normal failure with set -au; trap removal and closed F
     try t.expectEqualStrings("", explicit.head_tail_output);
     const check = try bash.run(a, t.io, &env, explicit.next_shell.?, .{ .command = "printf %s \"$USER_EXIT\"" }, opts);
     try t.expectEqualStrings("yes", check.head_tail_output);
+    const overridden = try bash.run(a, t.io, &env, shell, .{ .command = "trap - EXIT; exit 126" }, opts);
+    try t.expectEqualStrings(missing_capture, overridden.head_tail_output);
     const first = try bash.run(a, t.io, &env, shell, .{ .command = "set -au; KEEP=$'a=1\\nb'; false" }, opts);
     try t.expectEqual(@as(?u8, 1), first.exit_code);
     try t.expectEqualStrings("", first.head_tail_output);
@@ -519,7 +529,7 @@ test "EXIT alone captures normal failure with set -au; trap removal and closed F
         const result = try bash.run(a, t.io, &env, shell, .{ .command = cmd }, opts);
         try t.expect(result.next_shell == null);
         try t.expectEqual(@as(?u8, 1), result.exit_code);
-        try t.expectEqualStrings("", result.head_tail_output);
+        try t.expectEqualStrings(missing_capture, result.head_tail_output);
     }
 }
 
