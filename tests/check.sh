@@ -197,6 +197,7 @@ else
     m3 "$tui" apis.py
     m3 "$tui" messages.py
     m3 "$tui" matrix.py prefix
+    m3 "$tui" matrix.py no_terminal
     m3 "$tui" matrix.py compact
     m3 "$tui" wave1.py
     m3 "$tui" wave2.py

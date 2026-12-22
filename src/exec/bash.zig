@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const m = @import("hanu_model");
 const git = @import("git.zig");
+const child_process = @import("child.zig");
 const posix = std.posix;
 const A = std.mem.Allocator;
 const Map = std.process.Environ.Map;
@@ -361,16 +362,12 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     if (pipe[0] <= 2 or pipe[1] <= 2) return error.InvalidCaptureDescriptor;
     const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
     if (posix.errno(posix.system.fcntl(pipe[0], posix.F.SETFL, nonblock)) != .SUCCESS) return error.SpawnFailed;
-    const output: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
-    const spawn: std.process.SpawnOptions = .{
+    const session: child_process.Session = .{
         .argv = if (background) &.{ bash, "-c", try std.mem.concat(tmp, u8, &.{ background_prelude, spec.command }), "hanu-bg" } else &.{ bash, "-c", wrapper, "hanu-bash", spec.command, try tmp.print("{d}", .{state.?.handle}), try git.program(tmp, io, base, "env") },
         .environ_map = &env,
-        .cwd = .{ .path = cwd },
-        .pgid = 0,
-        .stdin = .ignore,
-        .stdout = .{ .file = output },
-        .stderr = .{ .file = output },
-        .inherit_files = if (background) &.{} else &.{state.?},
+        .cwd = cwd,
+        .output = pipe[1],
+        .inherit = if (state) |f| f.handle else null,
     };
     // Never put the display ring on a background worker's stack or in its arena.
     const sink = if (opts.background) |bg| blk: {
@@ -386,8 +383,8 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     if (builtin.is_test) if (opts.transfer) |move| {
         if (move.spawning) |probe| try probe(move.ptr);
     };
-    var child = @import("child.zig").spawn(io, spawn) catch |err| return switch (err) {
-        error.SystemResources => if (tooLong(spawn.argv, &env)) error.CommandTooLong else err,
+    var child = session.spawn(tmp, io) catch |err| return switch (err) {
+        error.SystemResources => if (tooLong(session.argv, &env)) error.CommandTooLong else err,
         error.NameTooLong => error.CwdTooLong, // bash was already found at its own path
         else => err,
     };

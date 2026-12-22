@@ -3169,15 +3169,10 @@ test "archive and spawn refusals settle with their own cause and no rerun" {
     defer env.deinit();
     try env.put("PATH", t.environ.getPosix("PATH").?);
     var hooks = t.io.vtable.*;
-    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{});
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/no/such/directory", test_advisor, false, .{});
     defer r.deinit();
     r.session.io.vtable = &hooks;
-    hooks.processSpawn = struct {
-        fn refuse(_: ?*anyopaque, _: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
-            return error.SystemResources;
-        }
-    }.refuse;
-    for ([_][]const u8{ "SystemResources", "SystemFdQuotaExceeded" }) |cause| {
+    for ([_][]const u8{ "FileNotFound", "SystemFdQuotaExceeded" }) |cause| {
         try testWatches(&r, &.{"true"});
         const slot = r.slots.get(0).?;
         try t.expectEqual(r.session.dir.handle, slot.scratch.handle);

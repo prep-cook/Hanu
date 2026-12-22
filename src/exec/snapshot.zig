@@ -17,6 +17,11 @@ fn stable(k: []const u8) bool {
     return true;
 }
 
+// Pinentry opens the terminal that GPG_TTY names. Bash has none (child.zig).
+fn dropped(k: []const u8, private: []const []const u8) bool {
+    return mem.eql(u8, k, "GPG_TTY") or m.reservedEnv(k, private);
+}
+
 // Ignore terminal and connection changes for notices, not for shell overrides.
 fn fingerprinted(k: []const u8) bool {
     if (!stable(k) or mem.startsWith(u8, k, "MOSH_")) return false;
@@ -110,15 +115,15 @@ pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, private: []co
     errdefer env.deinit();
     var it = base.iterator();
     while (it.next()) |e| {
-        if (hook(e.key_ptr.*)) _ = env.swapRemove(e.key_ptr.*);
+        if (hook(e.key_ptr.*) or dropped(e.key_ptr.*, private)) _ = env.swapRemove(e.key_ptr.*);
     }
     if (shell.env_delta.len > 512) return error.DeltaTooLarge;
     var size: usize = 0;
     for (shell.env_delta) |e| {
         size += e.key.len + (if (e.value) |v| v.len else 0) + 2;
         if (size > 65536) return error.DeltaTooLarge;
-        // A prior shell may have exported a now-private name.
-        if (m.reservedEnv(e.key, private)) continue;
+        // A prior shell may have exported a now-private name, or an older Hanu GPG_TTY.
+        if (dropped(e.key, private)) continue;
         if (!stable(e.key)) return error.ReservedEnvironmentKey;
         try set(&env, e);
     }
@@ -130,7 +135,7 @@ pub fn environment(a: A, base: *const Map, shell: m.ShellSnapshot, private: []co
 }
 
 fn retained(key: []const u8, private_env: []const []const u8) bool {
-    return stable(key) and !m.reservedEnv(key, private_env);
+    return stable(key) and !dropped(key, private_env);
 }
 
 /// Capture format: physical pwd including its one output LF, NUL, env -0, a distinct trailer.

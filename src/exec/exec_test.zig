@@ -295,6 +295,25 @@ test "only Bash drops startup hooks from the launch environment" {
     }
 }
 
+test "Bash gets the agent sockets but no GPG_TTY, whatever the launch environment or an old snapshot says" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    try env.put("GPG_TTY", "/dev/launch");
+    try env.put("SSH_AUTH_SOCK", "/agent");
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const old: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{ .{ .key = "GPG_TTY", .value = "/dev/old" }, .{ .key = "KEPT", .value = "yes" } } };
+    const r = try bash.run(a, t.io, &env, old, .{ .command = "echo \"${GPG_TTY-unset} $SSH_AUTH_SOCK $KEPT\"; export GPG_TTY=/dev/new" }, options(tmp.dir, &w, &stop));
+    try t.expectEqualStrings("unset /agent yes\n", r.head_tail_output);
+    try t.expectEqualDeep(old.env_delta[1..], r.next_shell.?.env_delta);
+    const unset: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{.{ .key = "GPG_TTY", .value = null }} };
+    try t.expect(!(try bash.snapshot.environment(a, &env, unset, &.{}, &.{}, &.{})).contains("GPG_TTY"));
+}
+
 test "replay and capture discard reserved credentials without accepting arbitrary HANU_ deltas" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -539,12 +558,33 @@ fn parsePid(text: []const u8) !posix.pid_t {
     return pid;
 }
 
+/// A subreaper may collect an orphan late or never, so a zombie counts as gone.
+fn running(id: posix.pid_t) !bool {
+    var proc = try Io.Dir.openDirAbsolute(t.io, "/proc", .{ .iterate = true });
+    defer proc.close(t.io);
+    var it = proc.iterate();
+    while (try it.next(t.io)) |entry| {
+        const pid = std.fmt.parseInt(posix.pid_t, entry.name, 10) catch continue;
+        var path: [32]u8 = undefined;
+        var buf: [1024]u8 = undefined;
+        const stat = proc.readFile(t.io, try std.fmt.bufPrint(&path, "{d}/stat", .{pid}), &buf) catch continue;
+        // The name may hold spaces and parentheses: state, parent and group follow the last one.
+        var fields = mem.tokenizeScalar(u8, stat[(mem.findScalarLast(u8, stat, ')') orelse continue) + 1 ..], ' ');
+        const state = fields.next().?;
+        _ = fields.next();
+        const group = try std.fmt.parseInt(posix.pid_t, fields.next().?, 10);
+        if ((pid == id or group == -id) and state[0] != 'Z' and state[0] != 'X') return true;
+    }
+    return false;
+}
+
 fn expectGone(id: posix.pid_t) !void {
     for (0..100) |_| {
         posix.kill(id, @fromBackingInt(0)) catch |err| switch (err) {
             error.ProcessNotFound => return,
             else => return err,
         };
+        if (posix.SIG == std.os.linux.SIG and !try running(id)) return;
         try t.io.sleep(.fromMilliseconds(10), .awake);
     }
     return error.ProcessStillAlive;
@@ -559,12 +599,152 @@ test "timeout escalates TERM-resistant leader to group KILL and reaps it" {
     const env = try baseEnv(a);
     var w = Io.Writer.fixed(&.{});
     var stop = bash.Cancellation.init(false);
-    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "trap '' TERM; echo $$ > pids; exec sleep 30", .timeout_s = 1 }, options(tmp.dir, &w, &stop));
+    const r = try bash.run(a, t.io, &env, .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) }, .{ .command = "trap '' TERM; sleep 30 & echo \"$$ $!\" > pids; exec sleep 30", .timeout_s = 1 }, options(tmp.dir, &w, &stop));
     try t.expect(r.timed_out and !r.cancelled and r.next_shell == null and r.exit_code == null);
     try t.expect(r.duration_ms >= 2950 and r.duration_ms < 10000);
-    const pid = try parsePid(try tmp.dir.readFileAlloc(t.io, "pids", a, .limited(128)));
+    const pids = mem.cutScalar(u8, try tmp.dir.readFileAlloc(t.io, "pids", a, .limited(128)), ' ') orelse return error.MissingPid;
+    const pid = try parsePid(pids[0]);
     try expectGone(pid);
+    try expectGone(try parsePid(pids[1]));
     try expectGone(-pid);
+}
+
+fn sessionOf(pid: posix.pid_t) posix.pid_t {
+    const linux = std.os.linux;
+    const Darwin = struct {
+        extern "c" fn getsid(posix.pid_t) posix.pid_t;
+    };
+    return if (posix.SIG == linux.SIG) @intCast(linux.getsid(pid)) else Darwin.getsid(pid);
+}
+
+/// Stops the child of the next fork in `thread` before it runs, sends it TERM and lets both go.
+fn termAfterFork(thread: posix.pid_t, ready: posix.fd_t) noreturn {
+    const linux = std.os.linux;
+    const P = linux.PTRACE;
+    if (linux.errno(linux.ptrace(P.SEIZE, thread, 0, P.O.TRACEFORK, 0)) != .SUCCESS) linux.exit(1);
+    _ = linux.write(ready, "!", 1);
+    var left: u8 = 2;
+    while (left != 0) {
+        var status: i32 = undefined;
+        const got = linux.wait4(-1, &status, 0x40000000, null); // __WALL
+        if (linux.errno(got) != .SUCCESS) linux.exit(1);
+        const pid: posix.pid_t = @intCast(got);
+        if (pid == thread and status >> 16 != P.EVENT.FORK) {
+            _ = linux.ptrace(P.CONT, pid, 0, @intCast(status >> 8 & 0xff), 0);
+            continue;
+        }
+        if (pid != thread) _ = linux.kill(pid, .TERM);
+        _ = linux.ptrace(P.DETACH, pid, 0, 0, 0);
+        left -= 1;
+    }
+    linux.exit(0);
+}
+
+test "a signal between fork and exec ends the call before the command runs" {
+    const linux = std.os.linux;
+    if (posix.SIG != linux.SIG) return error.SkipZigTest;
+    // Hanu catches TERM too. An inherited handler must not consume it in the child.
+    const Handler = struct {
+        fn caught(_: posix.SIG) callconv(.c) void {}
+    };
+    var previous: posix.Sigaction = undefined;
+    posix.sigaction(.TERM, &.{ .handler = .{ .handler = Handler.caught }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART }, &previous);
+    defer posix.sigaction(.TERM, &previous, null);
+    // Yama lets a process be traced by its child only on request.
+    _ = linux.prctl(@backingInt(linux.PR.SET_PTRACER), linux.PR.SET_PTRACER_ANY, 0, 0, 0);
+    defer _ = linux.prctl(@backingInt(linux.PR.SET_PTRACER), 0, 0, 0, 0);
+    const ready = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer Io.Threaded.closeFd(ready[0]);
+    const thread = linux.gettid();
+    const forked = linux.fork();
+    if (forked == 0) termAfterFork(thread, ready[1]);
+    Io.Threaded.closeFd(ready[1]);
+    try t.expectEqual(.SUCCESS, linux.errno(forked));
+    const tracer: posix.pid_t = @intCast(forked);
+    defer {
+        _ = linux.kill(tracer, .KILL);
+        var status: i32 = undefined;
+        _ = linux.wait4(tracer, &status, 0, null);
+    }
+    var go: [1]u8 = undefined;
+    if (try posix.read(ready[0], &go) == 0) return error.SkipZigTest; // ptrace is not allowed here
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const r = try bash.run(a, t.io, &env, .{ .cwd = "/" }, .{ .command = "echo ran" }, options(tmp.dir, &w, &stop));
+    try t.expectEqualStrings("", r.head_tail_output);
+    try t.expect(r.exit_code == null and !r.timed_out and !r.cancelled);
+    // The caller has its own mask back.
+    var mask: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.BLOCK, null, &mask);
+    try t.expect(!posix.sigismember(&mask, .TERM));
+}
+
+test "a launch error keeps its name and leaves no child" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try baseEnv(a);
+    const shell: m.ShellSnapshot = .{ .cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a) };
+    var stop = bash.Cancellation.init(false);
+    var w = Io.Writer.fixed(&.{});
+    const opts = options(tmp.dir, &w, &stop);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "" });
+    const long: [300]u8 = @splat('n');
+    const command = try a.alloc(u8, 2 << 20);
+    @memset(command, ' ');
+    try t.expectError(error.FileNotFound, bash.run(a, t.io, &env, shell, .{ .command = "true", .cwd = "missing" }, opts));
+    try t.expectError(error.NotDir, bash.run(a, t.io, &env, shell, .{ .command = "true", .cwd = "file" }, opts));
+    try t.expectError(error.CwdTooLong, bash.run(a, t.io, &env, shell, .{ .command = "true", .cwd = &long }, opts));
+    try t.expectError(error.CommandTooLong, bash.run(a, t.io, &env, shell, .{ .command = command }, opts));
+    // A directory passes the executable check, then exec refuses it.
+    try tmp.dir.createDir(t.io, "bash", .default_dir);
+    try env.put("PATH", try a.print("{s}:{s}", .{ shell.cwd, env.get("PATH").? }));
+    try t.expectError(error.AccessDenied, bash.run(a, t.io, &env, shell, .{ .command = "true" }, opts));
+    // Darwin reaps the failed child itself, but a moment later, so wait for it.
+    var status: i32 = undefined;
+    try t.expectEqual(.CHILD, posix.errno(posix.system.waitpid(-1, &status, 0)));
+}
+
+test "calls started together keep their own output and state, and inherit no other file" {
+    // Without close_range only files opened with CLOEXEC stay out of the child.
+    const linux = std.os.linux;
+    const last = std.math.maxInt(i32);
+    const closes = posix.SIG != linux.SIG or linux.errno(linux.close_range(last, last, .{ .UNSHARE = false, .CLOEXEC = true })) == .SUCCESS;
+    const other = try posix.openat(posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = !closes }, 0);
+    defer Io.Threaded.closeFd(other);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var stop = bash.Cancellation.init(false);
+    var ars: [8]std.heap.ArenaAllocator = @splat(.init(t.allocator));
+    defer for (&ars) |*ar| ar.deinit();
+    var ws: [8]Io.Writer = @splat(.fixed(&.{}));
+    var envs: [8]std.process.Environ.Map = undefined;
+    var calls: [8]Io.Future(@typeInfo(@TypeOf(bash.run)).@"fn".return_type.?) = undefined;
+    var started: usize = 0;
+    defer for (calls[0..started]) |*call| {
+        _ = call.await(t.io) catch {};
+    };
+    for (&calls, &ars, &ws, &envs, 0..) |*call, *ar, *w, *env, i| {
+        const a = ar.allocator();
+        env.* = try baseEnv(a);
+        const command = try a.print("export N={d}; [[ ! -e /dev/fd/{d} ]] && echo \"call $N\"", .{ i, other });
+        call.* = try t.io.concurrent(bash.run, .{ a, t.io, env, m.ShellSnapshot{ .cwd = "/" }, m.CommandSpec{ .command = command }, options(tmp.dir, w, &stop) });
+        started += 1;
+    }
+    for (&calls, &ars, 0..) |*call, *ar, i| {
+        const r = try call.await(t.io);
+        try t.expectEqualStrings(try ar.allocator().print("call {d}\n", .{i}), r.head_tail_output);
+        try t.expectEqualStrings(try ar.allocator().print("{d}", .{i}), r.next_shell.?.env_delta[0].value.?);
+    }
 }
 
 test "cancel busy group: both PIDs and the process group disappear" {
@@ -598,6 +778,9 @@ test "cancel busy group: both PIDs and the process group disappear" {
     const child = try parsePid(pair[1]);
     try posix.kill(-leader, @fromBackingInt(0));
     try posix.kill(child, @fromBackingInt(0));
+    // A session of its own has no controlling terminal.
+    try t.expectEqual(leader, sessionOf(leader));
+    try t.expectEqual(leader, sessionOf(child));
     stop.store(true, .release);
     const r = try f.await(t.io);
     try t.expect(r.cancelled and !r.timed_out and r.next_shell == null);
