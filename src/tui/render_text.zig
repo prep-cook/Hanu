@@ -289,7 +289,7 @@ pub fn append(doc: *Doc, a: A, bytes: []const u8) !void {
             d.un = 0;
             try doc.code(a, 0xfffd, "�");
         }
-        if (b < 0xa0) {
+        if (b < 0x80) {
             try doc.code(a, b, &.{b});
         } else if (std.unicode.utf8ByteSequenceLength(b)) |n| {
             d.need = n;
@@ -519,7 +519,9 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
         try t.expect(std.unicode.utf8ValidateSlice(d.text.items));
         try t.expectEqualStrings(other.text.items, d.text.items);
         try t.expectEqualSlices(Row, other.rows.items, d.rows.items);
-        try t.expect(std.mem.findAny(u8, d.text.items, "\x1b\x07\r") == null);
+        // No C0 or C1 control may reach the terminal.
+        var it = std.unicode.Utf8View.initUnchecked(d.text.items).iterator();
+        while (it.nextCodepoint()) |cp| try t.expect(cp == '\n' or cp == '\t' or (cp >= 0x20 and cp < 0x7f) or cp >= 0xa0);
         for (d.rows.items) |r| {
             try t.expect(std.unicode.utf8ValidateSlice(d.text.items[r.start..r.end]));
         }
@@ -551,4 +553,18 @@ test "interned links are canonical, bounded and stable across cwd changes and ma
     try t.expect(ctx.get("http://h/full").uri.len == 0);
     try t.expectEqualStrings("id=hanu-1", ctx.get(first.uri).params);
     try t.expectEqualStrings("file://local/one/src/a", first.uri);
+}
+
+test "an invalid byte becomes U+FFFD and hides nothing; a real C1 control stays neutralised" {
+    const t = std.testing;
+    var d: Doc = .{};
+    defer d.deinit(t.allocator);
+    for (0x80..0xa0) |b| {
+        try d.replace(t.allocator, &.{ 'a', @intCast(b), 'b', '\n', 'c' });
+        try t.expectEqualStrings("a�b\nc", d.text.items);
+    }
+    for ([_][]const u8{ "a\u{90}hidden\u{9c}b", "a\u{9d}2;t\x07b", "a\u{9b}2Jb", "a\u{85}b" }) |s| {
+        try d.replace(t.allocator, s);
+        try t.expectEqualStrings("ab", d.text.items);
+    }
 }

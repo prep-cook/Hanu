@@ -107,8 +107,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         pub fn skillPrompt(a: A, skills: []const []const u8, line: []const u8) !?[]const u8 {
-            const arg = std.mem.cutPrefix(u8, line, "/skill ") orelse return null;
-            const name = std.mem.trim(u8, arg, " ");
+            const name = localArg(line, "/skill") orelse return null;
             for (skills) |skill| if (std.mem.eql(u8, std.mem.sliceTo(skill, ' '), name)) return try a.print("Use skill {s}", .{skill});
             return null;
         }
@@ -203,8 +202,7 @@ pub fn Commands(comptime App: type) type {
                 defer s.view.mutex.unlock(s.io);
                 s.closeOverlay();
                 s.overlay = .{ .help = .{} };
-            } else if (std.mem.eql(u8, line, "/image") or std.mem.startsWith(u8, line, "/image ")) {
-                const path = std.mem.trim(u8, line[6..], " ");
+            } else if (localArg(line, "/image")) |path| {
                 if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.notify(.image_usage);
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
@@ -242,7 +240,7 @@ pub fn Commands(comptime App: type) type {
                 var temp = std.heap.ArenaAllocator.init(s.a);
                 defer temp.deinit();
                 if (cmd == null) {
-                    const msg = if (std.mem.eql(u8, line, "/skill") or std.mem.startsWith(u8, line, "/skill "))
+                    const msg = if (localArg(line, "/skill") != null)
                         (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.notify(.skill_hint)
                     else
                         (try compactPrompt(temp.allocator(), line)) orelse raw;

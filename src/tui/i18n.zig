@@ -51,6 +51,8 @@ fn kept(word: []const u8) bool {
     if (word.len == 1) return true;
     // A hyphen in prose is not a shortcut or a flag.
     if (std.mem.eql(u8, word, "re-reads") or std.mem.eql(u8, word, "read-only") or std.mem.eql(u8, word, "auto-retry") or std.mem.eql(u8, word, "pre-edit")) return false;
+    // The paste label in /help is translated as in the composer.
+    if (std.mem.eql(u8, word, "[pasted") or std.mem.eql(u8, word, "lines]")) return false;
     // Accented cooking verbs are words, not literal symbols.
     var parts = std.mem.splitSequence(u8, word, "é");
     while (parts.next()) |part| {
@@ -143,4 +145,51 @@ test "a translation that drops a key, a letter key, a line or a /help row, or re
         std.debug.print("wrong translation {d} passed\n", .{i});
         return error.TestUnexpectedResult;
     };
+}
+
+test "every placeholder takes its value in every language" {
+    @setEvalBranchQuota(20000);
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const substitute = @import("turn_status.zig").substitute;
+    inline for (comptime std.enums.values(Language)) |lang| {
+        for (comptime entries(of(.en).*), comptime entries(of(lang).*)) |source, text| {
+            const n = count(text, "N");
+            if (count(source, "N") == 0) continue;
+            const out = try substitute(a, text, "7");
+            try t.expectEqual(n - 1, count(out, "N"));
+            try t.expect(std.mem.find(u8, out, "7") != null);
+        }
+        for (of(lang).settings.duration_units ++ .{ of(lang).turn.seconds, of(lang).turn.minutes }) |unit| {
+            const out = try substitute(a, unit, "7");
+            try t.expect(out[0] == '7' and std.mem.eql(u8, out[1..], unit[1..]));
+        }
+    }
+    const words = &of(.en).setup.trouble;
+    try t.expectEqualStrings("No secure connection to 127.0.0.1:1", try substitute(a, words.tls, "127.0.0.1:1"));
+    try t.expectEqualStrings(words.no_list, try substitute(a, words.no_list, "x"));
+    try t.expect(std.mem.endsWith(u8, try substitute(a, of(.en).chat.lost, "bg-1-1-1"), "No automatic rerun or rollback."));
+    try t.expectEqualStrings("无法和 h 建立加密连接", try substitute(a, of(.@"zh-CN").setup.trouble.tls, "h"));
+}
+
+test "/help shows the paste label as the composer draws it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var e: @import("editor.zig").Editor = .{};
+    defer e.deinit(a);
+    e.startPaste();
+    for (0..20) |_| _ = try e.press(a, .{ .codepoint = 0, .text = "x\n" }, true, false, 0);
+    _ = try e.endPaste(a);
+    for (std.enums.values(Language)) |lang| {
+        var buf: [32]u8 = undefined;
+        const label = try std.mem.replaceOwned(u8, a, e.label(&buf, 0, lang), "20", "N");
+        defer a.free(label);
+        var found = false;
+        for (of(lang).help.groups) |g| for (g.rows) |row| {
+            found = found or std.mem.startsWith(u8, row.about, label);
+        };
+        try t.expect(found);
+    }
 }

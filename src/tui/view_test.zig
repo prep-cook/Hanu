@@ -364,6 +364,30 @@ test "composer draws a paste placeholder as its label" {
     try t.expectEqual(7, w.screen.cursor.col);
 }
 
+test "a tab in the draft takes four columns; the caret and a search match line up with it" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 40, 12);
+    var editor: Editor = .{};
+    try editor.set(a, "a\tb");
+    try chrome.render(&view, a, w, &editor);
+    try t.expectEqualStrings("❯ a    b", try rowText(a, w, 9));
+    try t.expectEqual(8, w.screen.cursor.col);
+    _ = try editor.press(a, .{ .codepoint = v.Key.left }, false, false, 0);
+    try chrome.render(&view, a, w, &editor);
+    try t.expectEqual(7, w.screen.cursor.col);
+    try editor.remember(a, "a\tbc");
+    _ = try editor.press(a, .{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false, false, 0);
+    _ = try editor.press(a, .{ .codepoint = ' ', .text = "\tb" }, true, false, 0);
+    try chrome.render(&view, a, w, &editor);
+    try t.expectEqualStrings("❯ a    bc", try rowText(a, w, 7));
+    try t.expectEqual(view.palette().warning, w.readCell(7, 7).?.style.fg);
+    try t.expect(!std.meta.eql(view.palette().warning, w.readCell(8, 7).?.style.fg));
+}
+
 test "Ctrl+R panel shows the query, the count and the newest matches above the status line" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -2148,13 +2172,13 @@ test "turn files: escapes in paths and hunks stay literal; narrow CJK headers el
     var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer view.deinit();
     const hostile = [_]m.TurnFiles.File{
-        .{ .path = "a\x1b]0;pwn\x07\nb\xc2\x9b\xff\\c", .status = .M, .added = 2, .deleted = 0, .hunks = "@@ -0,0 +1,2 @@\n+\x1b]2;title\n+\x1b[31mred\x1b[0m \x9b2J\r\n" },
+        .{ .path = "a\x1b]0;pwn\x07\nb\xc2\x9b\xff\\c", .status = .M, .added = 2, .deleted = 0, .hunks = "@@ -0,0 +1,2 @@\n+\x1b]2;title\n+\x1b[31mred\x1b[0m \x9b2J\xc2\x9b2J\r\n" },
     };
     try projection.appendFiles(&view, .{ .head = @fromBackingInt(1), .files = &hostile });
     const rows = try committedRows(a, &view, 60);
     try t.expectEqualStrings("  a\\x1b]0;pwn\\x07\\nb\\xc2\\x9b\\xff\\\\c  +2 −0", rows[0]);
     try t.expectEqualStrings("     +", rows[2]);
-    try t.expectEqualStrings("     +red", rows[3]);
+    try t.expectEqualStrings("     +red �2J", rows[3]);
     const doc = &view.blocks.items[view.blocks.items.len - 1].files.?.list.items[0].doc;
     try t.expect(mem.findAny(u8, doc.text.items, "\x1b\x07\r") == null);
     try t.expectEqual(0, doc.runs.items.len);

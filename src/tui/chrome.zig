@@ -269,8 +269,10 @@ fn searchMatch(s: *View, a: A, w: v.Window, y: u16, entry: []const u8, query: []
     const start = if (mem.findScalarLast(u8, entry[0..at], '\n')) |i| i + 1 else 0;
     const line = try Doc.single(a, entry[start .. mem.findScalarPos(u8, entry, at, '\n') orelse entry.len]);
     var x: u16 = kit.item_x;
-    const hit = std.ascii.findIgnoreCase(line, query) orelse line.len;
-    const stop = @min(line.len, hit + query.len);
+    // Measured as drawn: a tab takes four columns in both.
+    const shown = try Doc.single(a, query);
+    const hit = std.ascii.findIgnoreCase(line, shown) orelse line.len;
+    const stop = @min(line.len, hit + shown.len);
     const room = w.width -| x;
     var cut: usize = 0;
     var wide: usize = theme.width(line[0..hit]);

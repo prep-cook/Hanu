@@ -22,6 +22,8 @@ const A = std.mem.Allocator;
 
 pub fn PanelIO(comptime App: type) type {
     return struct {
+        const Worker = @import("worker.zig").Worker(App);
+
         /// Read the plan file outside `view.mutex`, then update `view.todo` under it.
         pub fn readTodo(s: *App) !void {
             if (s.view.session_dir == null) return; // immutable after startup; null in engine-less tests
@@ -493,7 +495,7 @@ pub fn PanelIO(comptime App: type) type {
         /// Preview links must outlive the picker. Name images without reading them.
         pub fn previewView(s: *App) !*View {
             const tv = try s.a.create(View);
-            tv.* = .{ .a = s.a, .io = s.io, .host = s.view.host, .model = "", .effort = "", .home_dir = s.view.home_dir, .read_images = false, .ui = .{
+            tv.* = .{ .a = s.a, .io = s.io, .lang = s.view.lang, .host = s.view.host, .model = "", .effort = "", .home_dir = s.view.home_dir, .read_images = false, .ui = .{
                 .active = s.view.ui.active,
                 .borrowed_links = &s.view.ui.link_pool,
             } };
@@ -532,6 +534,12 @@ pub fn PanelIO(comptime App: type) type {
                     else => break :check .damaged,
                 };
             } orelse {
+                // As in /tui: replacing the process would kill the running command.
+                if (!try Worker.joinFinished(s) or s.worker != null) {
+                    try s.view.mutex.lock(s.io);
+                    defer s.view.mutex.unlock(s.io);
+                    return s.view.showFeedback(i18n.of(s.view.lang).tui.turn);
+                }
                 const id = try s.a.dupe(u8, p.id);
                 errdefer s.a.free(id);
                 const dir = if (p.elsewhere) |d| try s.a.dupe(u8, d) else null;

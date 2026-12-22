@@ -8,6 +8,7 @@ const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
 const kit = @import("ui.zig");
 const substitute = @import("turn_status.zig").substitute;
+const counted = @import("turn_status.zig").counted;
 const activity = @import("bash_activity.zig");
 const i18n = @import("i18n.zig");
 const A = std.mem.Allocator;
@@ -408,10 +409,10 @@ pub fn Bash(comptime C: type) type {
             const dot = kit.mark(pal, if (g.open) .running else g.dot);
             _ = pal.write(w, y, 0, dot.glyph, .{ .fg = dot.color });
             const words = if (g.open)
-                try c.a.print("{s}" ++ kit.glyph.ellipsis, .{try activity.counted(c.a, if (g.calls == 1) text.running_one else text.running_many, g.calls)})
+                try c.a.print("{s}" ++ kit.glyph.ellipsis, .{try counted(c.a, if (g.calls == 1) text.running_one else text.running_many, g.calls)})
             else
                 try activity.summary(c.a, c.blocks[g.start..][0..g.len], text);
-            const failure = if (g.failed == 0) "" else try activity.counted(c.a, text.failed, g.failed);
+            const failure = if (g.failed == 0) "" else try counted(c.a, text.failed, g.failed);
             const reserve = if (g.failed == 0) 0 else theme.width(kit.glyph.sep) + theme.width(failure);
             const label = try kit.cut(c.a, words, w.width -| 2 -| reserve);
             var x = pal.write(w, y, 2, label, .{ .fg = pal.text, .bold = true });

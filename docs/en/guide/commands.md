@@ -54,7 +54,7 @@ A choice applies from the next turn. Choosing a model on another provider restar
 
 | Command | Effect |
 |---|---|
-| `/resume` | Switch to another session |
+| `/resume` | Switch to another session, once the current turn ends |
 | `/rename [NAME]` | Name this session, or show its name |
 | `/rewind [ID]` | Return to an earlier turn; without an ID, pick one |
 | `/branch NAME [ID]` | Create or switch to a conversation branch |

@@ -61,6 +61,23 @@ test "a completed /skill command resolves to its advertised absolute path" {
     defer t.allocator.free(selected);
     try t.expectEqualStrings("Use skill sample (/mnt/project/sample/SKILL.md): verify", selected);
     try t.expect(try Commands.skillPrompt(t.allocator, &skills, "/skill missing") == null);
+    const pasted = (try Commands.skillPrompt(t.allocator, &skills, "/skill\tsample")).?;
+    defer t.allocator.free(pasted);
+    try t.expectEqualStrings(selected, pasted);
+}
+
+test "a pasted tab neither completes a command nor moves focus" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    try s.decoder.feed(&s, "/the\x1b[200~\t\x1b[201~");
+    try t.expectEqualStrings("/the\t", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    s.overlay = .{ .settings = .{ .tab = .status } };
+    defer s.closeOverlay();
+    try s.decoder.feed(&s, "\x1b[200~\t\x1b[201~");
+    try t.expectEqual(Settings.Tab.status, s.overlay.?.settings.tab);
 }
 
 fn testApp(engine: *rt) App {
@@ -1454,6 +1471,9 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     try s.decoder.feed(&s, "q");
     try Commands.submit(&s, "/pager\t ");
     try t.expect(s.overlay.? == .pager and s.overlay.?.pager.source == .call);
+    try s.decoder.feed(&s, "q");
+    try Commands.submit(&s, "/image\ta.png");
+    try t.expectEqual(.image, s.view.blocks.getLast().kind);
 }
 
 test "endTurn prioritizes steering over wake and never steals a live editor draft" {
@@ -3016,6 +3036,56 @@ test "/resume checks the target again on Enter: one taken or broken since the li
     try s.decoder.feed(&s, "\r\r");
     try t.expect(!s.quitting and s.next == null);
     try t.expectEqual(Index.State.gone, s.overlay.?.sessions.index.chosen().?.state);
+}
+
+test "/resume opens no other session while a turn runs, and does once it ends" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    const cur = try tmp.dir.createDirPathOpen(t.io, "sessions/cur", .{});
+    defer cur.close(t.io);
+    const other = try tmp.dir.createDirPathOpen(t.io, "sessions/other", .{});
+    defer other.close(t.io);
+    var opts = edit_opts;
+    opts.session_id = "other";
+    var done = try rt.init(t.allocator, t.io, other, &env, "/", opts, false, .{});
+    try seedSession(&done);
+    done.deinit();
+    opts.session_id = "cur";
+    var r = try rt.init(t.allocator, t.io, cur, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    defer s.closeOverlay();
+    defer if (s.next) |n| n.free(s.a);
+    r.observer = Worker.observer(&s);
+    try s.decoder.feed(&s, "/resume\rother");
+    // The turn starts after the list opened.
+    s.worker = .{ .any_future = null, .result = {} };
+    for (std.enums.values(m.Language)) |lang| {
+        s.view.lang = lang;
+        try s.decoder.feed(&s, "\r");
+        try t.expect(!s.quitting and s.next == null);
+        try t.expectEqualStrings(i18n.of(lang).tui.turn, s.view.feedback.items);
+        try t.expectEqualStrings("other", s.overlay.?.sessions.index.chosen().?.id);
+    }
+    s.worker = null;
+    try s.decoder.feed(&s, "\r");
+    try t.expect(s.quitting);
+    try t.expectEqualStrings("other", s.next.?.id);
+}
+
+test "the /resume preview follows the interface language" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    s.view.lang = .@"zh-TW";
+    const preview = try PanelIO.previewView(&s);
+    defer s.a.destroy(preview);
+    defer preview.deinit();
+    try t.expectEqual(m.Language.@"zh-TW", preview.lang);
 }
 
 test "/resume: Ctrl+R renames under the journal lock; Ctrl+A lists every project and resumes one in its launch directory" {

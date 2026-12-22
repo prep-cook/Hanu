@@ -28,7 +28,7 @@ Rewinding is not `git reset`: file edits, Git refs and other side effects stay.
 | Key | Effect |
 |---|---|
 | Type | Search by name, ID or first message; `Esc` clears, then closes |
-| `↑`/`↓`, `Enter` | Select and resume. `Enter` on a dim row says why it cannot open |
+| `↑`/`↓`, `Enter` | Select and resume. `Enter` on a dim row says why it cannot open. During a turn you can browse, but not open another session |
 | `Space` | Preview |
 | `Ctrl+R` | Rename (`/rename NAME` for the current session) |
 | `Ctrl+A` | All projects, or this folder |

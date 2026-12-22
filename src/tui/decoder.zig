@@ -105,6 +105,32 @@ pub const Decoder = struct {
         try h.event(.{ .key = .{ .k = k, .pasted = s.pasting } });
     }
 
+    /// The kitty protocol gives keypad keys private-use codepoints. Only for its
+    /// sequences: as text, those are glyphs.
+    fn mainKey(cp: u21) u21 {
+        return switch (cp) {
+            v.Key.kp_0...v.Key.kp_9 => '0' + (cp - v.Key.kp_0),
+            v.Key.kp_decimal => '.',
+            v.Key.kp_divide => '/',
+            v.Key.kp_multiply => '*',
+            v.Key.kp_subtract => '-',
+            v.Key.kp_add => '+',
+            v.Key.kp_equal => '=',
+            v.Key.kp_separator => ',',
+            v.Key.kp_enter => v.Key.enter,
+            v.Key.kp_left => v.Key.left,
+            v.Key.kp_right => v.Key.right,
+            v.Key.kp_up => v.Key.up,
+            v.Key.kp_down => v.Key.down,
+            v.Key.kp_page_up => v.Key.page_up,
+            v.Key.kp_page_down => v.Key.page_down,
+            v.Key.kp_home => v.Key.home,
+            v.Key.kp_end => v.Key.end,
+            v.Key.kp_delete => v.Key.delete,
+            else => cp,
+        };
+    }
+
     /// Only a bounded numeric keyboard CSI is delegated to the vaxis key parser. Mouse
     /// coordinates and unrecognized terminal replies never enter the text editor.
     fn seq(s: *Decoder, h: anytype, b: []const u8) !void {
@@ -148,7 +174,9 @@ pub const Decoder = struct {
         }
         const result = s.parser.parse(b, null) catch return;
         if (result.event) |e| if (e == .key_press) {
-            try s.key(h, e.key_press);
+            var k = e.key_press;
+            k.codepoint = mainKey(k.codepoint);
+            try s.key(h, k);
         };
     }
 
@@ -202,7 +230,7 @@ pub const Decoder = struct {
             }
             s.cr = false;
             if (ch == '\t') {
-                try s.key(h, .{ .codepoint = ' ', .text = "    " });
+                try s.key(h, .{ .codepoint = ' ', .text = "\t" }); // text, never the Tab key
                 return 1;
             }
             if (ch < 32 or ch == 127) return 1;
