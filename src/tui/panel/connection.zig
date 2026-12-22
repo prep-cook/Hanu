@@ -97,8 +97,7 @@ pub const State = struct {
     edited: Text = "",
     allowed: std.EnumArray(Provider, std.EnumSet(Effort)) = .initFill(.full),
     saved: std.EnumSet(Provider) = .empty,
-    models: []const Choice.Row = &.{},
-    by_provider: std.EnumArray(Provider, []const Choice.Row) = .initFill(&.{}),
+    models: []Choice.Row = &.{},
 
     pub fn missing(s: *const State) bool {
         const b = s.binding orelse return false;
@@ -172,11 +171,26 @@ pub fn open(c: *Config) void {
     n.scroll = .{};
 }
 
+fn less(_: void, l: Choice.Row, r: Choice.Row) bool {
+    return std.mem.lessThan(u8, l.model, r.model);
+}
+
 pub fn models(c: *Config, choosing: bool, id: ?Text) void {
     const n = &c.net;
     n.choosing = choosing;
-    const rows = if (choosing) n.state.by_provider.get(n.provider) else n.state.models;
     n.form = null;
+    // Only one picker is open. Move matches to the front of its own catalog
+    // and sort just that slice. Reopening the full list sorts all rows again.
+    var rows = n.state.models;
+    if (choosing) {
+        var count: usize = 0;
+        for (rows) |*row| if (row.provider == n.provider) {
+            std.mem.swap(Choice.Row, row, &rows[count]);
+            count += 1;
+        };
+        rows = rows[0..count];
+    }
+    std.mem.sortUnstable(Choice.Row, rows, {}, less);
     if (rows.len != 0) {
         var selected: usize = 0;
         for (rows, 0..) |r, i| if (eql(u8, r.model, id orelse n.state.model)) {
@@ -479,4 +493,24 @@ test "leaving the filtered picker cannot use a wiped key or a price offset as th
     _ = c.back();
     try t.expect(hidden(&c));
     try t.expect(c.hidden.line.len == 0 and c.require_secret);
+}
+
+test "one Config catalog supports filtered and full model lists in ID order" {
+    const t = std.testing;
+    var rows: [3]Choice.Row = undefined;
+    for (&rows, [_]Text{ "cedar", "birch", "ash" }) |*row, name| {
+        row.* = .{ .model = name, .provider = if (name[0] == 'b') .messages else .responses, .effort = .high, .levels = .full, .price = null, .notes = null, .context_window = 0, .context_budget = 0, .max_tokens = null };
+    }
+    var c: Config = .{};
+    defer c.deinit();
+    c.net.state.models = &rows;
+    models(&c, true, "cedar");
+    try t.expect(c.net.form != null);
+    try t.expectEqual(2, c.net.form.?.rows.len);
+    try t.expectEqualStrings("cedar", c.net.form.?.row().model);
+    c.net.provider = .glm;
+    models(&c, true, null);
+    try t.expect(c.net.form == null);
+    models(&c, false, null);
+    for (c.net.form.?.rows, [_]Text{ "ash", "birch", "cedar" }) |row, name| try t.expectEqualStrings(name, row.model);
 }
