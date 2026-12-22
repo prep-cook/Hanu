@@ -1,6 +1,6 @@
 # Sessions and resume
 
-From the original launch directory, `hanu --resume <sid>` resumes a session and `hanu -c` continues the newest one there. `-C DIR` (placed first) acts as if Hanu started in `DIR`. An explicit role must match the session. `-n NAME` names a new session and `--session-id ID` picks its ID.
+From the original launch directory, `hanu --resume <sid>` resumes a session and `hanu -c` continues the newest one there. `-C DIR` (placed first) acts as if Hanu started in `DIR`. An explicit role must match the session. `-c` skips sessions with no messages, name or additional branch. If Hanu skips an unreadable session, it reports the ID and the reason. `-n NAME` names a new session and `--session-id ID` picks its ID.
 
 You can resume or fork after changing `PATH`, `HOME` or other variables. Hanu uses the current environment, then applies the exports and unsets saved at the selected turn. If the launch environment differs from the previous run, Hanu tells you once and informs the model with your next message. Terminal and connection changes such as `TERM` or `SSH_CONNECTION` don't count. If you move `HOME`, keep `XDG_DATA_HOME` pointing to the original data directory so Hanu can find the session.
 

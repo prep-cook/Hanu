@@ -8,6 +8,7 @@ const cli = @import("cli.zig");
 const output = @import("output.zig");
 
 const startup = @import("startup_log.zig");
+pub const Issue = runtime.inventory.Issue;
 
 fn providerName(cfg: config.Config) []const u8 {
     return switch (cfg.api) {
@@ -90,7 +91,7 @@ pub fn enter(init: std.process.Init, parsed: cli.Args, path: []const u8, out: *s
         const to = dir.realPathFileAlloc(init.io, ".", arena) catch |err| return try startFailure(parsed.json, out, err);
         if (foreignWorktree(init.io, from, to) catch |err| return try startFailure(parsed.json, out, err)) |worktree| {
             // Resolve -c here, before changing directory, only for the handoff hint.
-            const sid = parsed.session orelse (newest(arena, init.io, init.environ_map, parsed.role, true) catch null);
+            const sid = parsed.session orelse (newest(arena, init.io, init.environ_map, parsed.role, true, false) catch null);
             const hint = if (sid) |id| try arena.print("Export a handoff (hanu session export {s} -f md) and start a new session there.", .{id}) else "Start a new session there.";
             const msg = try arena.print("--fork stays in DIR's project; you are in worktree {f}. {s}", .{ output.safe(worktree), hint });
             return try reportFailure(parsed.json, out, error.CrossWorktree, msg);
@@ -115,7 +116,7 @@ pub const Launch = struct {
 
 pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.models.CatalogDiagnostic) !u8 {
     const arena = init.arena.allocator();
-    const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork)) orelse {
+    const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork, true)) orelse {
         return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
     } else parsed.session;
     launch.sid = session;
@@ -210,7 +211,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             const cause = switch (err) {
                 error.UnsettledEffects => "source has unsettled effects; settle or /ack-effects in the source first",
                 error.ArchiveSizeMismatch => try arena.print("ArchiveSizeMismatch: {f}", .{output.safe(failure.path[0..failure.len])}),
-                else => @errorName(err),
+                else => if (Issue.from(err)) |why| why.text() else @errorName(err),
             };
             const msg = try arena.print("cannot fork session {s} into {s}: {s}", .{ session.?, id, cause });
             return reportFailure(json, out, err, msg);
@@ -326,8 +327,9 @@ fn sourceMessage(arena: std.mem.Allocator, parsed: cli.Args, sid: ?[]const u8, m
 }
 
 pub fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
-    const msg = switch (err) {
-        error.RecordHashMismatch => try arena.print("session {s} cannot be resumed (RecordHashMismatch): the journal is damaged or was written by an older Hanu; start a new session", .{id}),
+    const msg = if (Issue.from(err)) |why|
+        try arena.print("session {s} cannot be resumed: {s}", .{ id, why.text() })
+    else switch (err) {
         error.MissingCredential => try arena.print("session {s}: missing credential; no request sent", .{id}),
         else => try arena.print("session {s}: {t}", .{ id, err }),
     };
@@ -390,7 +392,7 @@ pub fn checkCredential(key: []const u8, interactive: bool, json: bool, prompt: ?
 }
 
 /// A fork may read a live session. Never even probe its journal lock.
-fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, role: ?runtime.Role, fork: bool) !?[]const u8 {
+fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, role: ?runtime.Role, fork: bool, report: bool) !?[]const u8 {
     const path = try config.sessionRoot(a, io, .cwd(), env) orelse return error.MissingDataHome;
     const root = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -398,15 +400,25 @@ fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map,
     };
     defer root.close(io);
     for (try runtime.inventory.list(a, io, root)) |s| {
-        if (role != null and s.role != role) continue;
-        if (fork) {
-            // A copy has a journal well before it has a verified publication.
-            if (s.complete and runtime.inventory.validId(s.id)) return s.id;
+        if (!runtime.inventory.validId(s.id) or (role != null and s.role != null and s.role != role)) continue;
+        if (!s.complete) {
+            if (report) std.log.warn("skipped {s}: {s}", .{ s.id, (s.issue orelse Issue.damaged).text() });
             continue;
         }
-        const dir = root.openDir(io, s.id, .{ .follow_symlinks = false }) catch continue;
-        defer dir.close(io);
-        if (!try runtime.inventory.running(io, dir)) return s.id;
+        if (!runtime.inventory.resumable(s.name, s.first_message, s.branched)) continue;
+        if (fork) return s.id;
+        const busy = sessionBusy(io, root, s.id) catch |err| {
+            const why = Issue.from(err) orelse return err;
+            if (report) std.log.warn("skipped {s}: {s}", .{ s.id, why.text() });
+            continue;
+        };
+        if (!busy) return s.id;
     }
     return null;
+}
+
+fn sessionBusy(io: std.Io, root: std.Io.Dir, id: []const u8) !bool {
+    const dir = try root.openDir(io, id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    return runtime.inventory.running(io, dir);
 }

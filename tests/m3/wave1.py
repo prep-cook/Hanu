@@ -98,7 +98,7 @@ def frozen():
     assert image() == before
     for args in (('--resume', sid), resume):
         rejected = invoke(env, *args, code=1, error=f'session {sid} cannot be resumed')
-        assert 'older Hanu' in rejected.stderr and 'start a new session' in rejected.stderr
+        assert 'written by an older version' in rejected.stderr and 'RecordHashMismatch' not in rejected.stderr
         if '--json-events' in args:
             failure = json.loads(rejected.stdout)['start_error']
             assert failure['code'] == 'RecordHashMismatch' and failure['message'] in rejected.stderr
@@ -184,9 +184,33 @@ def objects():
     print('PASS -C first; session list/show/export/rm and config show/get/set on the recovered session', flush=True)
 
 
+def unreadable():
+    with Lab('unreadable', lambda b, i, c: ([complete(str(i), answer('ok'))], False)) as lab:
+        for sid in ('good', 'older', 'damaged'):
+            lab.cli('--session-id', sid, '-p', sid, '--json-events')
+        old = locate('older') / 'meta.json'
+        old.write_text(json.dumps(dict(json.loads(old.read_bytes()), legacy_field=True)))
+        (locate('damaged') / 'meta.json').write_bytes(b'{')
+        rows = {row['id']: row for row in json.loads(invoke(os.environ, 'session', 'list', '-f', 'json').stdout)}
+        for sid, why in [('older', 'written by another version'), ('damaged', 'damaged')]:
+            assert not rows[sid]['complete']
+            for extra in ([], ['--fork']):
+                for mode in ([], ['--json-events']):
+                    r = invoke(os.environ, '--resume', sid, *extra, *mode, code=1, error=why)
+                    assert 'InvalidMeta' not in r.stderr and sid in r.stderr
+                    if mode:
+                        assert why in json.loads(r.stdout)['start_error']['message']
+        for extra in ([], ['--fork']):
+            r = invoke(os.environ, '-c', *extra, '--json-events')
+            assert 'skipped older: written by another version' in r.stderr and 'skipped damaged: damaged' in r.stderr, r
+            start = json.loads(r.stdout.splitlines()[0])['start']
+            assert (start['forked_from'] or start['session_id']) == 'good'
+    print('PASS unreadable sessions: list, --resume, --fork and -c', flush=True)
+
+
 def resume_environment():
     env = dict(os.environ, TMUX_PANE='%1', TERM='screen', SSH_CONNECTION='first')
-    sid = json.loads(invoke(env, 'advisor', '--json-events').stdout.splitlines()[0])['start']['session_id']
+    sid = json.loads(invoke(env, 'advisor', '-n', 'work', '--json-events').stdout.splitlines()[0])['start']['session_id']
     env.update(TMUX_PANE='%77', TERM='xterm', SSH_CONNECTION='second')
     for args in (('--resume', sid), ('-c',), ('advisor', '-c')):
         resumed = invoke(env, *args, '--json-events')
@@ -272,5 +296,6 @@ diagnostics()
 frozen()
 objects()
 resume_environment()
+unreadable()
 for transport in ('sse', 'ws'):
     roles(transport)

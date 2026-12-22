@@ -137,7 +137,13 @@ pub fn readMeta(a: A, io: Io, dir: Io.Dir) !Meta {
     if (version != .number_string or !(mem.eql(u8, version.number_string, "1") or mem.eql(u8, version.number_string, "2"))) return error.InvalidMeta;
     if (file.bytes.len - wire.pending_bg.bytes > c.max_bytes) return error.InvalidMeta;
     m.task.strict(u32, wire.auto_used) catch return error.InvalidMeta;
-    const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMeta;
+    const meta = std.json.parseFromSliceLeaky(Meta, a, file.bytes, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => err,
+        // Wire already checked the JSON syntax. Don't silently drop fields
+        // from an incompatible schema when rewriting the publication.
+        error.UnknownField => error.IncompatibleSession,
+        else => error.InvalidMeta,
+    };
     try checkMetaSize(meta);
     _ = try meta.identity();
     // Both log and recovery binary-search this exclusion set.

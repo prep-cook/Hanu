@@ -14,6 +14,39 @@ pub fn Inventory(comptime verify: anytype) type {
         pub const eachIn = scan.eachIn;
         pub const validId = scan.validId;
         pub const Bad = scan.Bad;
+        pub const Issue = enum {
+            version,
+            denied,
+            damaged,
+            checksum,
+
+            pub fn text(issue: Issue) []const u8 {
+                return switch (issue) {
+                    .version => "written by another version",
+                    .denied => "permission denied",
+                    .damaged => "damaged",
+                    // Older encoders hashed different bytes for the same nodes.
+                    .checksum => "damaged or written by an older version",
+                };
+            }
+
+            pub fn from(err: anyerror) ?Issue {
+                return switch (err) {
+                    error.IncompatibleSession, error.UnknownField => .version,
+                    error.AccessDenied, error.PermissionDenied => .denied,
+                    error.RecordHashMismatch => .checksum,
+                    error.InvalidMeta, error.InvalidHead, error.InvalidBranch, error.InvalidIntent => .damaged,
+                    error.InvalidNode, error.InvalidBatch, error.MissingSessionInit, error.EmptyBatch => .damaged,
+                    error.InvalidBackground, error.InvalidTask, error.InvalidCall, error.UnmatchedOutput => .damaged,
+                    error.OpenTurn, error.UnclosedCalls, error.InvalidParent, error.InvalidEdit => .damaged,
+                    error.InvalidTurnFiles, error.InvalidTurnHead, error.DuplicateTurnFiles => .damaged,
+                    error.RecordTooLarge, error.UnexpectedToken, error.SyntaxError, error.UnexpectedEndOfInput => .damaged,
+                    error.MissingField, error.DuplicateField, error.InvalidCharacter, error.InvalidEnumTag => .damaged,
+                    error.FileNotFound, error.NotRegular, error.NotDir, error.SymLinkLoop => .damaged,
+                    else => null,
+                };
+            }
+        };
         pub const Salvage = scan.Salvage;
         pub const peek = scan.peek;
         pub const peekUpTo = scan.peekUpTo;
@@ -96,9 +129,16 @@ pub fn Inventory(comptime verify: anytype) type {
             forked_from: ?[]const u8,
             head: ?u64,
             branch: ?[]const u8,
+            branched: bool,
             turns: ?u64,
             complete: bool,
+            issue: ?Issue = null,
         };
+
+        /// A fresh session already has a main branch. Only additional branches count.
+        pub fn resumable(name: ?[]const u8, first: ?[]const u8, branched: bool) bool {
+            return name != null or first != null or branched;
+        }
 
         const Activity = struct { last: ?i64, first: ?[]const u8 = null };
 
@@ -133,9 +173,22 @@ pub fn Inventory(comptime verify: anytype) type {
                 .forked_from = if (sv.forkedFrom()) |sid| try a.dupe(u8, sid) else null,
                 .head = if (md) |v| @backingInt(v.head) else null,
                 .branch = if (md) |v| try a.dupe(u8, v.branch) else null,
+                .branched = if (md) |v| v.branches.len > 1 else false,
                 .turns = if (md) |v| v.turn_count else null,
                 .complete = sv.complete,
+                .issue = problem(sv),
             };
+        }
+
+        /// Glance can diagnose incompatible metadata and corrupt early records.
+        /// Full verification on Enter also checks the remaining records and head.
+        pub fn problem(sv: *const Salvage) ?Issue {
+            if (sv.read_error) |err| return Issue.from(err) orelse .damaged;
+            for (sv.bad) |bad| {
+                if (mem.eql(u8, bad.reason, "Truncated")) continue;
+                return if (mem.eql(u8, bad.reason, "RecordHashMismatch")) .checksum else .damaged;
+            }
+            return null;
         }
 
         fn firstLine(text: []const u8) []const u8 {
@@ -155,7 +208,14 @@ pub fn Inventory(comptime verify: anytype) type {
                 const dir = sessions.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
                 defer dir.close(io);
                 const sv = try read(tmp, io, dir);
-                try out.append(a, try summarize(a, entry.name, &sv, try readName(tmp, io, dir)));
+                const name = readName(tmp, io, dir) catch |err| switch (err) {
+                    error.AccessDenied, error.PermissionDenied => null,
+                    else => return err,
+                };
+                var row = try summarize(a, entry.name, &sv, name);
+                // A missing journal or unreadable publication has no reliable activity time.
+                if (sv.read_error != null) row.last_activity_ms = (try dir.stat(io)).mtime.toMilliseconds();
+                try out.append(a, row);
             }
             std.mem.sort(Summary, out.items, {}, newer);
             return out.items;

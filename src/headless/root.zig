@@ -104,7 +104,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     return runSession(gpa, io, dir, env, cwd, opts, launch, started) catch |err| {
         if (!started.* and launch.forked_from != null) return err;
         if (err == error.WriteFailed or
-            (!started.* and launch.resumed and err == error.RecordHashMismatch)) return err;
+            (!started.* and launch.resumed and rt.inventory.Issue.from(err) != null)) return err;
         std.log.warn("{t}", .{err});
         if (!started.* and launch.json) {
             try writeStartError(launch.out, err);

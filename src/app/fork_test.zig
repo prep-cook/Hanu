@@ -288,6 +288,7 @@ test "-C --fork rejects another worktree and gives the original project's handof
     defer ar.deinit();
     const p = try Project.init(ar.allocator(), tmp.dir);
     try tmp.dir.createDirPath(t.io, "other/.git");
+    _ = try p.run(&.{ "--resume", "source", "-p", "/branch side", "--json-events" }, 0);
     const hint = "hanu session export source -f md";
     try p.failure(&(.{ "-C", "other" } ++ fork), 2, "CrossWorktree", hint);
     try p.failure(&.{ "-C", "other", "-c", "--fork", "--json-events" }, 2, "CrossWorktree", hint);
@@ -299,6 +300,7 @@ test "-c --fork skips an unpublished copy and launches with the new session key"
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     var p = try Project.init(ar.allocator(), tmp.dir);
+    _ = try p.run(&.{ "--resume", "source", "-p", "/branch side", "--json-events" }, 0);
     const half = try tmp.dir.createDirPathOpen(t.io, try p.a.print("{s}/aaa", .{p.sessions}), .{});
     defer half.close(t.io);
     try half.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = "" });
@@ -398,5 +400,61 @@ test "session show and JSON export retain the fork source after resume" {
             const row = try std.json.parseFromSliceLeaky(Row, p.a, r.stdout, .{ .ignore_unknown_fields = true });
             if (std.mem.eql(u8, id, "copy")) try t.expectEqualStrings("source", row.forked_from.?) else try t.expectEqual(null, row.forked_from);
         }
+    }
+}
+
+test "continue skips empty sessions but keeps names and branches" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    const cont: []const Text = &.{ "-c", "--json-events" };
+    _ = try p.run(cont, 1);
+    _ = try p.run(&.{ "--session-id", "named", "-n", "later", "--json-events" }, 0);
+    _ = try p.run(&.{ "--session-id", "blank", "--json-events" }, 0);
+    try t.expect(std.mem.find(u8, (try p.run(cont, 0)).stdout, "\"session_id\":\"named\"") != null);
+    _ = try p.run(&.{ "--session-id", "branched", "--json-events", "-p", "/branch side" }, 0);
+    _ = try p.run(&.{ "--resume", "branched", "--json-events", "-p", "/branch main" }, 0);
+    try t.expect(std.mem.find(u8, (try p.run(cont, 0)).stdout, "\"session_id\":\"branched\"") != null);
+}
+
+test "continue reports the newest session even without a readable journal or metadata" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    _ = try p.run(&.{ "--session-id", "saved", "-n", "keep", "--json-events" }, 0);
+    for ([_]Text{ "session.jsonl", "meta.json" }, [_]Text{ "lost-log", "lost-meta" }) |file, id| {
+        _ = try p.run(&.{ "--session-id", id, "--json-events" }, 0);
+        try tmp.dir.deleteFile(t.io, try p.a.print("{s}/{s}/{s}", .{ p.sessions, id, file }));
+    }
+    const r = try p.run(&.{ "-c", "--json-events" }, 0);
+    try t.expect(std.mem.find(u8, r.stdout, "\"session_id\":\"saved\"") != null);
+    for ([_]Text{ "lost-log", "lost-meta" }) |id| try t.expect(std.mem.find(u8, r.stderr, try p.a.print("skipped {s}: damaged", .{id})) != null);
+}
+
+test "continue and explicit resume explain permission errors" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    _ = try p.run(&.{ "--session-id", "saved", "-n", "keep", "--json-events" }, 0);
+    for ([_]Text{ "session.jsonl", "meta.json" }, [_]Text{ "log", "meta" }) |file, id| {
+        _ = try p.run(&.{ "--session-id", id, "--json-events" }, 0);
+        const path = try p.a.print("{s}/{s}/{s}", .{ p.sessions, id, file });
+        const f = try tmp.dir.openFile(t.io, path, .{});
+        defer f.close(t.io);
+        try f.setPermissions(t.io, .fromMode(0));
+        if (tmp.dir.openFile(t.io, path, .{})) |readable| {
+            readable.close(t.io);
+            return error.SkipZigTest;
+        } else |_| {}
+        const failed = try p.run(&.{ "--resume", id, "--json-events" }, 1);
+        try t.expect(std.mem.find(u8, failed.stderr, "permission denied") != null);
+        const r = try p.run(&.{ "-c", "--json-events" }, 0);
+        try t.expect(std.mem.find(u8, r.stderr, try p.a.print("skipped {s}: permission denied", .{id})) != null);
     }
 }
