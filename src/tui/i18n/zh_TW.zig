@@ -62,6 +62,7 @@ pub const strings: Strings = .{
         .exit = "結束 Hanu",
     },
     .picker = .{
+        .none = "無",
         .model_keys = "a 新增   e 編輯",
         .switch_model = "切換模型",
         .title = "模型",
@@ -106,6 +107,8 @@ pub const strings: Strings = .{
         .sources = "啟動時",
     },
     .config = .{
+        .sources = .{ .default = "預設", .user = "使用者", .project = "專案", .env = "環境變數", .saved = "已儲存", .flag = "啟動參數", .locale = "系統語言" },
+        .saved_provider = .{ "已儲存（", "）" },
         .need_key = "請輸入金鑰，或選擇保留。",
         .bad_key = "請輸入 1 至 8192 個可見的 ASCII 字元，不含空格。",
         .binding = "請確認服務商、網址和啟動時指定的設定。",

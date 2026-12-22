@@ -705,7 +705,7 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
                 },
                 .config => {
                     const row = try rowText(a, win, 5);
-                    try testing.expect(has(row, "context_window") and has(row, "8192") and has(row, "flag"));
+                    try testing.expect(has(row, "context_window") and has(row, "8192") and has(row, @import("../i18n.zig").of(gold.lang).config.sources.flag));
                 },
                 .usage => {
                     try testing.expectEqualStrings(gold.modes, try rowText(a, win, 2));
@@ -862,7 +862,7 @@ test "Config separates all five headings and scrolls to the last setting and bac
                 try testing.expectEqualStrings("", try rowText(a, list, y - 1));
                 try testing.expectEqualStrings(heading, try rowText(a, list, y));
             }
-            if (cols == 120) try testing.expectEqualStrings("  retry.initial_delay_ms  0                project", try rowText(a, list, 11));
+            if (cols == 120) try testing.expectEqualStrings("  retry.initial_delay_ms  0                   專案", try rowText(a, list, 11));
         }
     }
 }
@@ -1404,4 +1404,34 @@ test "Restart now during a turn explains the wait and keeps the selection until 
     try panel.render(a, win, theme.palette(.main), .{});
     try testing.expect(!has(try screenText(a, win), "when the turn ends"));
     try testing.expectEqual(.restart, c.key(enter, false));
+}
+
+test "Config translates sources, empty keys and saved providers in list, detail and review" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| {
+        const tw = lang == .@"zh-TW";
+        var panel: Settings = .{ .tab = .config };
+        defer panel.deinit();
+        const c = &panel.config;
+        c.rows = &.{
+            .{ .key = "api_key", .value = "none", .source = "" },
+            .{ .key = "model", .value = "atlas", .source = "user" },
+            .{ .key = "tui", .value = "default", .source = "default" },
+        };
+        const win = try testWindow(a, 120, 40);
+        try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+        const list = try screenText(a, win);
+        try testing.expect(has(list, if (tw) "使用者" else "用户"));
+        try testing.expect(has(list, if (tw) "預設" else "默认"));
+        try testing.expect(has(list, if (tw) "無" else "无"));
+        for ([_][]const u8{ "default", "user", "none" }) |word| try testing.expect(!has(list, word));
+        c.net.state.source_kind = .saved;
+        for ([_]@import("config.zig").Mode{ .list, .summary, .http }) |mode| {
+            c.mode = mode;
+            try panel.render(a, win, theme.palette(.main), .{ .lang = lang });
+            try testing.expect(has(try screenText(a, win), if (tw) "已儲存（Responses）" else "已保存（Responses）"));
+        }
+    }
 }

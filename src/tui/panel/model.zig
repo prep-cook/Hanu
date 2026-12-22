@@ -127,12 +127,13 @@ pub const Form = struct {
         return if (f.effort == null) words.required else "";
     }
 
-    fn drawLevels(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, y: u16) !void {
+    fn drawLevels(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, y: u16, words: *const Words) !void {
         var x = pal.write(w, y, kit.item_x, kit.glyph.effort, .{ .fg = pal.accent });
         for (levels) |level| {
             if (!f.row().levels.contains(level)) continue;
             const chosen = level == f.effort;
-            const label = if (chosen) try a.print("[{t}]", .{level}) else @tagName(level);
+            const name = if (f.mode == .embedded and level == .none) words.none else @tagName(level);
+            const label = if (chosen) try a.print("[{s}]", .{name}) else name;
             x = pal.write(w, y, x + 2, label, .{ .fg = if (chosen) pal.focus else pal.subtle, .bold = chosen });
         }
     }
@@ -142,7 +143,7 @@ pub const Form = struct {
         f.visible = false;
         if (w.width < 56 or w.height == 0) return;
         if (f.mode == .effort) {
-            try f.drawLevels(a, pal, w, 0);
+            try f.drawLevels(a, pal, w, 0, words);
             f.visible = true;
             return;
         }
@@ -183,7 +184,7 @@ pub const Form = struct {
             _ = kit.flushRight(pal, w, y, c.price, subtle, 0);
             y += 1;
             if (selected) {
-                try f.drawLevels(a, pal, w, y);
+                try f.drawLevels(a, pal, w, y, words);
                 y += 1;
             }
         }

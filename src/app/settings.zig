@@ -228,7 +228,7 @@ fn apply(ctx: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                 rows[index] = .{
                     .key = "api_key",
                     .source = if (live) "env" else if (saved) "saved" else "",
-                    .value = if (live) state.variable else if (saved) state.provider.label() else state.source,
+                    .value = if (live) state.variable else if (saved) state.provider.label() else "none",
                     .user_only = true,
                     .changed = state.op().writes(),
                 };

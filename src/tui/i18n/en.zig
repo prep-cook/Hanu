@@ -62,6 +62,7 @@ pub const strings: Strings = .{
         .exit = "quit Hanu",
     },
     .picker = .{
+        .none = "none",
         .model_keys = "a add   e edit",
         .switch_model = "Switch model",
         .title = "Model",
@@ -106,6 +107,8 @@ pub const strings: Strings = .{
         .sources = "at launch",
     },
     .config = .{
+        .sources = .{ .default = "default", .user = "user", .project = "project", .env = "env", .saved = "saved", .flag = "flag", .locale = "locale" },
+        .saved_provider = .{ "saved (", ")" },
         .need_key = "Type a key or choose Keep.",
         .bad_key = "Use 1 to 8192 visible ASCII characters without spaces.",
         .binding = "Check provider, URL and launch overrides.",

@@ -310,14 +310,8 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
     }
     state.variable = try a.dupe(u8, s.api_key_env);
     state.model = try a.dupe(u8, s.model);
-    const source: config.auth.Source = if (live.len != 0) .{ .env = s.api_key_env } else if (matching != null) .saved else .none;
-    state.source_kind = switch (source) {
-        .none => .none,
-        .env => .env,
-        .saved => .saved,
-    };
-    state.source = (try @import("launch.zig").selection(a, cfg, source)).key_source;
-    state.remote = (source != .none or s.extra_headers.len != 0) and config.credentials.insecureHttp(cfg.urls.base);
+    state.source_kind = if (live.len != 0) .env else if (matching != null) .saved else .none;
+    state.remote = (state.source_kind != .none or s.extra_headers.len != 0) and config.credentials.insecureHttp(cfg.urls.base);
     try catalog(&state, a, &batch.inputs, s);
     return state;
 }

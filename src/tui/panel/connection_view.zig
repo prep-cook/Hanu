@@ -172,6 +172,21 @@ fn fields(c: *Config, win: v.Window, pal: *const Palette, w: *const Words) void 
     }
 }
 
+pub fn keySource(a: A, words: *const i18n.Strings, s: *const Net.State) !Text {
+    const w = &words.config;
+    return switch (s.source_kind) {
+        .none => words.settings.none,
+        .env => a.print("{s} {s}", .{ w.sources.env, s.variable }),
+        .saved => a.print("{s}{s}{s}", .{ w.saved_provider[0], s.provider.label(), w.saved_provider[1] }),
+    };
+}
+
+pub fn valueLabel(words: *const i18n.Strings, row: Config.Row, text_value: Text) Text {
+    if (row.is("tui") and std.mem.eql(u8, text_value, "default")) return words.config.sources.default;
+    if ((row.is("api_key") and row.source.len == 0) or (row.is("reasoning_effort") and std.mem.eql(u8, text_value, "none"))) return words.settings.none;
+    return text_value;
+}
+
 fn review(c: *const Config, a: A, width: u16, words: *const i18n.Strings) ![]const report.Line {
     const s = &c.net.state;
     const w = &words.config;
@@ -187,7 +202,7 @@ fn review(c: *const Config, a: A, width: u16, words: *const i18n.Strings) ![]con
         s.variable,
         if (s.headers.len == 0) words.settings.none else s.headers,
         if (op.paste()) try a.print("{s}  *****", .{w.operations[@backingInt(op)]}) else w.operations[@backingInt(op)],
-        s.source,
+        try keySource(a, words, s),
         "~/.config/hanu/credentials",
     };
     for (labels, values, 0..) |label, value, i| {
@@ -207,7 +222,7 @@ fn review(c: *const Config, a: A, width: u16, words: *const i18n.Strings) ![]con
         for (c.rows) |r| {
             if (!r.pending() or Net.connectionRow(r)) continue;
             if (r.is("model") and std.mem.eql(u8, r.target orelse "", s.model)) continue;
-            const value = if (r.collection) try a.print("{d} {s}", .{ r.entries.len, if (r.entries.len == 1) w.item else w.items }) else r.target orelse w.inherits;
+            const value = if (r.collection) try a.print("{d} {s}", .{ r.entries.len, if (r.entries.len == 1) w.item else w.items }) else valueLabel(words, r, r.target orelse w.inherits);
             try lines.pair(width, key_width, if (r.is("model")) w.target else r.key, value);
         }
     }

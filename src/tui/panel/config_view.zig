@@ -8,6 +8,7 @@ const kit = @import("../ui.zig");
 const theme = @import("../theme.zig");
 const Doc = @import("../render_text.zig");
 const Viewer = @import("text_viewer.zig");
+const connection = @import("connection_view.zig");
 const Config = @import("config.zig");
 const Text = []const u8;
 const A = std.mem.Allocator;
@@ -22,7 +23,15 @@ fn labelFor(w: *const Words, r: Config.Row) Text {
     return r.key;
 }
 
-fn display(a: A, w: *const Words, row: Config.Row, text: Text) !Text {
+fn sourceLabel(w: *const Words, source: Text) Text {
+    inline for (@typeInfo(@TypeOf(w.sources)).@"struct".field_names) |name| {
+        if (std.mem.eql(u8, name, source)) return @field(w.sources, name);
+    }
+    return source; // File names stay literal.
+}
+
+fn display(a: A, words: *const i18n.Strings, row: Config.Row, text: Text) !Text {
+    const w = &words.config;
     if (std.mem.eql(u8, text, "0")) {
         if (row.is("context_window")) return w.zero_window;
         if (row.is("context_budget")) return w.zero_budget;
@@ -33,7 +42,7 @@ fn display(a: A, w: *const Words, row: Config.Row, text: Text) !Text {
         const n = std.fmt.parseUnsigned(u64, text, 10) catch return Doc.single(a, text);
         return cells.exactBytes(a, n);
     }
-    return Doc.single(a, text);
+    return Doc.single(a, connection.valueLabel(words, row, text));
 }
 
 fn message(c: *const Config, a: A, w: *const Words) !Text {
@@ -60,7 +69,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     const words = i18n.of(lang);
     switch (c.mode) {
         .list, .form, .entry, .collection, .review => {},
-        else => return @import("connection_view.zig").render(c, a, win, pal, words),
+        else => return connection.render(c, a, win, pal, words),
     }
     const w = &words.config;
     const x = kit.marginAt(win.width);
@@ -110,7 +119,7 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, lang: i18n.L
     const list_height = if (split) room + @as(u16, @intFromBool(!wide_note)) else room -| (detail_height + 1);
     if (list_height > 0) {
         const list = win.child(.{ .width = if (split) list_width + 2 * x else win.width });
-        try rows(c, a, list, list_height, x, pal, w);
+        try rows(c, a, list, list_height, x, pal, words);
     }
     try detail(c, a, details, bottom - 1 - detail_height, detail_height, pal, words);
 }
@@ -121,7 +130,8 @@ fn headingRows(c: *const Config, i: usize) usize {
     return if (c.rows[i - 1].group != c.rows[i].group) 2 else 0;
 }
 
-fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Palette, w: *const Words) !void {
+fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Palette, words: *const i18n.Strings) !void {
+    const w = &words.config;
     const win = kit.panel(gutter);
     const review = c.mode == .review;
     const list = if (review) &c.review.list else &c.list;
@@ -164,9 +174,9 @@ fn rows(c: *Config, a: A, gutter: v.Window, height: u16, x: u16, pal: *const Pal
         const value = if (r.collection)
             try a.print("{d} {s}", .{ r.effective_count, if (r.effective_count == 1) w.item else w.items })
         else
-            try display(a, w, r, r.value);
+            try display(a, words, r, r.value);
         _ = pal.write(win, y, start, try kit.cut(a, value, stop -| start), .{ .fg = pal.text, .bg = bg });
-        _ = kit.flushRight(pal, win, y, r.source, .{ .fg = pal.subtle, .bg = bg }, stop);
+        _ = kit.flushRight(pal, win, y, sourceLabel(w, r.source), .{ .fg = pal.subtle, .bg = bg }, stop);
     }
     if (x == 0) return;
     var port = Viewer.viewport(gutter, height, total, x);
@@ -188,7 +198,7 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
         const state = &c.net.state;
         const key = row.is("api_key");
         const names = if (key) [_]Text{ words.settings.source, w.variable, w.file } else [_]Text{ w.provider, "model", "base_url" };
-        const vals = if (key) [_]Text{ state.source, state.variable, "~/.config/hanu/credentials" } else [_]Text{ row.value, state.model, if (state.mask_url) "*****" else state.base };
+        const vals = if (key) [_]Text{ try connection.keySource(a, words, state), state.variable, "~/.config/hanu/credentials" } else [_]Text{ row.value, state.model, if (state.mask_url) "*****" else state.base };
         var col: u16 = 0;
         for (names) |name| col = @max(col, theme.width(name) + 2);
         for (names, vals, 0..) |name, val, i| {
@@ -204,11 +214,12 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
     var y = top + 1;
     const control = c.mode == .form;
     const last = if (control) limit - 1 else limit;
-    const target = if (row.target) |text| try display(a, w, row, text) else w.inherits;
+    const target = if (row.target) |text| try display(a, words, row, text) else w.inherits;
     const overridden = row.target != null and !std.mem.eql(u8, @tagName(c.scope), row.source);
-    const source = if (overridden) try a.print("{s} ({s})", .{ row.source, w.overridden }) else row.source;
+    const label_source = sourceLabel(w, row.source);
+    const source = if (overridden) try a.print("{s} ({s})", .{ label_source, w.overridden }) else label_source;
     const labels = [_]Text{ w.before, w.target, w.effective, words.settings.source };
-    const values = [_]Text{ if (row.original) |s| try display(a, w, row, s) else w.inherits, target, try display(a, w, row, row.value), source };
+    const values = [_]Text{ if (row.original) |s| try display(a, words, row, s) else w.inherits, target, try display(a, words, row, row.value), source };
     var longest: u16 = 0;
     for (labels) |label| longest = @max(longest, theme.width(label));
     for (labels, values, 0..) |label, val, i| {
@@ -239,7 +250,7 @@ fn detail(c: *Config, a: A, win: v.Window, top: u16, height: u16, pal: *const Pa
             .en => "English",
             .@"zh-TW" => "繁體中文",
             .@"zh-CN" => "简体中文",
-        } else item;
+        } else connection.valueLabel(words, row, item);
         _ = pal.write(win, line, 0, label, .{ .fg = if (active) pal.focus else pal.text, .bg = bg, .bold = active });
     }
 }
