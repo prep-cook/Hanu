@@ -621,7 +621,17 @@ const DeadlinePeer = struct {
                 try w.flush();
                 continue;
             }
-            if (scenario == .pings or scenario == .cap) for (0..3) |_| {
+            if (scenario == .cap) {
+                // Ping until the client gives up, long past its limit on a slow machine.
+                for (0..100) |_| {
+                    w.writeAll(if (ws) "\x89\x00" else ": ping\n\n") catch break;
+                    w.flush() catch break;
+                    if (ws) reader.interface.discardAll(6) catch break; // masked Pong
+                    try io.sleep(.fromMilliseconds(90), .awake);
+                } else return error.PingsExtendedSilence;
+                return; // no retry may follow
+            }
+            if (scenario == .pings) for (0..3) |_| {
                 try io.sleep(.fromMilliseconds(90), .awake);
                 try w.writeAll(if (ws) "\x89\x00" else ": ping\n\n");
                 try w.flush();
@@ -642,15 +652,25 @@ const DeadlinePeer = struct {
         var listener = try addr.listen(t.io, .{});
         defer listener.deinit(t.io);
         const limited = scenario == .hard or scenario == .soft;
-        const opts: R.Options = .{ .model = "local", .session_id = "s", .link = .{
-            .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
-            .key = "fixture",
-            .mode = if (ws) .ws else .sse,
-            .open_timeout_ms = 500,
-            .idle_timeout_ms = 600,
-            .silence_timeout_ms = if (scenario == .cap) 450 else 2000,
-            .policy = .{ .max_attempts = 2, .retry_on_midstream_drop = retry, .initial_delay_ms = 0 },
-        }, .price = .{ .input = m.Price.scale, .output = m.Price.scale }, .limits = .{ .max_cost_microusd = if (limited) 100 else null, .hard = scenario == .hard } };
+        const opts: R.Options = .{
+            .model = "local",
+            .session_id = "s",
+            .link = .{
+                .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+                .key = "fixture",
+                .mode = if (ws) .ws else .sse,
+                // Only the deadline under test is short, and it also covers a retry on a slow machine.
+                .open_timeout_ms = if (ws and scenario == .no_headers) 3000 else 60_000,
+                .idle_timeout_ms = switch (scenario) {
+                    .close, .partial, .cap => 60_000,
+                    else => 3000,
+                },
+                .silence_timeout_ms = if (scenario == .cap) 450 else 60_000,
+                .policy = .{ .max_attempts = 2, .retry_on_midstream_drop = retry, .initial_delay_ms = 0 },
+            },
+            .price = .{ .input = m.Price.scale, .output = m.Price.scale },
+            .limits = .{ .max_cost_microusd = if (limited) 100 else null, .hard = scenario == .hard },
+        };
         var trace: Trace = .{ .a = a };
         const env = std.process.Environ.Map.init(a);
         var r = try R.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{ .ptr = &trace, .receive = Trace.observe, .charged = charged });
