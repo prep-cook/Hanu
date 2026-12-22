@@ -187,7 +187,7 @@ const palettes = std.enums.EnumArray(Builtin, Palette).init(.{
     .dawn = .{
         .text = rgb(0x575279),
         .subtle = rgb(0x797593),
-        .muted = rgb(0x9893a5),
+        .muted = rgb(0x878196),
         .border = rgb(0xb8b1b8),
         .accent = rgb(0x907aa9),
         .tool_bg = rgb(0xfffaf3),
@@ -203,9 +203,9 @@ const palettes = std.enums.EnumArray(Builtin, Palette).init(.{
         .link = rgb(0x56949f),
         .tool_cmd = rgb(0x286983),
         .code = rgb(0xd7827e),
-        .success = rgb(0x4c7a69),
-        .warning = rgb(0xea9d34),
-        .@"error" = rgb(0xb4637a),
+        .success = rgb(0x487464),
+        .warning = rgb(0xa26511),
+        .@"error" = rgb(0xa14d65),
     },
     .mist = .{
         .text = rgb(0x334155),
@@ -584,6 +584,30 @@ test "auto takes the user's own main or dawn after the background, and is never 
     background = .console;
     try t.expectEqualDeep(console_palette, (try load(t.allocator, t.io, root, "auto")).colors);
     try t.expectEqual(palette(.main).text, (try load(t.allocator, t.io, root, "main")).colors.text);
+}
+
+test "dawn is legible on white" {
+    const contrast = struct {
+        fn light(c: v.Color) f64 {
+            var sum: f64 = 0;
+            for (c.rgb, [_]f64{ 0.2126, 0.7152, 0.0722 }) |byte, weight| {
+                const x = @as(f64, @floatFromInt(byte)) / 255;
+                sum += weight * if (x <= 0.04045) x / 12.92 else std.math.pow(f64, (x + 0.055) / 1.055, 2.4);
+            }
+            return sum;
+        }
+        fn of(fg: v.Color, bg: v.Color) f64 {
+            return (light(bg) + 0.05) / (light(fg) + 0.05);
+        }
+    }.of;
+    const t = std.testing;
+    const pal = palette(.dawn);
+    for ([_]v.Color{ rgb(0xffffff), rgb(0xfafafa) }) |white| {
+        for ([_]v.Color{ pal.text, pal.warning, pal.success, pal.@"error" }) |fg| try t.expect(contrast(fg, white) >= 4.5);
+        try t.expect(contrast(pal.muted, white) >= 3.5);
+    }
+    try t.expect(contrast(pal.success, pal.diff_add_bg) >= 4.5);
+    try t.expect(contrast(pal.@"error", pal.diff_del_bg) >= 4.5);
 }
 
 test "discovery keeps builtin order then sorted valid user stems, bounded independently of iteration order" {
