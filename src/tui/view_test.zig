@@ -39,7 +39,7 @@ fn testFiles(ptr: *anyopaque, value: m.TurnFiles) void {
     projection.receiveFiles(view, value);
 }
 
-test "each Bash call is its own cell: five lines and a fold row when done, a three line tail while running" {
+test "a single Bash call hides output until done, then shows five lines and a fold row" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -53,9 +53,8 @@ test "each Bash call is its own cell: five lines and a fold row when done, a thr
     try projection.update(&view, .{ .tool_started = "k" });
     try projection.update(&view, .{ .tool_preview = .{ .id = "k", .text = lines.items, .total = lines.items.len } });
     const w = try testWindow(a, 60, 24);
-    // The committed painter; the live area shows the same cells bottom-anchored.
     try transcript.paint(&view, &view.ui.chat, a, w, 0);
-    const running = [_][]const u8{ "● Bash(test)", "     row-28", "     row-29", "     row-30", "", "○ Bash(true)" };
+    const running = [_][]const u8{ "● Running 1 shell command…", "  ⎿  $ test", "", "○ Bash(true)" };
     for (running, 0..) |want, y| try t.expectEqualStrings(want, try rowText(a, w, @intCast(y)));
     try projection.update(&view, .{ .tool_summary = .{ .id = "k", .output = lines.items, .code = 0, .failed = false, .bytes = lines.items.len, .ms = 180 } });
     view.palette().canvas(w);
@@ -79,10 +78,9 @@ test "queued calls show the next two and fold the rest into one row" {
     try projection.update(&view, .{ .tool_started = "a" });
     const w = try testWindow(a, 40, 16);
     try chrome.render(&view, a, w, &.{});
-    const want = [_][]const u8{ "● Bash(a)", "", "○ Bash(b)", "○ Bash(c)", "  +3 queued" };
-    // The live area sits on the composer's top rule (row 12).
-    for (want, 12 - want.len..) |line, y| try t.expectEqualStrings(line, try rowText(a, w, @intCast(y)));
-    try t.expectEqual(12 - want.len, view.ui.live_top);
+    const want = [_][]const u8{ "● Running 1 shell command…", "  ⎿  $ a", "", "○ Bash(b)", "○ Bash(c)", "  +3 queued" };
+    for (want, 0..) |line, y| try t.expectEqualStrings(line, try rowText(a, w, @intCast(y)));
+    try t.expectEqual(want.len, view.ui.live_rows);
 }
 
 fn rowText(a: A, w: v.Window, y: u16) ![]const u8 {
@@ -456,12 +454,12 @@ test "tiny chrome keeps the input and cursor clear of the footer and the live ce
         const narrow = theme.strip(screen, 0, cols);
         try chrome.render(&view, a, narrow, &editor);
         // A streaming answer taller than its room shows its newest rows under a marker.
-        if (cols >= 20) try t.expect(mem.startsWith(u8, mem.trimStart(u8, try rowText(a, narrow, 1), " "), "… "));
+        if (cols >= 20) try t.expect(mem.startsWith(u8, mem.trimStart(u8, try rowText(a, narrow, 0), " "), "… "));
         try projection.update(&view, .{ .text = "!" });
         for ([_]u16{ 4, 1, 2, 3, 5, 6, 7, 8, 9 }) |rows| {
             const w = narrow.child(.{ .height = rows });
             try chrome.render(&view, a, w, &editor);
-            if (rows >= 6) try expectBlank(w, 0);
+            if (rows >= 6) try expectBlank(w, view.ui.live_top - 1);
             if (rows >= 3) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
             const y: u16 = if (rows < 4) @min(1, rows - 1) else rows - 3;
             const x: u16 = if (cols > 2) 2 else 0;
@@ -493,7 +491,7 @@ test "under six rows the status row takes a rule's place, then the footer's" {
         try t.expectEqual(y, w.screen.cursor.row);
         try t.expectEqualStrings("X", w.readCell(2, y).?.char.grapheme);
         const status: u16 = if (rows == 5) 1 else 2;
-        try t.expect(mem.find(u8, try rowText(a, w, status), "… (↓") != null);
+        try t.expect(mem.find(u8, try rowText(a, w, status), " · esc to interrupt") != null);
         if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
         if (rows == 5) try expectRule(w, rows - 2);
     }
@@ -736,7 +734,7 @@ test "done projects exit counts into the turn summary without rewriting the wire
     const a = ar.allocator();
     var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     defer view.deinit();
-    const w = try testWindow(a, 80, 8);
+    const w = try testWindow(a, 80, 12);
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try projection.update(&view, .{ .tool_summary = .{
         .id = "x",
@@ -758,8 +756,8 @@ test "done projects exit counts into the turn summary without rewriting the wire
         }
     }.text;
     try t.expect(mem.endsWith(u8, last(&view), " · 1 call · 1 exit≠0"));
-    try t.expect(mem.find(u8, try rowText(a, w, 2), "1 exit≠0") != null);
-    try t.expectEqual(view.palette().muted, w.readCell(2, 2).?.style.fg);
+    try t.expect(mem.find(u8, try rowText(a, w, 3), "1 exit≠0") != null);
+    try t.expectEqual(view.palette().muted, w.readCell(2, 3).?.style.fg);
     try projection.update(&view, .{ .user = "new" });
     try t.expectEqual(0, view.done_msg.items.len);
     try projection.update(&view, .{ .status = .{ .working = .{} } });
@@ -1060,7 +1058,7 @@ test "edit divider wraps facts and uses the warning color for each kind of chang
     }
 }
 
-test "narrow status drops the timer first, then clips from the right" {
+test "narrow status drops the timer then counters before hints" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -1080,8 +1078,7 @@ test "narrow status drops the timer first, then clips from the right" {
     const narrow = theme.strip(w, 0, 60);
     try chrome.statusLine(&view, a, narrow, 2, tick, .{});
     const cut = try rowText(a, narrow, 2);
-    try t.expect(mem.find(u8, cut, "… (↓ ~1.2k tokens · thinking with high effort)") != null);
-    try t.expect(theme.width(cut) == 60 and mem.endsWith(u8, cut, "…"));
+    try t.expect(mem.endsWith(u8, cut, "… · esc to interrupt"));
     try projection.update(&view, .{ .text = "ok" });
     try chrome.statusLine(&view, a, w, 3, tick, .{});
     try t.expect(mem.find(u8, try rowText(a, w, 3), "thought for ") != null);
@@ -1286,6 +1283,7 @@ test "tail edge drag copies identical cells across intermediate frames, hard and
     const win = try testWindow(a, 40, 3);
     for ([_]bool{ false, true }) |hard| for ([_]bool{ false, true }) |paint| {
         var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+        if (!hard) view.ui.chat.fold = .expanded;
         const text = "1\n2\n3\n4\n5\n6\n7\n8";
         try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "cmd" } } });
         try projection.update(&view, .{ .tool_started = "x" });
@@ -1308,7 +1306,7 @@ test "tail edge drag copies identical cells across intermediate frames, hard and
         if (paint) try transcript.paint(&view, &view.ui.chat, a, win, 1000);
         _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = 0, .col = 5, .kind = .release, .button = .left });
         // The drag at the top edge scrolls back one row first.
-        try t.expectEqualStrings(try proto.clipboard(a, if (hard) "5\n6\n7" else "cmd\n6\n7"), view.pending.items);
+        try t.expectEqualStrings(try proto.clipboard(a, "5\n6\n7"), view.pending.items);
     };
 }
 
@@ -2387,7 +2385,8 @@ test "a folded group keeps the hint and the last output with one handover ID on 
     try projection.update(&view, .{ .tool_started = "b" });
     view.movable = .{ .token = .{ .key = .{ .epoch = .initial, .attempt = 1 }, .ordinal = 2 }, .start_ms = 0 };
     const w = try testWindow(a, 60, 12);
-    try t.expect(rowOf(try liveRows(a, &view, w, 3000), "ctrl+b to run in background") != null);
+    try chrome.render(&view, a, w, &.{});
+    try t.expect(mem.find(u8, try rowText(a, w, 7), "ctrl+b to run in background") != null);
     const tool: m.ToolExec = .{
         .call_id = "b",
         .task_id = "bg-2-2-17",
@@ -2539,7 +2538,47 @@ test "a notice closes the group before it, so both commit in order while the tur
     try t.expectEqualStrings("▸ bg 1/4 · main", after[2]);
 }
 
-test "an open group says Running, shows the latest command for at least 700 ms and the running call's last lines" {
+test "an open group stays two rows from the first call through thinking, output and silence at 60x12" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    const w = try testWindow(a, 60, 12);
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" }, 1..) |id, i| {
+        const tick: i64 = @intCast(1000 * i);
+        const cmd = if (i == 8) "sleep 3" else try a.print("echo {s}", .{id});
+        const output = if (i == 8) "" else "one\ntwo\nthree\nfour\n";
+        try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
+        try projection.update(&view, .{ .tool_started = id });
+        const want: []const []const u8 = &.{
+            if (i == 1) "● Running 1 shell command…" else try a.print("● Running {d} shell commands…", .{i}),
+            try a.print("  ⎿  $ {s}", .{cmd}),
+            "",
+        };
+        for ([_]i64{ 0, 100, 300, 500, 700 }) |ms| {
+            if (ms == 100 and output.len != 0) try projection.update(&view, .{ .tool_preview = .{ .id = id, .text = output, .total = output.len } });
+            try t.expectEqualDeep(want, try liveRows(a, &view, w, tick + ms));
+        }
+        const elapsed: u64 = if (i == 8) 3000 else 750;
+        const end = tick + @as(i64, @intCast(elapsed));
+        try t.expectEqualDeep(want, try liveRows(a, &view, w, end));
+        try projection.update(&view, .{ .tool_summary = .{ .id = id, .output = output, .code = 0, .failed = false, .bytes = output.len, .ms = elapsed } });
+        try t.expectEqualDeep(want, try liveRows(a, &view, w, end));
+        if (i != 8) {
+            try projection.update(&view, .{ .reasoning = "thinking" });
+            try t.expectEqualDeep(want, try liveRows(a, &view, w, end + 100));
+            try projection.update(&view, .{ .reasoning_done = "thinking" });
+        }
+    }
+    try projection.update(&view, .{ .text = "Done." });
+    const closed = try liveRows(a, &view, w, 12000);
+    try t.expectEqualStrings("● Ran 8 shell commands (ctrl+o to expand)", closed[0]);
+    try t.expectEqualStrings("◆ Done.", closed[2]);
+}
+
+test "an open group holds the latest command for 700 ms above a failure" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -2552,33 +2591,24 @@ test "an open group says Running, shows the latest command for at least 700 ms a
     try projection.update(&view, .{ .tool_started = "b" });
     try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "one\ntwo\nthree\nfour\n", .total = 19 } });
     const w = try testWindow(a, 60, 8);
-    const live = struct {
-        fn rows(al: A, model: *View, win: v.Window, tick: i64) ![]const []const u8 {
-            model.palette().canvas(win);
-            const n = try transcript.liveCells(model, al, win, tick);
-            const out = try al.alloc([]const u8, n);
-            for (out, win.height - n..) |*line, y| line.* = try rowText(al, win, @intCast(y));
-            return out;
-        }
-    }.rows;
-    const first = try live(a, &view, w, 1000);
-    const want = [_][]const u8{ "● Running 2 shell commands…", "  ⎿  $ zig build test", "     two", "     three", "     four", "" };
+    const first = try liveRows(a, &view, w, 1000);
+    const want = [_][]const u8{ "● Running 2 shell commands…", "  ⎿  $ zig build test", "" };
     try t.expectEqual(want.len, first.len);
     for (want, first) |line, got| try t.expectEqualStrings(line, got);
     // The call fails: the hint stays above its tail.
     try projection.update(&view, .{ .tool_summary = .{ .id = "b", .output = "", .code = 1, .failed = true, .bytes = 0, .ms = 5 } });
-    const failed = try live(a, &view, w, 1100);
+    const failed = try liveRows(a, &view, w, 1100);
     try t.expectEqualStrings("  ⎿  $ zig build test", failed[1]);
     try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", failed[2]);
     // A quick call later the hint still holds `zig build test`, in the same place.
     try runCall(&view, "c", "git status", 0, "");
-    const held = try live(a, &view, w, 1500);
+    const held = try liveRows(a, &view, w, 1500);
     try t.expectEqualStrings("● Running 3 shell commands… · 1 failed", held[0]);
     try t.expectEqualStrings(failed[1], held[1]);
     try t.expectEqualStrings(failed[2], held[2]);
-    const moved = try live(a, &view, w, 1700);
-    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", moved[1]);
-    try t.expectEqualStrings("  ⎿  $ git status", moved[2]);
+    const moved = try liveRows(a, &view, w, 1700);
+    try t.expectEqualStrings("  ⎿  $ zig build test · exit 1", moved[2]);
+    try t.expectEqualStrings("  ⎿  $ git status", moved[1]);
     try t.expectEqual(4, moved.len);
 
     // Only the hint deadline invalidates fullscreen rows on a quiet tick.
@@ -2591,6 +2621,7 @@ test "an open group says Running, shows the latest command for at least 700 ms a
     try t.expect(!fail.has_induced_failure);
     view.palette().canvas(w);
     try transcript.chat(&view, a, w, 1700);
+    try t.expectEqualStrings(moved[1], try rowText(a, w, 1));
     try t.expectEqualStrings(moved[2], try rowText(a, w, 2));
 }
 
@@ -2652,12 +2683,12 @@ test "stop-task cells: a staged task revoked, one already finished or not found,
     try t.expectEqual(3, discarded.len);
 }
 
-/// The live area as painted at `tick`, bottom-anchored in `win`.
+/// The live cells as painted at `tick`.
 fn liveRows(a: A, view: *View, win: v.Window, tick: i64) ![]const []const u8 {
     view.palette().canvas(win);
     const n = try transcript.liveCells(view, a, win, tick);
     const out = try a.alloc([]const u8, n);
-    for (out, win.height - n..) |*line, y| line.* = try rowText(a, win, @intCast(y));
+    for (out, 0..) |*line, y| line.* = try rowText(a, win, @intCast(y));
     return out;
 }
 
@@ -2699,7 +2730,7 @@ test "a lone call waits for a boundary, so a call in the next batch joins its gr
     try projection.update(&view, .{ .published = @fromBackingInt(1) });
     // Painted between the batches: the live area shows the call, scrollback does not.
     try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
-    try t.expect(rowOf(try liveRows(a, &view, try testWindow(a, 60, 8), 1000), "Bash(true)") != null);
+    try t.expect(rowOf(try liveRows(a, &view, try testWindow(a, 60, 8), 1000), "  ⎿  $ true") != null);
     try runCall(&view, "b", "false", 1, "no\n");
     try projection.update(&view, .{ .published = @fromBackingInt(2) });
     try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
@@ -2720,11 +2751,14 @@ test "an open group keeps each failed call's label and tail while the next call 
     defer view.deinit();
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try runCall(&view, "a", "make", 2, "e1\ne2\n");
+    const w = try testWindow(a, 60, 12);
+    const failed = try liveRows(a, &view, w, 300);
     try projection.update(&view, .{ .tool_call = .{ .call_id = "b", .args = .{ .command = "sleep 60" } } });
     try projection.update(&view, .{ .tool_started = "b" });
     try projection.update(&view, .{ .tool_preview = .{ .id = "b", .text = "tick\n", .total = 5 } });
-    const got = try liveRows(a, &view, try testWindow(a, 60, 12), 1000);
-    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed", "  ⎿  $ make · exit 2", "     e1", "     e2", "  ⎿  $ sleep 60", "     tick", "" };
+    const got = try liveRows(a, &view, w, 1000);
+    try t.expectEqualDeep(failed[2..], got[2..]);
+    const want = [_][]const u8{ "● Running 2 shell commands… · 1 failed", "  ⎿  $ sleep 60", "  ⎿  $ make · exit 2", "     e1", "     e2", "" };
     try t.expectEqual(want.len, got.len);
     for (want, got) |line, row| try t.expectEqualStrings(line, row);
 }

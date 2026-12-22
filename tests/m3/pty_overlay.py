@@ -491,7 +491,7 @@ def check_hierarchy():
 
         began = time.monotonic()
         at = t.submit(prompt, 'working')
-        t.until(at, [b'LIVE-64'], 5)
+        settle(lambda: (project / 'reached64').exists(), 5)
         # DESIGN §5.2: the hint stays above its call for at least 700 ms.
         # Wait for it to reach #64, not an earlier call above the failure.
         latest = '  ⎿  $ ' + prefix + 'cat p64'
@@ -504,16 +504,16 @@ def check_hierarchy():
         assert live[c].startswith('❯ Queue another message…') and live[c-1] == live[c+1] == '─'*len(live[c-1])
         assert re.fullmatch(r'[·∘○◎◉●◈] g\(\)\{ git \(↓ 6 tokens\) · esc to interrupt', live[c-2]), live[c-2]
         assert live[-1] == '◆ Hanu  fixture · medium · /tmp/project (main) · ctx ~22% · 209k/922k', live[-1]
-        # The calls wait in one open group: its Running line, the failure's label, the
-        # dim hint with the latest command, then the running call's tail.
+        # The dim command stays above the failure. Live output is in Ctrl+O.
         assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 64 shell commands… · 1 failed'], live
         assert sum(bool(re.fullmatch(r'  ⎿  \$ g\(\)\{ git .* · exit 1', row)) for row in live) == 1, live
-        hint = live[c-7]
+        head = live.index('● Running 64 shell commands… · 1 failed')
+        hint = live[head+1]
         assert hint.startswith(latest) and ' · ' not in hint, live
         colors = re.findall(r'\x1b\[38;2;(\d+;\d+;\d+)m', raw[:raw.rindex(hint.removeprefix('  ⎿  '))])
         assert colors[-1] == '97;114;132', ('the hint is not muted', colors[-1])
-        assert live[c-4].strip() == 'LIVE-64' and not live[c-3] and not any(x in row for row in live for x in ('│ ▾', '┃', '^O', '^P', '╭─ Bash', '● idle'))
-        print('live: one open group, its failure, the dim hint, running tail, status, footer', flush=True)
+        assert 'LIVE-64' not in '\n'.join(live) and not live[c-3] and not any(x in row for row in live for x in ('│ ▾', '┃', '^O', '^P', '╭─ Bash', '● idle'))
+        print('live: one open group, the dim hint, its failure, status, footer', flush=True)
 
         # The viewer expands every cell, including the running call, and keeps its
         # place while output arrives.
@@ -577,7 +577,7 @@ def check_hierarchy():
         _, live = inline()
         # No text between the batches: all 70 calls stay in the one open group.
         assert [row for row in live[:composer(live)-2] if row.startswith('● ')] == ['● Running 70 shell commands… · 1 failed'], live
-        assert 'LIVE-70' in '\n'.join(live)
+        assert 'LIVE-70' not in '\n'.join(live)
         at = len(t.raw)
         (project / 'release70').touch()
         t.until(at, [t.osc('done')])
@@ -624,8 +624,8 @@ def check_hierarchy():
             print('102 real ready notices:\n'+'\n'.join(queue),flush=True)
             assert queue.count('● Running 2 shell commands… · 1 failed') == 1 and not any(row.startswith('● Bash(') for row in queue), queue
             assert '  ⎿  $ pwd · no exit code' in queue
-            running = queue.index('     LIVE-QUEUE')
-            assert queue[running-1].startswith('  ⎿  $ echo LIVE-QUEUE'), queue
+            assert '     LIVE-QUEUE' not in queue, queue
+            assert queue[queue.index('● Running 2 shell commands… · 1 failed')+1].startswith('  ⎿  $ echo LIVE-QUEUE'), queue
             assert [row for row in queue if row.startswith('○ Bash(')] == ['○ Bash(true queue-0)', '○ Bash(true queue-1)']
             assert '  +98 queued' in queue
             send(b'/theme sky\r')
@@ -681,7 +681,7 @@ def check_reflow():
             assert len(composer) == 1 and sum(' · ctx ' in row for row in h) == 1, (rows, cols, text)
             c = composer[0]
             assert lines[c-1] == lines[c+1] == '─'*cols, (rows, cols, lines)
-            assert sum('… (' in row and '↓ ' in row for row in h) == (1 if working else 0), (rows, cols, text)
+            assert sum(' · esc to interrupt' in row for row in h) == (1 if working else 0), (rows, cols, text)
             assert all(len(row) <= cols for row in lines)
             return text
         check(36, 120, False, False)

@@ -4,7 +4,6 @@ const std = @import("std");
 const v = @import("vaxis");
 const Selection = @import("selection.zig");
 const theme = @import("theme.zig");
-const i18n = @import("i18n.zig");
 const kit = @import("ui.zig");
 const cells = @import("cells.zig");
 const Block = cells.Block;
@@ -69,35 +68,31 @@ fn regroup(s: *View, fold: cells.Fold) void {
     cells.Bash.foldGroups(s.blocks.items, s.status == .working, fold);
 }
 
-/// Pin the hint above the named call for at least hint_ms, then show the latest.
+/// Keep the previous command only while it still belongs to this group.
 fn holdHint(s: *View, tick: i64) ?i64 {
-    for (s.blocks.items, 0..) |*head, i| {
-        if (head.group.role != .head or !head.group.open) continue;
-        var latest: ?*Block = null;
-        var held: ?*Block = null;
-        for (s.blocks.items[i..]) |*b| {
-            if (b.kind == .bash and b.group.role != .none) {
-                latest = b;
-                if (b.serial == s.ui.hint_call.serial) held = b;
+    const blocks = s.blocks.items;
+    const held = &s.ui.hint_call;
+    for (blocks) |*head| {
+        const latest = head.group.hint orelse continue;
+        if (held.serial == blocks[latest].serial) return null;
+        if (tick - held.at < hint_ms) {
+            for (head.group.start..latest) |i| {
+                if (blocks[i].serial == held.serial and !blocks[i].dropped) {
+                    head.group.hint = i;
+                    return held.at + hint_ms;
+                }
             }
-            if (b.group.last) break;
         }
-        const newest = latest orelse return null;
-        if (held == null or (held != newest and tick - s.ui.hint_call.at >= hint_ms)) {
-            s.ui.hint_call = .{ .serial = newest.serial, .at = tick };
-            held = newest;
-        }
-        newest.group.hint = false;
-        held.?.group.hint = held.?.cmd.len != 0;
-        return if (held == newest) null else s.ui.hint_call.at + hint_ms;
+        held.* = .{ .serial = blocks[latest].serial, .at = tick };
+        break;
     }
     return null;
 }
 
-/// Bottom-anchor uncommitted cells; reserve one column like the committed painter.
+/// Paint the newest uncommitted rows from the top, at the committed width.
 pub fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     if (win.height == 0 or win.width == 0) return 0;
-    var c = context(s, &s.ui.chat, a, tick);
+    var c = s.cellCtx(&s.ui.chat, a, tick);
     c.fold = .live;
     regroup(s, .live);
     _ = holdHint(s, tick);
@@ -113,7 +108,7 @@ pub fn liveCells(s: *View, a: A, win: v.Window, tick: i64) !u16 {
     if (total == 0) return 0;
     const shown: u16 = @intCast(@min(total, win.height));
     const above = if (total > shown) total - shown + 1 else 0;
-    var y: u16 = win.height - shown;
+    var y: u16 = 0;
     if (above != 0) {
         _ = kit.dim(s.palette(), w, y, 2, try a.print(kit.glyph.ellipsis ++ " {d} lines above", .{above}));
         y += 1;
@@ -251,30 +246,31 @@ pub fn mouse(s: *View, vp: *Viewport, m_event: @import("decoder.zig").Mouse) !bo
     return true;
 }
 
-fn moveHint(s: *const View, vp: *const Viewport, tick: i64) ?[]const u8 {
-    if (vp.surface != .chat) return null;
-    const info = s.movable orelse return null;
-    if (tick - info.start_ms <= 2000) return null;
-    const text = i18n.of(s.lang).activity;
-    return if (s.tmux) text.move_hint_tmux else text.move_hint;
-}
-
-fn context(s: *const View, vp: *const Viewport, a: A, tick: i64) cells.Ctx {
-    var c = s.cellCtx(vp, a, tick);
-    c.move_hint = moveHint(s, vp, tick);
-    return c;
-}
-
 fn measure(s: *View, vp: *Viewport, a: A, width: u16, tick: i64) !usize {
     var total: usize = 0;
-    const c = context(s, vp, a, tick);
+    const c = s.cellCtx(vp, a, tick);
     for (s.blocks.items) |*b| {
         // A /resume preview laid out off the TTY thread stops here when replaced.
         try s.io.checkCancel();
         try cells.layout(b, c, width, s.cwd.items);
         total += try cells.rows(b, c);
     }
-    return total -| 1;
+    return total;
+}
+
+/// Normally the viewport omits the final separator. Keep it after an open
+/// group so the first answer line can replace it without scrolling the count.
+fn trailingGap(blocks: []const Block, vp: *const Viewport, height: u16) usize {
+    if (vp.surface != .chat or height < 3) return 1;
+    var i = blocks.len;
+    while (i > 0) {
+        i -= 1;
+        const b = &blocks[i];
+        if (b.hidden or b.dropped or b.group.role == .hidden) continue;
+        if (b.group.last and blocks[b.group.start].group.open) return 0;
+        break;
+    }
+    return 1;
 }
 
 fn cancelLayout(s: *View, vp: *Viewport) !void {
@@ -299,12 +295,13 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
     // one is laid out once. One within two screens is measured at the full
     // width too, which decides whether it fits; one column less at most
     // doubles the rows of wrapped text, so a longer one overflows either way.
-    p.total = try measure(s, vp, a, width - @intFromBool(width >= 4), tick);
-    if (p.total <= 2 * @as(usize, height)) p.total = try measure(s, vp, a, width, tick);
+    const gap = trailingGap(s.blocks.items, vp, height);
+    p.total = try measure(s, vp, a, width - @intFromBool(width >= 4), tick) -| gap;
+    if (p.total <= 2 * @as(usize, height)) p.total = try measure(s, vp, a, width, tick) -| gap;
     p.reserved = p.overflow(); // freeze the decision across table fallback
 
     const blocks = s.blocks.items;
-    const c = context(s, vp, a, tick);
+    const c = s.cellCtx(vp, a, tick);
     var total: usize = 0;
     for (blocks) |*b| {
         const command = same and b.kind == .bash and vp.selection.touches(total, total + 1);
@@ -321,12 +318,12 @@ fn layout(s: *View, vp: *Viewport, a: A, width: u16, height: u16, y: u16, tick: 
         total += h;
     }
     vp.laid_blocks = blocks.len;
-    total -|= 1;
+    total -|= gap;
     p.total = total;
     p.top = top(s, vp, total, height);
     if ((vp.selection.port.cols() != p.cols() or vp.selection.port.y != p.y or vp.selection.port.height != p.height) and (vp.selection.range != null or vp.selection.press != null)) try cancelLayout(s, vp);
     vp.selection.place(p);
-    s.ui.layout = .{ .key = vp.key(p.cols()), .count = blocks.len, .move_hint = c.move_hint != null, .hint_until = until };
+    s.ui.layout = .{ .key = vp.key(p.cols()), .count = blocks.len, .hint_until = until };
 }
 
 pub fn ready(s: *const View, vp: *const Viewport) bool {
@@ -344,8 +341,7 @@ pub fn paint(s: *View, vp: *Viewport, a: A, win: v.Window, tick: i64) !void {
     try visible(s, vp, a, win, tick);
 }
 
-/// Called before a scroll step and again on paint. Only two timed Bash
-/// hints can change the row count without a report or a geometry change.
+/// A held command can expire between reports. Ctrl+B only changes the status row.
 pub fn prepareChat(s: *View, a: A, width: u16, height: u16, tick: i64) !void {
     try s.syncUi();
     const vp = &s.ui.chat;
@@ -354,7 +350,7 @@ pub fn prepareChat(s: *View, a: A, width: u16, height: u16, tick: i64) !void {
     if (height == 0) return s.forgetLayout();
     if (ready(s, vp) and p.width == width and p.height == height) {
         const last = s.ui.layout.?;
-        if (last.move_hint == (moveHint(s, vp, tick) != null) and (last.hint_until == null or tick < last.hint_until.?)) return;
+        if (last.hint_until == null or tick < last.hint_until.?) return;
     }
     try layout(s, vp, a, width, height, 0, tick);
 }
@@ -371,7 +367,7 @@ fn visible(s: *View, vp: *Viewport, a: A, win: v.Window, tick: i64) !void {
     const first = vp.selection.port.top;
     const w = theme.strip(win, 0, vp.selection.port.cols());
     const blocks = s.blocks.items;
-    const c = context(s, vp, a, tick);
+    const c = s.cellCtx(vp, a, tick);
     const start_block = s.blockAt(vp, first) orelse return;
     for (blocks[start_block..]) |*b| {
         const index = b.first_row;

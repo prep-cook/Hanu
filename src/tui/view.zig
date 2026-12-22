@@ -144,10 +144,11 @@ ui: struct {
     chat: Viewport = .{ .surface = .chat },
     transcript: Viewport = .{ .surface = .transcript },
     progress: Viewport = .{ .surface = .progress },
-    layout: ?struct { key: Viewport.Layout, count: usize, wraps_valid: bool = true, move_hint: bool = false, hint_until: ?i64 = null } = null,
+    layout: ?struct { key: Viewport.Layout, count: usize, wraps_valid: bool = true, hint_until: ?i64 = null } = null,
     // The primary screen owns rows before commit. Lineage requires publication.
     commit: struct { block: usize = 0, row: usize = 0 } = .{},
-    live_top: u16 = 0, // first row of the last live frame
+    live_top: u16 = 0, // first row of the bottom chrome
+    live_rows: u16 = 0, // transcript rows at the top of the sheet
     /// The `/` popup above the composer.
     slash: Popup = .{},
     popup_rows: u16 = 0, // rows of the popup in the last live frame

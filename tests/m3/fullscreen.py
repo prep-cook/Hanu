@@ -3,6 +3,7 @@ import os, pathlib, shutil, signal, sys, threading, time
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Screen, Terminal, answer, complete, exe, project, setup, tool, users, wait
+from groups import steady_groups
 from pty_overlay import BP_RESET, CLEAR, check_hangup, check_tmux, cooked, reaped
 
 PRIMARY = b'PRIMARY-SENTINEL'
@@ -251,7 +252,7 @@ def suspend():
 
 if __name__ == '__main__':
     setup()
-    cases = dict(stream=stream, exits=exits, early=early, panic=panic, suspend=suspend, hangup=lambda: check_hangup(PRIMARY))
+    cases = dict(stream=stream, groups=lambda: steady_groups(Full), exits=exits, early=early, panic=panic, suspend=suspend, hangup=lambda: check_hangup(PRIMARY))
     if sys.argv[1:] == ['tmux']:
         cases = dict(tmux=lambda: check_tmux(fullscreen=True))
     for name in sys.argv[1:] or cases:

@@ -38,9 +38,8 @@ pub const Group = struct {
     /// Until text or the turn's end flushes it; an open group never commits.
     /// A single call at the end of a working turn is held the same way.
     open: bool = false,
-    /// The command the open group's hint row shows, on the call it names:
-    /// the last block until the view holds an earlier one.
-    hint: bool = false,
+    /// Block index of the command shown under the open group head.
+    hint: ?usize = null,
 };
 
 pub const Issue = enum {
@@ -213,7 +212,6 @@ pub const Ctx = struct {
     pal: *const theme.Palette,
     links: ?Doc.Links = null,
     tick: i64 = 0,
-    move_hint: ?[]const u8 = null,
     fold: Fold = .committed,
     thinking: bool = true, // the viewer's Ctrl+T
     home: []const u8 = "",
@@ -446,7 +444,10 @@ pub fn rows(b: *const Block, c: Ctx) !usize {
     if (b.kind == .bash) return Bash.rows(b, c, anchorMetrics(b, c).header);
     if (b.group.role == .hidden) return 0;
     const mtr = anchorMetrics(b, c);
-    return mtr.header + mtr.lines + mtr.trailer + 1;
+    // A streaming answer can use the last row above status. Its separator
+    // becomes necessary only when another cell follows or the answer commits.
+    const last = c.fold == .live and b.kind == .assistant and c.blocks.len != 0 and b == &c.blocks[c.blocks.len - 1];
+    return mtr.header + mtr.lines + mtr.trailer + @intFromBool(!last);
 }
 
 /// Rows of a header cell laid out `width` columns wide, without its gap.

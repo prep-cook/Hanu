@@ -132,7 +132,7 @@ test "failures keep the last six lines in red under the exit code; hard outcomes
     }
 }
 
-test "a cancelled call is muted with three lines; running shows its last three lines; queued and not started" {
+test "a cancelled call is muted with three lines; running hides output; queued and not started" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -147,10 +147,9 @@ test "a cancelled call is muted with three lines; running shows its last three l
     try t.expectEqual(7, stopped.len);
     var running = try testBash(a, "make e2e", .running, 10);
     const live = try render(a, &running, c, 60);
-    try t.expectEqual(5, live.len);
+    try t.expectEqual(2, live.len);
     try t.expectEqualStrings("● Bash(make e2e)", live[0]);
-    try t.expectEqualStrings("     row-8", live[1]);
-    try t.expectEqualStrings("     row-10", live[3]);
+    try t.expectEqualStrings("", live[1]);
     var queued = try testBash(a, "next step", .queued, 0);
     const wait = try render(a, &queued, c, 60);
     try t.expectEqual(1, wait.len);
@@ -159,13 +158,12 @@ test "a cancelled call is muted with three lines; running shows its last three l
     const never = try render(a, &skipped, c, 60);
     try t.expectEqualStrings("○ Bash(never)", never[0]);
     try t.expectEqualStrings("  ⎿  not started", never[1]);
-    // The live area shows a finished call it may not commit yet as one row.
+    // A closed single call looks the same before and after publication.
     var done = try testBash(a, "ls", .ok, 3);
     done.ms = 1234;
     const lc: Ctx = .{ .gpa = a, .a = a, .pal = pal, .fold = .live };
     const one = try render(a, &done, lc, 60);
-    try t.expectEqual(1, one.len);
-    try t.expectEqualStrings("● Bash(ls) · exit 0 · 1.2s", one[0]);
+    try t.expectEqualDeep(try render(a, &done, c, 60), one);
 }
 
 test "the command is cut to one line and the elbow keeps wide and combining glyphs whole at the edge" {
@@ -232,9 +230,9 @@ test "a described call shows its description, then `$ cmd` cut at three lines, t
     fail.description = try a.dupe(u8, "Run the tests");
     const failed = try render(a, &fail, c, 60);
     for ([_][]const u8{ "● Run the tests", "  ⎿  $ zig build test", "     exit 1", "     … +2 earlier lines (ctrl+o to expand)", "     row-3" }, failed[0..5]) |line, got| try t.expectEqualStrings(line, got);
-    // The live area keeps a finished call to one row; queued calls too.
+    // Closed calls keep their description and body. Queued calls take one row.
     b.preview_cols = null;
-    try t.expectEqualStrings("● Count the lines of each source file · exit 0 · 1.2s", (try render(a, &b, .{ .gpa = a, .a = a, .pal = pal, .fold = .live }, 60))[0]);
+    try t.expectEqualDeep(cell, try render(a, &b, .{ .gpa = a, .a = a, .pal = pal, .fold = .live }, 60));
     var queued = try testBash(a, "make", .queued, 0);
     queued.description = try a.dupe(u8, "Build");
     try t.expectEqualStrings("○ Build", (try render(a, &queued, c, 60))[0]);
@@ -284,7 +282,7 @@ test "a group counts failed calls: a non-zero exit, no exit code, a timeout and 
     try t.expectEqual(1, (try render(a, &clean[1], c, 60)).len);
 }
 
-test "reopening the Ctrl+O view keeps every call its own cell; one call is never a group" {
+test "reopening the Ctrl+O view keeps every call its own cell; one call folds only while open" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -298,6 +296,8 @@ test "reopening the Ctrl+O view keeps every call its own cell; one call is never
     for (blocks) |*b| try t.expect(b.group.role == .none);
     const one = try testRun(a, &.{.{ .failed, 1 }});
     foldGroups(one, true, .committed);
+    try t.expect(one[0].group.role == .head and one[0].group.open);
+    foldGroups(one, false, .committed);
     try t.expect(one[0].group.role == .none);
 }
 

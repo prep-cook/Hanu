@@ -25,7 +25,6 @@ pub fn Bash(comptime C: type) type {
         const fail_lines = 6;
         const hard_lines = 4;
         const cancel_lines = 3;
-        pub const live_lines = 3;
         pub const queued_shown = 2;
 
         /// Show the first two queued calls of a run; fold the rest into one row.
@@ -105,6 +104,12 @@ pub fn Bash(comptime C: type) type {
                     .stop => if (head) |h| {
                         const open = i == blocks.len and working;
                         if (i == blocks.len and !working) blocks[last].sealed = true;
+                        // Thinking and blank deltas between batches belong to the open run.
+                        if (open and fold != .expanded) {
+                            for (blocks[last + 1 .. i]) |*b| {
+                                if (b.kind == .thought or b.kind == .assistant) b.group.role = .hidden;
+                            }
+                        }
                         collapse(h, blocks[h..][0 .. last - h + 1], calls, open, fold);
                         head = null;
                     },
@@ -114,11 +119,7 @@ pub fn Bash(comptime C: type) type {
 
         fn collapse(start: usize, run: []Block, calls: usize, open: bool, fold: Fold) void {
             if (fold == .expanded) return;
-            if (calls < 2) {
-                // A later call can still join it and put a group line on top: hold it.
-                run[0].group.open = open;
-                return;
-            }
+            if (calls == 1 and !open and run[0].state != .running) return;
             var failed: usize = 0;
             var running = false;
 
@@ -126,7 +127,7 @@ pub fn Bash(comptime C: type) type {
                 if (b.dropped) continue;
                 switch (b.kind) {
                     .bash => if (b.state != .queued) {
-                        b.group.role = .member;
+                        b.group = .{ .role = .member, .start = start };
                         failed += @intFromBool(b.failure());
                         running = running or b.state == .running;
                     },
@@ -136,10 +137,8 @@ pub fn Bash(comptime C: type) type {
                 }
             }
             run[0].group = .{ .role = .head, .start = start, .len = run.len, .calls = calls, .failed = failed, .open = open or running };
-            // The hint sits on the last call, right above the running call's lines.
             run[run.len - 1].group.last = true;
-            run[run.len - 1].group.open = open or running;
-            if (open or running) run[run.len - 1].group.hint = run[run.len - 1].cmd.len != 0;
+            if (open or running) run[0].group.hint = start + run.len - 1;
         }
 
         fn bashBody(b: *const Block, c: Ctx) !C.Body {
@@ -158,13 +157,7 @@ pub fn Bash(comptime C: type) type {
             switch (b.state) {
                 .queued => return .{},
                 .not_started => return .{ .label = .{ .text = "not started", .style = .{ .fg = pal.muted } } },
-                .running => return .{
-                    .head = if (fold == .expanded) n else 0,
-                    .tail = if (fold == .expanded) 0 else @min(n, live_lines),
-                    .text = quiet,
-                    .elbow = fold == .expanded,
-                    .label = if (c.move_hint) |hint| .{ .text = hint, .style = .{ .fg = pal.focus } } else null,
-                },
+                .running => return .{ .head = if (fold == .expanded) n else 0, .text = quiet },
                 .handed_to_background => return .{
                     .tail = if (fold == .expanded) n else @min(n, C.ok_lines),
                     .fold = if (fold != .expanded and n > C.ok_lines) .{ .text = try C.expand(c.a, n - C.ok_lines, true, ""), .style = .{ .fg = pal.muted } } else null,
@@ -172,7 +165,6 @@ pub fn Bash(comptime C: type) type {
                 },
                 else => {},
             }
-            if (fold == .live) return .{};
             const hard_style: v.Style = .{ .fg = pal.@"error", .bold = true };
             const issue: ?[]const u8 = switch (b.state) {
                 .timed_out => try c.a.print("timed out after {d}s", .{b.timeout}),
@@ -206,13 +198,11 @@ pub fn Bash(comptime C: type) type {
             return .{ .head = head, .fold = .{ .text = more, .style = .{ .fg = pal.muted } }, .text = quiet };
         }
 
-        /// A group keeps live output, handover receipts and labelled failure tails.
+        /// A group keeps handover receipts and labelled failure tails.
         fn stepBody(b: *const Block, c: Ctx) !C.Body {
-            if (b.state == .running or b.state == .handed_to_background) return outputBody(b, c);
+            if (b.state == .handed_to_background) return outputBody(b, c);
             if (!b.exceptional()) return .{};
-            var committed = c;
-            if (c.fold == .live) committed.fold = .committed;
-            var p = try bashBody(b, committed);
+            var p = try bashBody(b, c);
             const label = p.label orelse return p;
             const room = b.width -| C.body_x -| theme.width(kit.glyph.sep) -| theme.width(label.text);
             if (room < 8) return p;
@@ -222,20 +212,6 @@ pub fn Bash(comptime C: type) type {
                 try c.a.print("$ {s}", .{try command.preview(c.a, b.cmd, b.base, c.home, room - 2)});
             p.step = .{ .text = name, .style = .{ .fg = c.pal.subtle } };
             return p;
-        }
-
-        /// The live area shows a finished call it cannot commit yet as one row.
-        fn compact(b: *const Block, c: Ctx) !?[]const u8 {
-            if (c.fold != .live or !b.finished()) return null;
-            const what: []const u8 = switch (b.state) {
-                .handed_to_background => return null,
-                .ok => "exit 0",
-                .failed => if (b.code) |code| try c.a.print("exit {d}", .{code}) else "no exit code",
-                .timed_out => "timed out",
-                .cancelled => "cancelled",
-                else => "unknown",
-            };
-            return try c.a.print(" · {s} · {s}", .{ what, try C.secs(c.a, b.ms) });
         }
 
         fn status(b: *const Block) kit.Status {
@@ -250,9 +226,8 @@ pub fn Bash(comptime C: type) type {
         }
 
         pub fn layout(b: *Block, c: Ctx, width: u16) !void {
-            const suffix = try compact(b, c) orelse "";
             // A described title starts at column 2; `Bash(cmd)` leaves room for `)`.
-            const cols = if (b.description.len != 0) width -| 2 -| theme.width(suffix) else width -| head_x -| 1 -| theme.width(suffix);
+            const cols = if (b.description.len != 0) width -| 2 else width -| head_x -| 1;
             if (b.preview_cols != cols) {
                 const text = if (b.description.len != 0)
                     try kit.cut(c.a, try Doc.single(c.a, b.description), cols)
@@ -286,13 +261,13 @@ pub fn Bash(comptime C: type) type {
             return switch (b.group.role) {
                 .hidden => 0,
                 .head, .member => groupTop(b) + (try stepBody(b, c)).count() + @intFromBool(b.group.last),
-                .none => if (try compact(b, c) != null or (b.state == .queued and c.fold != .expanded)) 1 else header + commandRows(b, c) + (try bashBody(b, c)).count() + 1,
+                .none => if (b.state == .queued and c.fold != .expanded) 1 else header + commandRows(b, c) + (try bashBody(b, c)).count() + 1,
             };
         }
 
         /// Rows before a grouped call's body: the head's line, then the hint.
         fn groupTop(b: *const Block) usize {
-            return @as(usize, @intFromBool(b.group.role == .head)) + @intFromBool(b.group.hint);
+            return @as(usize, @intFromBool(b.group.role == .head)) + @intFromBool(b.group.hint != null);
         }
 
         pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
@@ -316,7 +291,6 @@ pub fn Bash(comptime C: type) type {
                     x = pal.write(w, y, x, b.preview.items, .{ .fg = if (live) pal.muted else pal.tool_cmd });
                     x = pal.write(w, y, x, ")", .{ .fg = pal.muted });
                 }
-                if (try compact(b, c)) |suffix| _ = pal.write(w, y, x, suffix, .{ .fg = if (b.state == .ok) pal.muted else color });
                 return;
             }
             const shown = commandRows(b, c);
@@ -341,6 +315,11 @@ pub fn Bash(comptime C: type) type {
                 _ = kit.dim(pal, out, y, theme.width(b.cmd_doc.text.items[row.start..row.end]), kit.glyph.ellipsis);
         }
 
+        /// The same one-row command for the group and the status comparison.
+        pub fn hintCommand(a: A, b: *const Block, home: []const u8, width: u16) ![]const u8 {
+            return command.preview(a, b.cmd, "", home, width -| cmd_x);
+        }
+
         /// The group line, open hint and retained output of this step.
         fn paintGroup(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
             const pal = c.pal;
@@ -349,10 +328,10 @@ pub fn Bash(comptime C: type) type {
                 if (k == 0) return groupLine(b, c, w, y);
                 k -= 1;
             }
-            if (b.group.hint) {
+            if (b.group.hint) |index| {
                 if (k == 0) {
                     _ = kit.dim(pal, w, y, C.elbow_x, kit.glyph.elbow);
-                    const cmd = try command.preview(c.a, b.cmd, "", c.home, w.width -| C.body_x -| 2);
+                    const cmd = try hintCommand(c.a, &c.blocks[index], c.home, w.width);
                     _ = kit.dim(pal, w, y, C.body_x, try c.a.print("$ {s}", .{cmd}));
                     return;
                 }

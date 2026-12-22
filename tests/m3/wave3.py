@@ -235,7 +235,7 @@ def handover():
     with Lab('no-move', reply) as lab, Terminal('no-move') as term:
         term.resize(32, 60)
         at = term.submit('run in foreground', end='working')
-        until(term, lambda: shown('Bash('), 'foreground command')
+        until(term, lambda: shown('Running 1 shell command'), 'foreground command')
         os.write(term.fd, b'\x02')
         until(term, lambda: shown('Background tasks require Advisor with Responses.'), 'unsupported role')
         release.touch()

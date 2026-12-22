@@ -1,7 +1,7 @@
 //! The inline frontend's place on the primary screen. The region runs from
-//! `origin` to the bottom row: committed rows still on screen (`tail`), a
-//! blank pad, then the live area. The vaxis grids always have the region's
-//! size, so `screen_last` describes the rows really on screen.
+//! `origin` to the bottom row: committed rows still on screen (`tail`), live
+//! cells, free space and the bottom chrome. The vaxis grids match the region,
+//! so `screen_last` describes the rows really on screen.
 //!
 //! Rows leave the screen only by scrolling, and only after they were painted.
 //! Hanu never moves up past the region's top and never erases above it. A
