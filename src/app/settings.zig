@@ -903,3 +903,50 @@ test "catalog previews reject budgets broken by a non-selected window and provid
     try t.expectError(error.InvalidModelsCatalog, apply(&adapter, a, req));
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu/models.json", .{}));
 }
+
+test "HTTP confirmation for one gateway cannot authorize another with an environment key" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try env.put("HANU_API_KEY", "offline-fixture");
+    const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    var changes = [_]Panel.Change{.{ .key = "base_url", .text = "http://one.invalid/v1" }};
+    var req: Panel.Request = .{ .action = .stage, .changes = &changes };
+    req.connection.confirmed_base = (try apply(&adapter, a, req)).state.base;
+    changes[0].text = "http://two.invalid/v1";
+    req.action = .save;
+    try t.expectError(error.InsecureHttp, apply(&adapter, a, req));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".config/hanu/config.json", .{}));
+    req.connection.confirmed_base = changes[0].text;
+    try t.expect((try apply(&adapter, a, req)).restart);
+}
+
+test "Config rows mask a base URL containing a header secret" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const adapter: Adapter = .{ .gpa = t.allocator, .io = t.io, .project = tmp.dir, .env = &env, .config_dir = null, .flags = &.{} };
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{
+        .{ .name = "base_url", .text = "https://gateway.invalid/header-fixture/v1" },
+        .{ .name = "extra_headers", .text = "{\"X-Test\":\"header-fixture\"}" },
+    });
+    const data = try apply(&adapter, a, .{});
+    for (data.rows) |row| {
+        if (!row.is("base_url")) continue;
+        try t.expectEqualStrings("*****", row.value);
+        try t.expectEqualStrings("*****", row.target.?);
+        try t.expectEqualStrings("*****", row.original.?);
+        return;
+    }
+    return error.MissingRow;
+}
