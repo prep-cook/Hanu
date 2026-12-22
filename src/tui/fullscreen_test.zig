@@ -21,6 +21,7 @@ const Chat = struct {
     saved: std.Io.Writer,
     vx: v.Vaxis,
     hits: Hit = .{},
+    width: u16,
     app: App,
 
     /// The clock. Only `click` moves it, past the guard on quick presses.
@@ -43,6 +44,7 @@ const Chat = struct {
         env.* = .init(a);
         c.vx = try v.init(t.io, t.allocator, env, .{});
         c.hits = .{};
+        c.width = cols;
         c.app = .{
             .a = t.allocator,
             .io = t.io,
@@ -82,7 +84,7 @@ const Chat = struct {
 
     fn paint(c: *Chat) !void {
         c.tty.writer().end = 0;
-        try Frame.paint(&c.app, c.arena.allocator(), c.tty.writer(), rows, cols, null);
+        try Frame.paint(&c.app, c.arena.allocator(), c.tty.writer(), rows, c.width, null);
     }
 
     fn send(c: *Chat, bytes: []const u8) !void {
@@ -379,4 +381,244 @@ test "Ctrl+C keeps its meaning with chat text selected" {
     try c.send("\x03");
     try t.expectEqualStrings("", c.app.editor.bytes.items);
     try t.expect(c.app.view.ui.chat.selection.range == null and !c.app.quitting);
+}
+
+fn found(c: *Chat, text: []const u8, current: bool) !u16 {
+    const at = c.find(text) orelse return error.NotPainted;
+    const pal = c.app.view.palette();
+    try t.expect(c.vx.window().readCell(at.x, at.y).?.style.bg.eql(if (current) pal.warning else pal.focus));
+    return at.y;
+}
+
+test "Ctrl+F finds across the conversation and Esc returns to the same chat rows" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try fill(&c, 60);
+    try c.bash("a", "echo Needle", "needle in output\n");
+    try c.bash("b", "echo two", "two\n");
+    try c.update(.{ .answer = "A **needle** in the answer." });
+    try c.send("draft");
+    try c.send("\x1b[<64;5;5M\x1b[<64;5;5M");
+    const before = try c.line(0);
+    try c.send("\x06");
+    try t.expect(c.app.overlay != null and c.app.overlay.? == .transcript);
+    try t.expect(c.find("Esc cancel") != null);
+    try t.expect(c.find(before) != null);
+    try c.send("needle\r");
+    _ = try found(&c, "Needle", true);
+    try t.expect(c.find("match · /needle · n next · N prev") != null);
+    try c.send("n");
+    _ = try found(&c, "needle in output", true);
+    try c.send("n");
+    _ = try found(&c, "needle in the answer", true);
+    try c.send("n"); // past the end
+    _ = try found(&c, "Needle", true);
+    try t.expect(c.find("wrapped · ") != null);
+    try c.send("N");
+    _ = try found(&c, "needle in the answer", true);
+    try c.send("/row 003\r");
+    _ = try found(&c, "row 003", true);
+    try c.send("/absent\r");
+    try t.expect(c.find("not found · /absent") != null);
+    try c.send("\x1b");
+    try c.app.decoder.expire(&c.app);
+    try c.paint();
+    try t.expect(c.app.overlay == null);
+    try t.expectEqualStrings(before, try c.line(0));
+    try t.expectEqualStrings("draft", c.app.editor.bytes.items);
+}
+
+test "find holds its match while output arrives and joins soft wraps" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const text: [cols - 10]u8 = @splat('x');
+    try c.update(.{ .user = text ++ " split match" });
+    try c.update(.{ .status = .{ .working = .{} } });
+    try c.update(.{ .text = "tail\n" });
+    try c.paint();
+    try c.send("\x06\x1b[200~split match\x1b[201~\r");
+    const y = try found(&c, "split", true);
+    try t.expectEqual(y + 1, try found(&c, "match", true));
+    for (0..40) |_| try c.update(.{ .text = "more\n\n" });
+    try c.paint();
+    try t.expectEqual(y, try found(&c, "split", true));
+    // The first Esc leaves an empty prompt, and chat still follows the end.
+    try c.app.decoder.feed(&c.app, "q");
+    try c.send("\x06");
+    try c.app.decoder.feed(&c.app, "\x1b");
+    try c.app.decoder.expire(&c.app);
+    try c.paint();
+    try t.expect(c.app.overlay == null and c.app.view.ui.chat.anchor == null);
+}
+
+test "find keeps its match and keeps it on screen when the width changes" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    for (0..100) |n| try out.print(c.arena.allocator(), "{s} {d} with some words that wrap in a narrow window\n", .{ if (n == 70) "target" else "line", n });
+    try c.bash("a", "echo needle and some more words before the zebra", "a needle in output\n");
+    try c.bash("b", "seq 100", out.items);
+    try c.update(.{ .answer = "After." });
+    try c.paint();
+    try c.send("\x06needle\rn");
+    _ = try found(&c, "needle in output", true);
+    // Too narrow for its title, the command shows again in full below it.
+    c.width = 34;
+    try c.paint();
+    try t.expect(c.find("zebra)") == null and c.find("$ echo needle") != null);
+    _ = try found(&c, "needle in output", true);
+    try c.send("N");
+    _ = try found(&c, "needle in output", false);
+    c.width = cols;
+    try c.paint();
+    // A match the title loses is the same byte of the command.
+    try c.send("/zebra\r");
+    _ = try found(&c, "zebra)", true);
+    c.width = 34;
+    try c.paint();
+    _ = try found(&c, "zebra", true);
+    c.width = cols;
+    try c.paint();
+    _ = try found(&c, "zebra)", true);
+    try c.send("/target\r");
+    _ = try found(&c, "target", true);
+    for ([_]u16{ 34, 60, cols }) |width| {
+        c.width = width;
+        try c.paint();
+        _ = try found(&c, "target", true);
+    }
+}
+
+test "find keeps the same one of several matches in one output across a resize" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const filler = "some words that wrap in a narrow window but not here\n";
+    try c.bash("a", "make", "hit one\n" ++ filler ++ "hit two\n" ++ filler ++ "hit three\n");
+    try c.paint();
+    try c.send("\x06hit\rn");
+    for ([_]u16{ cols, 34, cols }) |width| {
+        c.width = width;
+        try c.paint();
+        _ = try found(&c, "hit one", false);
+        _ = try found(&c, "hit two", true);
+        _ = try found(&c, "hit three", false);
+    }
+}
+
+test "find brings every row of a wrapped match into view" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const wide: [cols - 10]u8 = @splat('x');
+    // The match starts on the last of the viewer's 21 rows.
+    const above: [20][4]u8 = @splat("row\n".*);
+    const below: [40][4]u8 = @splat("row\n".*);
+    try c.update(.{ .user = try std.mem.concat(c.arena.allocator(), u8, &.{ @ptrCast(&above), &wide, " split match\n", @ptrCast(&below) }) });
+    try c.paint();
+    try c.send("\x1b[H\x06split match\r");
+    const y = try found(&c, "split", true);
+    try t.expectEqual(y + 1, try found(&c, "match", true));
+}
+
+test "hiding the thought that holds the current match drops it" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.update(.{ .user = "request" });
+    try c.update(.{ .reasoning = "a needle in a thought" });
+    try c.update(.{ .answer = "A needle in the answer." });
+    try c.paint();
+    try c.send("\x06needle\r");
+    _ = try found(&c, "needle in a thought", true);
+    try c.send("\x14");
+    try t.expect(c.find("needle in a thought") == null and c.find("match · ") == null);
+    _ = try found(&c, "needle in the answer", false);
+    try c.send("n");
+    _ = try found(&c, "needle in the answer", true);
+    try t.expect(c.find("match · ") != null);
+}
+
+test "painting matches reads only the rows around the viewport" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const wide: [cols - 10]u8 = @splat('x');
+    var text: std.ArrayList(u8) = .empty;
+    for (0..2000) |_| try text.print(c.arena.allocator(), "{s} split match\n", .{wide});
+    try c.update(.{ .user = text.items });
+    try c.paint();
+    try c.send("\x06split match\r");
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    try Frame.paint(&c.app, frame.allocator(), c.tty.writer(), rows, cols, null);
+    try t.expect(frame.queryCapacity() < 1024 * 1024);
+    // A match keeps its mark when only its second row is in view.
+    for (0..2) |_| {
+        if (std.mem.startsWith(u8, try c.line(2), "  match")) break;
+        try c.send("\x1b[B");
+    }
+    try t.expect(std.mem.startsWith(u8, try c.line(2), "  match"));
+    try t.expectEqual(2, try found(&c, "match", false));
+}
+
+test "a fold hint opens the cell it was pressed on, or nothing" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try fill(&c, 30);
+    const long = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    const hint = "Ctrl+F to open transcript";
+    try c.bash("a", "echo old", long);
+    try c.update(.{ .answer = "After." });
+    try c.paint();
+    const at = c.find(hint).?;
+    // The next cell is not painted yet.
+    try c.mouse(0, at.x, at.y, false);
+    try c.bash("b", "echo new", long);
+    try c.update(.{ .answer = "After." });
+    try c.app.decoder.feed(&c.app, try std.fmt.allocPrint(c.arena.allocator(), "\x1b[<0;{d};{d}m", .{ at.x + 1, at.y + 1 }));
+    try c.paint();
+    try t.expect(c.find("Bash(echo old)") != null and c.find("Bash(echo old)").?.y < 5);
+    c.app.closeOverlay();
+    try c.paint();
+    // It is, with its hint in the same place.
+    Chat.ms += 500;
+    try c.mouse(0, at.x, at.y, false);
+    try c.bash("c", "echo newer", long);
+    try c.update(.{ .answer = "After." });
+    try c.paint();
+    try t.expectEqualStrings("Bash(echo newer)", std.mem.trimStart(u8, (try c.line(c.find("Bash(echo newer)").?.y))["● ".len..], " "));
+    try c.mouse(0, at.x, at.y, true);
+    try t.expect(c.app.overlay == null);
+}
+
+test "folded text outside a group names Ctrl+F, and a click opens the transcript there" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try fill(&c, 30);
+    try c.bash("a", "seq 9", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    try c.update(.{ .answer = "After." });
+    try c.paint();
+    try c.click("Ctrl+F to open transcript");
+    try t.expect(c.app.overlay != null and c.app.overlay.? == .transcript);
+    try t.expect(c.find("Bash(seq 9)") != null and c.find("     9") != null);
+}
+
+test "Ctrl+F does nothing inline, in a paste or during history search" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.app.editor.remember(t.allocator, "old");
+    try c.send("\x1b[200~\x06\x1b[201~");
+    try t.expect(c.app.overlay == null);
+    try c.send("\x12\x06");
+    try t.expect(c.app.overlay == null);
+    c.app.view.ui.fullscreen = false;
+    try c.app.decoder.feed(&c.app, "\x06");
+    try t.expect(c.app.overlay == null);
 }

@@ -328,6 +328,7 @@ pub const Activity = struct {
     failed: []const u8,
     expand: []const u8,
     collapse: []const u8,
+    transcript: []const u8,
     move_hint: []const u8,
     move_hint_tmux: []const u8,
     move_unsupported: []const u8,

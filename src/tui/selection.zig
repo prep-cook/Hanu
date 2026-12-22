@@ -126,7 +126,7 @@ pub const Row = struct {
     join: ?[]const u8 = null,
     skipped: []const Part = &.{},
 
-    fn table(row: Row) bool {
+    pub fn table(row: Row) bool {
         return row.parts.len != 0 and row.parts[0].kind == .cell;
     }
 
@@ -306,6 +306,29 @@ pub const Viewport = struct {
         return .{ .y = p.y + @as(u16, @intCast(offset)), .len = len };
     }
 
+    /// Recolor the painted cells of an ordered `span`, including OSC 8
+    /// continuation cells. Without `fg` a cell keeps its style.
+    pub fn mark(p: Viewport, w: v.Window, src: anytype, span: Range, fg: ?v.Color, bg: v.Color) void {
+        const start = @max(p.top, span.anchor.row);
+        const end = @min(p.top + p.height, span.focus.row + 1, p.total);
+        if (start >= end) return;
+        const text = theme.strip(w, p.x, p.cols() -| p.x);
+        for (start..end) |i| {
+            const row = src.selectionRow(i) orelse continue;
+            const y: u16 = @intCast(p.y + i - p.top);
+            var it = row.glyphs();
+            while (it.next()) |g| {
+                if (!span.includes(i, g) or g.first >= text.width) continue;
+                for (g.first..@min(text.width, g.last + 1)) |x| {
+                    var cell = text.readCell(@intCast(x), y).?;
+                    if (fg) |color| cell.style = .{ .fg = color, .bold = true };
+                    cell.style.bg = bg;
+                    text.writeCell(@intCast(x), y, cell);
+                }
+            }
+        }
+    }
+
     fn target(p: Viewport, y: u16, grab: u16) usize {
         const travel = p.height - p.thumb().?.len;
         if (travel == 0) return p.top;
@@ -352,31 +375,14 @@ pub fn place(s: *Selection, port: Viewport) void {
     s.port = port;
 }
 
-/// Composite onto the existing cells, including OSC 8 continuation cells.
+/// Composite onto the existing cells.
 pub fn paint(s: *const Selection, pal: *const theme.Palette, w: v.Window, src: anytype) void {
     const p = s.port;
     if (p.thumb()) |bar_pos| {
         for (bar_pos.y..bar_pos.y + bar_pos.len) |y|
             _ = pal.write(w, @intCast(y), p.bar(), kit.glyph.scrollbar, .{ .fg = if (s.grab != null) pal.subtle else pal.muted });
     }
-    const span = (s.range orelse return).ordered();
-    const start = @max(p.top, span.anchor.row);
-    const end = @min(p.top + p.height, span.focus.row + 1, p.total);
-    if (start >= end) return;
-    const text = theme.strip(w, p.x, p.cols() -| p.x);
-    for (start..end) |i| {
-        const row = src.selectionRow(i) orelse continue;
-        const y: u16 = @intCast(p.y + i - p.top);
-        var it = row.glyphs();
-        while (it.next()) |g| {
-            if (!span.includes(i, g) or g.first >= text.width) continue;
-            for (g.first..@min(text.width, g.last + 1)) |x| {
-                var cell = text.readCell(@intCast(x), y).?;
-                cell.style.bg = pal.selection_bg;
-                text.writeCell(@intCast(x), y, cell);
-            }
-        }
-    }
+    p.mark(w, src, (s.range orelse return).ordered(), null, pal.selection_bg);
 }
 
 pub const Action = enum { none, paint, scroll, copy };

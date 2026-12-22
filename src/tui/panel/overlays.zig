@@ -401,6 +401,16 @@ pub fn transcript(view: *View) Overlay {
     return .transcript;
 }
 
+/// Ctrl+F in fullscreen chat: the viewer at block `at`, else where chat
+/// stands, with its find prompt open. Chat keeps its own position.
+pub fn findView(view: *View, at: ?usize) Overlay {
+    const o = transcript(view);
+    const vp = &view.ui.transcript;
+    vp.anchor = if (at) |i| .{ .block = i, .serial = view.blocks.items[i].serial } else view.ui.chat.anchor;
+    vp.find = .{};
+    return o;
+}
+
 /// Ctrl+T Progress: the lines of work, read live from the view.
 pub fn progressView(view: *View) Overlay {
     view.ui.progress.reset();
@@ -422,6 +432,29 @@ fn progressKey(p: *Progress, view: *View, k: v.Key, pasted: bool) !Action {
 }
 
 fn viewerKey(view: *View, k: v.Key, pasted: bool) !Action {
+    if (view.ui.transcript.find) |*f| {
+        const vp = &view.ui.transcript;
+        if (f.prompt.input != null) {
+            vp.selection.clear();
+            // Nothing found yet: the first Esc goes back to chat.
+            if (!pasted and k.codepoint == v.Key.escape and f.prompt.query.line.len == 0) return .close;
+            const accepted = f.prompt.edit(k, pasted);
+            if (!pasted and k.codepoint == v.Key.enter) f.moved();
+            if (accepted) try history.seek(view, vp, false);
+            return .none;
+        }
+        const prev = k.matches('N', .{}) or k.matches('n', .{ .shift = true });
+        if (!pasted and (prev or k.matches('n', .{}))) {
+            vp.selection.clear();
+            try history.seek(view, vp, prev);
+            return .none;
+        }
+        if (!pasted and (k.matches('/', .{}) or k.matches('f', .{ .ctrl = true }))) {
+            vp.selection.clear();
+            f.prompt.input = .{};
+            return .none;
+        }
+    }
     if (pasted) return .none;
     if (k.matches('y', .{})) {
         try history.copy(view, &view.ui.transcript);

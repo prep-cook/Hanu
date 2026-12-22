@@ -53,7 +53,7 @@
 - `decoder.zig` 解析输入帧。`editor.zig` 管理草稿、历史、撤销、剪切环与粘贴令牌。`slash.zig` 定义弹窗与命令表，`commands.zig` 负责补全和提交。
 - `view.zig` 分离共享状态与 TTY 独占的 `View.ui`。`viewport.zig` 保存每个视口的位置和选区。`view.zig` 统一处理各视口的失效通知。`projection.zig` 根据报告和日志回放构建单元。`transcript.zig` 负责提交、布局、选区与滚动。`chrome.zig` 绘制输入框和状态栏。`turn_status.zig` 统计流式输出和思考耗时，设置轮次的时间格式。`tasks_view.zig` 管理任务窗口、停靠栏与归档尾读。
 - `cells.zig` 测量块与滚动锚点。`bash_cell.zig` 对调用分组，`bash_activity.zig` 按类别汇总调用，`turn_files.zig` 将变更文件映射到行。只有绘制阶段写入链接池。`text_units.zig` 为原文和 Markdown 布局定义文本边界。`media.zig` 缓存本地图片的光栅预览。
-- `panel_io.zig` 负责读取会话、预览、用量快照、代理账本和计划。`panel/overlays.zig` 用标签联合体分派面板。`panel/picker.zig` 绘制回退和日志列表。`panel/text_viewer.zig` 用 `panel/find.zig` 搜索、用 `panel/pager.zig` 读取归档窗口。
+- `panel_io.zig` 负责读取会话、预览、用量快照、代理账本和计划。`panel/overlays.zig` 用标签联合体分派面板。`panel/picker.zig` 绘制回退和日志列表。`panel/text_viewer.zig` 和对话记录查看器用 `panel/find.zig` 搜索，`text_viewer.zig` 用 `panel/pager.zig` 读取归档窗口。
 - `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/context.zig` 和 `panel/help.zig` 绘制上下文和帮助面板。
 - `panel/model.zig` 绘制模型和推理强度表单，处理按键。`panel_io.zig` 在视图锁外读取目录并提交选择的副本。
 - `panel/connection.zig` 把模型选择器和隐藏输入字段用于配置页。`panel/connection_view.zig` 绘制表单、确认页和重启选项。

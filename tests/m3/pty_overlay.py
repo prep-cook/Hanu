@@ -880,8 +880,9 @@ def check_tmux(fullscreen=False):
             see('Message Hanu')
             start = time.monotonic()
             for _ in range(5):
-                if not fullscreen:
-                    keys('C-o', 'Home'); see('Transcript'); see(marker); keys('q')
+                if fullscreen: keys('C-f', marker.lower(), 'Enter')
+                else: keys('C-o', 'Home')
+                see('Transcript'); see(marker); keys('q')
                 keys('C-t', 'o'); see('read-only'); see('REPLAY-END')
                 keys('q'); see('Message Hanu')
             print(f'tmux: five viewer/follow round trips on 1500 rows: {time.monotonic()-start:.3f}s', flush=True)

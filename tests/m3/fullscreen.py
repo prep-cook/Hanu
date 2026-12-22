@@ -112,7 +112,12 @@ def stream():
             t.key(b'\x1b[<64;2;2M', '↑ 3L')
             t.key(b'\x1b[5~', '↑ 27L')
             t.key(b'\x1b[H', 'EARLY-ROW')
-            t.key(b'draft\x14', 'Progress')
+            t.key(b'draft\x06', 'Esc cancel')
+            t.key(b'final-row\r', 'not found')
+            t.key(b'/early-row\r', 'match')
+            t.key(b'q', 'draft')
+            t.see('EARLY-ROW')
+            t.key(b'\x14', 'Progress')
             t.key(b'q', 'draft')
             print(f'1,500 streamed lines, resize and panels: {time.monotonic()-start:.3f}s', flush=True)
         finally:

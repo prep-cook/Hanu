@@ -342,6 +342,16 @@ pub fn event(s: *App, e: framing.Event) !void {
                         move = info.token;
                         break :blk null;
                     }
+                    if (!k.pasted and s.view.ui.fullscreen and (click != null or s.editor.search == null) and k.k.matchExact('f', .{ .ctrl = true })) {
+                        const at: ?usize = if (click) |entry| (for (s.view.blocks.items, 0..) |*b, i| {
+                            if (b.serial == entry.target.id and !b.dropped) break i;
+                        } else return) else null;
+                        s.closeOverlay();
+                        s.overlay = overlays.findView(&s.view, at);
+                        try Frame.ensureTranscript(s);
+                        history.scroll(&s.view, &s.view.ui.transcript, 0);
+                        return;
+                    }
                     if (!k.pasted and k.k.matches('p', .{ .ctrl = true })) {
                         if (s.view.ui.fullscreen and s.view.ui.chat.anchor != null) try Frame.ensureTranscript(s);
                         _ = try Commands.openLog(s, .smart);
@@ -352,6 +362,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (o.* == .settings) o.settings.config.busy = s.busy();
                 if (!k.pasted) switch (k.k.codepoint) {
                     v.Key.up, v.Key.down, v.Key.page_up, v.Key.page_down, v.Key.home, v.Key.end => try Frame.ensureTranscript(s),
+                    v.Key.enter, 'n', 'N' => if (o.* == .transcript) try Frame.ensureTranscript(s),
                     else => {},
                 };
                 const act: overlays.Action = if (click != null and click.?.cp == 0 and o.* == .settings)

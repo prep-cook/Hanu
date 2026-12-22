@@ -218,8 +218,11 @@ pub const Ctx = struct {
     links: ?Doc.Links = null,
     tick: i64 = 0,
     fold: Fold = .committed,
-    /// Where fullscreen chat records its controls.
+    /// Fullscreen chat, where Ctrl+O only opens groups.
+    full: bool = false,
+    /// Where it records its controls, each with the serial of the cell being painted.
     hits: ?*Hit.Map = null,
+    serial: usize = 0,
     surface: @import("viewport.zig").Surface = .chat,
     thinking: bool = true, // the viewer's Ctrl+T
     home: []const u8 = "",
@@ -388,14 +391,14 @@ pub fn action(c: Ctx, w: v.Window, y: u16, x: u16, hint: Hint) u16 {
     const words = i18n.of(c.lang);
     const key: []const u8, const cp: u21 = switch (hint) {
         .group => |head| .{ if (head.group.expanded) words.activity.collapse else words.activity.expand, 'o' },
-        .fold => .{ words.activity.expand, 'o' },
+        .fold => if (c.full) .{ words.activity.transcript, 'f' } else .{ words.activity.expand, 'o' },
         .logs => .{ words.viewer.logs, 'p' },
         .thinking => .{ words.chat.show, 't' },
     };
     if (c.surface == .progress or w.width -| x < theme.width(key) + 3) return x;
     const start = kit.dim(c.pal, w, y, x, " (");
     const end = kit.dim(c.pal, w, y, start, key);
-    if (c.hits) |hits| if (hint != .fold) hits.add(w, y, start, end, .{ .codepoint = cp, .mods = .{ .ctrl = true } }, if (hint == .group) .{ .control = .group, .id = hint.group.serial } else .{});
+    if (c.hits) |hits| hits.add(w, y, start, end, .{ .codepoint = cp, .mods = .{ .ctrl = true } }, if (hint == .group) .{ .control = .group, .id = hint.group.serial } else .{ .id = c.serial });
     return kit.dim(c.pal, w, y, end, ")");
 }
 
@@ -501,7 +504,9 @@ const head_chick_x = 2;
 const head_text_x = head_chick_x + 8 + 3;
 
 /// Paint row `j` of the cell at `y`. The window is the cell's full width.
-pub fn paint(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
+pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
+    var c = ctx;
+    c.serial = b.serial;
     const pal = c.pal;
     switch (b.kind) {
         .bash => return Bash.paint(b, c, w, y, j),
@@ -603,6 +608,33 @@ fn paintHeader(c: Ctx, w: v.Window, y: u16, j: usize) !void {
         1 => _ = pal.write(text, y, 0, try c.a.print("{s} · {s}", .{ h.model, try @import("turn_status.zig").substitute(c.a, i18n.of(c.lang).chat.effort, h.effort) }), .{ .fg = pal.subtle }),
         else => _ = pal.write(text, y, 0, place, .{ .fg = pal.subtle }),
     }
+}
+
+/// Where text starts in a cell: which of its texts, in the order a reader
+/// meets them, and the byte. It survives reflow and appended output.
+pub const Place = struct { part: usize = 0, byte: usize = 0 };
+
+/// The place of `text`, borrowed from a row of `selectable`.
+pub fn placeOf(b: *const Block, text: []const u8) Place {
+    const own = [_][]const u8{ b.preview.items, b.cmd_doc.text.items, b.doc.text.items };
+    for (own, 0..) |whole, part| if (offset(whole, text)) |byte| return .{ .part = part, .byte = byte };
+    if (b.files) |*f| for (f.list.items, 0..) |*file, i| {
+        for ([_][]const u8{ file.shown.items, file.doc.text.items }, 0..) |whole, n| {
+            if (offset(whole, text)) |byte| return .{ .part = own.len + 2 * i + n, .byte = byte };
+        }
+    };
+    return .{};
+}
+
+fn offset(whole: []const u8, text: []const u8) ?usize {
+    const at = @intFromPtr(text.ptr) -% @intFromPtr(whole.ptr);
+    return if (at < whole.len) at else null;
+}
+
+/// Whether both places are in one text. A title without a description is the
+/// start of the command, which shows in full below it when the title is cut.
+pub fn sameText(b: *const Block, x: Place, y: Place) bool {
+    return x.part == y.part or (b.description.len == 0 and x.part < 2 and y.part < 2);
 }
 
 /// The text a reader can select on row `j`, or null for chrome and labels.

@@ -618,6 +618,7 @@ pub const strings: Strings = .{
         .failed = "N 個失敗",
         .expand = "Ctrl+O 展開",
         .collapse = "Ctrl+O 收合",
+        .transcript = "Ctrl+F 開啟對話記錄",
         .move_hint = "Ctrl+B 移到背景執行",
         .move_hint_tmux = "Ctrl+B Ctrl+B 移到背景執行",
         .move_unsupported = "背景工作須使用 Advisor 和 Responses。",

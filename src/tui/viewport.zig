@@ -26,6 +26,8 @@ laid_blocks: usize = 0,
 focus: usize = 0,
 /// Serial of the cell pressed last. A double click stays on one.
 clicked: usize = 0,
+/// Set while the viewer was opened to find.
+find: ?@import("panel/find.zig").Cells = null,
 
 pub fn key(p: *const Viewport, width: u16) Layout {
     return .{ .surface = p.surface, .width = width, .fold = p.fold, .thinking = p.thinking };

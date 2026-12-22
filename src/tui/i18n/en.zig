@@ -618,6 +618,7 @@ pub const strings: Strings = .{
         .failed = "N failed",
         .expand = "Ctrl+O to expand",
         .collapse = "Ctrl+O to collapse",
+        .transcript = "Ctrl+F to open transcript",
         .move_hint = "Ctrl+B to run in background",
         .move_hint_tmux = "Ctrl+B Ctrl+B to run in background",
         .move_unsupported = "Background tasks require Advisor with Responses.",
