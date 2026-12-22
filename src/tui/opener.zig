@@ -127,7 +127,18 @@ pub fn Opener(comptime App: type) type {
                         };
                     } else @import("transcript.zig").scroll(&s.view, &s.view.ui.chat, by);
                 },
-                .move => if (!Frame.syncPointer(s)) return,
+                .move => {
+                    if (!Frame.syncPointer(s)) return;
+                    // OSC 22 alone: don't schedule a new paint for hover.
+                    if (s.held) {
+                        const vx = s.terminal;
+                        const w = s.tty.writer();
+                        try w.print(@import("vaxis").ctlseqs.osc22_mouse_shape, .{@tagName(vx.screen.mouse_shape)});
+                        try w.flush();
+                        vx.screen_last.mouse_shape = vx.screen.mouse_shape;
+                    }
+                    return;
+                },
             }
             s.repaint = true;
         }

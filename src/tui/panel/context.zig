@@ -422,7 +422,7 @@ fn paintRow(c: *const Context, pal: *const theme.Palette, a: A, w: v.Window, y: 
 }
 
 /// Paint the list. `feedback`, when set, takes the footer.
-pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedback: []const u8) !void {
+pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, ui: *const @import("../view.zig")) !void {
     pal.canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
@@ -444,6 +444,7 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedb
         if (y >= bottom) break;
         const active = p == pos;
         const bg = kit.listRow(pal, body, y, active, .default);
+        if (ui.ui.hits) |hits| hits.item(body, y, active, .{ .id = c.at(p) });
         try c.paintRow(pal, a, body, y, cols, c.rows[c.at(p)], p, bg, active);
     }
     if (ledger) {
@@ -455,11 +456,15 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, feedb
         _ = kit.dim(pal, body, footer - 1, x, c.line);
     }
     if (footer == win.height) return;
-    if (feedback.len != 0) {
-        _ = pal.write(body, footer, kit.lead(win.width), try Doc.single(a, feedback), .{ .fg = pal.subtle });
-        return;
-    }
-    kit.footer(pal, win, footer, &.{ "enter open", if (c.ranked) "r file order" else "r by size", "i raw", "y copy" }, &.{"esc"});
+    const words = &@import("../i18n.zig").of(ui.lang).viewer;
+    var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', words.close);
+    if (ui.feedback.items.len != 0) return @import("text_viewer.zig").message(a, &f, ui.feedback.items);
+    f.target = .{ .id = c.current };
+    if (c.chosen() != null) f.key(v.Key.enter, words.open);
+    f.key('r', if (c.ranked) words.file_order else words.by_size);
+    f.key('i', words.raw);
+    f.key('y', words.copy);
+    f.navigation();
 }
 
 /// The row view's header facts: kind, turn, row and size.

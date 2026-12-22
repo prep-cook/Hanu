@@ -132,6 +132,39 @@ pub const Overlay = union(enum) {
         };
     }
 
+    /// Selection has no single keystroke. Resolve it by identity, never by
+    /// screen row. Return true only for keys still addressing the same item.
+    pub fn resolve(o: *Overlay, ui: *View, e: @import("../hit.zig").Entry) !bool {
+        const id = e.target.id;
+        switch (o.*) {
+            .logs => |*p| {
+                if (p.remap != null and e.cp != 'q') return false;
+                if (e.cp == 0) {
+                    for (0..p.count(ui)) |i| if (ui.callAt(p.rawIndex(i)).serial == id) {
+                        p.picker.selected = i;
+                        p.picker.sync(p.count(ui));
+                        break;
+                    };
+                } else if (p.filter.input == null and (e.cp == v.Key.enter or e.cp == 'c')) return o.focusedCall(ui) == id;
+            },
+            .tree => |*p| if (e.cp == 0) {
+                for (p.entries.items, 0..) |entry, i| if (@backingInt(entry.id) == id) {
+                    p.picker.selected = i;
+                    p.picker.sync(p.entries.items.len);
+                    break;
+                };
+            } else if (e.cp == v.Key.enter) return @backingInt(p.entries.items[p.picker.selected].id) == id,
+            .context => |*p| if (e.cp == 0 and id < p.ledger.rows.len) {
+                p.ledger.current = id;
+                p.ledger.list.reveal = true;
+            },
+            .progress => |*p| return p.resolve(ui, e),
+            .pager, .command => if (e.cp == 'b' or e.cp == 'c') return o.focusedCall(ui) == id,
+            else => {},
+        }
+        return e.cp != 0;
+    }
+
     pub fn key(o: *Overlay, ui: *View, k: v.Key, pasted: bool) !Action {
         const esc = k.codepoint == v.Key.escape;
         switch (o.*) {
@@ -227,11 +260,11 @@ pub const Overlay = union(enum) {
             }),
             inline .logs, .tree => |*p| try Picker.render(p, ui, frame, win, pal),
             .context => |*p| switch (p.ledger.open) {
-                .list => try p.ledger.render(frame, win, pal, ui.feedback.items),
+                .list => try p.ledger.render(frame, win, pal, ui),
                 .row => try p.text.render(ui, frame, win, pal, .{ .title = "Context", .badge = try p.ledger.rowFacts(frame), .back = true }),
                 .raw => try p.text.render(ui, frame, win, pal, .{ .title = "Context · working/context.jsonl (read only)", .badge = "snapshot", .back = true }),
             },
-            .command => |*p| try p.text.render(ui, frame, win, pal, .{ .title = "Bash command", .calls = true, .back = p.call.back != null }),
+            .command => |*p| try p.text.render(ui, frame, win, pal, .{ .title = "Bash command", .serial = o.focusedCall(ui) orelse 0, .calls = true, .back = p.call.back != null }),
             .help => |*p| try p.text.render(ui, frame, win, pal, .{ .title = i18n.of(ui.lang).help_title, .marks = &p.marks }),
             .pager => |*p| {
                 const bg = p.source == .background;
@@ -240,7 +273,8 @@ pub const Overlay = union(enum) {
                     .title = if (bg) "Background log pager" else "Bash log pager",
                     .badge = if (p.archive != null) "archive" else if (bg) "no file" else "inline",
                     .calls = back or (!bg and ui.calls.items.len > 1),
-                    .command = !bg,
+                    .command = !bg and o.focusedCall(ui) != null,
+                    .serial = o.focusedCall(ui) orelse 0,
                     .back = back,
                 });
             },

@@ -84,7 +84,7 @@ pub const Logs = struct {
         return if (o.matches) |list| list.items.len else ui.calls.items.len;
     }
 
-    fn rawIndex(o: *const Logs, visible: usize) usize {
+    pub fn rawIndex(o: *const Logs, visible: usize) usize {
         return if (o.matches) |list| list.items[visible] else visible;
     }
 
@@ -206,18 +206,37 @@ pub fn render(data: anytype, ui: *View, frame: A, win: v.Window, pal: *const the
         const row = theme.strip(rows, kit.item_x, rows.width);
         const style: v.Style = .{ .fg = if (active) pal.text else pal.subtle, .bg = bg };
         if (logs) try logRow(ui, frame, row, y, data.rawIndex(i), style, log_cols) else try Doc.label(frame, pal, row, y, data.entries.items[i].label, style, ui.links());
+        if (!logs or data.filter.input == null) if (ui.ui.hits) |hits| {
+            const id = if (logs) ui.callAt(data.rawIndex(i)).serial else @backingInt(data.entries.items[i].id);
+            hits.item(rows, y, active, .{ .id = id });
+        };
         y += 1;
     }
     p.selection.place(port);
     p.selection.paint(pal, win, p);
     if (footer == win.height) return;
-    if (ui.feedback.items.len != 0) return Viewer.message(frame, win, pal, ui.feedback.items);
-    const q = if (logs) try Doc.single(frame, data.query().line.text()) else "";
-    const keys: []const []const u8 = if (!logs) &.{ "↑/↓", "PgUp/PgDn", "Enter selects", "Esc/q close" } else if (data.filter.input != null)
-        &.{ try frame.print("/{s}", .{q}), "# / command / retained output", "Enter apply", "Esc cancel" }
-    else
-        &.{ if (data.only) "f issues" else "f all", try frame.print("/{s} (retained)", .{q}), "↑/↓", "Enter log", "c command", "Esc/q close" };
-    kit.footer(pal, win, footer, keys, &.{});
+    const words = &@import("../i18n.zig").of(ui.lang).viewer;
+    if (logs and data.filter.input != null) {
+        var f = kit.Footer.init(pal, win, footer, ui.ui.hits, v.Key.escape, words.cancel);
+        try Viewer.prompt(frame, &f, words, data.query().line.text(), words.apply);
+        f.add(null, words.retained);
+        return;
+    }
+    var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', words.close);
+    if (ui.feedback.items.len != 0) return Viewer.message(frame, &f, ui.feedback.items);
+    if (n != 0) {
+        f.target = .{ .id = if (logs) ui.callAt(data.rawIndex(p.selected)).serial else @backingInt(data.entries.items[p.selected].id) };
+        f.key(v.Key.enter, if (logs) words.log else words.select);
+        if (logs) f.key('c', words.command);
+    }
+    if (logs) {
+        f.key('/', words.filter);
+        const q = try Doc.single(frame, data.query().line.text());
+        if (q.len != 0) f.add(null, try kit.cut(frame, try frame.print("/{s}", .{q}), @min(24, win.width / 4)));
+        f.key('f', if (data.only) words.all else words.issues);
+        f.add(null, words.retained);
+    }
+    f.navigation();
 }
 
 /// The /logs fact columns: duration, size and line count each right-aligned,

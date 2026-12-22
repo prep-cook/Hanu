@@ -8,6 +8,8 @@ const ListCursor = @import("../list_cursor.zig");
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const theme = @import("../theme.zig");
+const Hit = @import("../hit.zig");
+const i18n = @import("../i18n.zig");
 const kit = @import("../ui.zig");
 const Doc = @import("../render_text.zig");
 const history = @import("../transcript.zig");
@@ -20,6 +22,11 @@ const mem = std.mem;
 const Progress = @This();
 
 pub const Line = struct {
+    fn target(line: Line) Hit.Target {
+        const id = line.task orelse return .{};
+        return .{ .id = id.epoch, .call = id.call, .op = id.op };
+    }
+
     id: []const u8,
     title: []const u8,
     state: kit.Line,
@@ -169,6 +176,24 @@ fn pick(p: *Progress, ids: []const []const u8, i: usize) void {
     p.selected = i;
     p.current = if (i < ids.len) Key.of(ids[i]) else null;
     p.list.reveal = true;
+}
+
+pub fn resolve(p: *Progress, ui: *View, e: Hit.Entry) !bool {
+    const digit = e.cp >= '1' and e.cp <= '9';
+    if (!digit and e.cp != 0 and e.cp != v.Key.enter and e.cp != 'o') return true;
+    var ar = std.heap.ArenaAllocator.init(ui.a);
+    defer ar.deinit();
+    const all = try lines(ar.allocator(), ui, ui.now());
+    for (all.list, 0..) |line, i| {
+        if (!std.meta.eql(line.target(), e.target)) continue;
+        if (digit) return e.cp - '1' == i;
+        if (e.cp != 0) return p.current != null and p.current.?.is(line.id);
+        p.current = Key.of(line.id);
+        p.selected = i;
+        p.list.reveal = true;
+        break;
+    }
+    return false;
 }
 
 pub const Action = enum { none, close };
@@ -359,6 +384,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         if (p.list.at(r, top)) |y| {
             const bg = kit.listRow(pal, body, y, i == p.selected, .default);
             try row(pal, a, body, y, c, line, i, bg);
+            if (ui.ui.hits) |hits| hits.item(body, y, i == p.selected, line.target());
         }
         r += 1;
         if (line.facts) |facts| {
@@ -374,9 +400,24 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         _ = kit.dim(pal, body, y, c.title, try a.print("{d} done", .{all.done}));
     };
     if (footer == win.height) return;
-    const more: []const u8 = if (ui.window_next != null) "pgdn next 100" else if (p.depth != 0) "pgup back 100" else "";
-    const keys: []const []const u8 = &.{ "1-9 jump", "enter open", "o follow", more };
-    kit.footer(pal, win, footer, keys[0 .. keys.len - @intFromBool(more.len == 0)], &.{"esc"});
+    const words = &i18n.of(ui.lang).viewer;
+    var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', words.close);
+    if (p.selected < all.list.len) {
+        f.target = all.list[p.selected].target();
+        f.key(v.Key.enter, words.todos);
+        f.key('o', words.follow);
+    }
+    if (ui.window_next == null and p.depth == 0) f.pages() else {
+        f.key(v.Key.page_down, if (ui.window_next != null) words.next_page else "PgDn");
+        f.key(v.Key.page_up, if (p.depth != 0) words.previous_page else "PgUp");
+    }
+    f.arrows();
+    for (all.list[0..@min(9, all.list.len)], 0..) |line, i| {
+        f.target = line.target();
+        const x = f.x;
+        f.key(@intCast('1' + i), if (i == 0) words.jump else "123456789"[i..][0..1]);
+        if (f.x == x) break;
+    }
 }
 
 /// Read only and live: main's recent cells, or a task's command and the end
@@ -393,11 +434,13 @@ fn renderFollow(a: A, win: v.Window, ui: *View, line: Line, now: i64) !void {
     const body = kit.panel(win).child(.{ .y_off = top, .height = footer - top });
     if (line.task) |id| try taskTail(pal, a, body, ui, line, id, now) else try history.followTail(ui, &ui.ui.progress, a, body);
     if (footer == win.height) return;
-    // The state, then the keys like the list's footer.
-    const room = kit.panel(win);
-    const end = kit.dim(pal, room, footer, kit.lead(win.width), "read-only" ++ kit.glyph.sep ++ "live");
-    const keys = kit.hints(pal, room, footer, end + 2, &.{"[ ] prev/next"}, .default);
-    _ = kit.hintsRight(pal, room, footer, &.{"esc back"}, keys + 2, .default);
+    const words = &i18n.of(ui.lang).viewer;
+    var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', words.quit);
+    f.target = line.target();
+    f.key(v.Key.escape, words.back);
+    f.key('[', words.previous_line);
+    f.key(']', words.next_line);
+    f.add(null, words.live);
 }
 
 /// A background task as one Bash cell: its command, then its last output

@@ -134,8 +134,8 @@ test "progress: running first, then waiting and failed; finished lines fold into
     try t.expectEqual(ui.palette().warning, w.readCell(5, 4).?.style.fg);
     try t.expectEqual(ui.palette().@"error", w.readCell(5, 5).?.style.fg);
     // Footer: key hints left, esc flush right.
-    try t.expect(mem.startsWith(u8, rows[13], "  1-9 jump · enter open · o follow") and mem.endsWith(u8, rows[13], " esc"));
-    try t.expectEqualStrings("c", w.readCell(97, 13).?.char.grapheme);
+    try t.expect(mem.startsWith(u8, rows[13], "  Enter todos · o follow") and mem.endsWith(u8, rows[13], " Esc/q close"));
+    try t.expectEqualStrings("e", w.readCell(97, 13).?.char.grapheme);
 }
 
 test "progress keys: 1-9 jump, arrows select, enter opens one line at a time with its items" {
@@ -275,7 +275,7 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
     try t.expect(ui.ui.progress.anchor == null and ui.ui.progress.fold == .committed);
     var rows = try screenRows(a, w);
     // The header holds the line and its facts from the left margin; the keys
-    // sit in the footer like every other panel's, `esc back` at the right margin.
+    // sit in the footer like every other panel's, `q close` at the right margin.
     try t.expectEqualStrings("  main  split the billing module  1/3 · 1m50s", rows[0]);
     var found = false;
     for (rows[2..11], 2..) |r, y| {
@@ -284,9 +284,9 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
         found = true;
     }
     try t.expect(found);
-    try t.expect(mem.startsWith(u8, rows[11], "  read-only · live  [ ] prev/next"));
-    try t.expect(mem.endsWith(u8, rows[11], "esc back"));
-    try t.expectEqualStrings("k", w.readCell(100 - kit.margin - 1, 11).?.char.grapheme);
+    try t.expect(mem.startsWith(u8, rows[11], "  Esc back · [ prev · ] next · read-only · live"));
+    try t.expect(mem.endsWith(u8, rows[11], "q close"));
+    try t.expectEqualStrings("e", w.readCell(100 - kit.margin - 1, 11).?.char.grapheme);
     _ = p.key(.{ .codepoint = ']' }, &ids, null);
     try t.expectEqual(1, p.selected);
     ui.palette().canvas(w);
@@ -336,8 +336,8 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     var p: Progress = .{};
     try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
     const footer = (try screenRows(a, w))[23];
-    try t.expect(mem.startsWith(u8, footer, "  1-9 jump · enter open · o follow · pgdn next 100"));
-    try t.expect(mem.endsWith(u8, footer, " esc"));
+    try t.expect(mem.startsWith(u8, footer, "  Enter todos · o follow · PgDn next 100"));
+    try t.expect(mem.endsWith(u8, footer, " Esc/q close"));
     try t.expectEqual(w.width - kit.margin, theme.width(footer));
     // PgDn to the end of the window, then once more for the next 100.
     while (!p.at_end) {
@@ -349,7 +349,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     try task_view.setTasks(&ui, .{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 1 });
     try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
     const back = (try screenRows(a, w))[23];
-    try t.expect(mem.find(u8, back, "pgup back 100") != null);
+    try t.expect(mem.find(u8, back, "PgUp back 100") != null);
     try t.expectEqual(w.width - kit.margin, theme.width(back));
     // Running tasks list before an idle main line.
     try t.expectEqualStrings(try rows[100].id.text(a), (try lines(a, &ui, 1000)).list[0].id);

@@ -48,7 +48,8 @@ pub fn Frame(comptime App: type) type {
         pub fn syncPointer(s: *App) bool {
             const mouse = s.pointer orelse return false;
             const uri = if (s.terminal.window().readCell(mouse.col, mouse.row)) |cell| cell.link.uri else "";
-            const shape: v.Mouse.Shape = if (uri.len != 0) .pointer else .default;
+            const map = s.view.ui.hits orelse if (s.hits) |hits| hits.current() else null;
+            const shape: v.Mouse.Shape = if (uri.len != 0 or (map != null and map.?.at(mouse) != null)) .pointer else .default;
             if (s.terminal.screen.mouse_shape == shape) return false;
             s.terminal.setMouseShape(shape);
             return true;
@@ -126,6 +127,8 @@ pub fn Frame(comptime App: type) type {
             try s.view.syncUi();
             const vx = s.terminal;
             const modal = fullWindow(s);
+            errdefer if (s.hits) |hits| hits.invalidate();
+            if (!modal) if (s.hits) |hits| hits.invalidate();
             if (s.view.ui.fullscreen or modal) {
                 if (!vx.state.alt_screen) try enter(s, w, winsize(rows, cols));
                 if (vx.screen.width != cols or vx.screen.height != rows) {
@@ -136,7 +139,9 @@ pub fn Frame(comptime App: type) type {
                 }
                 // In fullscreen restore already put the divider in the transcript.
                 if (s.view.ui.fullscreen) s.page_break = false;
+                defer s.view.ui.hits = null;
                 if (modal) {
+                    if (s.hits) |hits| s.view.ui.hits = hits.begin(vx.window(), s.opened.load(.monotonic));
                     const o = &s.overlay.?;
                     if (o.* == .settings) o.settings.config.busy = s.busy();
                     try o.render(&s.view, a, vx.window(), s.view.palette());
@@ -145,7 +150,12 @@ pub fn Frame(comptime App: type) type {
                     if (panel(s)) |o| try o.render(&s.view, a, vx.window().child(.{ .y_off = panelKeep(o, rows, cols) }), s.view.palette());
                 }
                 _ = syncPointer(s);
-                return vx.render(w);
+                try vx.render(w);
+                if (modal) if (s.hits) |hits| {
+                    try w.flush();
+                    hits.publish();
+                };
+                return;
             }
             if (vx.state.alt_screen) try leaveOverlay(s, w, rows, cols);
             const r = &s.region;

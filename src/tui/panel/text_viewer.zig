@@ -168,6 +168,7 @@ pub const Header = struct {
     marks: ?*Marks = null,
     calls: bool = false,
     command: bool = false,
+    serial: usize = 0,
     back: bool = false,
 };
 
@@ -205,8 +206,15 @@ pub fn viewport(win: v.Window, page: usize, total: usize, x: u16) Selection.View
     return .{ .width = win.width, .y = bottom - height, .height = height, .total = total, .x = x, .inset = kit.marginAt(win.width) };
 }
 
-pub fn message(frame: A, win: v.Window, pal: *const theme.Palette, text: []const u8) !void {
-    _ = pal.write(kit.panel(win), win.height - 1, kit.marginAt(win.width), try Doc.single(frame, text), .{ .fg = pal.subtle });
+pub fn message(frame: A, f: *kit.Footer, text: []const u8) !void {
+    f.add(null, try kit.cut(frame, try Doc.single(frame, text), f.end -| f.x));
+}
+
+pub fn prompt(frame: A, f: *kit.Footer, words: *const i18n.Strings.Viewer, query: []const u8, accept: []const u8) !void {
+    f.key(v.Key.enter, accept);
+    const text = try frame.print("/{s}", .{try Doc.single(frame, query)});
+    f.add(null, try kit.cut(frame, text, f.end -| f.x -| theme.width(kit.glyph.sep)));
+    f.key(v.Key.backspace, words.erase);
 }
 
 pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const theme.Palette, h: Header) !void {
@@ -263,13 +271,26 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     o.selection.place(port);
     o.selection.paint(pal, win, o);
     if (footer == win.height) return;
-    if (ui.feedback.items.len != 0) return message(frame, win, pal, ui.feedback.items);
-    const words = &i18n.of(if (h.marks != null) ui.lang else .en).viewer;
-    if (try o.find.hint(frame, words)) |text| return message(frame, win, pal, text);
-    var keys: std.ArrayList([]const u8) = .empty;
-    if (h.calls) try keys.append(frame, "b calls");
-    if (h.command) try keys.append(frame, "c command");
-    try keys.appendSlice(frame, &.{ words.copy, words.find, words.next });
-    try keys.appendSlice(frame, if (h.back) @as([]const []const u8, &.{ "Esc back", words.quit }) else &.{ "PgUp/PgDn", "Home/End", words.wheel, words.close });
-    kit.footer(pal, win, footer, keys.items, &.{});
+    const words = &i18n.of(ui.lang).viewer;
+    if (o.find.prompt.input) |*q| {
+        var f = kit.Footer.init(pal, win, footer, ui.ui.hits, v.Key.escape, words.cancel);
+        return prompt(frame, &f, words, q.line.text(), words.enter_find);
+    }
+    var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', if (h.back) words.quit else words.close);
+    if (ui.feedback.items.len != 0) return message(frame, &f, ui.feedback.items);
+    if (o.find.statusText(words)) |state| {
+        f.add(null, state);
+        f.add(null, try kit.cut(frame, try frame.print("/{s}", .{try Doc.single(frame, o.find.prompt.query.line.text())}), @min(24, win.width / 4)));
+    }
+    if (o.find.prompt.query.line.len != 0) {
+        f.key('n', if (o.find.status == .limited) words.more else words.next);
+        f.key('N', if (o.find.status == .limited) words.less else words.prev);
+    }
+    f.target = .{ .id = h.serial };
+    if (h.calls) f.key('b', words.calls);
+    if (h.command) f.key('c', words.command);
+    if (h.back) f.key(v.Key.escape, words.back);
+    f.key('y', words.copy);
+    f.key('/', words.find);
+    f.navigation();
 }

@@ -898,12 +898,19 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     try app.decoder.feed(&app, "\x1b[<35;11;3M\x1b[<0;4;3M\x1b[<16;4;3m\x1b[<18;4;3M\x1b[<16;91;91M");
     try t.expect(!app.repaint and app.view.pending.items.len == 0);
     try app.decoder.feed(&app, "\x1b[<35;4;3M");
-    try t.expect(app.repaint and vx.screen.mouse_shape == .pointer);
+    try t.expect(!app.repaint and vx.screen.mouse_shape == .pointer);
     app.repaint = false;
     try app.decoder.feed(&app, "\x1b[<35;3;3M");
     try t.expect(!app.repaint);
     try app.decoder.feed(&app, "\x1b[<35;6;3M");
-    try t.expect(app.repaint and vx.screen.mouse_shape == .default);
+    try t.expect(!app.repaint and vx.screen.mouse_shape == .default);
+    var hits: @import("hit.zig") = .{};
+    app.hits = &hits;
+    try paintHits(&app, frame.allocator(), w);
+    try app.decoder.feed(&app, "\x1b[<35;18;12M");
+    try t.expect(!app.repaint and vx.screen.mouse_shape == .pointer);
+    try app.decoder.feed(&app, "\x1b[<35;1;12M");
+    try t.expect(!app.repaint and vx.screen.mouse_shape == .default);
     app.view.clearHistory(); // no document left when a late click arrives
     try app.decoder.feed(&app, "\x1b[<16;4;3M");
 
@@ -4599,6 +4606,8 @@ fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
     s.tty = &tty;
     const view = &s.view;
     view.io.vtable = &clock;
+    var hits: @import("hit.zig") = .{};
+    s.hits = &hits;
     view.session_id = "inline-test";
     view.reduced_motion = true;
     _ = try view.block(.header, "", false);
@@ -5078,4 +5087,80 @@ test "API key edits and rejected pastes never reach history, undo, transcript co
     try t.expectEqual(0, s.editor.undo.items.len);
     try t.expectEqual(0, s.editor.bytes.items.len);
     try t.expectEqual(0, s.view.pending.items.len);
+}
+
+fn paintHits(app: *App, a: A, win: v.Window) !void {
+    app.view.ui.hits = app.hits.?.begin(win, app.opened.load(.monotonic));
+    defer app.view.ui.hits = null;
+    try app.overlay.?.render(&app.view, a, win, app.view.palette());
+    app.hits.?.publish();
+}
+
+test "painted clicks require a current same-cell release and survive cosmetic frames only" {
+    const t = std.testing;
+    const Hit = @import("hit.zig");
+    var hits: Hit = .{};
+    var app = testApp(undefined);
+    app.hits = &hits;
+    defer app.view.deinit();
+    defer app.closeOverlay();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try Frame.sheet(a, 80, 12);
+    app.overlay = .{ .help = .{} };
+    const down = "\x1b[<0;78;12M";
+    const up = "\x1b[<0;78;12m";
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, down ++ "\x1b[<0;77;12m" ++ down ++ "\x1b[<32;79;12M" ++ up);
+    try app.decoder.feed(&app, down ++ "\x1b[O" ++ up);
+    try app.decoder.feed(&app, down ++ "\x1b[200~" ++ down ++ up ++ "\x1b[201~" ++ up);
+    try t.expect(app.overlay.? == .help);
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, down);
+    try paintHits(&app, a, w.child(.{ .height = 10 }));
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, up ++ down);
+    app.closeOverlay();
+    app.overlay = .{ .help = .{} };
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, up);
+    try t.expect(app.overlay.? == .help);
+    try app.decoder.feed(&app, down);
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, up);
+    try t.expect(app.overlay == null);
+}
+
+test "logs: the original serial must survive, first click picks and the second opens" {
+    const t = std.testing;
+    const Hit = @import("hit.zig");
+    var hits: Hit = .{};
+    var engine: rt = undefined;
+    var app = testApp(&engine);
+    app.hits = &hits;
+    defer app.view.deinit();
+    defer app.closeOverlay();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try Frame.sheet(a, 100, 12);
+    for ([_][]const u8{ "one", "two" }) |id| {
+        try projection.update(&app.view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+        try projection.update(&app.view, .{ .tool_summary = .{ .id = id, .output = id, .bytes = 3, .code = 0, .failed = false, .ms = 1 } });
+    }
+    app.overlay = .{ .logs = .init(0, null) };
+    const down = "\x1b[<0;4;4M";
+    const up = "\x1b[<0;4;4m";
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, down);
+    std.mem.swap(usize, &app.view.calls.items[0], &app.view.calls.items[1]);
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, up);
+    try t.expectEqual(0, app.overlay.?.logs.picker.selected);
+    try app.decoder.feed(&app, down ++ up ++ down ++ up); // no second action on the old map
+    try t.expectEqual(1, app.overlay.?.logs.picker.selected);
+    try paintHits(&app, a, w);
+    try app.decoder.feed(&app, down ++ up);
+    try t.expectEqualStrings("one", app.overlay.?.pager.text.body.text.items);
 }

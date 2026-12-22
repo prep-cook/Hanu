@@ -189,17 +189,14 @@ pub fn seek(f: *Find, a: A, body: *Doc, archive: ?*Archive, info: *Doc, start: u
     }
 }
 
-pub fn hint(f: *const Find, a: A, words: *const i18n.Strings.Viewer) !?[]const u8 {
-    if (f.prompt.input) |*q| return try a.print(" /{s}  · {s} · {s}", .{ q.line.text(), words.enter_find, words.cancel });
-    const state = switch (f.status) {
-        .idle => return null,
+pub fn statusText(f: *const Find, words: *const i18n.Strings.Viewer) ?[]const u8 {
+    return switch (f.status) {
+        .idle => null,
         .found => words.match,
         .wrapped => words.wrapped,
         .missing => words.missing,
-        // Only an archive scan stops here, and only the pager reads archives.
-        .limited => return " 16 MiB limit · n/N continue · q close",
+        .limited => words.limit,
     };
-    return try a.print(" {s} · /{s} · {s} · {s}", .{ state, f.prompt.query.line.text(), words.next, words.quit });
 }
 
 pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u16, text: []const u8, row: Doc.Row) void {
