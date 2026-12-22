@@ -226,12 +226,18 @@ pub fn Replay(comptime Session: type) type {
             return .{ .io = io, .gpa = a, .dir = dir, .journal = log, .blobs = blobs, .working = working, .meta_mem = .init(a) };
         }
 
-        /// Check the immutable first record before reserving a fork, without locking the writer.
-        pub fn checkEnvironment(a: A, io: Io, dir: Io.Dir, hash: m.BlobHash) !void {
+        /// Read the immutable root without locking a live fork source. Recovery
+        /// checks the computed fingerprint again under the writer lock.
+        pub fn inspectEnvironment(a: A, arena: A, io: Io, dir: Io.Dir) !struct { hash: m.BlobHash, names: []const []const u8 } {
             var s = try handles(a, io, dir, .inspect);
             defer s.close();
             _ = try scanJournal(&s, a, .root, null);
-            try checkRoot(&s, hash);
+            try checkRoot(&s, null);
+            const root = s.nodes.items[0].kind.session_init;
+            if (root.key_names.len > 4) return error.InvalidNode;
+            const names = try arena.alloc([]const u8, root.key_names.len);
+            for (names, root.key_names) |*out, name| out.* = try arena.dupe(u8, name);
+            return .{ .hash = root.base_env_hash, .names = names };
         }
 
         fn checkRoot(s: *const Session, hash: ?m.BlobHash) !void {

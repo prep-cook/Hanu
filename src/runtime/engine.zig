@@ -28,7 +28,7 @@ pub const taskRequest = m.task.request;
 pub const openArchiveAt = Store.openArchiveAt;
 pub const Identity = Store.Identity;
 pub const inspectIdentity = Store.inspectIdentity;
-pub const checkEnvironment = Store.checkEnvironment;
+pub const inspectEnvironment = Store.inspectEnvironment;
 pub const ForkFailure = Store.ForkFailure;
 pub const fork = Store.fork;
 pub const worktreeRoot = project_instructions.worktreeRoot;
@@ -53,7 +53,7 @@ pub const Options = struct {
     live_steering: bool = false,
     defer_navigation: bool = false,
     identity: Identity = .{},
-    legacy_hash: ?m.BlobHash = null,
+    resume_hash: ?m.BlobHash = null,
     private_env: []const []const u8 = &.{},
     worker_env: []const m.EnvEntry = &.{},
     parent_ledger: ?[]const u8 = null,
@@ -290,13 +290,8 @@ retry_buf: [provider.segment.Failure.description_limit + 40]u8 = undefined,
 provider_error: ?[]const u8 = null,
 budget: m.Budget,
 
-pub fn baseHash(a: A, base: *const std.process.Environ.Map, identity: Identity, legacy: ?m.BlobHash) !m.BlobHash {
-    if (identity.env_hash_version == 1) return legacy orelse error.BaseEnvironmentMismatch;
-    return fingerprint(a, base);
-}
-
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
-    const hash = try baseHash(a, base, opts.identity, opts.legacy_hash);
+    const hash = opts.resume_hash orelse try fingerprint(a, base);
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     exec.TurnDiff.sweep(io);
@@ -313,6 +308,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         session = try Store.create(a, io, dir, git, .{
             .initial_shell = .{ .cwd = cwd },
             .base_env_hash = hash,
+            .key_names = opts.private_env,
             .model = opts.model,
             .prompt_hash = m.BlobHash.of(prompt),
         }, opts.identity.role);

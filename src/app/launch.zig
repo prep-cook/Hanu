@@ -179,14 +179,26 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const parent = cfg.settings.api_key_env;
     const gateway: []const []const u8 = if (source) |name| &.{ parent, name } else &.{parent};
     const credentials = cfg.settings.credentialNames();
-    const private: []const []const u8 = if (source) |name| &(credentials ++ [_][]const u8{name}) else &credentials;
-    // Version 1 counted AA variables in the digest, never in Bash.
-    var base = try runtime.baseEnvironment(arena, init.environ_map, gateway);
-    const legacy = if (identity.env_hash_version == 1) try runtime.fingerprint(init.gpa, &base) else null;
-    _ = base.swapRemove(config.schema.default_aa_env);
-    _ = base.swapRemove(cfg.settings.aa_api_key_env);
+    const current: []const []const u8 = if (source) |name| &(credentials ++ [_][]const u8{name}) else &credentials;
+    const recorded = if (resumed) |d| try runtime.inspectEnvironment(init.gpa, arena, init.io, d) else null;
+    const names = if (recorded) |r| r.names else &.{};
+    const private = try std.mem.concat(arena, []const u8, &.{ names, current });
+    // Version 1 counted AA variables. Roots without names use today's exclusions.
+    const v1 = identity.env_hash_version == 1;
+    var base = try runtime.baseEnvironment(arena, init.environ_map, if (v1) gateway else if (names.len != 0) names else current);
+    const first = if (recorded != null) try runtime.fingerprint(init.gpa, &base) else null;
+    // Always filter both sets for children, including when a pre-existing
+    // variable contributed to the original fingerprint and now holds a key.
+    for (private) |name| _ = base.swapRemove(name);
+    const resume_hash = if (recorded) |r| matched: {
+        if (first.?.eql(r.hash)) break :matched first.?;
+        if (!v1 and names.len != 0) {
+            const retry = try runtime.fingerprint(init.gpa, &base);
+            if (retry.eql(r.hash)) break :matched retry;
+        }
+        return error.BaseEnvironmentMismatch;
+    } else null;
     if (entry.api == null or entry.api == .unknown) std.log.warn("API unconfirmed; assuming Responses", .{});
-    if (parsed.fork) try runtime.checkEnvironment(init.gpa, init.io, resumed.?, try runtime.baseHash(init.gpa, &base, identity, legacy));
     const creating = session == null or parsed.fork;
     const id = if (creating) parsed.new_id orelse try runtime.inventory.newId(arena, init.io) else session.?;
     launch.sid = id;
@@ -250,7 +262,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .store = cfg.settings.store,
         .skills = lines,
         .identity = identity,
-        .legacy_hash = legacy,
+        .resume_hash = resume_hash,
         .private_env = private,
         .worker_env = if (worker) |value| &.{
             .{ .key = "HANU_API_KEY_ENV", .value = "HANU_WORKER_KEY" },

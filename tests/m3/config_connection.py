@@ -177,6 +177,47 @@ def provider_change():
     print('PASS provider change through filtered catalog, Messages limit, three-file save and Later')
 
 
+def variable_change():
+    from unittest.mock import patch
+    from fixture import answer, complete, locate, tool
+
+    def reply(body, i, conn):
+        if i % 2:
+            cmd = 'test -z "${OLD_KEY+x}${NEXT_KEY+x}${HANU_API_KEY+x}" && touch private'
+            return [complete(str(i), tool(str(i), cmd))], False
+        return [complete(str(i), answer('done'))], False
+
+    for sid, name in [('restart', 'HANU_API_KEY'), ('existing', 'NEXT_KEY'), ('later', 'NEXT_KEY')]:
+        with patch.dict(os.environ, OLD_KEY='old-fixture', OTHER='stable'), Lab(sid, reply) as lab:
+            if sid != 'later':
+                os.environ[name] = 'fixture-only'
+            CONFIG.write_text(json.dumps(dict(api_key_env='OLD_KEY', base_url=lab.base_url)))
+            with Terminal(sid, ['--session-id', sid]) as t:
+                seq = HOME + DOWN*2 + b'\r' + HOME + b'\x1b[3~'*7 + name.encode() + b'\r'
+                keys(t, b'/config\r' + seq + REVIEW, 'Enter save')
+                keys(t, b'\r', 'Restart now')
+                if sid == 'restart':
+                    at = len(t.raw)
+                    os.write(t.fd, DOWN + b'\r')
+                    t.until(at, [t.osc('idle')])
+                    keys(t, b'/status\r', 'env HANU_API_KEY')
+                else:
+                    keys(t, b'\r\x1b[Z', 'env OLD_KEY')
+                close(t)
+            os.environ[name] = 'fixture-only'
+            resume = ['--resume', sid, '--json-events']
+            for extra in ([], ['--fork', '--session-id', sid+'-copy']):
+                with patch.dict(os.environ, OTHER='different'):
+                    failed, = lab.cli(*resume, *extra, code=1)
+                    assert failed['start_error']['code'] == 'BaseEnvironmentMismatch'
+                lab.cli(*resume, *extra, '-p', 'check')
+                (project/'private').unlink()
+            journal = (locate(sid)/'session.jsonl').read_bytes()
+            assert b'old-fixture' not in journal + t.raw and b'fixture-only' not in journal + t.raw
+            assert 'OLD_KEY' in json.loads(journal.splitlines()[0])['nodes'][0]['kind']['session_init']['key_names']
+    print('PASS key variable changes: Restart now, Later, resume, fork and private Bash environment')
+
+
 def main():
     setup()
     del os.environ['HANU_API_KEY']
@@ -232,6 +273,7 @@ def main():
     model_edit()
     provider_change()
     route_matrix()
+    variable_change()
     print('PASS Config Save, Replace, Remove, Later, Restart now, model prices and isolation')
 
 

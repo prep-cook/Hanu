@@ -602,6 +602,19 @@ pub const SessionInit = struct {
     base_env_hash: BlobHash,
     model: []const u8,
     prompt_hash: BlobHash,
+    key_names: []const []const u8 = &.{},
+
+    // Old roots must still serialize to exactly the bytes their checksum covers.
+    pub fn jsonStringify(root: SessionInit, j: *std.json.Stringify) !void {
+        try j.beginObject();
+        inline for (@typeInfo(SessionInit).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "key_names") or root.key_names.len != 0) {
+                try j.objectField(field);
+                try j.write(@field(root, field));
+            }
+        }
+        try j.endObject();
+    }
 };
 
 pub const ModelTurn = struct {

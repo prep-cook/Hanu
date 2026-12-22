@@ -57,6 +57,8 @@
 
 启动指纹包含 `PATH` 和 `HOME`，但不包含终端、窗格、窗口和连接相关变量，例如 `TERM`、`TMUX_PANE`、`WINDOWID`、`DISPLAY`、`SSH_TTY`、`SSH_CONNECTION`、`SSH_AUTH_SOCK` 和 `MOSH_*`。恢复后的命令继承当前值，除非 shell delta 覆盖它们。
 
+新会话在 `base_env_hash` 旁的 `session_init.key_names` 中记录最多四个排除的密钥变量名：父进程、可选的 worker 来源、默认和配置的 AA 变量。不记录变量值或值的哈希。恢复会话或执行 `--fork` 时，先排除已记录的变量。指纹不符时，再同时排除当前配置的密钥变量，重试一次。仍不匹配则拒绝启动。子进程不会继承这两组变量，即使 shell 增量中含有同名变量。分叉保留源会话的根节点。旧会话未记录变量名，沿用下文的指纹规则。
+
 两个前端每次启动时都在启动目录探测一次 Git，包括 `-c`、`--resume` 和 `/resume` 重启。`meta.json` 只保留这些最新值。轮次和目录变化从不刷新它们：
 
 - `git_branch`：最近一次启动的短分支名。首次提交前 `git symbolic-ref` 也可用。分离的 HEAD 给出空分支。
