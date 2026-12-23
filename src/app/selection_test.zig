@@ -2,6 +2,7 @@ const std = @import("std");
 const config = @import("config");
 const Adapter = @import("settings.zig");
 const Model = @import("tui").ModelChoice;
+const Panel = @import("tui").Config;
 const rt = @import("hanu_runtime");
 const t = std.testing;
 const Text = []const u8;
@@ -786,8 +787,17 @@ test "a user file others can change is named when the model list or settings loa
         var hint: ?config.files.Refusal = null;
         try t.expect(std.meta.isError(svc.load(svc.ctx, f.a(), live, null, &hint)));
         try t.expectEqualDeep(want, hint.?);
-        hint = null;
-        try t.expect(std.meta.isError(settings.apply(settings.ctx, f.a(), .{ .hint = &hint })));
-        try t.expectEqualDeep(want, hint.?);
+        const list = [_]Panel.Change{.{ .key = "skills_dirs", .entries = &.{} }};
+        for ([_]Panel.Request{
+            .{},
+            .{ .action = .stage, .changes = &list },
+            .{ .action = .stage, .connection = .{ .edit = .{ .add = true, .name = "new", .url = "https://new.invalid", .variable = "NEW_KEY" } } },
+        }) |request| {
+            hint = null;
+            var req = request;
+            req.hint = &hint;
+            try t.expect(std.meta.isError(settings.apply(settings.ctx, f.a(), req)));
+            try t.expectEqualDeep(want, hint.?);
+        }
     }
 }
