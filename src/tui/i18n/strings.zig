@@ -607,6 +607,11 @@ pub const Images = struct {
     too_many: []const u8,
     /// As `too_many`, counting the images already sent.
     session: []const u8,
+    command: []const u8,
+    reading: []const u8,
+    none: []const u8,
+    no_answer: []const u8,
+    no_tool: []const u8,
 };
 
 pub const Shell = struct {

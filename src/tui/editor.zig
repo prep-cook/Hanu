@@ -61,6 +61,8 @@ pub const Editor = struct {
     pastes: std.ArrayList(Paste) = .empty,
     pasted_bytes: usize = 0,
     image_bytes: usize = 0,
+    /// Goes up when another text replaces the draft.
+    drafts: u32 = 0,
     /// The language of the image labels.
     lang: m.Language = .en,
     /// Bytes the placeholders in the draft add once expanded.
@@ -101,6 +103,7 @@ pub const Editor = struct {
     }
 
     pub fn clear(e: *Editor, a: A) void {
+        e.drafts +%= 1;
         e.detach(a);
         e.forget(a);
         e.bytes.clearRetainingCapacity();
@@ -135,6 +138,7 @@ pub const Editor = struct {
         errdefer e.detach(a);
         e.forget(a);
         try e.bytes.replaceRange(a, 0, e.bytes.items.len, e.history.items[index]);
+        e.drafts +%= 1;
         e.draft.?.index = index;
         e.cursor = e.own(0, e.bytes.items.len);
         e.extra = 0;
@@ -153,6 +157,7 @@ pub const Editor = struct {
         if (d.index + 1 < e.history.items.len) return e.jump(a, d.index + 1);
         e.forget(a);
         e.bytes.replaceRangeAssumeCapacity(0, e.bytes.items.len, d.text);
+        e.drafts +%= 1;
         e.cursor = d.cursor;
         e.extra = e.extraIn(e.bytes.items);
         e.detach(a);

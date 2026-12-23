@@ -1,4 +1,4 @@
-//! Images for the composer: a paste that names image files, and the images' labels.
+//! Images for the composer: a paste that names image files, a picture in the clipboard, and the images' labels.
 
 const std = @import("std");
 const m = @import("hanu_model");
@@ -11,6 +11,8 @@ const mem = std.mem;
 const path_limit = 4096;
 /// How long a paste waits for its files. After that it is text.
 const wait: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
+/// How long the programs that read the clipboard have together.
+const clip_wait: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
 pub fn free(a: A, list: []const []const u8) void {
     for (list) |bytes| a.free(bytes);
@@ -88,12 +90,14 @@ fn word(a: A, line: []const u8, at: *usize) !?[]const u8 {
     return out.items;
 }
 
-/// Opens `path` if it is a regular PNG or JPEG file by its first bytes.
+/// Opens `path` if it is a regular PNG or JPEG file by its first bytes. A terminal
+/// writes a dropped file's full path; any other word is text and never looked up.
 fn open(a: A, io: Io, home: []const u8, path: []const u8) !Io.File {
     const name = if (mem.cutPrefix(u8, path, "file://")) |url| blk: {
         const local = mem.cutPrefix(u8, url, "localhost") orelse url;
         break :blk std.Uri.percentDecodeInPlace(try a.dupe(u8, local));
     } else if (mem.cutPrefix(u8, path, "~/")) |rest| try a.print("{s}/{s}", .{ home, rest }) else path;
+    if (!Io.Dir.path.isAbsolute(name)) return error.NotImages;
     // The standard library panics on a name this long instead of refusing it.
     var names = mem.tokenizeScalar(u8, name, '/');
     while (names.next()) |part| if (part.len > 255) return error.NotImages;
@@ -119,7 +123,7 @@ fn read(a: A, tmp: A, io: Io, home: []const u8, text: []const u8, used: usize) !
         if (open(tmp, io, home, line)) |file| {
             files.appendAssumeCapacity(file);
             continue;
-        } else |_| {}
+        } else |err| if (err == error.Canceled) return err;
         var at: usize = 0;
         while (try word(tmp, line, &at)) |path| {
             try files.ensureUnusedCapacity(tmp, 1);
@@ -145,12 +149,56 @@ fn read(a: A, tmp: A, io: Io, home: []const u8, text: []const u8, used: usize) !
     return images;
 }
 
+pub const Tools = []const []const []const u8;
+pub const mac: Tools = &.{&.{ "osascript", "-e", "the clipboard as «class PNGf»" }};
+pub const linux: Tools = &.{
+    &.{ "wl-paste", "--type", "image/png" },
+    &.{ "wl-paste", "--type", "image/jpeg" },
+    &.{ "xclip", "-selection", "clipboard", "-o", "-t", "image/png" },
+    &.{ "xclip", "-selection", "clipboard", "-o", "-t", "image/jpeg" },
+};
+
+/// The picture that the first of `tools` finds in the clipboard. Memory as for `read`.
+pub fn clip(a: A, tmp: A, io: Io, env: *const std.process.Environ.Map, tools: Tools, used: usize, limit: Io.Timeout) ![]const []u8 {
+    const timeout = limit.toDeadline(io);
+    var found = false;
+    for (tools) |tool| {
+        const out = std.process.run(tmp, io, .{
+            .argv = try mem.concat(tmp, []const u8, &.{ &.{"/usr/bin/env"}, tool }), // searches PATH
+            .environ_map = env, // without the provider key
+            .cwd = .{ .path = "/" }, // PATH can name the current directory
+            .stdout_limit = .limited(2 * m.Image.max_bytes + 64), // osascript prints hex
+            .stderr_limit = .limited(64 * 1024),
+            .timeout = timeout,
+        }) catch |err| return if (err == error.StreamTooLong) error.ImageTooLarge else err;
+        if (out.term != .exited or out.term.exited != 127) found = true;
+        if (!out.term.success()) continue;
+        const bytes = if (mem.cutPrefix(u8, out.stdout, "«data PNGf")) |hex|
+            std.fmt.hexToBytes(out.stdout, mem.sliceTo(hex, 0xc2)) catch continue
+        else
+            out.stdout;
+        if (m.Image.typeOf(bytes) == null) continue;
+        if (bytes.len > m.Image.max_bytes) return error.ImageTooLarge;
+        if (bytes.len > m.Image.max_replay -| used) return error.TooManyImageBytes;
+        const images = try a.alloc([]u8, 1);
+        errdefer a.free(images);
+        images[0] = try a.dupe(u8, bytes);
+        return images;
+    }
+    return if (found) error.NoPicture else error.NoTool;
+}
+
 pub fn Input(comptime App: type) type {
     return struct {
+        const Worker = @import("worker.zig").Worker(App);
+
         /// One read off the TTY thread. It can outlast the paste that asked for it.
         pub const Job = struct {
             s: *App,
-            text: []u8,
+            /// The paste, or null to read the clipboard, which wakes the TTY when done.
+            text: ?[]u8,
+            /// The draft that asked, by `Editor.drafts`.
+            draft: u32,
             used: usize = 0,
             result: anyerror![]const []u8 = error.Canceled,
             done: Io.Event = .unset,
@@ -158,15 +206,21 @@ pub fn Input(comptime App: type) type {
 
             fn run(job: *Job) void {
                 const s = job.s;
-                defer job.done.set(s.io);
+                defer {
+                    job.done.set(s.io);
+                    if (job.text == null) s.wake();
+                }
                 var tmp = std.heap.ArenaAllocator.init(s.a);
                 defer tmp.deinit();
-                job.result = read(s.a, tmp.allocator(), s.io, s.view.home_dir, job.text, job.used);
+                job.result = if (job.text) |text|
+                    read(s.a, tmp.allocator(), s.io, s.view.home_dir, text, job.used)
+                else
+                    clip(s.a, tmp.allocator(), s.io, s.engine.base, if (@import("builtin").os.tag == .macos) mac else linux, job.used, clip_wait);
             }
 
             fn deinit(job: *Job) void {
                 if (job.result) |images| free(job.s.a, images) else |_| {}
-                job.s.a.free(job.text);
+                if (job.text) |text| job.s.a.free(text);
                 job.s.a.destroy(job);
             }
         };
@@ -175,28 +229,85 @@ pub fn Input(comptime App: type) type {
         /// and nothing else. False leaves it to the editor as text.
         pub fn paste(s: *App) !bool {
             const text = (s.editor.paste orelse return false).items;
-            const draft = s.editor.bytes.items;
             // A command takes the path itself.
-            if (text.len == 0 or text.len > path_limit or mem.startsWith(u8, draft, "!") or mem.startsWith(u8, draft, "/")) return false;
+            if (text.len == 0 or text.len > path_limit or inCommand(s)) return false;
+            try deliver(s);
+            if (!try start(s, text)) return false;
+            const job = s.reading.?;
+            job.done.waitTimeout(s.io, wait) catch |err| return if (err == error.Timeout) false else err;
+            defer stop(s);
+            if (!try take(s, job)) return false;
+            s.editor.dropPaste(s.a);
+            return true;
+        }
+
+        /// Ctrl+V: read the clipboard of this computer. `deliver` puts the picture in the draft.
+        pub fn clipboard(s: *App) !void {
+            const words = &i18n.of(s.view.lang).images;
+            if (inCommand(s)) return s.note(words.command);
+            try deliver(s);
+            const reading = try start(s, null) or try awaited(s);
+            try s.note(if (reading) words.reading else words.no_answer);
+        }
+
+        fn inCommand(s: *App) bool {
+            return mem.startsWith(u8, s.editor.bytes.items, "!") or mem.startsWith(u8, s.editor.bytes.items, "/");
+        }
+
+        /// Whether a picture from the clipboard is still to come for this draft.
+        pub fn awaited(s: *App) !bool {
+            try deliver(s);
+            return if (s.reading) |job| job.text == null and job.draft == s.editor.drafts else false;
+        }
+
+        /// Put a picture that the clipboard has answered with at the cursor.
+        pub fn deliver(s: *App) !void {
+            const job = s.reading orelse return;
+            if (job.text != null or !job.done.isSet()) return;
+            defer stop(s);
+            s.repaint = true;
+            const words = &i18n.of(s.view.lang).images;
+            {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                Worker.receiveEdit(s); // a recalled message replaces the draft
+                if (job.draft == s.editor.drafts) s.loan = null; // as a paste
+            }
+            try s.note("");
+            if (job.draft != s.editor.drafts) return;
+            if (inCommand(s)) return s.note(words.command);
+            if (!try take(s, job)) try s.note(if (job.result) |_| words.too_many else |err| switch (err) {
+                error.NoTool => words.no_tool,
+                error.Timeout => words.no_answer,
+                else => words.none,
+            });
+        }
+
+        /// Read `text`'s files, or the clipboard. False while an earlier read goes on.
+        fn start(s: *App, text: ?[]const u8) !bool {
             if (s.reading) |job| {
-                if (!job.done.isSet()) return false;
+                const stale = job.text == null and job.draft != s.editor.drafts;
+                if (!stale and !job.done.isSet()) return false;
                 stop(s);
             }
             const files = try s.editor.images(s.a);
             defer s.a.free(files);
             const job = try s.a.create(Job);
-            job.* = .{ .s = s, .text = s.a.dupe(u8, text) catch |err| {
+            job.* = .{ .s = s, .draft = s.editor.drafts, .text = if (text) |b| s.a.dupe(u8, b) catch |err| {
                 s.a.destroy(job);
                 return err;
-            } };
+            } else null };
             for (files) |bytes| job.used += bytes.len;
             job.task = s.io.concurrent(Job.run, .{job}) catch {
                 job.deinit();
                 return false;
             };
             s.reading = job;
-            job.done.waitTimeout(s.io, wait) catch |err| return if (err == error.Timeout) false else err;
-            defer stop(s);
+            return true;
+        }
+
+        /// Move the images read into the draft, or say why not. False: nothing done or said.
+        fn take(s: *App, job: *Job) !bool {
             const words = &i18n.of(s.view.lang).images;
             const images = job.result catch |err| {
                 try s.note(switch (err) {
@@ -204,13 +315,11 @@ pub fn Input(comptime App: type) type {
                     error.TooManyImageBytes => words.too_many,
                     else => return false,
                 });
-                s.editor.dropPaste(s.a);
                 return true;
             };
             if (!try s.editor.attach(s.a, images)) return false;
             job.result = error.Canceled; // the draft owns the images now
             s.a.free(images);
-            s.editor.dropPaste(s.a);
             return true;
         }
 

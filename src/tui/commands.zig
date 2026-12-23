@@ -203,6 +203,7 @@ pub fn Commands(comptime App: type) type {
             var room = s.engine.imageRoom(ar.allocator()) catch |err| return if (err == error.TooManyImageBytes) s.note(words.session) else Worker.refusal(s, err);
             for (files) |bytes| room = std.math.sub(usize, room, bytes.len) catch return s.note(words.session);
             try Worker.startTurn(s, .human, text, files);
+            if (s.engine.opts.link.key.len == 0) return; // the turn says why it sends nothing
             try s.editor.remember(s.a, try image_input.withoutLabels(ar.allocator(), text, files.len));
             s.editor.clear(s.a);
         }

@@ -29,11 +29,20 @@ const Rig = struct {
     s: App,
     sent: ?struct { text: []const u8, images: []const m.Image } = null,
 
+    /// A program on the runtime's PATH.
+    fn program(r: *Rig, name: []const u8, script: []const u8) !void {
+        const a = r.ar.allocator();
+        const file = try r.tmp.dir.createFile(t.io, name, .{ .permissions = .executable_file });
+        defer file.close(t.io);
+        try file.writeStreamingAll(t.io, try a.print("#!/bin/sh\ncd '{s}'\n{s}\n", .{ r.dir, script }));
+    }
+
     fn init(r: *Rig) !void {
         r.* = .{ .tmp = t.tmpDir(.{}), .ar = .init(t.allocator), .dir = undefined, .env = undefined, .engine = undefined, .s = undefined };
         const a = r.ar.allocator();
         r.dir = try r.tmp.dir.realPathFileAlloc(t.io, ".", a);
         r.env = .init(a);
+        try r.env.put("PATH", r.dir);
         for ([_][2][]const u8{ .{ "my shot.png", png ++ "a" }, .{ "it's.txt", jpeg }, .{ "note.png", "text" } }) |file|
             try r.tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
         r.engine = try rt.init(t.allocator, t.io, r.tmp.dir, &r.env, "/", .{
@@ -132,6 +141,12 @@ test "a paste becomes chips only if it names PNG or JPEG files and nothing else"
         try r.paste(text, "");
         try t.expect(!r.s.editor.hasImage());
         try t.expectEqualStrings(try std.mem.replaceOwned(u8, r.ar.allocator(), text, "@", r.dir), try r.draft());
+        r.s.editor.clear(r.s.a);
+    }
+    // A name that is not a full path stays text, even if the file is there.
+    for ([_][]const u8{ "", "file://" }) |scheme| {
+        try r.paste(try r.ar.allocator().print("{s}.zig-cache/tmp/{s}/it's.txt", .{ scheme, r.tmp.sub_path }), "");
+        try t.expect(!r.s.editor.hasImage());
         r.s.editor.clear(r.s.a);
     }
     // A command takes the path itself.
@@ -328,4 +343,127 @@ test "a refused draft keeps its text and images" {
     try s.decoder.feed(s, "\r");
     try t.expectEqualStrings(words.session, s.view.hint.items);
     try t.expectEqualStrings("[Image #1] now", try r.draft());
+}
+
+test "a draft with an image stays when there is no key to send it with" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    r.engine.opts.link.key = "";
+    try r.paste("@/my shot.png", " now\r");
+    r.finish();
+    try t.expect(r.sent == null);
+    try t.expectEqualStrings("[Image #1] now", try r.draft());
+}
+
+test "a picture that arrives after its draft was replaced is dropped" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const s = &r.s;
+    for ([_][]const u8{ "osascript", "wl-paste" }, [_][]const u8{ hex, "/bin/cat 'my shot.png'" }) |name, show|
+        try r.program(name, try r.ar.allocator().print("while [ ! -e go ]; do /bin/sleep 0.01; done; {s}", .{show}));
+    try s.editor.remember(s.a, "earlier");
+    // Ctrl+C clears the draft, Up and Down recall another, and a queued message
+    // can return to an empty one. Enter waits for none of them.
+    for ([_][]const u8{ "old\x16\x03new", "old\x16\x1b[A", "old\x1b[A\x16\x1b[B", "\x16" }, [_][]const u8{ "new", "earlier", "old", "queued" }) |keys, left| {
+        try s.decoder.feed(s, keys);
+        if (left[0] == 'q') {
+            try s.editor.bytes.ensureTotalCapacity(s.a, Editor.limit);
+            @memcpy(s.editor.bytes.allocatedSlice()[0..left.len], left);
+            s.received = left.len;
+        } else try t.expect(!try Images.awaited(s));
+        try r.tmp.dir.writeFile(t.io, .{ .sub_path = "go", .data = "" });
+        try s.reading.?.done.wait(t.io);
+        try Images.deliver(s);
+        try t.expect(s.reading == null and s.view.hint.items.len == 0);
+        try t.expectEqualStrings(left, try r.draft());
+        s.editor.clear(s.a);
+        try r.tmp.dir.deleteFile(t.io, "go");
+    }
+    // Ctrl+V in the new draft starts again at once.
+    try s.decoder.feed(s, "old\x16\x03new\x16");
+    try t.expect(try Images.awaited(s));
+    try r.tmp.dir.writeFile(t.io, .{ .sub_path = "go", .data = "" });
+    try s.reading.?.done.wait(t.io);
+    try Images.deliver(s);
+    try t.expectEqualStrings("new[Image #1]", try r.draft());
+}
+
+const hex = "echo '«data PNGf89504E470D0A1A0A61»'";
+
+test "the clipboard gives a picture, none, no answer or one over 10 MiB, through either system's programs" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const a = r.ar.allocator();
+    try r.big("over.png", m.Image.max_bytes + 1);
+    const wait: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } };
+    try t.expectError(error.NoTool, image_input.clip(a, a, t.io, &r.env, image_input.linux, 0, wait));
+    for ([_]struct { []const u8, []const u8, anyerror![]const u8 }{
+        .{ "osascript", "[ \"$1\" = -e ] && " ++ hex, png ++ "a" },
+        .{ "osascript", "echo no >&2; exit 1", error.NoPicture },
+        .{ "osascript", hex ++ "; exit 1", error.NoPicture },
+        .{ "osascript", "echo '«data PNGf8950»'", error.NoPicture },
+        .{ "osascript", "echo '«data PNGf8»'", error.NoPicture },
+        .{ "osascript", "exec /bin/sleep 60", error.Timeout },
+        .{ "osascript", "/bin/dd if=/dev/zero bs=1048576 count=21", error.ImageTooLarge },
+        .{ "xclip", "[ \"$5\" = image/jpeg ] && /bin/cat \"it's.txt\"", jpeg },
+        .{ "wl-paste", "/bin/cat 'my shot.png'", png ++ "a" },
+        .{ "wl-paste", "/bin/cat over.png", error.ImageTooLarge },
+        .{ "wl-paste", "exec /bin/sleep 60", error.Timeout },
+        .{ "wl-paste", "/bin/cat note.png", jpeg }, // the next program has one
+    }) |case| {
+        try r.program(case[0], case[1]);
+        const tools = if (case[0][0] == 'o') image_input.mac else image_input.linux;
+        const got = image_input.clip(a, a, t.io, &r.env, tools, 0, wait);
+        if (case[2]) |bytes| try t.expectEqualStrings(bytes, (try got)[0]) else |err| try t.expectError(err, got);
+    }
+    try t.expectError(error.TooManyImageBytes, image_input.clip(a, a, t.io, &r.env, image_input.linux, m.Image.max_replay - 1, wait));
+}
+
+test "Ctrl+V adds the clipboard's picture without holding up the keys; Enter waits for it" {
+    const words = &@import("i18n.zig").of(.en).images;
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const s = &r.s;
+    for ([_][]const u8{ "osascript", "wl-paste" }, [_][]const u8{ hex, "/bin/cat 'my shot.png'" }) |name, show|
+        try r.program(name, try r.ar.allocator().print("while [ ! -e go ]; do /bin/sleep 0.01; done; [ -e none ] || {s}", .{show}));
+    try s.decoder.feed(s, "a\x16b\r");
+    try t.expectEqualStrings(words.reading, s.view.hint.items);
+    try t.expectEqualStrings("ab", try r.draft());
+    s.loan = &.{}; // a recall that would overwrite the draft
+    try r.tmp.dir.writeFile(t.io, .{ .sub_path = "go", .data = "" });
+    try s.reading.?.done.wait(t.io);
+    try Images.deliver(s);
+    try t.expect(s.reading == null and s.loan == null);
+    try t.expectEqualStrings("ab[Image #1]", try r.draft());
+    // An answer that arrived but is not in the draft yet goes with Enter, and survives a paste.
+    try s.decoder.feed(s, "\x16");
+    try s.reading.?.done.wait(t.io);
+    try r.paste("@/it's.txt", "\x16");
+    try s.reading.?.done.wait(t.io);
+    try s.decoder.feed(s, "\x16");
+    try s.reading.?.done.wait(t.io);
+    try s.decoder.feed(s, "\r");
+    r.finish();
+    try t.expectEqualStrings("ab[Image #1][Image #2][Image #3][Image #4][Image #5]", r.sent.?.text);
+    try t.expectEqual(.jpeg, r.sent.?.images[2].type);
+    // A command cannot hold one, whether it was there before the key or not.
+    for ([_][]const u8{ words.command, words.none }, [_][]const u8{ "\x16!", "\x03\x16" }) |why, input| {
+        try s.decoder.feed(s, input);
+        try s.reading.?.done.wait(t.io);
+        try Images.deliver(s);
+        try t.expectEqualStrings(why, s.view.hint.items);
+        try t.expect(!s.editor.hasImage());
+        try r.tmp.dir.writeFile(t.io, .{ .sub_path = "none", .data = "" });
+    }
+    try s.decoder.feed(s, "/\x16");
+    try t.expectEqualStrings(words.command, s.view.hint.items);
+    s.editor.clear(s.a);
+    // A search and pasted text do not ask for one.
+    try s.decoder.feed(s, "\x12\x16");
+    try s.decoder.feed(s, "\x07\x1b[200~x\x16y\x1b[201~");
+    try t.expect(s.reading == null);
 }

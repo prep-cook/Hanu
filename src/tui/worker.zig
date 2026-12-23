@@ -86,6 +86,7 @@ pub fn Worker(comptime App: type) type {
             std.debug.assert(s.editor.bytes.items.len == 0 and s.editor.draft == null);
             s.editor.forget(s.a);
             s.editor.bytes.items.len = s.received;
+            s.editor.drafts +%= 1;
             s.editor.cursor = s.editor.own(0, s.received);
             s.editor.armed = null;
             s.editor.goal = null;

@@ -54,6 +54,37 @@ def paths():
     print('PASS image_paste: exact bytes, text, resume and recall', flush=True)
 
 
+def clipboard():
+    tools = project / 'tools'
+    tools.mkdir()
+    write_png(tools / 'clip.png')
+    fake = tools / 'wl-paste'
+    fake.write_text(f'#!/bin/sh\ncd {tools}\n[ ! -e hang ] || exec sleep 60\nexec cat clip.png\n')
+    fake.chmod(0o755)
+    (project / 'wl-paste').write_text('#!/bin/sh\n')  # never the one in the current directory
+    (project / 'wl-paste').chmod(0o755)
+    os.environ['PATH'] = f'.:{tools}:{os.environ["PATH"]}'
+    with Lab('clipboard', lambda body, i, conn: ([complete(str(i), answer('SEEN'))], False)) as lab, Terminal('clipboard') as t:
+        os.write(t.fd, b'look \x16')
+        shows(t, 'look [Image #1]')
+        os.write(t.fd, b'\r')
+        shows(t, 'SEEN')
+        assert last(lab) == message('look [Image #1]', ('png', (tools / 'clip.png').read_bytes()))
+        (tools / 'hang').touch()
+        os.write(t.fd, b'\x16typed\r')
+        shows(t, 'Reading image', '❯ typed')
+        shows(t, 'Clipboard did not respond')
+        (tools / 'hang').unlink()
+        (tools / 'clip.png').write_text('')
+        os.write(t.fd, b'\x16')
+        shows(t, 'No picture in the clipboard', '❯ typed')
+        paste(t, ' pasted')
+        shows(t, '❯ typed pasted')
+        os.write(t.fd, b'\x03')
+    print('PASS image_paste: Ctrl+V', flush=True)
+
+
 if __name__ == '__main__':
     setup()
     paths()
+    clipboard()

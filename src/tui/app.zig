@@ -73,7 +73,7 @@ window_asked: ?u32 = null,
 /// posts it again, and only while Progress still asks for it.
 window_refused: ?u32 = null,
 openers: Io.Group = .init,
-/// The files a paste names, being read.
+/// Pasted files or the clipboard, being read.
 reading: ?*Images.Job = null,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
@@ -358,6 +358,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var config_request: ?Config.Request = null;
             var model_request: ?ModelChoice.Choice = null;
             var command: ?Hit.Target = null;
+            var clip = false;
             var kept = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
@@ -400,6 +401,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                         // A click moves the call its hint was painted for, or none.
                         if (click) |entry| if (!std.meta.eql(entry.target, Hit.Target.scoped(.{}, info.token))) return;
                         move = info.token;
+                        break :blk null;
+                    }
+                    if (s.editor.search == null and k.k.matches('v', .{ .ctrl = true })) {
+                        clip = true;
                         break :blk null;
                     }
                     if (!k.pasted and s.view.ui.fullscreen and (click != null or s.editor.search == null) and k.k.matchExact('f', .{ .ctrl = true })) {
@@ -495,6 +500,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 _ = try Worker.ctl(s, .{ .move_to_background = token });
                 return;
             }
+            if (clip) return Images.clipboard(s);
             if (!k.pasted and try Commands.slashKey(s, k.k)) return;
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             pressed = true;
@@ -506,6 +512,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             switch (action) {
                 .none => {},
                 .submit => {
+                    if (try Images.awaited(s)) return s.note(i18n.of(s.view.lang).images.reading);
                     const full = try s.editor.expand(s.a);
                     defer if (full) |text| s.a.free(text);
                     const text = full orelse s.editor.bytes.items;
@@ -761,6 +768,7 @@ pub fn loop(s: *App) !void {
         // A signal that arrived while the job was stopped, or between waits.
         if (Terminal.signaled(s)) break;
         try Worker.endTurn(s);
+        try Images.deliver(s);
         // After Ctrl+Z nothing touches the terminal until this job owns it.
         if (!s.held) try Terminal.reacquire(s);
         if (s.quitting) break;
