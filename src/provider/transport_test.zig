@@ -360,6 +360,12 @@ test "Chat and Messages error frames tolerate numeric codes and bare string erro
             .payload = "{\"type\":\"error\",\"error\":{\"code\":503,\"message\":\"backend busy\"}}",
             .want = "http 503: backend busy",
         },
+        .{
+            .api = .messages,
+            .url = "https://example.com/v1/messages",
+            .payload = "{\"type\":\"error\",\"error\":\"busy key\",\"status\":503}",
+            .want = "http 503: busy [redacted]",
+        },
     }) |case| {
         var session = try Session.init(t.allocator, t.io, .{ .url = case.url, .key = "key", .api = case.api, .mode = .sse });
         defer session.deinit();

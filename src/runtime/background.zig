@@ -41,7 +41,7 @@ pub fn singleLine(dest: []u8, cmd: Text) void {
     var n: usize = 0;
     while (it.nextCodepointSlice()) |bytes| {
         const cp = std.unicode.utf8Decode(bytes) catch unreachable;
-        const part = if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) " " else bytes;
+        const part = if (m.isControlOrLineBreak(cp)) " " else bytes;
         if (n + part.len > dest.len - "…".len) {
             @memcpy(dest[n..][0.."…".len], "…");
             break;

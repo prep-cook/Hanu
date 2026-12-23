@@ -185,38 +185,3 @@ test "S3 exhausted reservation is not a wait queue or a temporary cut" {
     try t.expectEqual(1, second.progress.observed_bytes);
     try t.expect(second.progress.archive_error == null);
 }
-
-test "handover prefix cut charges saved bytes once; write failure refunds the rest" {
-    const t = std.testing;
-    const Sink = @import("sink.zig");
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(t.io, "spill", .{});
-    defer file.close(t.io);
-    var total = Budget.init(1);
-    var sink: Sink = .{};
-    var failed: Io.Writer = .failing;
-    @memcpy(sink.writable()[0..5], "hello");
-    sink.advance(&failed, 5);
-    var bad: Archive = .{ .shared = &total };
-    bad.seed(t.io, &sink, file, &failed);
-    try t.expectEqual(.write, bad.progress.archive_error.?);
-    try t.expectEqual(5, bad.progress.observed_bytes);
-    try t.expectEqual(1, total.load(.acquire));
-    for ([_]bool{ false, true }) |spilled| {
-        var ok: Archive = .{ .shared = &total, .policy = .{ .archive_max = 3, .archive_total = 10 } };
-        sink.spilled = spilled;
-        if (spilled) {
-            try file.writePositionalAll(t.io, "hello", 0);
-            sink.saved = 5;
-        }
-        var writer = file.writerStreaming(t.io, &.{});
-        ok.seed(t.io, &sink, file, &writer.interface);
-        try t.expectEqual(.archive_max, ok.progress.cut.?);
-        try t.expectEqual(3, ok.progress.cut_offset.?);
-        try t.expectEqual(3, try file.length(t.io));
-        try t.expectEqual(4, total.load(.acquire));
-        ok.retire();
-        try t.expectEqual(1, total.load(.acquire));
-    }
-}

@@ -195,7 +195,7 @@ fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64, task_id:
     if (task_id) |id| {
         // On replay, limit notices or edit diagnostics can follow the receipt.
         var buf: [128]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&buf, "moved to background by the user, task ID {s}", .{id});
+        const marker = try m.BashHandover.marker(&buf, id);
         const before, const after = mem.cutLast(u8, bytes_in, marker) orelse .{ bytes_in, "" };
         try b.doc.replace(s.a, before);
 

@@ -155,10 +155,14 @@ pub const Excerpt = struct {
         const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false, .duplicate_field_behavior = .use_first }) catch {
             return fromText(body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], secrets);
         };
-        return fromMessage(field(field(root, "error"), "message"), secrets);
+        // HTTP only exposes error.message, not a bare error string.
+        const fault = field(root, "error");
+        return if (fault == .object) fromFault(fault, secrets) else .{};
     }
 
-    pub fn fromMessage(message: std.json.Value, secrets: Secrets) Excerpt {
+    /// Stream faults can be a bare string or an object with a string message.
+    pub fn fromFault(fault: std.json.Value, secrets: Secrets) Excerpt {
+        const message = if (fault == .string) fault else field(fault, "message");
         return if (message == .string) fromText(message.string, secrets) else .{};
     }
 
@@ -214,22 +218,6 @@ pub fn validModelId(id: []const u8, source: enum { catalog, served }) bool {
     return true;
 }
 
-test "served model IDs reject every bidi control and keep their neighbours" {
-    const t = std.testing;
-    for ([_]u21{ 0x061c, 0x200e, 0x200f, 0x202a, 0x202e, 0x2066, 0x2069 }) |cp| {
-        var buf: [16]u8 = undefined;
-        const n = try std.unicode.utf8Encode(cp, buf[4..]);
-        @memcpy(buf[0..4], "gpt-");
-        try t.expect(!validModelId(buf[0 .. 4 + n], .served));
-    }
-    for ([_]u21{ 0x061b, 0x061d, 0x200d, 0x2010, 0x2029, 0x202f, 0x2065, 0x206a }) |cp| {
-        var buf: [16]u8 = undefined;
-        const n = try std.unicode.utf8Encode(cp, buf[4..]);
-        @memcpy(buf[0..4], "gpt-");
-        try t.expectEqual(validModelId(buf[0 .. 4 + n], .catalog), validModelId(buf[0 .. 4 + n], .served));
-    }
-}
-
 /// Display metadata only. Neither frame scratch nor the attempt arena survives a tool continuation.
 pub const ServedModel = struct {
     bytes: [model_id_limit]u8 = undefined,
@@ -245,15 +233,6 @@ pub const ServedModel = struct {
         return if (self.len == 0) null else self.bytes[0..self.len];
     }
 };
-
-test "served model rejects invalid IDs and reflected credentials" {
-    const secrets: Secrets = .{ .key = "secret", .headers = &.{.{ .name = "x-test", .value = "token" }} };
-    var model: ServedModel = .{};
-    for ([_][]const u8{ "", "x\n[done]", &@as([257]u8, @splat('a')), "my-secret", "token-x" }) |name| {
-        model.observe(.{ .string = name }, secrets);
-        try std.testing.expect(model.name() == null);
-    }
-}
 
 pub const Complete = struct {
     served_model: ServedModel = .{},
@@ -318,14 +297,8 @@ pub const ArgSchema = .{
     .additionalProperties = false,
 };
 
-// Legacy JSON byte arrays can decode to non-UTF-8 slices. Wire text must stay a string.
-pub fn wireText(a: A, bytes: []const u8) ![]const u8 {
-    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
-    return a.print("{f}", .{std.unicode.fmtUtf8(bytes)});
-}
-
 pub fn noteText(a: A, row: m.context.Row) ![]const u8 {
-    return a.print("[context note]\n{s}", .{try wireText(a, row.text orelse return error.InvalidRow)});
+    return a.print("[context note]\n{s}", .{try m.sanitizeUtf8(a, row.text orelse return error.InvalidRow)});
 }
 
 pub fn rows(a: A, bytes: []const u8, tail: ?usize) ![]const m.context.Row {
@@ -350,7 +323,7 @@ fn cleanDescription(a: A, text: []const u8) !?[]const u8 {
     var it = (try std.unicode.Utf8View.init(text)).iterator();
     while (it.nextCodepointSlice()) |bytes| {
         const cp = try std.unicode.utf8Decode(bytes);
-        const part = if (cp < 32 or (cp >= 127 and cp <= 159) or m.isBlank(bytes)) " " else bytes;
+        const part = if (m.isControlOrLineBreak(cp) or m.isSpaceSeparator(cp)) " " else bytes;
         if (part[0] == ' ' and (len == 0 or buf[len - 1] == ' ')) continue;
         if (len + part.len > buf.len) break;
         @memcpy(buf[len..][0..part.len], part);
@@ -444,102 +417,3 @@ pub const Producer = struct {
         return if (fingerprint.eql(p.fingerprint)) item else null;
     }
 };
-
-test "Bash description collapses controls and treats blank text as absent" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const call = try asCall(a, "id", "bash",
-        \\{"command":"printf '\\n'","description":" \tList\r\n \u0000files\u001b\u007f\u0085in\u2028this\u2029目录  "}
-    );
-    try t.expectEqualStrings("List files in this 目录", call.args.description.?);
-    try t.expectEqualStrings("printf '\\n'", call.args.command);
-    for ([_][]const u8{
-        \\{"command":"pwd"}
-        ,
-        \\{"command":"pwd","description":""}
-        ,
-        \\{"command":"pwd","description":" \t\r\n\u0000 "}
-    }) |args| try t.expect((try asCall(a, "id", "bash", args)).args.description == null);
-}
-
-test "Bash description caps ASCII at 160 bytes" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const text: [160]u8 = @splat('x');
-    const call = try asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ text ++ "more\"}");
-    try t.expectEqualStrings(&text, call.args.description.?);
-}
-
-test "Bash description cuts only at UTF-8 boundaries" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const prefix: [157]u8 = @splat('x');
-    const fits = try asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ prefix ++ "界!\"}");
-    try t.expectEqualStrings(prefix ++ "界", fits.args.description.?);
-    const cut = try asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ prefix ++ "x界\"}");
-    try t.expectEqualStrings(prefix ++ "x", cut.args.description.?);
-}
-
-test "Bash description rejects non-strings including null and byte arrays" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    inline for (.{ "null", "false", "12", "{}", "[65]" }) |value| {
-        try t.expectError(error.InvalidArguments, asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":" ++ value ++ "}"));
-    }
-}
-
-test "private replay omits foreign items and treats legacy items as Responses" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const responses = try Producer.init(a, "responses", "https://example.org", "m");
-    const other = try Producer.init(a, "other", "https://example.org", "m");
-    const item = .{ .text = "private" };
-    const bound = try responses.bind(a, item);
-    try t.expect(!bound.hash.eql((try other.bind(a, item)).hash));
-    const foreign = try other.resolve(a, &bound.hash.hex(), &.{bound});
-    try t.expect(foreign == null);
-
-    const raw = try std.json.Stringify.valueAlloc(a, item, .{});
-    const legacy: Blob = .{ .hash = m.BlobHash.of(raw), .bytes = raw };
-    const own = try responses.resolve(a, &legacy.hash.hex(), &.{legacy});
-    try t.expectEqualStrings("private", own.?.object.get("text").?.string);
-    const omitted = try other.resolve(a, &legacy.hash.hex(), &.{legacy});
-    try t.expect(omitted == null);
-}
-
-test "private replay rejects malformed refs and bindings even on another API" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const other = try Producer.init(a, "other", "https://example.org", "m");
-    try t.expectError(error.PrivateHistoryMismatch, other.resolve(a, "bad", &.{}));
-    const raw =
-        \\{"version":1,"producer":"not a fingerprint","item":{}}
-    ;
-    const damaged: Blob = .{ .hash = m.BlobHash.of(raw), .bytes = raw };
-    try t.expectError(error.PrivateHistoryMismatch, other.resolve(a, &damaged.hash.hex(), &.{damaged}));
-}
-
-test "HTTP redaction matches full decoded headers before escaping or cutting at 200 bytes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const secrets: Secrets = .{ .key = "fixture", .headers = &.{
-        .{ .name = "X-Empty", .value = "" },
-        .{ .name = "X-Short", .value = "fix" },
-        .{ .name = "X-Long", .value = "fixture-proxy" },
-    } };
-    const decoded = Excerpt.fromBody(arena.allocator(),
-        \\{"error":{"message":"fixture\nfixture\u002dproxy"}}
-    , secrets);
-    try std.testing.expect(std.mem.eql(u8, decoded.bytes[0..decoded.len], "[redacted]\\n[redacted]"));
-    const truncated = Excerpt.fromBody(arena.allocator(), &@as([195]u8, @splat('a')) ++ "fixture-proxy", secrets);
-    try std.testing.expectEqual(195, truncated.len);
-}

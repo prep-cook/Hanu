@@ -204,7 +204,9 @@ pub fn Job(comptime Runtime: type) type {
                 x.release.set(r.io);
             }
             const text = try b.sink.headTail(a);
-            const output = try a.print("{s}{s}moved to background by the user, task ID {s}", .{ text, if (text.len == 0 or text[text.len - 1] == '\n') "" else "\n", id });
+            var buf: [128]u8 = undefined;
+            const marker = try m.BashHandover.marker(&buf, id);
+            const output = try a.print("{s}{s}{s}", .{ text, if (text.len == 0 or text[text.len - 1] == '\n') "" else "\n", marker });
             const tool: m.ToolExec = .{
                 .call_id = call.call_id,
                 .command = call.args.command,

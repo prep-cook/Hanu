@@ -1,6 +1,7 @@
 //! One-shot GETs. The HTTP client and per-page scratch use gpa; only decoded rows use arena.
 
 const std = @import("std");
+const m = @import("hanu_model");
 const http = @import("http.zig");
 const common = @import("common.zig");
 const field = common.field;
@@ -137,7 +138,7 @@ fn number(v: V) !?f64 {
 pub fn clean(value: Text, max: usize) bool {
     if (value.len > max) return false;
     var it = (std.unicode.Utf8View.init(value) catch return false).iterator();
-    while (it.nextCodepoint()) |cp| if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) return false;
+    while (it.nextCodepoint()) |cp| if (m.isControlOrLineBreak(cp)) return false;
     return true;
 }
 

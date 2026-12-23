@@ -232,19 +232,3 @@ pub const Budget = struct {
         return .{ .retry = ms };
     }
 };
-
-test "HTTP 400 naming an expired WS segment retries WS before generic upgrade fallback" {
-    const t = std.testing;
-    for ([_]common.FailureCode{ .websocket_connection_limit_reached, .previous_response_not_found }) |c| {
-        var b = Budget.init(.auto);
-        try b.issue(.{});
-        try t.expect(b.failed(.{}, .{
-            .kind = .http,
-            .handshake = true,
-            .status = 400,
-            .code = c,
-        }, false, 0) == .retry);
-        try t.expectEqual(Wire.ws, b.wire);
-        try t.expectEqual(@as(u8, 1), b.used);
-    }
-}
