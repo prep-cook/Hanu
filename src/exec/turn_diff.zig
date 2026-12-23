@@ -44,7 +44,61 @@ const max_record_bytes = 64 * 1024;
 pub const record_envelope_bytes: usize = 100;
 const max_metadata_bytes = max_record_bytes - record_envelope_bytes;
 
+/// When Bash ran during a turn. Foreground and background commands share one record.
+pub const Activity = struct {
+    const Period = struct { from: Io.Timestamp, to: ?Io.Timestamp = null, spawned: bool = false };
+    // The kernel stamps files from a clock that runs up to one 10 ms tick behind the real one, never ahead.
+    const tick: Io.Duration = .fromMilliseconds(10);
+
+    a: A,
+    mutex: Io.Mutex = .init,
+    live: usize = 0,
+    periods: std.ArrayList(Period) = .empty,
+
+    pub fn enter(v: *Activity, io: Io) !void {
+        v.mutex.lockUncancelable(io);
+        defer v.mutex.unlock(io);
+        if (v.live == 0) try v.periods.append(v.a, .{ .from = Io.Clock.real.now(io) });
+        v.live += 1;
+    }
+
+    /// A command that failed to spawn leaves no period of its own.
+    pub fn leave(v: *Activity, io: Io, spawned: bool) void {
+        v.mutex.lockUncancelable(io);
+        defer v.mutex.unlock(io);
+        const last = &v.periods.items[v.periods.items.len - 1];
+        last.spawned = last.spawned or spawned;
+        v.live -= 1;
+        if (v.live != 0) return;
+        if (last.spawned) last.to = Io.Clock.real.now(io) else _ = v.periods.pop();
+    }
+
+    /// Start a turn. A background task from an earlier turn may still be running.
+    pub fn restart(v: *Activity, io: Io) void {
+        v.mutex.lockUncancelable(io);
+        defer v.mutex.unlock(io);
+        v.periods.clearRetainingCapacity();
+        if (v.live != 0) v.periods.appendAssumeCapacity(.{ .from = Io.Clock.real.now(io), .spawned = true });
+    }
+
+    pub fn ran(v: *Activity, io: Io) bool {
+        v.mutex.lockUncancelable(io);
+        defer v.mutex.unlock(io);
+        return v.periods.items.len != 0;
+    }
+
+    pub fn covers(v: *Activity, io: Io, at: Io.Timestamp) bool {
+        v.mutex.lockUncancelable(io);
+        defer v.mutex.unlock(io);
+        for (v.periods.items) |p| {
+            if (at.compare(.gte, p.from.subDuration(tick)) and (p.to == null or at.compare(.lte, p.to.?))) return true;
+        }
+        return false;
+    }
+};
+
 pub const Options = struct {
+    activity: *Activity,
     stop: ?*const Io.Event = null,
     /// Each endpoint gets a fresh deadline. Null uses the standard Git timeout.
     scan_timeout: ?Io.Duration = null,
@@ -61,6 +115,7 @@ format: Str,
 path: Str,
 parent: Io.Dir,
 dir: Io.Dir,
+began: Io.Timestamp = undefined,
 tree: Str = "",
 oversized: std.StringArrayHashMapUnmanaged(LargeFile) = .empty,
 baseline: std.StringArrayHashMapUnmanaged(Baseline) = .empty,
@@ -69,9 +124,11 @@ autocrlf: bool = false,
 
 /// All bytes belong to the caller's arena. Call deinit even if finish is skipped.
 pub fn start(a: A, io: Io, base: *const Map, cwd: Str, options: Options) !Diff {
+    const began = Io.Clock.real.now(io);
     var s = try Scan.init(a, io, base, cwd, options);
     var d = try s.prepare(base);
     errdefer d.deinit();
+    d.began = began;
     d.tree = try s.snapshot(&d, "start");
     try s.recheck();
     return d;
@@ -363,13 +420,40 @@ const Scan = struct {
         return parent;
     }
 
+    fn look(s: *Scan, root: Io.Dir, path: Str) !?Io.File.Stat {
+        const parent = openParent(s.io, root, path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => return null,
+            else => return err,
+        };
+        defer if (parent.handle != root.handle) parent.close(s.io);
+        return parent.statFile(s.io, Io.Dir.path.basename(path), .{ .follow_symlinks = false }) catch |err| if (err == error.FileNotFound) null else err;
+    }
+
     // A commit can remove a path from status without changing the file.
-    fn unchanged(io: Io, root: Io.Dir, path: Str, before: LargeFile) !bool {
-        const parent = try openParent(io, root, path);
-        defer if (parent.handle != root.handle) parent.close(io);
-        const st = try parent.statFile(io, Io.Dir.path.basename(path), .{ .follow_symlinks = false });
+    fn unchanged(s: *Scan, root: Io.Dir, path: Str, before: LargeFile) !bool {
+        const st = try s.look(root, path) orelse return false;
         return st.kind == .file and st.size == before.size and st.mtime.compare(.eq, before.mtime) and
             (st.permissions.toMode() & 0o100 != 0) == before.executable;
+    }
+
+    /// Did Bash run when this path last changed? The writer can set mtime but not ctime.
+    fn touched(s: *Scan, d: *const Diff, root: Io.Dir, path: Str) !bool {
+        const activity = s.options.activity;
+        // A directory that took the place of a file does not date the file.
+        const own = if (try s.look(root, path)) |st| (if (st.kind == .directory) null else st) else null;
+        if (own) |st| {
+            if (activity.covers(s.io, st.ctime)) return true;
+            if (st.ctime.compare(.gte, d.began)) return false;
+        }
+        // An unchanged file moved with a directory above it. Only the nearest directory left can date a deletion.
+        var next = Io.Dir.path.dirname(path);
+        while (next) |name| : (next = Io.Dir.path.dirname(name)) {
+            const st = try s.look(root, name) orelse continue;
+            if (st.kind != .directory) continue;
+            if (activity.covers(s.io, st.ctime)) return true;
+            if (own == null) return false;
+        }
+        return own == null and activity.covers(s.io, (try root.stat(s.io)).ctime);
     }
 
     const Budget = struct {
@@ -446,10 +530,7 @@ const Scan = struct {
         defer root.close(s.io);
         for (d.oversized.keys(), d.oversized.values()) |path, *before| {
             try s.check();
-            before.unchanged = unchanged(s.io, root, path, before.*) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir, error.SymLinkLoop => false,
-                else => return err,
-            };
+            before.unchanged = try s.unchanged(root, path, before.*);
         }
         // An index refresh or a new ignore rule can hide a baseline path
         // from status. Compare its bytes and mode even without a status row.
@@ -476,6 +557,11 @@ const Scan = struct {
                 rechecks.remaining += d.baseline.get(path).?.stat.size;
                 break :blk &rechecks;
             } else &current;
+            // Another program's change keeps its start entry, so its bytes are never read.
+            if (!start_scan and !try s.touched(d, root, path)) {
+                if (d.baseline.get(path)) |before| try updates.writer.print("{s} {s}\t{s}\x00", .{ before.mode, before.oid, path });
+                continue;
+            }
             const file = (s.stage(d, root, path, number, budget, if (check_conversion) &sample else null) catch |err| {
                 if (err != error.PathAbsent or status_hint == .present) return err;
                 try updates.writer.print("0 {s}\t{s}\x00", .{ zeroes[0..s.oidLen()], path });
@@ -521,6 +607,8 @@ const Scan = struct {
     const diff_args = [_]Str{ "diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all" };
 
     fn compare(s: *Scan, d: *Diff, tree: Str) !Files {
+        const root = try Io.Dir.openDirAbsolute(s.io, s.root, .{ .follow_symlinks = false });
+        defer root.close(s.io);
         var truncated = false;
         const raw = try s.run(d.path, &(diff_args ++ .{ "--raw", "--no-abbrev", "-z", d.tree, tree, "--" }), .{ .truncated = &truncated });
         var rows = std.mem.tokenizeScalar(u8, raw, 0);
@@ -529,7 +617,7 @@ const Scan = struct {
         var sides: [max_files]u8 = @splat(0);
         while (rows.next()) |header| {
             const path = rows.next() orelse if (truncated) break else return error.InvalidGitOutput;
-            if (d.oversized.contains(path)) continue;
+            if (d.oversized.contains(path) or !try s.touched(d, root, path)) continue;
             if (files.items.len == max_files) {
                 truncated = true;
                 break;
@@ -574,7 +662,7 @@ const Scan = struct {
         }
         if (lines.next() != null) return error.InvalidGitOutput;
         for (d.oversized.keys(), d.oversized.values()) |path, large| {
-            if (large.unchanged) continue;
+            if (large.unchanged or !try s.touched(d, root, path)) continue;
             if (files.items.len == max_files) {
                 truncated = true;
                 break;

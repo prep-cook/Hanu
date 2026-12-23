@@ -52,6 +52,6 @@ Rewinding is not `git reset`: file edits, Git refs and other side effects stay.
 
 Sessions are stored under `${XDG_DATA_HOME:-~/.local/share}/hanu/sessions/`.
 
-The JSON export also lists `changed_files` per turn: paths and line counts of the net worktree changes, concurrent edits included ([format](../design/5.1-config.md#sessions)).
+The JSON export also lists `changed_files` per turn: paths and line counts of the net worktree changes made while a command ran ([format](../design/5.1-config.md#sessions)). The match uses file times, so it is not exact ([limits](../design/4-runtime.md)). A change that another program makes during a command is listed too. A file that another program changes again after the command is not listed.
 
 If you leave the TUI without starting a turn, the new session is removed on exit unless you named it, chose its ID or ran `/clear`, `/rewind`, `/branch` or `/segment`.

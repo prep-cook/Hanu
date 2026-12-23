@@ -275,6 +275,7 @@ observer: Observer,
 move_probe: if (builtin.is_test) ?*const fn (*anyopaque, MoveStage, MoveToken, ?exec.Boundary) anyerror!void else void = if (builtin.is_test) null else {},
 queue: Mail = .{},
 capture: Files.TurnCapture = .{},
+activity: exec.TurnDiff.Activity,
 slots: bg.Set,
 live_saved: exec.Archive.Budget = .init(0),
 archive_version: std.atomic.Value(u64) = .init(0),
@@ -363,6 +364,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .gpa = a,
         .session = session,
         .slots = slots,
+        .activity = .{ .a = a },
         .link = link,
         .opts = opts,
         .prompt = prompt,
@@ -382,6 +384,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
 pub fn deinit(r: *Runtime) void {
     r.shutdownFiles();
     r.shutdownBackground() catch {};
+    r.activity.periods.deinit(r.gpa);
     Accounting.publishUsage(r, .exited);
     r.gpa.free(r.ledger_path);
     // On I/O failure leave the published pending evidence for recovery.
