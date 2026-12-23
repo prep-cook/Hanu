@@ -142,6 +142,30 @@ fn fileName(s: []const u8) ?[]const u8 {
     return null;
 }
 
+const Flank = enum {
+    space,
+    punct,
+    word,
+
+    fn at(s: []const u8, last: bool) Flank {
+        if (s.len == 0) return .space;
+        var i = if (last) s.len - 1 else 0;
+        while (s[i] & 0xc0 == 0x80) i -= 1;
+        const unicode = @import("uucode");
+        const cp = unicode.utf8.Iterator.init(s[i..]).peek().?;
+        return switch (unicode.get(.general_category, cp)) {
+            .separator_space => .space,
+            .punctuation_connector, .punctuation_dash, .punctuation_open, .punctuation_close, .punctuation_initial_quote, .punctuation_final_quote, .punctuation_other => .punct,
+            .symbol_math, .symbol_currency, .symbol_modifier, .symbol_other => .punct,
+            else => .word,
+        };
+    }
+
+    fn allows(inner: Flank, outer: Flank) bool {
+        return inner == .word or (inner == .punct and outer != .word);
+    }
+};
+
 const Inline = struct {
     rest: []const u8,
     base: Style,
@@ -162,6 +186,21 @@ const Inline = struct {
                 style.bg = .overlay_bg;
             } else style.bold = true;
             return .{ .{ .text = body, .style = style }, s.len - tail.len };
+        }
+        if (s[0] == '*') {
+            const left = it.rest[0 .. it.rest.len - s.len];
+            if (left.len != 0 and mem.findScalar(u8, "*\\", left[left.len - 1]) != null) return null;
+            const n = mem.findAny(u8, s[1..], "*`\\") orelse return null;
+            const body, const right = .{ s[1..][0..n], s[n + 2 ..] };
+            if (n == 0 or s[n + 1] != '*' or mem.startsWith(u8, right, "*")) return null;
+            // A file pattern or a product can also flank both stars.
+            if (body[0] == '/' or body[n - 1] == '/' or mem.eql(u8, body, ".")) return null;
+            if (mem.endsWith(u8, left, "/") or (n > 1 and body[0] == '.' and std.ascii.isAlphanumeric(body[1]))) return null;
+            if (right.len > 1 and right[0] == '.' and std.ascii.isAlphanumeric(right[1])) return null;
+            if (left.len > 0 and std.ascii.isDigit(left[left.len - 1]) and std.ascii.isDigit(body[0])) return null;
+            if (!Flank.at(body, false).allows(Flank.at(left, true)) or !Flank.at(body, true).allows(Flank.at(right, false))) return null;
+            style.italic = true;
+            return .{ .{ .text = body, .style = style }, n + 2 };
         }
         const image = s[0] == '!';
         if (s[0] == '[' or (image and s.len > 1 and s[1] == '[')) {

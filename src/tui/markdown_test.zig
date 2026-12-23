@@ -330,3 +330,23 @@ test "reader recognizes only paths in prose and inline code, including wrapped n
         try check.expectEqual(paths.len, i);
     }
 }
+
+test "single stars flank words and punctuation without consuming globs, products, code or bold" {
+    const a = std.testing.allocator;
+    var d: @import("render_text.zig") = .{ .mode = .markdown };
+    defer d.deinit(a);
+    const literal = "*.zig *.* src/*/x/*.h *test*.txt *.txt* 2*3*4";
+    try d.replace(a, "*word*前*茶*後，*不會*取消 (*！*)\n" ++ literal ++
+        "\n`*code*` **bold**\nnot* open* or *closed *\n甲*！*乙 *a！*字\n```\n*literal*\n```");
+    try d.layout(a, 80);
+    for ([_][]const u8{ "word", "茶", "不會", "！" }, 0..) |word, i| {
+        const part = rowParts(&d, 0)[2 * i];
+        try std.testing.expectEqualStrings(word, part.text);
+        try std.testing.expect(part.style.italic);
+    }
+    try std.testing.expectEqualStrings(literal, rowParts(&d, 1)[0].text);
+    const spans = rowParts(&d, 2);
+    try std.testing.expectEqualStrings("*code*", spans[0].text);
+    try std.testing.expect(spans[2].style.bold);
+    for (d.rows.items[1..]) |row| for (d.parts.items[row.first..][0..row.count]) |part| try std.testing.expect(!part.style.italic);
+}

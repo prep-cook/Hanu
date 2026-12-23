@@ -49,6 +49,7 @@ pub fn build(b: *Build) void {
         if (b.lazyDependency("vaxis", .{ .target = target, .optimize = optimize })) |dep| {
             const tui = layer(b, "tui/app", target, optimize);
             tui.addImport("vaxis", dep.module("vaxis"));
+            tui.addImport("uucode", dep.module("vaxis").import_table.get("uucode").?);
             tui.addImport("hanu_model", model);
             tui.addImport("hanu_runtime", runtime);
             tui.addImport("term_proto", proto);
