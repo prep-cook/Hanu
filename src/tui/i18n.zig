@@ -19,7 +19,7 @@ pub fn of(lang: Language) *const Strings {
 
 /// Every string of a table in field order, walking structs, arrays and slices.
 fn entries(comptime value: anytype) []const []const u8 {
-    @setEvalBranchQuota(2000);
+    @setEvalBranchQuota(20000);
     const T = @TypeOf(value);
     if (T == []const u8) return &.{value};
     var out: []const []const u8 = &.{};
@@ -92,9 +92,6 @@ fn mismatch(comptime en: Strings, comptime tr: Strings) ?[]const u8 {
     if (sources.len != texts.len) return sources[0];
     for (sources, texts) |source, text| {
         if (text.len == 0 or std.mem.countScalar(u8, source, '\n') != std.mem.countScalar(u8, text, '\n')) return source;
-        // Navigation is intentionally shortened in Chinese; its workspace/Git
-        // warning lives in the adjacent translated clause instead of the source details.
-        if (std.mem.startsWith(u8, source, "Rewinds conversation tree,")) continue;
         var words = std.mem.tokenizeAny(u8, source, " \n");
         while (words.next()) |w| {
             const word = std.mem.trim(u8, w, ",.:;()&");

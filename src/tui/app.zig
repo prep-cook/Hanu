@@ -425,7 +425,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     overlays.Overlay.settingsAction(o.settings.pick(click.?, e.mouse.col))
                 else
                     o.key(&s.view, k.k, k.pasted) catch |err| close: {
-                        try s.view.note(@errorName(err));
+                        try s.view.noteError(err);
                         break :close .close;
                     };
                 switch (act) {
@@ -572,7 +572,7 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // foreground process cwd. Mirror only committed cwd, never an in-flight Bash cd.
     if (s.view.cwd_dirty) {
         s.view.cwd_dirty = false;
-        std.process.setCurrentPath(s.io, s.view.cwd.items) catch |err| try s.view.note(@errorName(err));
+        std.process.setCurrentPath(s.io, s.view.cwd.items) catch |err| try s.view.noteError(err);
     }
     if (s.view.pending.items.len != 0) {
         try w.writeAll(s.view.pending.items);
@@ -849,10 +849,11 @@ fn drop(gpa: A, next: *?relaunch.Next) void {
 
 const Tokens = struct { input: u64, output: u64 };
 
-pub fn writeExitLine(out: *Io.Writer, id: []const u8, tokens: ?Tokens) void {
+pub fn writeExitLine(out: *Io.Writer, lang: m.Language, id: []const u8, tokens: ?Tokens) void {
+    const words = &@import("i18n.zig").of(lang).chat;
     if (tokens) |t| {
-        out.print("Hanu session {s} · {d} input / {d} output tokens · hanu --resume {s}\n", .{ id, t.input, t.output, id }) catch {};
-    } else out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ id, id, id }) catch {};
+        out.print("{s} {s} · {d} {s} / {d} {s} · hanu --resume {s}\n", .{ words.exit_session, id, t.input, words.exit_input, t.output, words.exit_output, id }) catch {};
+    } else out.print("{s} {s} · hanu --resume {s} · hanu session log {s}\n", .{ words.exit_session, id, id, id }) catch {};
     out.flush() catch {};
 }
 
@@ -889,6 +890,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     var owned = false;
     var tokens: ?Tokens = null;
     var discarded = false;
+    var lang = prefs.language;
     defer {
         term.close(io, &tty);
         // From here a signal kills Hanu, so none can be missed before exec.
@@ -897,9 +899,9 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         const again = if (next.*) |n| n.reopens(opts.session_id) else false;
         if (started and owned and !again) {
             if (discarded) {
-                out.writeAll("Hanu session not saved: no messages.\n") catch {};
+                out.print("{s}\n", .{@import("i18n.zig").of(lang).chat.exit_unsaved}) catch {};
                 out.flush() catch {};
-            } else writeExitLine(out, opts.session_id, tokens);
+            } else writeExitLine(out, lang, opts.session_id, tokens);
         }
     }
     var vx = try term.init(io, gpa, base);
@@ -975,6 +977,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     app.engine = &engine;
     app.launch_dir = cwd;
     defer {
+        lang = app.view.lang;
         app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
         // The receipts of stopped background slots too, unless the terminal

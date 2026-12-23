@@ -247,7 +247,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     defer vx.deinit(a, tty.writer());
     try vx.resize(a, tty.writer(), .{ .rows = 10, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const labels = [_][]const u8{ "OK", "exit=7", "TIMEOUT", "CANCELLED", "NO_EXIT", "RUN", "QUEUED" };
+    const labels = [_][]const u8{ "OK", "exit=7", "TIMEOUT", "CANCELLED", "NO EXIT", "RUN", "QUEUED" };
     for (labels, 0..) |id, i| {
         try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = "  printf \x1b[31mtest\nsecret" } } });
         // Durations, sizes and line counts of different widths.
@@ -543,9 +543,9 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
     defer ar.deinit();
     const a = ar.allocator();
     const shell: m.ShellSnapshot = .{ .cwd = "/repo", .env_delta = &.{.{ .key = "A", .value = "B" }} };
-    const empty = try contextInfo(a, .root, .{}, 0, shell);
+    const empty = try contextInfo(a, .root, .{}, 0, shell, .en);
     for ([_][]const u8{ "head #0", "file 0 bytes / 8 MiB (0%)", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost — · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
-    for ([_][]const u8{ "<1%", "cached 0 (0%)", "$0", "(cfg)", "counts differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
+    for ([_][]const u8{ "<1%", "cached 0 (0%)", "$0", "(cfg)", "users differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
     var b: m.Budget = .{
         .usage = .{ .input = 30, .cached = 15, .output = 9, .turn = 3 },
         .last_in = 12,
@@ -556,24 +556,24 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
         .context_edits = 1,
         .lineage_users = 2,
     };
-    const info = try contextInfo(a, @fromBackingInt(8), b, 2, shell);
+    const info = try contextInfo(a, @fromBackingInt(8), b, 2, shell, .en);
     for ([_][]const u8{
-        "head #8 · 7 rows · 2 notes · 2 opaque blobs · 1 context edits",
-        "6291456 bytes / 8 MiB (75%) · users 1 · lineage_users 2",
-        "User counts differ",
-        "immutable execution facts remain in session.jsonl",
+        "head #8 · rows 7 · notes 2 · 2 blobs · edits 1",
+        "6291456 bytes / 8 MiB (75%) · user messages 1 · in history 2",
+        "users differ",
+        "original records remain in session.jsonl",
         "last in 12/60(cfg) · ~20% · cached 5 · out 4",
         "Σ in 30 · cached 15 (50%) · out 9 · cost — · turn 3",
-        "cwd /repo · env_delta 1",
+        "cwd /repo · env 1",
     }) |field| try t.expect(std.mem.find(u8, info, field) != null);
     b.soft_budget = 10;
-    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell), "last in 12/60(cfg) · ~20% · soft 10 (120%) · cached 5") != null);
+    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell, .en), "last in 12/60(cfg) · ~20% · soft 10 (120%) · cached 5") != null);
     b.last_cached = 0;
-    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell), "cached 0* · out 4") != null);
+    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell, .en), "cached 0* · out 4") != null);
     b.last_stale = true;
     b.usage.cost_microusd = 2500001;
-    const stale = try contextInfo(a, .root, b, 2, shell);
-    try t.expect(std.mem.find(u8, stale, "last in 12/60(cfg) · pre-edit (stale) · soft 10 (pre-edit (stale)) · cached ? · out 4") != null);
+    const stale = try contextInfo(a, .root, b, 2, shell, .en);
+    try t.expect(std.mem.find(u8, stale, "last in 12/60(cfg) · pre-edit · soft 10 (pre-edit) · cached ? · out 4") != null);
     try t.expect(std.mem.find(u8, stale, "~20%") == null);
     try t.expect(std.mem.find(u8, stale, "cost $2.500001") != null);
 }
@@ -596,7 +596,7 @@ test "short context overlay scrolls past the ledger and finds only working rows"
         .parent_y_off = 0,
     };
     var o = try fixture(a, .context);
-    try viewer(&o).info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }));
+    try viewer(&o).info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }, .en));
     try viewer(&o).body.replace(a, "first\nsecond\nturn\nthird\nfourth\nfifth\nlast");
     const pal = theme.palette(.main);
     try o.render(&ui, a, w, pal);
@@ -632,7 +632,7 @@ test "context height changes preserve the first body row across pinned and scrol
     const short = tall.child(.{ .height = 8 });
     const pal = theme.palette(.main);
     var o = try fixture(a, .context);
-    try viewer(&o).info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }));
+    try viewer(&o).info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }, .en));
     try viewer(&o).body.replace(a, "A\nB\nC\nD\nE\nF\nG\nH\nI");
     try o.render(&ui, a, short, pal);
     try t.expectEqual(5, viewer(&o).scrollHeader());
@@ -1384,7 +1384,7 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     const raw = try screenText(a, w);
     try t.expect(std.mem.startsWith(u8, raw, "  Context · working/context.jsonl (read only)"));
     try t.expect(std.mem.find(u8, raw, " snapshot\n") != null);
-    try t.expect(std.mem.find(u8, raw, "head #8 · 10 rows · 2 notes · 0 opaque blobs · 1 context edits") != null);
+    try t.expect(std.mem.find(u8, raw, "head #8 · rows 10 · notes 2 · 0 blobs · edits 1") != null);
     try t.expect(std.mem.find(u8, raw, "{\"kind\":\"note\",\"text\":\"Tax rules live in tax.zig\"}") != null);
     try t.expectEqualStrings(bytes, viewer(&o).body.text.items);
     _ = try o.key(&ui, .{ .codepoint = '/' }, false);
@@ -1418,7 +1418,7 @@ test "context header and ledger read the file fill alike, an empty file included
         const c = &o.context.ledger;
         try t.expectEqualStrings(try a.print("file {s} ({s})", .{ try cells.bytes(a, bytes.len), fill }), c.facts[1]);
         try t.expect(std.mem.find(u8, c.ledger, try a.print("file {d} bytes / 8 MiB ({s})", .{ bytes.len, fill })) != null);
-        const blobs = try a.print("{d} opaque blobs", .{@intFromBool(bytes.len != 0)});
+        const blobs = try a.print("{d} blob", .{@intFromBool(bytes.len != 0)});
         try t.expect(std.mem.find(u8, c.ledger, blobs) != null);
     }
 }
@@ -1579,7 +1579,7 @@ test "a background pager without a readable file keeps the task's archive facts"
     var buf: [128]u8 = undefined;
     const path = try m.task.archivePath(&buf, "bg-7-1-2");
     const open_failed: m.task.Progress = .{ .observed_bytes = 4, .archive_error = .open, .log_incomplete = true };
-    for ([_]?[]const u8{ path, null }, [_][]const u8{ "FileNotFound", "no verified archive" }) |file, why| {
+    for ([_]?[]const u8{ path, null }, [_][]const u8{ "Failed: FileNotFound", "no verified archive" }) |file, why| {
         var o = try backgroundPager(a, &engine, .en, file, open_failed, null);
         defer o.deinit(a);
         try t.expect(o.pager.archive == null and o.pager.source == .background);
@@ -1591,7 +1591,7 @@ test "a background pager without a readable file keeps the task's archive facts"
     var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 0 }, m.task.Id.parse("bg-7-1-2") catch unreachable);
     defer o.deinit(a);
     try o.pager.backgroundFacts(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, true);
-    try t.expectEqualStrings("FileNotFound\nsaved 9/9 B", viewer(&o).info.text.items);
+    try t.expectEqualStrings("Failed: FileNotFound\nsaved 9/9 B", viewer(&o).info.text.items);
     try o.pager.backgroundFacts(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, false);
     try t.expectEqual(null, o.task());
 }

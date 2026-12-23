@@ -39,7 +39,7 @@ pub fn Commands(comptime App: type) type {
             }
             const b = s.view.callAt(selected);
             var next = overlays.pager(s.a, s.engine, s.view.lang, b.archive, &b.doc) catch |err| {
-                try s.view.showFeedback(@errorName(err));
+                try s.view.showError(err);
                 return false;
             };
             s.closeOverlay();
@@ -231,10 +231,10 @@ pub fn Commands(comptime App: type) type {
                     // own archive by full ID, never the slot's next occupant.
                     var path: [128]u8 = undefined;
                     const next = if (task_view.settled(&s.view, task)) |b|
-                        overlays.backgroundPager(s.a, s.engine, s.view.lang, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
+                        overlays.backgroundPager(s.a, s.engine, s.view.lang, b.archive, b.bg.?, null) catch |err| return s.view.noteError(err)
                     else if (task_view.findTask(&s.view, task)) |row| blk: {
                         const facts = row.progress orelse return s.view.note(s.view.words().no_archive_yet);
-                        break :blk overlays.backgroundPager(s.a, s.engine, s.view.lang, try Worker.livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
+                        break :blk overlays.backgroundPager(s.a, s.engine, s.view.lang, try Worker.livePath(&path, task, facts), facts, task) catch |err| return s.view.noteError(err);
                     } else return s.view.note(s.view.words().no_task);
                     s.closeOverlay();
                     s.overlay = next;

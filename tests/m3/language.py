@@ -35,7 +35,7 @@ def main():
             os.write(term.fd, b'/')
             row = screen(term, r'/rewind +\[ID\] · ', 'zh-TW popup row')
             assert row.endswith('[ID] · 回到較早的回合'), row
-            screen(term, r'^工作階段 +↑/↓ 選擇 · Tab 自動完成 · Enter 執行 · Esc 關閉$', 'zh-TW group title and keys')
+            screen(term, r'^工作階段 +↑/↓ 選擇 · Tab 補齊 · Enter 執行 · Esc 關閉$', 'zh-TW group title and keys')
             assert not any(line.startswith('Session') for line in term.screen.lines())
             os.write(term.fd, b'\x15')
             settings(term, '狀態 · 設定 · 用量 · 統計', '金鑰', '寫入：使用者', '尚無回應',

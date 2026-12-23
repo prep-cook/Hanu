@@ -1,6 +1,7 @@
 //! One foreground turn can span several measured model responses.
 const std = @import("std");
 const i18n = @import("i18n.zig");
+const m = @import("hanu_model");
 const cells = @import("cells.zig");
 const kit = @import("ui.zig");
 const theme = @import("theme.zig");
@@ -33,6 +34,39 @@ pub fn resetResponse(t: *Turn) void {
     t.streamed_bytes = 0;
     t.measured = 0;
     t.thinking_since = null;
+}
+
+/// A status error for the screen: its fixed words translated, the provider's
+/// own message kept. Headless and JSON output keep the English text.
+pub fn problem(a: A, lang: m.Language, msg: Text) !Text {
+    const words = &i18n.of(lang).chat;
+    const trouble = &i18n.of(lang).setup.trouble;
+    const sep: Text = if (lang == .en) ": " else "：";
+    var rest = msg;
+    var billed: Text = "";
+    if (std.mem.cutSuffix(u8, rest, "; attempt may have been billed; cost unknown")) |head| {
+        rest = head;
+        billed = try a.print(" · {s}", .{words.billed});
+    }
+    // After an HTTP status comes the provider's own text.
+    const own = !std.mem.startsWith(u8, rest, "http ");
+    if (own) {
+        if (std.mem.cut(u8, rest, ": no gateway request sent; run hanu setup, or export ")) |parts| {
+            if (std.mem.cut(u8, parts[1], " with your API key")) |env| return substitute(a, words.no_request, env[0]);
+        }
+    }
+    if (std.mem.cutPrefix(u8, rest, "cannot connect to ")) |target| if (std.mem.cutLast(u8, target, ": ")) |parts| {
+        const hint = if (std.mem.startsWith(u8, parts[1], "connection refused")) words.connect_refused else if (std.mem.find(u8, parts[1], "timed out") != null) words.connect_timeout else parts[1];
+        return a.print("{s}{s}{s}", .{ try substitute(a, trouble.unreachable_host, parts[0]), sep, hint });
+    };
+    if (own and std.mem.endsWith(u8, rest, "response headers timed out")) return a.print("{s}{s}", .{ words.response_timeout, billed });
+    const known: []const struct { Text, Text } = &.{ .{ "http 401", trouble.rejected }, .{ "http 403", trouble.refused }, .{ "http 429", words.limited } };
+    for (known) |k| {
+        const tail = std.mem.cutPrefix(u8, rest, k[0]) orelse continue;
+        if (std.mem.cutPrefix(u8, tail, ": ")) |said| return a.print("{s}{s}{s}{s}", .{ k[1], sep, said, billed });
+        return a.print("{s}{s}{s}", .{ k[1], tail, billed });
+    }
+    return a.print("{s}{s}", .{ rest, billed });
 }
 
 /// `pattern` with its placeholder `N` replaced by `value`. `N` stands alone,
@@ -237,4 +271,20 @@ test "Chinese duration precedes the local completion time" {
         try t.expectEqualStrings(want, try substitute(a, words.past[6], try duration(a, 5000, words)));
         try t.expectEqualStrings("上午 10:06 完成", try substitute(a, words.done, try clock(a, 36360, true, words)));
     }
+}
+
+test "a status error translates its fixed words and keeps the provider's message" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][2]Text{
+        .{ "Responses: no gateway request sent; run hanu setup, or export HANU_API_KEY with your API key and restart Hanu", "未傳送請求 · 執行 hanu setup 或設定 HANU_API_KEY" },
+        .{ "http 401: bad key", "金鑰不正確（401）：bad key" },
+        .{ "http 429: slow down", "請求過多（429）：slow down" },
+        .{ "cannot connect to http://127.0.0.1:1: connection refused; set base_url or run a gateway there", "連不上 http://127.0.0.1:1：連線被拒 · 檢查 base_url" },
+        .{ "drop: response headers timed out; attempt may have been billed; cost unknown", "回應逾時 · 本次嘗試可能已計費，費用未知" },
+        .{ "http 500: oops", "http 500: oops" },
+        .{ "http 429: upstream response headers timed out, trace 4", "請求過多（429）：upstream response headers timed out, trace 4" },
+        .{ "http 504: response headers timed out", "http 504: response headers timed out" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try problem(a, .@"zh-TW", case[0]));
 }

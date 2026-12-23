@@ -338,36 +338,45 @@ pub const Overlay = union(enum) {
     }
 };
 
-pub fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSnapshot) ![]const u8 {
+pub fn contextInfo(a: A, head: m.NodeId, b: m.Budget, blobs: usize, shell: m.ShellSnapshot, lang: m.Language) ![]const u8 {
+    const chat = &i18n.of(lang).chat;
+    const words = &i18n.of(lang).viewer.ledger;
     const f = b.file;
     const u = b.usage;
     const fill = try Ledger.percent(a, f.bytes, f.limit);
     const hit = if (b.cachePercent()) |rate| try a.print("{d}%", .{rate}) else "?";
     const provenance = if (f.users != b.lineage_users)
-        "\n" ++ kit.glyph.warn ++ " User counts differ · immutable execution facts remain in session.jsonl"
+        try a.print("\n" ++ kit.glyph.warn ++ " {s} · {s}", .{ words.users_differ, words.original })
     else if (b.context_edits != 0)
-        "\nEdited projection · immutable execution facts remain in session.jsonl"
+        try a.print("\n{s} · {s}", .{ chat.context_edited, words.original })
     else
         "";
     var input: [20]u8 = undefined;
     var cached: [20]u8 = undefined;
     var output: [20]u8 = undefined;
-    var cap: [25]u8 = undefined;
-    var soft: [64]u8 = undefined;
+    const cap = if (b.capacity == 0) "?" else try a.print("{d}{s}", .{ b.capacity, words.configured });
+    const share = if (b.last_stale) words.pre_edit else try m.feedback.inputShare(a, b);
+    const soft = if (b.soft_budget == 0) "" else blk: {
+        const rate = if (b.softPercent()) |pct| try a.print("{d}%", .{pct}) else if (b.last_stale) words.pre_edit else "?";
+        break :blk try a.print(" · {s} {d} ({s})", .{ words.soft, b.soft_budget, rate });
+    };
     var info: Io.Writer.Allocating = .init(a);
     const w = &info.writer;
-    try w.print("head #{d} · {d} rows · {d} notes · {d} opaque blobs · {d} context edits\n", .{ @backingInt(head), f.rows, f.notes, blobs, b.context_edits });
-    try w.print("file {d} bytes / {d} MiB ({s}) · users {d} · lineage_users {d}{s}\n", .{ f.bytes, f.limit / (1024 * 1024), fill, f.users, b.lineage_users, provenance });
-    try w.print("last in {s}/{s} · {s}{s} · cached {s} · out {s}\n", .{
+    try w.print("{s} #{d} · {s} {d} · {s} {d} · {d} {s} · {s} {d}\n", .{ words.head, @backingInt(head), chat.rows, f.rows, chat.notes, f.notes, blobs, if (blobs == 1) words.blob else words.blobs, words.edited, b.context_edits });
+    try w.print("{s} {d} bytes / {d} MiB ({s}) · {s} {d} · {s} {d}{s}\n", .{ words.file, f.bytes, f.limit / (1024 * 1024), fill, words.users, f.users, words.history, b.lineage_users, provenance });
+    try w.print("{s} {s}/{s} · {s}{s} · {s} {s} · {s} {s}\n", .{
+        words.last_in,
         m.feedback.amount(&input, b.last_in),
-        m.feedback.capacity(&cap, b.capacity),
-        try m.feedback.inputShare(a, b),
-        m.feedback.softShare(&soft, b, .human),
+        cap,
+        share,
+        soft,
+        words.cached,
         m.feedback.lastCached(&cached, b),
+        words.out,
         m.feedback.amount(&output, b.last_out),
     });
-    try w.print("Σ in {d} · cached {d} ({s}) · out {d} · cost {s} · turn {d}\n", .{ u.input, u.cached, hit, u.output, try report.dollars(a, u.cost_microusd, u.cost_estimated), u.turn });
-    try w.print("cwd {s} · env_delta {d}", .{ try Doc.single(a, shell.cwd), shell.env_delta.len });
+    try w.print("Σ {s} {d} · {s} {d} ({s}) · {s} {d} · {s} {s} · {s} {d}\n", .{ words.in, u.input, words.cached, u.cached, hit, words.out, u.output, words.cost, try report.dollars(a, u.cost_microusd, u.cost_estimated), words.turn, u.turn });
+    try w.print("{s} {s} · {s} {d}", .{ words.cwd, try Doc.single(a, shell.cwd), words.env, shell.env_delta.len });
     return info.written();
 }
 
@@ -392,7 +401,7 @@ pub fn contextView(a: A, bytes: []const u8, facts: Ledger.Facts) !Overlay {
     errdefer o.deinit(a);
     const c = &o.context.ledger;
     const arena = c.arena.allocator();
-    c.ledger = try arena.print("{s} · {s}", .{ try contextInfo(arena, facts.head, facts.budget, c.blobs, facts.shell), facts.wire });
+    c.ledger = try arena.print("{s} · {s}", .{ try contextInfo(arena, facts.head, facts.budget, c.blobs, facts.shell, facts.lang), facts.wire });
     return o;
 }
 
@@ -482,7 +491,10 @@ const Pager = struct {
         const bg = &p.source.background;
         var label: Io.Writer.Allocating = .init(a);
         defer label.deinit();
-        try label.writer.print("{s}\n", .{bg.missing orelse i18n.of(bg.lang).viewer.no_archive});
+        const chat = &i18n.of(bg.lang).chat;
+        const failed: ?[]const u8 = if (bg.missing) |name| try @import("../turn_status.zig").substitute(a, chat.failed_with, name) else null;
+        defer if (failed) |text| a.free(text);
+        try label.writer.print("{s}\n", .{failed orelse i18n.of(bg.lang).viewer.no_archive});
         try Archive.writeStatus(&label.writer, bg.lang, bg.facts);
         try p.text.info.replace(a, label.written());
     }

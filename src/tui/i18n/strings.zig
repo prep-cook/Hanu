@@ -186,6 +186,24 @@ pub const Chat = struct {
     retry_off: []const u8,
     call_ok: []const u8,
     call_bg: []const u8,
+    /// Around an error name, a status error's fixed words, and /logs badges.
+    failed_with: []const u8,
+    no_request: []const u8,
+    limited: []const u8,
+    connect_refused: []const u8,
+    connect_timeout: []const u8,
+    response_timeout: []const u8,
+    billed: []const u8,
+    /// The runtime's refusals of /ack-effects.
+    ack_busy: []const u8,
+    ack_none: []const u8,
+    ack_receipts: []const u8,
+    badges: [9][]const u8,
+    /// The line printed after the TUI closes.
+    exit_session: []const u8,
+    exit_input: []const u8,
+    exit_output: []const u8,
+    exit_unsaved: []const u8,
 };
 
 pub const Sessions = struct {
@@ -419,6 +437,14 @@ pub const Viewer = struct {
         blobs: []const u8,
         cwd: []const u8,
         env: []const u8,
+        head: []const u8,
+        users: []const u8,
+        history: []const u8,
+        last_in: []const u8,
+        configured: []const u8,
+        original: []const u8,
+        background: []const u8,
+        kinds: [6][]const u8,
     },
     raw_title: []const u8,
     snapshot: []const u8,

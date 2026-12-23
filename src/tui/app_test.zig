@@ -618,7 +618,7 @@ test "wheel and keyboard close the pager on a short archive read" {
         try file.setLength(t.io, 0);
         try s.decoder.feed(&s, keys);
         try t.expect(s.overlay == null);
-        try t.expectEqualStrings("EndOfStream", s.view.hint.items);
+        try t.expectEqualStrings("Failed: EndOfStream", s.view.hint.items);
     }
 }
 
@@ -5047,7 +5047,7 @@ fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
     try inlineFrame(&s, a, 40, 80, null);
     Terminal.release(&s);
     Frame.printLate(&s);
-    App.writeExitLine(w, view.session_id, null);
+    App.writeExitLine(w, .en, view.session_id, null);
     return w.buffered();
 }
 

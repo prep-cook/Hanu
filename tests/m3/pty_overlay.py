@@ -333,6 +333,8 @@ def check_selection():
         try:
             for i,cancel in enumerate((b'\x1b',b'\x1b[<32;'+b'1'*600+b'\x03')):
                 at=term.submit('HOLD','working');term.until(at,[b'WAITING'])
+                # The last turn's final paint can hold WAITING too.
+                wait(lambda:len(lab.wires)==3+i,'request')
                 lines=viewer();y=row(lines,'❯ '+prompt)
                 copied(f'\x1b[<0;3;{y}M\x1b[<32;8;{y}M\x1b[<0;8;{y}m'.encode(),'select')
                 send(b'q',closed);send(cancel,term.osc('idle'));release[i].set()
@@ -640,7 +642,7 @@ def check_hierarchy():
             assert 'theme: sky' in custom[composer(custom)-2], custom
             send(b'\x10f')
             errors = full()[0]
-            assert '/2' in errors[0] and '#41 exit=1' in errors[2] and '#71 NO_EXIT' in errors[3]
+            assert '/2' in errors[0] and '#41 exit=1' in errors[2] and '#71 NO EXIT' in errors[3]
             close()
         finally:
             (project/'finish-queue').touch()

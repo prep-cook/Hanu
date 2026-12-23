@@ -283,6 +283,18 @@ pub fn notify(s: *View, key: Prompt) !void {
     s.prompt = key;
 }
 
+pub fn noteError(s: *View, err: anyerror) !void {
+    const text = try @import("turn_status.zig").substitute(s.a, s.words().failed_with, @errorName(err));
+    defer s.a.free(text);
+    try s.note(text);
+}
+
+pub fn showError(s: *View, err: anyerror) !void {
+    const text = try @import("turn_status.zig").substitute(s.a, s.words().failed_with, @errorName(err));
+    defer s.a.free(text);
+    try s.showFeedback(text);
+}
+
 /// A log line as a transcript cell.
 pub fn logLine(s: *View, n: Notice) !void {
     const i = try s.block(.effects, switch (n.kind) {

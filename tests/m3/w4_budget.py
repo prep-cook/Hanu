@@ -118,8 +118,8 @@ def interactive(lab, waiting, release):
             size = len(ctx.encode())
             assert 'hit ' not in footer and f'edited · file {size} B/8 MiB' in footer and not any(c in footer for c in '%━─'), footer
             info = context(t)
-            for fact in ['last in 40000/922000(cfg) · pre-edit (stale)', 'users 2 · lineage_users 3',
-                         'User counts differ', 'session.jsonl', 'FORGED', f'{size} bytes / 8 MiB']:
+            for fact in ['last in 40000/922000(cfg) · pre-edit', 'user messages 2 · in history 3',
+                         'users differ', 'session.jsonl', 'FORGED', f'{size} bytes / 8 MiB']:
                 assert fact in info, (fact, info)
         finally:
             release.set()
@@ -132,7 +132,7 @@ def interactive(lab, waiting, release):
         info = context(t)
         assert 'last in 150200/922000(cfg) · ~16% · cached 75100 · out 11400' in info, info
         assert 'Σ in 420000 · cached 210000 (50%) · out 18400 · cost — · turn 6' in info, info
-        assert '1 notes' in info and '2 context edits' in info and 'session.jsonl' in info and 'ws#' in info
+        assert 'notes 1' in info and 'edits 2' in info and 'session.jsonl' in info and 'ws#' in info
         _, narrow, footer = frame(t, width=32)
         assert '~16%' in footer and '150.2k/922k' not in footer and '❯' in narrow and 'Σ' not in footer and 'hit' not in footer, narrow
         final, _ = ledger(lab, sd, 'interactive')
@@ -145,7 +145,7 @@ def interactive(lab, waiting, release):
         raw, text, footer = frame(t)
         warning(raw, text)
         assert 'edited · file' in footer and 'turn 5' not in footer and '~' not in footer, footer
-        assert 'pre-edit (stale)' in context(t)
+        assert 'pre-edit' in context(t)
         t.submit('/rewind ' + str(final['head']), 'idle')
         assert 'last in 150200/922000(cfg) · ~16%' in context(t)
     print('PTY: known capacity, clean compression, gold alert, stale → fresh, 32 columns, rewind and restore')
@@ -295,7 +295,7 @@ def soft_budget(lab, *, pty):
         with Terminal('soft-stale', absolute) as t:
             raw, _, footer = frame(t)
             assert 'edited · file' in footer and '%' not in footer and color(raw, 'edited') != GOLD, footer
-            assert ' · soft 300000 (pre-edit (stale))' in context(t)
+            assert ' · soft 300000 (pre-edit)' in context(t)
     instructions, = {body['instructions'] for _, body in lab.wires}
     assert 'soft=' in instructions and not re.search(r'461000|922000|600000|300000', instructions)
     assert len(lab.wires) == 4

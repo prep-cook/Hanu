@@ -375,10 +375,10 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
     } else if (s.retry_at != 0) blk: {
         accent = pal.warning;
         const delay = try a.print("{d}ms", .{@max(0, s.retry_at - tick)});
-        break :blk try a.print("{s} {s} {d}/{d} {s} ({s})", .{ spinner, chat.retry, s.retry_n, s.retry_max, try @import("turn_status.zig").substitute(a, chat.retry_in, delay), try Doc.single(a, s.retry_reason.items) });
+        break :blk try a.print("{s} {s} {d}/{d} {s} ({s})", .{ spinner, chat.retry, s.retry_n, s.retry_max, try @import("turn_status.zig").substitute(a, chat.retry_in, delay), try Doc.single(a, try @import("turn_status.zig").problem(a, s.lang, s.retry_reason.items)) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.@"error";
-        break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ if (s.status == .blocked) i18n.of(s.lang).viewer.blocked else i18n.of(s.lang).viewer.error_state, try Doc.single(a, s.problem.items) });
+        break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ if (s.status == .blocked) i18n.of(s.lang).viewer.blocked else i18n.of(s.lang).viewer.error_state, try Doc.single(a, try @import("turn_status.zig").problem(a, s.lang, s.problem.items)) });
     } else if (s.status == .working) blk: {
         accent = pal.warning;
         if (s.running) |i| if (!s.turn.command) {

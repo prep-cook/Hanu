@@ -134,5 +134,8 @@ pub fn bgAnswer(a: A, lang: m.Language, answer: @import("hanu_runtime").BgAnswer
 pub fn plain(s: *const View, text: []const u8) []const u8 {
     if (std.mem.eql(u8, text, "NotCommittedBoundary")) return s.words().no_rewind_point;
     if (std.mem.eql(u8, text, "TaskUnavailable")) return s.words().bg_unavailable;
+    if (std.mem.eql(u8, text, "Turn active; /ack-effects refused")) return s.words().ack_busy;
+    if (std.mem.eql(u8, text, "No pending effects to acknowledge")) return s.words().ack_none;
+    if (std.mem.eql(u8, text, "Unsettled background receipts; reopen before /ack-effects")) return s.words().ack_receipts;
     return text;
 }

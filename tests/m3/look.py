@@ -2,7 +2,7 @@
 import json, os, pathlib, re, sys
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import QUERY, Lab, Terminal, answer, complete, setup, users, wait
+from fixture import QUERY, Lab, Terminal, answer, complete, setup, unsaved, users, wait
 from pty_overlay import reaped
 
 WHITE, BLACK = (b'\x1b]11;rgb:' + b'/'.join([c] * 3) + b'\x1b\\' for c in (b'ffff', b'0000'))
@@ -104,7 +104,7 @@ def handback():
                     os.write(term.fd, b'fg\r')
                     term.until(at, [LIGHT])  # the answer was kept
                     os.write(term.fd, b'\x03\x03')
-                    term.until(at, [b'hanu session log ', b'Hanu session not saved:'])
+                    term.until(at, [b'hanu session log ', *unsaved])
                 os.write(term.fd, b'exit\r')
                 wait(lambda: term.pump(.05) or term.closed, 'exit')
                 reaped(term.pid)

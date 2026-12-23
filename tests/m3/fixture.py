@@ -478,6 +478,10 @@ class Screen:
         self.saved, self.wrap = clamp(self.saved), False
 
 
+# The exit line of an unsaved session in each language.
+unsaved = [s.encode() for s in ('Hanu session not saved:', '未儲存工作階段：', '未保存会话：')]
+
+
 class Terminal:
     """Hanu on a PTY. With shell=True an interactive bash starts it as a job in its own
     process group, and pid is the shell's."""
@@ -636,7 +640,7 @@ class Terminal:
         try:
             at = len(self.raw)
             os.write(self.fd, b'\x03\x03')
-            self.until(at, [b'hanu session log ', b'Hanu session not saved:'])
+            self.until(at, [b'hanu session log ', *unsaved])
             if self.shell:
                 # The shell exits with Hanu's status.
                 self.until(at, [self.prompt])
