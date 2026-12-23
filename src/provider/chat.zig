@@ -17,15 +17,39 @@ const ToolCall = struct {
     function: struct { name: []const u8 = "bash", arguments: []const u8 },
 };
 
+const Content = union(enum) {
+    null,
+    string: []const u8,
+    pictured: struct { text: []const u8, images: []const common.Picture },
+
+    pub fn jsonStringify(content: Content, j: *std.json.Stringify) !void {
+        switch (content) {
+            .null => try j.write(null),
+            .string => |text| try j.write(text),
+            .pictured => |p| {
+                try j.beginArray();
+                if (p.text.len != 0) try j.write(.{ .type = "text", .text = p.text });
+                for (p.images) |image| try j.write(.{ .type = "image_url", .image_url = .{ .url = image } });
+                try j.endArray();
+            },
+        }
+    }
+};
+
 const Message = struct {
     role: []const u8,
-    content: Value,
+    content: Content,
     reasoning_content: ?[]const u8 = null,
     tool_calls: ?[]const ToolCall = null,
     tool_call_id: ?[]const u8 = null,
 
     fn text(a: A, role: []const u8, bytes: []const u8) !Message {
         return .{ .role = role, .content = .{ .string = try common.wireText(a, bytes) } };
+    }
+
+    fn user(a: A, bytes: []const u8, images: []const m.Image, blobs: []const m.context.ResolvedBlob) !Message {
+        if (images.len == 0) return text(a, "user", bytes);
+        return .{ .role = "user", .content = .{ .pictured = .{ .text = try common.wireText(a, bytes), .images = try common.Picture.resolve(a, images, blobs) } } };
     }
 };
 
@@ -73,7 +97,6 @@ fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBl
 /// the same producer and preceding assistant as the request it will complete.
 pub fn encode(a: A, profile: common.Profile, endpoint: []const u8, in: common.Input) !Request {
     try in.rejectBackground();
-    try in.rejectImages();
     var stream: Stream = .{
         .arena = a,
         .scratch = .init(a),
@@ -86,7 +109,7 @@ pub fn encode(a: A, profile: common.Profile, endpoint: []const u8, in: common.In
         .background_result => return error.BackgroundReplayUnsupported,
         .user => blk: {
             if (row.environment_notice orelse false) try messages.append(a, try Message.text(a, "system", m.feedback.environment_notice));
-            break :blk try Message.text(a, "user", row.text orelse return error.InvalidRow);
+            break :blk try Message.user(a, row.text orelse return error.InvalidRow, row.images orelse &.{}, in.blobs);
         },
         .note => .{ .role = "assistant", .content = .{ .string = try common.noteText(a, row) } },
         .assistant => try assistant(&stream, row, in.blobs),
@@ -97,7 +120,7 @@ pub fn encode(a: A, profile: common.Profile, endpoint: []const u8, in: common.In
         },
     });
     if (in.environment_notice) try messages.append(a, try Message.text(a, "system", m.feedback.environment_notice));
-    for (in.messages) |msg| try messages.append(a, try Message.text(a, "user", msg.text));
+    for (in.messages) |msg| try messages.append(a, try Message.user(a, msg.text, msg.images, in.blobs));
     const tool = .{ .type = "function", .function = .{ .name = "bash", .description = common.bash_description, .parameters = common.ArgSchema } };
     const body = try stringify(a, .{
         .model = in.model,

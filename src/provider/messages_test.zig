@@ -92,6 +92,57 @@ test "Messages request: grouped roles, notes, auto Bash, adaptive effort and onl
     try t.expectError(error.BackgroundReplayUnsupported, msg.encode(a, endpoint, .{ .model = model, .history = &.{.{ .kind = .background_result }} }));
 }
 
+test "Messages send images after their text and keep the one request cache marker" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const png = "\x89PNG\r\n\x1a\nfixture";
+    const jpeg = "\xff\xd8\xff";
+    const images = [_]m.Image{ try .init(a, png), try .init(a, jpeg) };
+    const same = [_]m.Image{ images[0], images[0] };
+    // A bare item belongs to Responses, so Messages rebuilds this call from the row.
+    const foreign = m.BlobHash.of("{}").hex();
+    const blobs = [_]m.context.ResolvedBlob{ .{ .hash = .of(png), .bytes = png }, .{ .hash = .of(jpeg), .bytes = jpeg }, .{ .hash = .of("{}"), .bytes = "{}" } };
+    const png_block =
+        \\{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgpmaXh0dXJl"}}
+    ;
+    const two = "{\"type\":\"text\",\"text\":\"look\"}," ++ png_block ++
+        ",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/\"}}";
+    const twice = "{\"type\":\"text\",\"text\":\"again\"}," ++ png_block ++ "," ++ png_block;
+    const marker = "],\"cache_control\":{\"type\":\"ephemeral\"}}";
+
+    const first = try msg.encode(a, endpoint, .{ .model = model, .blobs = &blobs, .messages = &.{.{ .text = "look", .images = &images }} });
+    try t.expect(std.mem.endsWith(u8, first.body, "\"messages\":[{\"role\":\"user\",\"content\":[" ++ two ++ "]}" ++ marker));
+    const later = try msg.encode(a, endpoint, .{
+        .model = model,
+        .blobs = &blobs,
+        .history = &.{
+            .{ .kind = .user, .text = "look", .images = &images },
+            .{ .kind = .assistant, .tool_calls = &.{.{ .call_id = "a", .args = .{ .command = "pwd" } }}, .opaque_ref = &foreign },
+            .{ .kind = .tool_output, .call_id = "a", .output = "/" },
+        },
+        .messages = &.{.{ .text = "again", .images = &same }},
+    });
+    try t.expect(std.mem.endsWith(u8, later.body, "\"messages\":[{\"role\":\"user\",\"content\":[" ++ two ++
+        \\]},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"bash","input":{"command":"pwd","timeout_s":120}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"/"},
+    ++ twice ++ "]}" ++ marker));
+    try t.expectEqual(1, std.mem.count(u8, later.body, "cache_control"));
+    try t.expectError(error.ImageUnavailable, msg.encode(a, endpoint, .{ .model = model, .messages = &.{.{ .text = "look", .images = &images }} }));
+}
+
+test "Messages leave out an empty text beside images and keep the host notice" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const png = "\x89PNG\r\n\x1a\none";
+    const blobs = [_]m.context.ResolvedBlob{.{ .hash = .of(png), .bytes = png }};
+    const req = try msg.encode(a, endpoint, .{ .model = model, .blobs = &blobs, .history = &.{.{ .kind = .user, .text = "", .images = &.{try .init(a, png)}, .environment_notice = true }} });
+    const notice = try std.json.Stringify.valueAlloc(a, "Host: " ++ m.feedback.environment_notice, .{});
+    try t.expect(std.mem.find(u8, req.body, try a.print("\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":{s}}}," ++
+        \\{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"iVBORw0KGgpvbmU="}}}}]}}]
+    , .{notice})) != null);
+}
+
 test "Messages omit output_config for the API default effort" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

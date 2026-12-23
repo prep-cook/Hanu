@@ -50,7 +50,7 @@ Edit snapshots, images and provider `opaque_blobs` share the content-addressed s
 - Full replay sends every row but omits private reasoning from a different API, endpoint or model. Switching back restores the original producer's reasoning on the next full replay. Unbound legacy blobs go only to Responses. A WS continuation skips prior blobs.
 - In selected history, a malformed reference or a missing or corrupt blob stops replay locally before any request, retry or commit: `PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh`.
 - Reading a journal fails with `InvalidBatch` if a `steer` message has images, or if images exceed the [size limits](6-invariants.md#61-resource-limits).
-- If an image in selected history is missing, corrupt or different in size or type from its descriptor, replay stops the same way with `ImageUnavailable`. Chat and Messages refuse an image in history or new input with `ImagesUnsupported`. Never omit an image silently.
+- If an image in selected history is missing, corrupt or different in size or type from its descriptor, replay stops the same way with `ImageUnavailable`. Never omit an image silently.
 
 ### Draft diagnostics
 

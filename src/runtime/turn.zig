@@ -366,9 +366,8 @@ pub fn Turn(comptime Runtime: type) type {
             try out.append(a, .{ .hash = h, .bytes = bytes });
         }
 
-        /// Refuse images that the API or a full replay could not carry, then store them.
+        /// Refuse images that a full replay could not carry, then store them.
         fn attach(r: *Runtime, a: A, files: []const []const u8) ![]const m.Image {
-            if (r.link.opts.api != .responses) return error.ImagesUnsupported;
             const images = try a.alloc(m.Image, files.len);
             for (files, images) |bytes, *image| image.* = try .init(a, bytes);
             _ = try m.Image.fit(try m.Image.fit(m.Image.max_replay, (try r.session.snapshot(a)).images), images);
@@ -576,6 +575,17 @@ pub fn Turn(comptime Runtime: type) type {
                                 .canceled => return error.Canceled,
                                 .stop, .incomplete => {
                                     r.provider_error = try failure.why.describe(&r.retry_buf, full and snap.background.len != 0);
+                                    // A model without image input refuses every replay of the image.
+                                    // A WS continuation sends only new messages, and a refused handshake sends none.
+                                    if (!failure.why.handshake and (images.len != 0 or (full and snap.images.len != 0))) switch (failure.why.status) {
+                                        400, 413, 415, 422 => {
+                                            const hint = "; rewind before it or start fresh";
+                                            const end = r.provider_error.?.len + hint.len;
+                                            @memcpy(r.retry_buf[end - hint.len .. end], hint);
+                                            r.provider_error = r.retry_buf[0..end];
+                                        },
+                                        else => {},
+                                    };
                                     if (failure.why.partial or d == .incomplete) {
                                         try nodes.append(a, .{ .model_turn = failure.partial });
                                         // The projection drops these messages. The next one carries the results.
@@ -722,7 +732,6 @@ pub fn Turn(comptime Runtime: type) type {
                 r.provider_error = switch (err) {
                     error.PrivateHistoryMismatch => "PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh",
                     error.ImageUnavailable => "ImageUnavailable: an image in this session is missing or damaged; rewind before it or start fresh",
-                    error.ImagesUnsupported => "ImagesUnsupported: only the Responses API can send images; use such a model or rewind before the image",
                     error.TooManyImageBytes => "TooManyImageBytes: the images in this session would pass 16 MiB; rewind or drop an earlier image",
                     else => r.provider_error,
                 };

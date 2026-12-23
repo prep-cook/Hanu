@@ -567,20 +567,6 @@ test "S3 replay wide archive counters on every attempt within the notice bound" 
     }
 }
 
-test "Chat and Messages refuse an image in new input or in history" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const images = [_]m.Image{try .init(a, "\xff\xd8\xff")};
-    for ([_]common.Input{
-        .{ .model = "m", .messages = &.{.{ .text = "look", .images = &images }} },
-        .{ .model = "m", .history = &.{.{ .kind = .user, .text = "look", .images = &images }} },
-    }) |in| {
-        try t.expectError(error.ImagesUnsupported, @import("chat.zig").encode(a, .glm, "https://example.org/v1", in));
-        try t.expectError(error.ImagesUnsupported, @import("messages.zig").encode(a, "https://example.org/v1", in));
-    }
-}
-
 test "environment notice has identical bytes on send and replay across codecs" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

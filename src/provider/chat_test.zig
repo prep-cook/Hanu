@@ -58,6 +58,55 @@ test "Chat sends a system message only for non-empty instructions" {
     }
 }
 
+test "Chat sends images after their text, in history as in new input" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const png = "\x89PNG\r\n\x1a\nfixture";
+    const jpeg = "\xff\xd8\xff";
+    const images = [_]m.Image{ try .init(a, png), try .init(a, jpeg) };
+    const same = [_]m.Image{ images[0], images[0] };
+    const blobs = [_]m.context.ResolvedBlob{ .{ .hash = .of(png), .bytes = png }, .{ .hash = .of(jpeg), .bytes = jpeg } };
+    const png_part =
+        \\{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgpmaXh0dXJl"}}
+    ;
+    const two = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"look\"}," ++ png_part ++
+        ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/\"}}]}";
+    const twice = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"again\"}," ++ png_part ++ "," ++ png_part ++ "]}";
+
+    const first = try chat.encode(a, .glm, endpoint, .{ .model = "m", .blobs = &blobs, .messages = &.{.{ .text = "look", .images = &images }} });
+    try t.expect(std.mem.find(u8, first.body, "\"messages\":[" ++ two ++ "],\"tools\":") != null);
+    const later = try chat.encode(a, .glm, endpoint, .{
+        .model = "m",
+        .blobs = &blobs,
+        .history = &.{
+            .{ .kind = .user, .text = "look", .images = &images },
+            .{ .kind = .assistant, .tool_calls = &.{.{ .call_id = "a", .args = .{ .command = "pwd" } }} },
+            .{ .kind = .tool_output, .call_id = "a", .output = "/" },
+        },
+        .messages = &.{.{ .text = "again", .images = &same }},
+    });
+    try t.expect(std.mem.find(u8, later.body, "\"messages\":[" ++ two ++
+        \\,{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\",\"timeout_s\":120}"}}]},{"role":"tool","content":"/","tool_call_id":"a"},
+    ++ twice ++ "],\"tools\":") != null);
+    try t.expectError(error.ImageUnavailable, chat.encode(a, .glm, endpoint, .{ .model = "m", .messages = &.{.{ .text = "look", .images = &images }} }));
+}
+
+test "Chat leaves out an empty text beside images and keeps their order" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const one = "\x89PNG\r\n\x1a\none";
+    const two = "\x89PNG\r\n\x1a\ntwo";
+    const images = [_]m.Image{ try .init(a, one), try .init(a, two) };
+    const blobs = [_]m.context.ResolvedBlob{ .{ .hash = .of(one), .bytes = one }, .{ .hash = .of(two), .bytes = two } };
+    const req = try chat.encode(a, .glm, endpoint, .{ .model = "m", .blobs = &blobs, .history = &.{.{ .kind = .user, .text = "", .images = &images, .environment_notice = true }} });
+    const notice = try std.json.Stringify.valueAlloc(a, m.feedback.environment_notice, .{});
+    try t.expect(std.mem.find(u8, req.body, try a.print("\"messages\":[{{\"role\":\"system\",\"content\":{s}}}," ++
+        \\{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,iVBORw0KGgpvbmU="}}}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,iVBORw0KGgp0d28="}}}}]}}],"tools":
+    , .{notice})) != null);
+}
+
 test "Chat replays interleaved calls as one assistant, then exact receipts and steering" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

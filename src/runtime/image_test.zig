@@ -195,48 +195,86 @@ test "a missing or damaged image stops only the history that holds it" {
     try t.expectEqualStrings("{\"role\":\"user\",\"content\":\"hi\"}", try rig.send("hi", &.{}));
 }
 
-test "another API refuses a session with an image until a rewind to before it" {
-    const chat =
-        \\data: {"id":"r","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}
-        \\
-        \\data: [DONE]
-        \\
-        \\
-    ;
-    const messages =
-        \\data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}
-        \\
-        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}
-        \\
-        \\data: {"type":"content_block_stop","index":0}
-        \\
-        \\data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
-        \\
-        \\data: {"type":"message_stop"}
-        \\
-        \\
-    ;
-    for ([_]@FieldType(@FieldType(R.Options, "link"), "api"){ .{ .chat_completions = .glm }, .messages }, [_][]const u8{ chat, messages }) |api, reply| {
+/// Answer one request with an HTTP error.
+fn reject(listener: *Io.net.Server, status: std.http.Status) !void {
+    const stream = try listener.accept(t.io);
+    defer stream.close(t.io);
+    var in: [8192]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var reader = stream.reader(t.io, &in);
+    var writer = stream.writer(t.io, &out);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var req = try server.receiveHead();
+    _ = try req.readerExpectNone(&.{}).discardRemaining();
+    const body = "{\"error\":{\"message\":\"no image\"}}";
+    try writer.interface.print("HTTP/1.1 {d} No\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ @backingInt(status), body.len, body });
+    try writer.interface.flush();
+}
+
+test "a refused request that carried images names the rewind, and keeps no new image" {
+    const hint = "; rewind before it or start fresh";
+    var rig: Rig = undefined;
+    try rig.init(options(.{ .url = "", .key = "", .mode = .sse, .policy = .{ .max_attempts = 1 } }));
+    defer rig.deinit();
+    const Case = struct { files: []const []const u8 = &.{}, status: std.http.Status = .bad_request, hinted: bool };
+    const run = struct {
+        fn run(on: *Rig, case: Case) !void {
+            const head = on.r.session.meta.head;
+            var peer = try t.io.concurrent(reject, .{ &on.listener, case.status });
+            defer peer.cancel(t.io) catch {};
+            try t.expectError(error.ProviderFailed, on.r.runWithImages(.human, "more", case.files));
+            try peer.await(t.io);
+            try t.expectEqual(case.hinted, std.mem.endsWith(u8, on.r.provider_error.?, hint));
+            try t.expectEqual(head, on.r.session.meta.head);
+        }
+    }.run;
+    try run(&rig, .{ .hinted = false });
+    try run(&rig, .{ .files = &.{png}, .hinted = true });
+    try run(&rig, .{ .hinted = false }); // The refused image never entered the history.
+    try rig.commit(png);
+    try run(&rig, .{ .hinted = true });
+    try run(&rig, .{ .hinted = true }); // Every later turn fails until a rewind.
+    for ([_]std.http.Status{ .payload_too_large, .unsupported_media_type, .unprocessable_entity }) |status|
+        try run(&rig, .{ .status = status, .hinted = true });
+    // A refused key or a rate limit says nothing about the image.
+    try run(&rig, .{ .status = .unauthorized, .hinted = false });
+    try run(&rig, .{ .status = .too_many_requests, .hinted = false });
+}
+
+/// Refuse the WebSocket upgrade, or accept it, ask for a tool call and refuse the request that returns its result.
+fn refuseSocket(listener: *Io.net.Server, upgrade: bool) !void {
+    if (upgrade) return reject(listener, .bad_request);
+    const stream = try listener.accept(t.io);
+    defer stream.close(t.io);
+    var in: [65536]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var reader = stream.reader(t.io, &in);
+    var writer = stream.writer(t.io, &out);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var req = try server.receiveHead();
+    var socket = try req.respondWebSocket(.{ .key = req.upgradeRequested().websocket.? });
+    try writer.interface.flush();
+    _ = try socket.readSmallMessage();
+    try socket.writeMessage(
+        \\{"type":"response.completed","response":{"id":"a","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"output":[{"type":"function_call","name":"bash","call_id":"c","arguments":"{\"command\":\"true\"}"}]}}
+    , .text);
+    _ = try socket.readSmallMessage();
+    try socket.writeMessage(
+        \\{"type":"error","status":400,"error":{"message":"no"}}
+    , .text);
+}
+
+test "a refusal of a request that sent no image keeps its own text" {
+    for ([_]bool{ true, false }) |upgrade| {
         var rig: Rig = undefined;
-        try rig.init(options(.{ .url = "", .key = "", .mode = .sse }));
+        try rig.init(options(.{ .url = "", .key = "", .mode = .ws, .policy = .{ .max_attempts = 1 } }));
         defer rig.deinit();
-        _ = try rig.send("hi", &.{});
-        const before = rig.r.session.meta.head;
-        _ = try rig.send("look", &.{png});
-        rig.r.deinit();
-        rig.opts.link.api = api;
-        try rig.open(true);
-        try rig.refuse(error.ImagesUnsupported, &.{});
-        try rig.r.post(.{ .rewind = before });
-        try rig.r.drainCommands();
-        try t.expectEqual(before, rig.r.session.meta.head);
-        try rig.refuse(error.ImagesUnsupported, &.{png ++ "new"});
-        try t.expectError(error.FileNotFound, rig.r.session.getBlob(t.allocator, .of(png ++ "new")));
-        var peer = try t.io.concurrent(recovery.serve, .{ &rig.listener, &.{reply}, false });
+        try rig.commit(png);
+        var peer = try t.io.concurrent(refuseSocket, .{ &rig.listener, upgrade });
         defer peer.cancel(t.io) catch {};
-        try rig.r.run(.human, "next");
+        try t.expectError(error.ProviderFailed, rig.r.run(.human, "go"));
         try peer.await(t.io);
-        try t.expect(rig.r.session.meta.head != before);
+        try t.expect(std.mem.find(u8, rig.r.provider_error.?, "400") != null and std.mem.find(u8, rig.r.provider_error.?, "rewind") == null);
     }
 }
 
