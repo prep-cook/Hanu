@@ -63,6 +63,7 @@ ranked_order: []const usize = &.{},
 file: []const u8 = "",
 /// Distinct opaque blobs the rows refer to.
 blobs: usize = 0,
+lang: m.Language = .en,
 /// Column widths the rows fix, measured once.
 widths: Widths = .{},
 /// Header facts, flush right: input share, file fill, soft share.
@@ -97,11 +98,11 @@ pub const Facts = struct {
 };
 
 pub fn init(gpa: A, bytes: []const u8, facts: Facts) !Context {
-    var c: Context = .{ .arena = .init(gpa) };
+    var c: Context = .{ .arena = .init(gpa), .lang = facts.lang };
     errdefer c.deinit();
     const a = c.arena.allocator();
     c.file = try a.dupe(u8, bytes);
-    const parsed = try parse(a, c.file);
+    const parsed = try parse(a, c.file, facts.lang);
     c.rows = parsed.rows;
     c.blobs = parsed.blobs;
     c.ranked_order = try rank(a, c.rows);
@@ -127,7 +128,7 @@ pub const Parsed = struct { rows: []const Row, blobs: usize };
 
 /// The rows of a context file in file order, and the distinct opaque blobs
 /// they refer to.
-pub fn parse(a: A, bytes: []const u8) !Parsed {
+pub fn parse(a: A, bytes: []const u8, lang: m.Language) !Parsed {
     var list: std.ArrayList(Row) = .empty;
     var blobs: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
     var turn: usize = 0;
@@ -141,7 +142,7 @@ pub fn parse(a: A, bytes: []const u8) !Parsed {
         const raw = try std.json.parseFromSliceLeaky(m.context.Row, a, line, .{});
         for (raw.refs()) |ref| try blobs.put(a, (try m.BlobHash.parse(ref)).digest, {});
         if (raw.kind == .user) turn += 1;
-        const full = try content(a, raw);
+        const full = try content(a, raw, lang);
         try list.append(a, .{
             .index = list.items.len,
             .turn = turn,
@@ -154,11 +155,12 @@ pub fn parse(a: A, bytes: []const u8) !Parsed {
     return .{ .rows = list.items, .blobs = blobs.count() };
 }
 
-fn content(a: A, row: m.context.Row) ![]const u8 {
+fn content(a: A, row: m.context.Row, lang: m.Language) ![]const u8 {
+    const words = &@import("../i18n.zig").of(lang).viewer.ledger;
     return switch (row.kind) {
         .user, .note => row.text orelse "",
         .tool_output => row.output orelse "",
-        .background_result => a.print("background result {s}", .{row.id orelse ""}),
+        .background_result => a.print("{s} {s}", .{ words.background, row.id orelse "" }),
         .assistant => {
             // The commands first: a `call` row is known by what it runs.
             var out: std.ArrayList(u8) = .empty;
@@ -171,7 +173,7 @@ fn content(a: A, row: m.context.Row) ![]const u8 {
                 try out.appendSlice(a, text);
             }
             const blobs = row.refs().len;
-            if (blobs != 0) try out.print(a, "{s}[{d} opaque blob{s}]", .{ if (out.items.len != 0) "\n" else "", blobs, if (blobs == 1) "" else "s" });
+            if (blobs != 0) try out.print(a, "{s}[{d} {s}]", .{ if (out.items.len != 0) "\n" else "", blobs, if (blobs == 1) words.blob else words.blobs });
             return out.items;
         },
     };
@@ -409,7 +411,7 @@ fn paintRow(c: *const Context, pal: *const theme.Palette, a: A, w: v.Window, y: 
     const big = heavy(r, total);
     const num = try a.print("{d}", .{number + 1});
     _ = pal.write(w, y, cols.num + cols.num_w -| theme.width(num), num, .{ .fg = pal.muted, .bg = bg });
-    if (cols.kind) |x| _ = pal.write(w, y, x, @tagName(r.kind), .{ .fg = if (big) pal.warning else pal.text, .bg = bg, .bold = big });
+    if (cols.kind) |x| _ = pal.write(w, y, x, c.kindName(r.kind), .{ .fg = if (big) pal.warning else pal.text, .bg = bg, .bold = big });
     if (cols.turn) |x| if (r.turn != 0) {
         _ = pal.write(w, y, x, try a.print("t{d}", .{r.turn}), .{ .fg = pal.muted, .bg = bg });
     };
@@ -478,11 +480,15 @@ pub fn render(c: *Context, a: A, win: v.Window, pal: *const theme.Palette, ui: *
     f.navigation();
 }
 
+fn kindName(c: *const Context, kind: Kind) []const u8 {
+    return @import("../i18n.zig").of(c.lang).viewer.ledger.kinds[@backingInt(kind)];
+}
+
 /// The row view's header facts: kind, turn, row and size.
 pub fn rowFacts(c: *const Context, a: A) ![]const u8 {
     const r = c.chosen() orelse return "";
     const turn = if (r.turn != 0) try a.print("t{d} · ", .{r.turn}) else "";
-    return a.print("{s} · {s}#{d} · {s} ({s})", .{ @tagName(r.kind), turn, r.index + 1, try cells.bytes(a, r.bytes), try percent(a, r.bytes, c.file.len) });
+    return a.print("{s} · {s}#{d} · {s} ({s})", .{ c.kindName(r.kind), turn, r.index + 1, try cells.bytes(a, r.bytes), try percent(a, r.bytes, c.file.len) });
 }
 
 test "context rows: kind words, tool calls as call with the command first, turns, sizes with the newline, previews on one clean line" {
@@ -501,7 +507,7 @@ test "context rows: kind words, tool calls as call with the command first, turns
         \\{"kind":"tool_output","call_id":"c2","output":""}
         \\{"kind":"assistant","text":"Done."}
     ;
-    const rows = (try parse(a, file)).rows;
+    const rows = (try parse(a, file, .en)).rows;
     try t.expectEqual(9, rows.len);
     const kinds = [_]Kind{ .note, .user, .call, .bash, .bg, .user, .call, .bash, .answer };
     const turns = [_]usize{ 0, 1, 1, 1, 1, 2, 2, 2, 2 };
@@ -594,7 +600,7 @@ test "context counts distinct opaque blobs while it parses the rows" {
     try t.expectEqual(3, c.rows.len);
     try t.expectEqual(2, c.blobs);
     try t.expectEqualStrings("2 blobs", c.line[4]);
-    try t.expectEqualStrings("[1 opaque blob]", c.rows[1].full);
+    try t.expectEqualStrings("[1 blob]", c.rows[1].full);
 }
 
 test "context shares: one formatter for the file's fill and each row's share" {

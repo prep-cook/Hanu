@@ -131,7 +131,7 @@ pub fn Opener(comptime App: type) type {
                     if (s.overlay) |*o| {
                         o.scroll(&s.view, by) catch |err| {
                             s.closeOverlay();
-                            try s.view.note(@errorName(err));
+                            try s.view.noteError(err);
                         };
                     } else history.scroll(&s.view, &s.view.ui.chat, by);
                 },

@@ -130,17 +130,17 @@ pub const Block = struct {
         return if (b.state == .running) @intCast(@max(0, tick - b.since)) else b.ms;
     }
 
-    pub fn badge(b: *const Block, a: A) ![]const u8 {
+    pub fn badge(b: *const Block, a: A, words: *const i18n.Strings.Chat) ![]const u8 {
         return switch (b.state) {
-            .queued => "QUEUED",
-            .not_started => "NOT STARTED",
-            .unknown => "UNKNOWN",
-            .running => "RUN",
-            .handed_to_background => "BACKGROUND",
-            .cancelled => "CANCELLED",
-            .timed_out => "TIMEOUT",
-            .failed => if (b.code) |code| try a.print("exit={d}", .{code}) else "NO_EXIT",
-            .ok => "OK",
+            .queued => words.badges[0],
+            .not_started => words.badges[1],
+            .unknown => words.badges[2],
+            .running => words.badges[3],
+            .handed_to_background => words.badges[4],
+            .cancelled => words.badges[5],
+            .timed_out => words.badges[6],
+            .failed => if (b.code) |code| try a.print("exit={d}", .{code}) else words.badges[8],
+            .ok => words.badges[7],
         };
     }
 
@@ -173,11 +173,11 @@ pub const Block = struct {
 
     /// The /logs facts: duration, size, line count and the notes on its
     /// log; null before the call starts.
-    pub fn facts(b: *const Block, a: A, tick: i64) !?[4][]const u8 {
+    pub fn facts(b: *const Block, a: A, tick: i64, words: *const i18n.Strings.Chat) !?[4][]const u8 {
         if (b.state == .not_started or b.state == .queued) return null;
         const note: []const u8 = if (b.archive == null)
-            if (b.log_incomplete) "output incomplete" else ""
-        else if (b.log_incomplete) "[log] · output incomplete" else "[log]";
+            if (b.log_incomplete) words.incomplete_output else ""
+        else if (b.log_incomplete) try a.print("[log] · {s}", .{words.incomplete_output}) else "[log]";
         return .{ try a.print("{d}ms", .{b.elapsed(tick)}), try bytes(a, b.total), try a.print("{d}L", .{b.logical_lines}), note };
     }
 

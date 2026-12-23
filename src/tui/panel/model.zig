@@ -21,7 +21,6 @@ const limit = 6;
 arena: std.heap.ArenaAllocator,
 versions: [4]?[32]u8,
 form: Form,
-unlisted: ?Text = null,
 busy: bool = false,
 notice: union(enum) { none, text: Text, apply: Text, refused: m.Refusal, not_default } = .none,
 message: [128]u8 = undefined,
@@ -42,17 +41,22 @@ pub fn deinit(p: *Panel) void {
 pub const Mode = enum { model, effort, embedded };
 pub const Action = enum { none, cancel, accept, session, review, outer };
 
+const no_row: Model.Row = .{ .model = "", .notes = null, .levels = .empty, .effort = null, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null };
+
 pub const Form = struct {
+    /// With tabs, the shown provider's rows, possibly none.
     rows: []const Model.Row,
-    live: usize,
+    live: *const Model.Row,
+    tabs: []const Model.Tab = &.{},
+    shown: usize = 0,
     mode: Mode,
     picker: Picker = .{ .list = .{ .page = limit } },
     effort: ?m.Effort,
     visible: bool = false,
 
     pub fn init(rows: []const Model.Row, live: Text, draft: Text, effort: ?m.Effort, mode: Mode) !Form {
-        var f: Form = .{ .rows = rows, .mode = mode, .live = try index(rows, live), .effort = effort };
-        f.picker.selected = if (mode == .effort) f.live else try index(rows, draft);
+        var f: Form = .{ .rows = rows, .mode = mode, .live = &rows[try index(rows, live)], .effort = effort };
+        f.picker.selected = try index(rows, if (mode == .effort) live else draft);
         if (effort) |level| if (!f.row().levels.contains(level)) {
             f.effort = null;
         };
@@ -65,7 +69,36 @@ pub const Form = struct {
     }
 
     pub fn row(f: *const Form) Model.Row {
-        return f.rows[f.picker.selected];
+        return if (f.rows.len == 0) no_row else f.rows[f.picker.selected];
+    }
+
+    pub fn moved(f: *const Form) bool {
+        return f.rows.len != 0 and &f.rows[f.picker.selected] != f.live;
+    }
+
+    /// Show only the provider of the selected row. The tabs hold all rows in order.
+    pub fn group(f: *Form, tabs: []const Model.Tab) void {
+        for (tabs, 0..) |tab, i| {
+            if (f.picker.selected < tab.rows.len) {
+                f.tabs = tabs;
+                f.shown = i;
+                f.rows = tab.rows;
+                return;
+            }
+            f.picker.selected -= tab.rows.len;
+        }
+    }
+
+    fn show(f: *Form, i: usize) void {
+        f.shown = i;
+        f.rows = f.tabs[i].rows;
+        f.picker = .{ .selected = f.tabs[i].start, .list = .{ .page = limit } };
+        f.effort = f.row().effort;
+    }
+
+    /// What the list leaves out of the shown IDs.
+    pub fn prefix(f: *const Form) Text {
+        return if (f.tabs.len == 0) "" else f.tabs[f.shown].prefix;
     }
 
     fn step(f: *Form, by: i64, wrap: bool) void {
@@ -113,6 +146,10 @@ pub const Form = struct {
                 if (f.mode == .effort or i >= f.rows.len or current.named(f.rows[i].model).id != t.id) return false;
                 f.move(@as(i64, i) - @as(i64, @intCast(f.picker.selected)));
             },
+            .tab => {
+                if (i >= f.tabs.len or base.named(f.tabs[i].prefix).id != t.id) return false;
+                f.show(i);
+            },
             .effort => {
                 if (current.id != t.id or i >= levels.len or !f.row().levels.contains(levels[i])) return false;
                 f.effort = levels[i];
@@ -129,6 +166,9 @@ pub const Form = struct {
             if (k.matchExact('s', .{ .ctrl = true })) return .review;
             if (k.codepoint == v.Key.tab or k.codepoint == v.Key.left or k.codepoint == v.Key.right) return .outer;
         } else if (k.matchExact('c', .{ .ctrl = true })) return .cancel;
+        if (f.tabs.len != 0) for ([_]usize{ 1, f.tabs.len - 1 }, [_]bool{ false, true }) |by, back| {
+            if (k.matchExact(v.Key.tab, .{ .shift = back })) f.show((f.shown + by) % f.tabs.len);
+        };
         if (!k.matchExact(k.codepoint, .{})) return .none;
         if (List.delta(k.codepoint, if (f.mode == .effort) levels.len else f.picker.list.page)) |by| {
             f.move(by);
@@ -153,7 +193,7 @@ pub const Form = struct {
             .restart => words.restart,
             .budget => words.budget,
         };
-        return if (f.effort == null) words.required else "";
+        return if (f.effort == null and f.rows.len != 0) words.required else "";
     }
 
     fn drawLevels(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, y: u16, words: *const Words, hits: ?*Hit.Map, base: Hit.Target) !void {
@@ -170,7 +210,45 @@ pub const Form = struct {
         }
     }
 
-    /// The heading and the inserted effort line do not count toward the page.
+    const tab_gap = 3;
+
+    fn namesWidth(f: *const Form, a: A) !u16 {
+        var n: u16 = 0;
+        for (f.tabs, 0..) |tab, i| n +|= theme.width(try single(a, tab.label)) +| @as(u16, if (i == 0) 0 else tab_gap);
+        return n;
+    }
+
+    /// The providers from column `left` of the title row. Always show the
+    /// current name; an ellipsis stands for names at the ends that do not fit.
+    fn drawTabs(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, left: u16, words: *const Words, hits: ?*Hit.Map) !void {
+        const more = kit.glyph.ellipsis;
+        const all = w.width -| left;
+        const room = if (try f.namesWidth(a) <= all) all else all -| 2 * (tab_gap + 1);
+        const cells = try a.alloc(Text, f.tabs.len);
+        for (f.tabs, cells) |tab, *cell| cell.* = try kit.cut(a, try single(a, tab.label), room);
+        var first = f.shown;
+        var used = theme.width(cells[first]);
+        while (first > 0) : (first -= 1) {
+            used += tab_gap + theme.width(cells[first - 1]);
+            if (used > room) break;
+        }
+        var x = left;
+        if (first > 0) x = kit.dim(pal, w, 0, x, more) + 1;
+        for (cells[first..], f.tabs[first..], first..) |cell, tab, i| {
+            const rest: u16 = if (i + 1 == f.tabs.len) 0 else 2;
+            if (theme.width(cell) + rest > w.width -| x) {
+                _ = kit.dim(pal, w, 0, x - tab_gap + 1, more);
+                return;
+            }
+            const end = pal.write(w, 0, x, cell, if (i == f.shown) .{ .fg = pal.focus, .bold = true } else .{ .fg = pal.subtle });
+            if (i != f.shown) if (hits) |map| map.add(w, 0, x, end, .{ .codepoint = 0 }, (Hit.Target{}).named(tab.prefix).pick(.tab, i));
+            x = end + tab_gap;
+        }
+        if (theme.width(words.providers) > w.width -| x) return;
+        const end = kit.dim(pal, w, 0, x, words.providers);
+        if (hits) |map| map.add(w, 0, x, end, .{ .codepoint = v.Key.tab }, f.target(.{}));
+    }
+
     pub fn draw(f: *Form, a: A, pal: *const theme.Palette, w: v.Window, words: *const Words, hits: ?*Hit.Map, base: Hit.Target) !void {
         f.visible = false;
         if (w.width < 56 or w.height == 0) return;
@@ -180,6 +258,12 @@ pub const Form = struct {
             return;
         }
         if (w.height < 3) return;
+        if (f.rows.len == 0) {
+            const line = try a.print("{s}{s}{s}", .{ words.unlisted[0], f.prefix(), words.unlisted[1] });
+            _ = kit.dim(pal, w, 0, kit.item_x, try kit.cut(a, line, w.width - kit.item_x));
+            f.visible = true;
+            return;
+        }
         const page = @min(limit, w.height - 2, f.rows.len);
         f.picker.list.page = page;
         f.picker.sync(f.rows.len);
@@ -189,7 +273,9 @@ pub const Form = struct {
         var context_width = theme.width(words.context);
         var price_width = theme.width(words.prices);
         for (f.rows[top..][0..page], cells[0..page]) |r, *c| {
-            c.* = try Cells.init(a, r);
+            var bare = r;
+            bare.model = r.model[f.prefix().len..];
+            c.* = try Cells.init(a, bare);
             context_width = @max(context_width, theme.width(c.window));
             price_width = @max(price_width, theme.width(c.price));
             id_width = @max(id_width, theme.width(c.id));
@@ -201,7 +287,8 @@ pub const Form = struct {
         const context = w.child(.{ .width = context_end });
         id_width = @min(id_width, room);
         const heading: v.Style = .{ .fg = pal.muted };
-        _ = pal.write(w, 0, kit.item_x, words.title, heading);
+        const title = if (f.tabs.len == 0) words.title else try a.print("{s}  {d}/{d}", .{ words.title, f.picker.selected + 1, f.rows.len });
+        _ = pal.write(w, 0, kit.item_x, title, heading);
         _ = kit.flushRight(pal, context, 0, words.context, heading, 0);
         _ = kit.flushRight(pal, w, 0, words.prices, heading, 0);
         var y: u16 = 1;
@@ -267,7 +354,11 @@ pub fn rate(a: A, n: u64) !Text {
 }
 
 pub fn height(p: *const Panel) u16 {
-    return if (p.form.mode == .effort) 8 else 10 + @as(u16, @intCast(@min(limit, p.form.rows.len)));
+    if (p.form.mode == .effort) return 8;
+    // The largest provider decides, so that switching never resizes the panel.
+    var n = p.form.rows.len;
+    for (p.form.tabs) |tab| n = @max(n, tab.rows.len);
+    return 10 + @as(u16, @intCast(@min(limit, n)));
 }
 
 pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings: *const i18n.Strings, hits: ?*Hit.Map) !void {
@@ -287,19 +378,25 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings
         return;
     }
     kit.panelEdge(pal, win, 0, pal.border);
-    const title = if (effort) words.level else try a.print("{s}  {d}/{d}", .{ words.switch_model, f.picker.selected + 1, f.rows.len });
+    const title = if (effort) words.level else if (f.tabs.len != 0) words.switch_model else try a.print("{s}  {d}/{d}", .{ words.switch_model, f.picker.selected + 1, f.rows.len });
     const end = pal.write(w, 1, kit.item_x, title, .{ .fg = pal.accent, .bold = true });
-    const live = f.rows[f.live];
+    const live = f.live;
     const name = try single(a, live.model);
     const level = if (live.effort) |e| @tagName(e) else "?";
     const fixed = theme.width(words.running) + 1 + theme.width(kit.glyph.sep) + theme.width(level);
     const id = try kit.cut(a, name, w.width -| (end + 2 + fixed));
     const label = try a.print("{s} {s}" ++ kit.glyph.sep ++ "{s}", .{ words.running, id, level });
-    _ = kit.flushRight(pal, w, 1, label, .{ .fg = pal.subtle }, end + 2);
-    const hint = if (effort) "" else if (f.row().gateway != null) words.other_provider else if (f.picker.selected != f.live) words.replay else if (p.unlisted) |provider|
-        try a.print("{s}{s}{s}{s}{s}", .{ words.unlisted[0], provider, words.unlisted[1], provider, words.unlisted[2] })
-    else
-        "";
+    const names = !effort and f.tabs.len != 0;
+    // The running model gives way to the names and their key.
+    var used = end;
+    if (names) {
+        used +|= Form.tab_gap +| try f.namesWidth(a);
+        const key = Form.tab_gap + theme.width(words.providers);
+        if (used +| key <= w.width) used += key;
+    }
+    const edge = kit.flushRight(pal, w, 1, label, .{ .fg = pal.subtle }, used +| 2) orelse w.width + 2;
+    if (names) try f.drawTabs(a, pal, w.child(.{ .y_off = 1, .width = edge - 2 }), end + Form.tab_gap, words, hits);
+    const hint = if (effort) "" else if (f.row().gateway != null) words.other_provider else if (f.moved()) words.replay else "";
     if (theme.width(hint) + kit.item_x < w.width) _ = kit.dim(pal, w, h - 4, kit.item_x, hint);
     const notice = switch (p.notice) {
         .none => f.warning(words),
@@ -339,7 +436,7 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings
         if (f.row().levels.count() > 1) hints.group(words.cycle, &.{ .{ .start = 0, .end = 1, .cp = v.Key.left }, .{ .start = 1, .cp = v.Key.right } });
         if (!effort and !p.busy) {
             hints.key('a', strings.config.add);
-            hints.key('e', strings.config.modify);
+            if (f.rows.len != 0) hints.key('e', strings.config.modify);
         }
     }
     var footer = kit.Footer.initTarget(pal, win, h - 1, hits, target, v.Key.escape, words.cancel);
@@ -387,8 +484,10 @@ test "embedded form returns a draft to its host and never applies or saves" {
     rows[1].model = "other";
     var form = try Form.init(&rows, "atlas", "other", .high, .embedded);
     form.visible = true;
-    try t.expectEqual(0, form.live);
+    try t.expectEqual(&rows[0], form.live);
     try t.expectEqual(1, form.picker.selected);
+    // Even with tabs, Tab belongs to the host.
+    form.group(&.{ .{ .prefix = "", .label = "one", .rows = rows[0..1] }, .{ .prefix = "", .label = "two", .rows = rows[1..] } });
     const Settings = @import("settings.zig");
     var host: Settings = .{ .tab = .config, .config = .{ .scope = .project, .rows = &.{.{ .key = "model", .source = "user", .value = "atlas" }} } };
     defer host.deinit();
@@ -399,6 +498,7 @@ test "embedded form returns a draft to its host and never applies or saves" {
         _ = host.key(k, false);
         try t.expectEqual(tab, host.tab);
     }
+    try t.expectEqual(1, form.shown);
     try t.expectEqual(.project, host.config.scope);
     try t.expectEqual(.none, form.key(.{ .codepoint = ']' }, false));
     try t.expectEqual(m.Effort.low, form.effort);
@@ -439,13 +539,13 @@ test "exact price, sanitized notes and required effort; confirmations require vi
 test "picker launch failures distinguish a live change from a project mask" {
     const words = &i18n.of(.en).picker;
     const installed: Model.Result = .{ .install = .{ .model = "atlas", .effort = .high, .context_window = 128000, .context_budget = 0 }, .launch_error = error.InvalidConfig };
-    try std.testing.expectEqualStrings("Saved and applied. Can't start here with these settings.", outcome(words, true, installed));
+    try std.testing.expectEqualStrings("Saved; applied; cannot start with these settings", outcome(words, true, installed));
 }
 
 test "picker masked launch failures do not assume the project supplied the effort" {
     const words = &i18n.of(.en).picker;
     var masked: Model.Result = .{ .install = null, .project = true, .launch_error = error.InvalidConfig };
-    try std.testing.expectEqualStrings("Saved. Session unchanged. Hanu cannot start here.", outcome(words, true, masked));
+    try std.testing.expectEqualStrings("Saved; session unchanged; cannot start here", outcome(words, true, masked));
     masked.launch_error = error.UnsupportedEffort;
-    try std.testing.expectEqualStrings("Saved. Session unchanged. Effort blocks startup here.", outcome(words, true, masked));
+    try std.testing.expectEqualStrings("Saved; session unchanged; effort unsupported here", outcome(words, true, masked));
 }

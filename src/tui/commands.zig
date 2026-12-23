@@ -11,6 +11,7 @@ const Settings = @import("panel/settings.zig");
 const Config = @import("panel/config.zig");
 const Editor = @import("editor.zig").Editor;
 const slash = @import("slash.zig");
+const kit = @import("ui.zig");
 const A = std.mem.Allocator;
 const task_view = @import("tasks_view.zig");
 const history = @import("transcript.zig");
@@ -39,7 +40,7 @@ pub fn Commands(comptime App: type) type {
             }
             const b = s.view.callAt(selected);
             var next = overlays.pager(s.a, s.engine, s.view.lang, b.archive, &b.doc) catch |err| {
-                try s.view.showFeedback(@errorName(err));
+                try s.view.showError(err);
                 return false;
             };
             s.closeOverlay();
@@ -66,24 +67,55 @@ pub fn Commands(comptime App: type) type {
             if (!tab and !k.matches(v.Key.enter, .{})) return false;
             const c = p.selection(draft) orelse return false;
             if (!tab and slash.find(draft) != null) return false;
+            const loose = p.found(draft).loose;
             var buf: [64]u8 = undefined;
             try s.editor.set(s.a, slash.completion(c, draft, &buf));
-            return tab or c.args == .required;
+            return tab or loose or c.args == .required;
+        }
+
+        /// Enter on a `/word` that names no command or file sends nothing: the
+        /// draft stays and the hint names the likely command.
+        pub fn mistyped(s: *App, text: []const u8) !bool {
+            const word = text[0 .. std.mem.findAny(u8, text, &std.ascii.whitespace) orelse text.len];
+            const name = std.mem.cutPrefix(u8, word, "/") orelse return false;
+            if (name.len == 0 or slash.find(word) != null) return false;
+            for (name) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return false;
+            // `/tmp is full` is a message about a path.
+            if (std.Io.Dir.cwd().access(s.io, word, .{})) |_| return false else |_| {}
+            var arena = std.heap.ArenaAllocator.init(s.a);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const words = &i18n.of(s.view.lang).chat.mistyped;
+            const tail = for (s.skills) |skill| {
+                if (std.mem.eql(u8, std.mem.sliceTo(skill, ' '), name)) break try a.print("{s}/skill {s}", .{ words[1], name });
+            } else if (s.view.ui.slash.similar(name)) |c| try a.print("{s}{s}", .{ words[1], c.name }) else " · /help";
+            // Cut the typed word, never the suggestion: 49 columns fit beside an error in 60.
+            const room = @max(2, 49 -| theme.width(words[0]) -| theme.width(tail));
+            const cut = word.len > room;
+            try s.note(try a.print("{s}{s}{s}{s}", .{ words[0], word[0..if (cut) room - 1 else word.len], if (cut) kit.glyph.ellipsis else "", tail }));
+            return true;
         }
 
         pub fn complete(s: *App) !void {
-            const prefix = s.editor.bytes.items;
-            if (!std.mem.startsWith(u8, prefix, "/")) return;
+            if (!std.mem.startsWith(u8, s.editor.bytes.items, "/")) return;
+            var arena = std.heap.ArenaAllocator.init(s.a);
+            defer arena.deinit();
+            // Argument completion reads the command's own name.
+            const typed = s.editor.bytes.items;
+            const prefix = if (std.mem.findScalar(u8, typed, ' ') == null) typed else try slash.canonical(arena.allocator(), typed);
             var out: [64]u8 = undefined;
             if (std.mem.findScalar(u8, prefix, ' ')) |space| {
                 const rest = prefix[space + 1 ..];
                 if (slash.find(prefix[0..space])) |c| for (c.subs) |sub| if (std.mem.startsWith(u8, sub, rest) and sub.len > rest.len) {
                     return s.editor.set(s.a, try std.fmt.bufPrint(&out, "{s} {s}", .{ c.name, sub }));
                 };
-            } else for (&slash.registry) |*c| if (std.mem.startsWith(u8, c.name, prefix)) {
-                const text = slash.completion(c, prefix, &out);
-                if (text.len > prefix.len) return s.editor.set(s.a, text);
-            };
+            } else {
+                const f = s.view.ui.slash.found(prefix);
+                if (!f.loose) for (0..f.len) |i| {
+                    const text = slash.completion(f.at(i), prefix, &out);
+                    if (!std.mem.eql(u8, text, prefix)) return s.editor.set(s.a, text);
+                };
+            }
             if (std.mem.cutPrefix(u8, prefix, "/theme ")) |partial| {
                 const names = theme.listNames(s.io, s.config_dir) catch return s.note(s.view.words().list_themes);
                 for (names.items[0..names.len]) |*name| {
@@ -160,9 +192,18 @@ pub fn Commands(comptime App: type) type {
             s.editor.clear(s.a);
         }
 
+        /// Send `raw`, even if it reads like a command.
+        pub fn message(s: *App, raw: []const u8) !void {
+            return send(s, raw, "");
+        }
+
         pub fn submit(s: *App, raw: []const u8) !void {
+            return send(s, raw, std.mem.trim(u8, raw, &std.ascii.whitespace));
+        }
+
+        /// `line` is the command to look for in `raw`; empty for none.
+        fn send(s: *App, raw: []const u8, line: []const u8) !void {
             if (m.isBlank(raw)) return;
-            const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
             for ([_][]const u8{ "/model", "/effort" }) |verb| {
                 if (localArg(line, verb)) |arg| {
                     const mode: @import("panel/model.zig").Mode = if (std.mem.eql(u8, verb, "/model")) .model else .effort;
@@ -231,10 +272,10 @@ pub fn Commands(comptime App: type) type {
                     // own archive by full ID, never the slot's next occupant.
                     var path: [128]u8 = undefined;
                     const next = if (task_view.settled(&s.view, task)) |b|
-                        overlays.backgroundPager(s.a, s.engine, s.view.lang, b.archive, b.bg.?, null) catch |err| return s.view.note(@errorName(err))
+                        overlays.backgroundPager(s.a, s.engine, s.view.lang, b.archive, b.bg.?, null) catch |err| return s.view.noteError(err)
                     else if (task_view.findTask(&s.view, task)) |row| blk: {
                         const facts = row.progress orelse return s.view.note(s.view.words().no_archive_yet);
-                        break :blk overlays.backgroundPager(s.a, s.engine, s.view.lang, try Worker.livePath(&path, task, facts), facts, task) catch |err| return s.view.note(@errorName(err));
+                        break :blk overlays.backgroundPager(s.a, s.engine, s.view.lang, try Worker.livePath(&path, task, facts), facts, task) catch |err| return s.view.noteError(err);
                     } else return s.view.note(s.view.words().no_task);
                     s.closeOverlay();
                     s.overlay = next;
@@ -253,6 +294,8 @@ pub fn Commands(comptime App: type) type {
                 var temp = std.heap.ArenaAllocator.init(s.a);
                 defer temp.deinit();
                 if (cmd == null) {
+                    // A command without arguments never becomes a message.
+                    if (std.mem.findAny(u8, line, &std.ascii.whitespace)) |end| if (slash.find(line[0..end])) |c| if (c.args == .none) return s.note(s.view.words().invalid);
                     const msg = if (localArg(line, "/skill") != null)
                         (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.notify(.skill_hint)
                     else

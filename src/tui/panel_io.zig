@@ -77,8 +77,9 @@ pub fn PanelIO(comptime App: type) type {
                 if (r.gateway != null and std.mem.eql(u8, r.model, live)) r.levels = s.engine.selection().levels;
             };
             var form = try Model.Form.init(catalog.rows, live, id orelse live, effort orelse std.meta.stringToEnum(m.Effort, s.view.effort), mode);
-            if (effort == null and form.picker.selected != form.live) form.effort = form.row().effort;
-            return .{ .arena = arena, .versions = catalog.versions, .form = form, .unlisted = catalog.unlisted };
+            if (effort == null and form.moved()) form.effort = form.row().effort;
+            if (mode == .model) form.group(catalog.tabs);
+            return .{ .arena = arena, .versions = catalog.versions, .form = form };
         }
 
         /// Whether the picker opened. `typed` starts on that model, listed or not.

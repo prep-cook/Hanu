@@ -5,6 +5,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, project, setup, tool, users, wait
 
 NOTICE = 'Launch environment differs from the previous run.'
+SHOWN = 'Launch environment changed since the previous run'
 
 
 def changes():
@@ -109,7 +110,7 @@ def main():
                                     os.write(t.fd, b'/resume\r')
                                     wait(lambda: t.pump(.02) or sid in '\n'.join(t.screen.lines()), sid, 8)
                                     os.write(t.fd, b'\r')
-                                t.until(0, [NOTICE.encode()])
+                                t.until(0, [SHOWN.encode()])
                                 t.submit('next')
                                 t.submit('again')
                                 assert NOTICE not in lab.wires[-1][1]['instructions']

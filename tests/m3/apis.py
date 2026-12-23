@@ -361,7 +361,7 @@ echo unstaged'''
 
     with Lab('chat-advisor', reply, mode='auto') as lab:
         with Terminal('chat-advisor', ['advisor', '--model', DEEP, '--session-id', 'chat']) as term:
-            term.until(term.submit('/bg', end=None), [b'/bg works only'])
+            term.until(term.submit('/bg', end=None), [b'/bg requires'])
             term.submit('seed')
             term.submit('edit')
             assert PRIVATE.encode() not in term.raw

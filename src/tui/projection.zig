@@ -267,7 +267,15 @@ pub fn update(s: *View, e: rt.Report) !void {
         .diagnostic => |text| {
             // A command the worker refuses reports its error name; only `/bg` raises this one.
             if (mem.eql(u8, text, "TaskUnavailable")) try tasks.bgRefused(s);
-            try s.note(notices.plain(s, text));
+            const plain = notices.plain(s, text);
+            // Anything without a space is a bare error name.
+            if (mem.findScalar(u8, plain, ' ') != null or plain.ptr != text.ptr) {
+                try s.note(plain);
+            } else {
+                const failed = try @import("turn_status.zig").substitute(s.a, s.words().failed_with, plain);
+                defer s.a.free(failed);
+                try s.note(failed);
+            }
         },
         .status => |st| {
             const prev = s.status;

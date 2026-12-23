@@ -208,7 +208,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
         try t.expectEqual(pos, s.editor.cursor);
     }
     try s.decoder.feed(&s, "\x03/rewind 999\r");
-    try t.expectEqualStrings("That ID is not a rewind point. Run /rewind to pick one.", s.view.hint.items);
+    try t.expectEqualStrings("Not a rewind point; use /rewind", s.view.hint.items);
     try t.expectEqual(0, s.editor.history.items.len);
     try s.editor.set(s.a, "/skill sam");
     s.editor.cursor = 8;
@@ -618,7 +618,7 @@ test "wheel and keyboard close the pager on a short archive read" {
         try file.setLength(t.io, 0);
         try s.decoder.feed(&s, keys);
         try t.expect(s.overlay == null);
-        try t.expectEqualStrings("EndOfStream", s.view.hint.items);
+        try t.expectEqualStrings("Failed: EndOfStream", s.view.hint.items);
     }
 }
 
@@ -3204,11 +3204,11 @@ test "/rename names this session under the rule hanu -n applies; alone it shows 
     try t.expectEqualStrings("name: billing split", s.view.hint.items);
     // A name never starts or ends with a space, as `hanu -n` requires.
     try Commands.submit(&s, "/rename \u{a0}padded");
-    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Name must"));
     try Commands.submit(&s, "/rename tab\there");
-    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Name must"));
     try Commands.submit(&s, "/rename " ++ @as([65]u8, @splat('x')));
-    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Name must"));
     try t.expectEqualStrings("billing split", try tmp.dir.readFile(t.io, rt.inventory.name_file, &buf));
 }
 
@@ -3275,8 +3275,132 @@ test "slash popup: arrows select without history, Tab completes, Enter runs or a
     try s.decoder.feed(&s, "\x1b[A");
     try t.expect(!std.mem.eql(u8, "/pager", s.editor.bytes.items)); // ↑ kept browsing history
     s.editor.clear(s.a);
-    try s.decoder.feed(&s, "/exit\r");
+    // Enter on a guess only completes it; the next Enter runs the command.
+    s.closeOverlay();
+    try s.decoder.feed(&s, "/hlp\r");
+    try t.expectEqualStrings("/help", s.editor.bytes.items);
+    try t.expect(s.overlay == null);
+    try s.decoder.feed(&s, "\r");
+    try t.expect(s.overlay.? == .help);
+    s.closeOverlay();
+    // Another name runs its command, typed whole or as a prefix.
+    for ([_][]const u8{ "/keys\r", "/comm\r", "/KEYS\r" }) |typed| {
+        try s.decoder.feed(&s, typed);
+        try t.expect(s.overlay.? == .help and s.editor.bytes.items.len == 0);
+        s.closeOverlay();
+    }
+    // With an argument too.
+    try s.decoder.feed(&s, "/reasoning x\r");
+    try t.expectEqualStrings(i18n.of(.en).picker.args, s.view.hint.items);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/fullscreen f\t");
+    try t.expectEqualStrings("/tui fullscreen", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/quit\r");
     try t.expect(s.quitting);
+}
+
+test "a mistyped command sends nothing, keeps the draft and names the likely command" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    defer s.closeOverlay();
+    r.observer = Worker.observer(&s);
+    s.skills = &.{ "deploy ships it", "architecture-review x" };
+    // Busy, so anything sent would reach the queue instead of a provider.
+    s.worker = .{ .any_future = null, .result = {} };
+    defer s.worker = null;
+    for ([_][2][]const u8{
+        // A swap counts once; `/confg` needs Esc, or Enter completes the popup's guess.
+        .{ "/cofnig", "Unknown command: /cofnig · similar: /config" },
+        .{ "/confg\x1b", "Unknown command: /confg · similar: /config" },
+        .{ "/setings now", "Unknown command: /setings · similar: /config" },
+        .{ "/zzz", "Unknown command: /zzz · /help" },
+        .{ "/deploy", "Unknown command: /deploy · similar: /skill deploy" },
+    }) |case| {
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, case[0]);
+        try s.decoder.expire(&s);
+        const draft = try t.allocator.dupe(u8, s.editor.bytes.items);
+        defer t.allocator.free(draft);
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings(draft, s.editor.bytes.items);
+        try t.expectEqualStrings(case[1], s.view.hint.items);
+        try t.expect(r.queue.popCommandMatching(t.io, .all) == null);
+    }
+    // Short names allow one edit; a tie takes the first command in the registry.
+    for ([_][2][]const u8{
+        .{ "/xit", " · similar: /exit" },
+        .{ "/tiu", " · similar: /tui" },
+        .{ "/xt", " · /help" },
+        .{ "/cosy", " · similar: /cost" },
+        .{ "/CONFGI", " · similar: /config" },
+        .{ "/a_b-9", " · /help" },
+    }) |case| {
+        try t.expect(try Commands.mistyped(&s, case[0]));
+        try t.expect(std.mem.endsWith(u8, s.view.hint.items, case[1]));
+    }
+    for ([_][]const u8{ "/tmp is full", "/usr/bin is a folder", " /zzz", "/retry nonsense", "/settings", "/", "/é", "hello /zzz" }) |text|
+        try t.expect(!try Commands.mistyped(&s, text));
+    // Hanu was started with these: a space or another name makes no command.
+    for ([_][]const u8{ " /clear", "/reset" }) |text| {
+        s.initial = text;
+        try s.decoder.feed(&s, "\x15");
+        const queued = r.queue.popCommandMatching(t.io, .all) orelse return error.TestUnexpectedResult;
+        defer queued.release(t.allocator);
+        try t.expectEqualStrings(text, queued.data.command.enqueue.text);
+    }
+    // A command that takes no argument never becomes a message.
+    for ([_][]const u8{ "/settings extra", "/QUIT now" }) |text| {
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, text);
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings(i18n.of(.en).chat.invalid, s.view.hint.items);
+        try t.expect(!s.quitting and s.overlay == null and r.queue.popCommandMatching(t.io, .all) == null);
+    }
+    // Paths, a collapsed paste and anything after a space are still messages.
+    for ([_][]const u8{ "/tmp is full", " /zzz", " /quit", " /reset", " /clear", " /rewind root", "\x1b[200~/reset" ++ @as([22]u8, @splat('\n')) ++ "\x1b[201~" }) |text| {
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, text);
+        try s.decoder.feed(&s, "\r");
+        const ev = r.queue.popCommandMatching(t.io, .all) orelse return error.TestUnexpectedResult;
+        defer ev.release(t.allocator);
+        try t.expect(ev.data.command == .enqueue);
+    }
+    for ([_]i18n.Language{ .@"zh-TW", .@"zh-CN" }, [_][2][]const u8{
+        .{ "無此命令：/cofnig · 相近命令：/config", "無此命令：/zzz · /help" },
+        .{ "无此命令：/cofnig · 相近命令：/config", "无此命令：/zzz · /help" },
+    }) |lang, want| {
+        s.view.lang = lang;
+        for ([_][]const u8{ "/cofnig", "/zzz" }, want) |text, line| {
+            try t.expect(try Commands.mistyped(&s, text));
+            try t.expectEqualStrings(line, s.view.hint.items);
+        }
+    }
+    // At 60 columns the typed word is cut, never the suggestion.
+    s.view.lang = .en;
+    s.editor.clear(s.a);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var screen = try v.Screen.init(ar.allocator(), .{ .cols = 60, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 60, .height = 12, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    for ([_][2][]const u8{
+        .{ "/" ++ @as([80]u8, @splat('q')), "… · /help" },
+        .{ "/architecture-review", "/… · similar: /skill architecture-review" },
+    }) |case| {
+        try t.expect(try Commands.mistyped(&s, case[0]));
+        screen.clear();
+        try chrome.render(&s.view, ar.allocator(), w, &s.editor);
+        var seen = false;
+        for (0..12) |y| seen = seen or std.mem.endsWith(u8, try screenRow(ar.allocator(), w, @intCast(y)), case[1]);
+        try t.expect(seen);
+    }
 }
 
 test "the slash popup opens upward on the composer rule, capped at rows - 6; the composer and footer stay put" {
@@ -3308,13 +3432,16 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
     try chrome.render(&s.view, a, win, &s.editor);
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "View "));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "❯ /context"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "  /compact"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /cost"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /copy"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /config"));
-    try t.expectEqual(6, s.view.ui.live_top);
+    try t.expect(std.mem.endsWith(u8, try screenRow(a, win, 3), "Esc close"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 4), "❯ /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 5), "  /compact"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "  /cost"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "  /copy"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "  /config"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /resume"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /theme"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /help"));
+    try t.expectEqual(3, s.view.ui.live_top);
 }
 
 test "/resume: Ctrl+B takes the branch the launch directory is on now, not the one it was launched on" {
@@ -4520,7 +4647,7 @@ test "/config words a refused file in the interface language" {
     const win = try Frame.sheet(frame.allocator(), 120, 24);
     try s.overlay.?.render(&s.view, frame.allocator(), win, s.view.palette());
     for (0..24) |y| {
-        if (std.mem.find(u8, try screenRow(frame.allocator(), win, @intCast(y)), "config.json 有多個硬連結，Hanu 不會取代它，請直接編輯") != null) break;
+        if (std.mem.find(u8, try screenRow(frame.allocator(), win, @intCast(y)), "config.json 有多個硬連結 · 直接編輯此檔案") != null) break;
     } else return error.TestUnexpectedResult;
 }
 
@@ -4786,7 +4913,7 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     s.view.lang = .@"zh-TW";
     try s.decoder.feed(&s, "\x15/model refused\r");
     try t.expect(s.overlay == null);
-    try t.expectEqualStrings("所屬群組可以寫入 ~/.config，請執行 chmod g-w ~/.config", s.view.hint.items);
+    try t.expectEqualStrings("群組可寫入 ~/.config · 執行 chmod g-w ~/.config", s.view.hint.items);
     s.view.lang = .en;
     try s.decoder.feed(&s, "\x15/model B\r");
     try t.expectEqualStrings("B", s.overlay.?.model.form.row().model);
@@ -4865,8 +4992,11 @@ test "a model on another gateway reopens this session with the pick; a refusal k
         fn load(ctx: *const anyopaque, a: A, _: rt.Selection, _: ?[]const u8, _: ?*?m.Refusal) !Choice.Catalog {
             const f: *const @This() = @ptrCast(@alignCast(ctx));
             const rows = try a.alloc(Choice.Row, 2);
-            for (rows, [_][]const u8{ "gw/x", "m" }, [_]?[]const u8{ "gw", if (f.moved) "" else null }) |*row, id, gateway| row.* = .{ .model = id, .gateway = gateway, .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
-            return .{ .rows = rows, .versions = @splat(null), .unlisted = "gw" };
+            for (rows, [_][]const u8{ "m", "gw/x" }, [_]?[]const u8{ if (f.moved) "" else null, "gw" }) |*row, id, gateway| row.* = .{ .model = id, .gateway = gateway, .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
+            return .{ .rows = rows, .versions = @splat(null), .tabs = try a.dupe(Choice.Tab, &.{
+                .{ .prefix = "", .label = "flat.invalid", .rows = rows[0..1] },
+                .{ .prefix = "gw/", .label = "gw", .rows = rows[1..] },
+            }) };
         }
         fn confirm(ctx: *const anyopaque, _: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
             const f: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
@@ -4903,13 +5033,17 @@ test "a model on another gateway reopens this session with the pick; a refusal k
     try t.expect(s.overlay.?.model.form.row().levels.eql(r.levels));
     s.closeOverlay();
     gateways.moved = false;
+    try s.decoder.feed(&s, "/model gw/x\r");
+    try t.expect(s.overlay.?.model.form.shown == 1 and s.overlay.?.model.form.row().gateway != null);
+    s.closeOverlay();
     try s.decoder.feed(&s, "/model\r");
     const win = try Frame.sheet(a, 60, 12);
+    try t.expectEqual(0, s.overlay.?.model.form.shown);
     try s.overlay.?.render(&s.view, a, win, s.view.palette());
-    try t.expectEqualStrings("  No models listed for gw. Type /model gw/ID.", try screenRow(a, win, 8));
-    try s.decoder.feed(&s, "\x1b[A");
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 1), "  Switch model   flat.invalid   gw "));
+    try s.decoder.feed(&s, "\t\t\x1b[Z");
     try s.overlay.?.render(&s.view, a, win, s.view.palette());
-    try t.expectEqualStrings("  Choosing it restarts Hanu. The conversation goes on.", try screenRow(a, win, 8));
+    try t.expectEqualStrings("  Conversation preserved; restart required", try screenRow(a, win, 8));
 
     const refuse = struct {
         fn check(app: *App, arena: A, w: v.Window, why: []const u8) !void {
@@ -4927,12 +5061,12 @@ test "a model on another gateway reopens this session with the pick; a refusal k
     try refuse(&s, a, win, words.tui.queued);
     r.clearInputs();
     try refuse(&s, a, win, "gw has no key. Set GW_KEY and restart Hanu.");
-    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey, error.UnsafeFile }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key, "~/.config is not yours; use a directory you own" }) |err, why| {
+    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey, error.UnsafeFile }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key, "~/.config is not owned by you" }) |err, why| {
         gateways.fail = err;
         try refuse(&s, a, win, why);
     }
     s.view.lang = .@"zh-TW";
-    try refuse(&s, a, win, "~/.config 不屬於目前的使用者，請改用自己的目錄");
+    try refuse(&s, a, win, "~/.config 不屬於目前使用者 · 改用自己的目錄");
     s.view.lang = .en;
     gateways.fail = null;
     try t.expectEqual(0, gateways.saves);
@@ -5047,7 +5181,7 @@ fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
     try inlineFrame(&s, a, 40, 80, null);
     Terminal.release(&s);
     Frame.printLate(&s);
-    App.writeExitLine(w, view.session_id, null);
+    App.writeExitLine(w, .en, view.session_id, null);
     return w.buffered();
 }
 

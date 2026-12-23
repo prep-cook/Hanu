@@ -454,7 +454,7 @@ test "resume picker: Ctrl+R renames the selection in place; Enter saves a valid 
     try testing.expectEqual(Action.none, try press(&s, v.Key.enter));
     try testing.expectEqual(Mode.rename, s.mode);
     try s.render(a, w, pal, "", null);
-    try testing.expect(mem.startsWith(u8, try rowText(a, w, 19), "  Invalid name: use 1 to 64 printable bytes"));
+    try testing.expect(mem.startsWith(u8, try rowText(a, w, 19), "  Name must use 1 to 64 printable bytes"));
     // A session another Hanu took meanwhile: the app refuses and marks it.
     _ = try press(&s, v.Key.escape);
     try testing.expect(s.refuse("", "named567", .busy));

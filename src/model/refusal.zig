@@ -29,18 +29,18 @@ pub const Refusal = struct {
 
     pub const english: Words = .{
         .symlink = "{path} is a symbolic link; use a real directory",
-        .not_dir = "{path} is not a directory; use a real directory",
-        .owner = "{path} is not yours; use a directory you own",
-        .group = "{path} is writable by its group; run chmod g-w {path}",
+        .not_dir = "{path} is not a directory",
+        .owner = "{path} is not owned by you",
+        .group = "Group can write {path}; run chmod g-w {path}",
         .other = "{path} is writable by others; run chmod o-w {path}",
         .both = "{path} is writable by everyone; run chmod go-w {path}",
-        .denied = "{path}: permission denied; check ownership and access permissions",
-        .file_symlink = "{file}: Hanu does not write through a symbolic link; edit its target directly",
-        .file_owner = "{path} is not yours; use a file you own",
+        .denied = "{path}: permission denied",
+        .file_symlink = "{file}: symbolic link; edit its target directly",
+        .file_owner = "{path} is not owned by you",
         .file_writable = "{file} is writable by others; run chmod go-w {path}",
-        .hard_links = "{file}: Hanu does not replace a file with several hard links; edit it directly",
+        .hard_links = "{file}: multiple hard links; edit the file directly",
         .credentials_symlink = "{path} is a symbolic link; use a regular file",
-        .credentials_readable = "readable credentials; run chmod 600 {path}",
+        .credentials_readable = "Credentials are readable by others; run chmod 600 {path}",
     };
 
     /// `{f}` prints English, for the CLI and logs.

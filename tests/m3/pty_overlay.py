@@ -80,7 +80,7 @@ def check_bounded():
             term.until(term.raw.index(b'Send & queue',help_at),[tick])
             help_at=len(term.raw);termios.tcsetwinsize(term.fd,(40,112));term.until(help_at,[b'Large paste'])
             term.until(term.raw.index(b'Large paste',help_at),[tick])
-            assert b'never revert workspace files or Git.' in term.raw[help_at:]
+            assert b'do not revert workspace files or Git' in term.raw[help_at:]
             key(b'q',b'Hanu');key(b'/rew\t\r',b'committed boundary tree');key(b'\x1b',b'Hanu');key(b'/con\t\r',b'i raw');key(b'q',b'Hanu');assert len(lab.wires)==2
         # A project may select a theme but cannot supply (or poison) the palette.
         shadow=project/'.hanu/themes';shadow.mkdir();(shadow/'moon.json').write_text('{')
@@ -310,7 +310,7 @@ def check_selection():
         count=len(clips(term.raw))
         # Force a full paint for assertions: diffs can omit common letters.
         send(b'\x1b[<0;110;8M\x1b[<0;110;8m')
-        assert b'never revert workspace files or Git.' in resize(9,111)
+        assert b'do not revert workspace files or Git' in resize(9,111)
         send(b'\x1b[<0;111;8M\x1b[<32;111;3M\x1b[<0;111;3m')
         assert b'for commands' in resize(9)
         send(b'q',closed)
@@ -333,6 +333,8 @@ def check_selection():
         try:
             for i,cancel in enumerate((b'\x1b',b'\x1b[<32;'+b'1'*600+b'\x03')):
                 at=term.submit('HOLD','working');term.until(at,[b'WAITING'])
+                # The last turn's final paint can hold WAITING too.
+                wait(lambda:len(lab.wires)==3+i,'request')
                 lines=viewer();y=row(lines,'❯ '+prompt)
                 copied(f'\x1b[<0;3;{y}M\x1b[<32;8;{y}M\x1b[<0;8;{y}m'.encode(),'select')
                 send(b'q',closed);send(cancel,term.osc('idle'));release[i].set()
@@ -640,7 +642,7 @@ def check_hierarchy():
             assert 'theme: sky' in custom[composer(custom)-2], custom
             send(b'\x10f')
             errors = full()[0]
-            assert '/2' in errors[0] and '#41 exit=1' in errors[2] and '#71 NO_EXIT' in errors[3]
+            assert '/2' in errors[0] and '#41 exit=1' in errors[2] and '#71 NO EXIT' in errors[3]
             close()
         finally:
             (project/'finish-queue').touch()

@@ -6,8 +6,8 @@ const A = std.mem.Allocator;
 
 const Text = std.ArrayList(u8);
 
-pub const workspace = "Workspace files and Git are NOT reverted.";
-pub const navigation = "Rewinds conversation tree, working/context.jsonl, ShellSnapshot and WS chain ONLY. " ++ workspace;
+pub const workspace = "Workspace files and Git are not reverted.";
+pub const navigation = "Rewinds the conversation only. " ++ workspace;
 
 pub fn incomplete(reason: m.StopReason) []const u8 {
     return if (reason == .stream_dropped_after_tool)

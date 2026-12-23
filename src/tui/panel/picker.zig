@@ -281,14 +281,14 @@ pub const LogColumns = struct {
 
 /// Widen `cols` to fit call `i`'s facts.
 pub fn fitLog(s: *View, a: A, cols: *LogColumns, i: usize) !void {
-    if (try s.callAt(i).facts(a, s.now())) |facts| cols.fit(facts);
+    if (try s.callAt(i).facts(a, s.now(), s.words())) |facts| cols.fit(facts);
 }
 
 /// One /logs row: number, state and command, then the facts in `cols`.
 pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style, cols: LogColumns) !void {
     const b = s.callAt(i);
     const pal = s.palette();
-    const badge = try b.badge(a);
+    const badge = try b.badge(a, s.words());
     const number = try a.print("#{d} ", .{i + 1});
     const marker: []const u8 = if (b.log_incomplete) "!" else "";
     var x: u16 = if (w.width >= number.len + badge.len + marker.len) pal.write(w, y, 0, number, style) else 0;
@@ -298,7 +298,7 @@ pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style, col
     const st: v.Style = .{ .fg = if (b.log_incomplete) pal.@"error" else pal.subtle, .bg = style.bg };
     const available = w.width -| x -| 8;
     var right = w.width;
-    if (try b.facts(a, s.now())) |facts| {
+    if (try b.facts(a, s.now(), s.words())) |facts| {
         var c = cols;
         c.fit(facts);
         if (c.width() <= available) {

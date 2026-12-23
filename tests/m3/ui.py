@@ -111,7 +111,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('/image absent.png');find('absent.png (unavailable)')
             send('/image https://invalid.test/a');find('https://invalid.test/a (unavailable)')
             assert not lab.wires and journal.read_bytes()==before
-            send('/help');helptext=find('Large paste');assert 'Send & queue' in helptext and 'Ctrl+O' in helptext and '/logs' in helptext and 'never revert workspace files' in helptext
+            send('/help');helptext=find('Large paste');assert 'Send & queue' in helptext and 'Ctrl+O' in helptext and '/logs' in helptext and 'do not revert workspace files' in helptext
             assert all(key in helptext for key in ['Ctrl+R','search history','Ctrl+A / Ctrl+E','Ctrl+U / Ctrl+K','Ctrl+W','Alt+B / Alt+F'])
             keys('q');find('Message Hanu…')
             keys('/');txt=find('Session');assert '❯ /clear' in txt and txt.index('Session')<txt.rindex('❯ /')
@@ -130,7 +130,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             # Ctrl+O: the transcript viewer, every cell expanded; Ctrl+O again closes it.
             keys('ctrl+o');assert 'Transcript' in find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('Message Hanu…')
             send('/context');txt=find('r file order');assert 'Context' in txt and 'turn 2' in txt and 'edits 1' in txt and '1 blob' in txt and 'summary before card' in txt and 'file ' in txt
-            keys('i');txt=find('Context · working/context.jsonl (read only)');assert '8 MiB' in txt and '1 opaque blobs' in txt and '1 context edits' in txt and 'env_delta' in txt and 'turn 2' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('r file order');keys('esc');find('BASE-ANSWER')
+            keys('i');txt=find('Context · working/context.jsonl (read only)');assert '8 MiB' in txt and '1 blob' in txt and 'edits 1' in txt and 'env ' in txt and 'turn 2' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('r file order');keys('esc');find('BASE-ANSWER')
             size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')
             assert len(lab.wires)==2 and journal.stat().st_size==size
             send('/branch feature');find('(feature)');assert journal.stat().st_size==size;send('OTHER');status('done');m2,_,_=lab.snapshot(sd,'feature');assert m1['head']!=m2['head']
@@ -141,7 +141,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert all(part not in txt for part in ['## Summary','**界**','`7`','![pair]','\x1b']),txt
             send('/context');find('r file order');keys('i');assert '![pair](pair.png)' in find('**界**');keys('esc');find('r file order');keys('esc');find('Message Hanu…')
             send('/branch stash');find('(stash)');size=journal.stat().st_size
-            send('/rewind');txt=find('committed boundary tree');compact=' '.join(txt.split());assert all(s in compact for s in ['working/context.jsonl','ShellSnapshot','WS chain ONLY','Workspace files and Git are NOT reverted','[feature]','[*stash]']),compact
+            send('/rewind');txt=find('committed boundary tree');compact=' '.join(txt.split());assert all(s in compact for s in ['Rewinds the conversation only','Workspace files and Git are not reverted','[feature]','[*stash]']),compact
             keys('pageup','pagedown','up','enter');txt=find('(stash)');assert 'FORK-ANSWER' not in txt and '10/?' in txt and 'turn 2' not in txt and 'BASE-ANSWER' in txt;mr,cr,_=lab.snapshot(sd,'selected');assert mr['head']==m1['head'] and cr==c1 and mr['usage']==m1['usage'] and journal.stat().st_size==size
             expected={'main':m1['head'],'feature':m2['head'],'stash':m1['head']};assert {x['name']:x['head'] for x in mr['branches']}==expected
             wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');print('picker selected committed ancestor; restored viewport + telemetry; branch table:',expected,flush=True)

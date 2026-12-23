@@ -247,7 +247,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     defer vx.deinit(a, tty.writer());
     try vx.resize(a, tty.writer(), .{ .rows = 10, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const labels = [_][]const u8{ "OK", "exit=7", "TIMEOUT", "CANCELLED", "NO_EXIT", "RUN", "QUEUED" };
+    const labels = [_][]const u8{ "OK", "exit=7", "TIMEOUT", "CANCELLED", "NO EXIT", "RUN", "QUEUED" };
     for (labels, 0..) |id, i| {
         try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = "  printf \x1b[31mtest\nsecret" } } });
         // Durations, sizes and line counts of different widths.
@@ -543,9 +543,9 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
     defer ar.deinit();
     const a = ar.allocator();
     const shell: m.ShellSnapshot = .{ .cwd = "/repo", .env_delta = &.{.{ .key = "A", .value = "B" }} };
-    const empty = try contextInfo(a, .root, .{}, 0, shell);
+    const empty = try contextInfo(a, .root, .{}, 0, shell, .en);
     for ([_][]const u8{ "head #0", "file 0 bytes / 8 MiB (0%)", "last in ?/? · ? · cached ? · out ?", "Σ in 0 · cached 0 (?) · out 0 · cost — · turn 0" }) |field| try t.expect(std.mem.find(u8, empty, field) != null);
-    for ([_][]const u8{ "<1%", "cached 0 (0%)", "$0", "(cfg)", "counts differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
+    for ([_][]const u8{ "<1%", "cached 0 (0%)", "$0", "(cfg)", "users differ" }) |bad| try t.expect(std.mem.find(u8, empty, bad) == null);
     var b: m.Budget = .{
         .usage = .{ .input = 30, .cached = 15, .output = 9, .turn = 3 },
         .last_in = 12,
@@ -556,24 +556,24 @@ test "context ledger separates last and cumulative usage, unknowns and lineage d
         .context_edits = 1,
         .lineage_users = 2,
     };
-    const info = try contextInfo(a, @fromBackingInt(8), b, 2, shell);
+    const info = try contextInfo(a, @fromBackingInt(8), b, 2, shell, .en);
     for ([_][]const u8{
-        "head #8 · 7 rows · 2 notes · 2 opaque blobs · 1 context edits",
-        "6291456 bytes / 8 MiB (75%) · users 1 · lineage_users 2",
-        "User counts differ",
-        "immutable execution facts remain in session.jsonl",
+        "head #8 · rows 7 · notes 2 · 2 blobs · edits 1",
+        "6291456 bytes / 8 MiB (75%) · user messages 1 · in history 2",
+        "users differ",
+        "original records remain in session.jsonl",
         "last in 12/60(cfg) · ~20% · cached 5 · out 4",
         "Σ in 30 · cached 15 (50%) · out 9 · cost — · turn 3",
-        "cwd /repo · env_delta 1",
+        "cwd /repo · env 1",
     }) |field| try t.expect(std.mem.find(u8, info, field) != null);
     b.soft_budget = 10;
-    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell), "last in 12/60(cfg) · ~20% · soft 10 (120%) · cached 5") != null);
+    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell, .en), "last in 12/60(cfg) · ~20% · soft 10 (120%) · cached 5") != null);
     b.last_cached = 0;
-    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell), "cached 0* · out 4") != null);
+    try t.expect(std.mem.find(u8, try contextInfo(a, .root, b, 2, shell, .en), "cached 0* · out 4") != null);
     b.last_stale = true;
     b.usage.cost_microusd = 2500001;
-    const stale = try contextInfo(a, .root, b, 2, shell);
-    try t.expect(std.mem.find(u8, stale, "last in 12/60(cfg) · pre-edit (stale) · soft 10 (pre-edit (stale)) · cached ? · out 4") != null);
+    const stale = try contextInfo(a, .root, b, 2, shell, .en);
+    try t.expect(std.mem.find(u8, stale, "last in 12/60(cfg) · pre-edit · soft 10 (pre-edit) · cached ? · out 4") != null);
     try t.expect(std.mem.find(u8, stale, "~20%") == null);
     try t.expect(std.mem.find(u8, stale, "cost $2.500001") != null);
 }
@@ -596,7 +596,7 @@ test "short context overlay scrolls past the ledger and finds only working rows"
         .parent_y_off = 0,
     };
     var o = try fixture(a, .context);
-    try viewer(&o).info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }));
+    try viewer(&o).info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }, .en));
     try viewer(&o).body.replace(a, "first\nsecond\nturn\nthird\nfourth\nfifth\nlast");
     const pal = theme.palette(.main);
     try o.render(&ui, a, w, pal);
@@ -632,7 +632,7 @@ test "context height changes preserve the first body row across pinned and scrol
     const short = tall.child(.{ .height = 8 });
     const pal = theme.palette(.main);
     var o = try fixture(a, .context);
-    try viewer(&o).info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }));
+    try viewer(&o).info.replace(a, try contextInfo(a, .root, .{}, 0, .{ .cwd = "/" }, .en));
     try viewer(&o).body.replace(a, "A\nB\nC\nD\nE\nF\nG\nH\nI");
     try o.render(&ui, a, short, pal);
     try t.expectEqual(5, viewer(&o).scrollHeader());
@@ -957,7 +957,7 @@ test "/help: headings, keys and one description column inside the margins at 120
     const w = try testScreen(a, 60, 60);
     try o.render(&ui, a, w, ui.palette());
     const text = try screenText(a, w);
-    try t.expect(std.mem.find(u8, text, "  Esc / Ctrl+C             cancel when busy, pausing\n" ++ @as([27]u8, @splat(' ')) ++ "unsent inputs\n") != null);
+    try t.expect(std.mem.find(u8, text, "  Esc / Ctrl+C             cancel when busy, pause unsent\n" ++ @as([27]u8, @splat(' ')) ++ "inputs\n") != null);
     // Too narrow for the column: each description goes under its key.
     const thin = try testScreen(a, 36, 80);
     try o.render(&ui, a, thin, ui.palette());
@@ -1384,7 +1384,7 @@ test "context keys: arrows select, r keeps the row in file order, enter opens it
     const raw = try screenText(a, w);
     try t.expect(std.mem.startsWith(u8, raw, "  Context · working/context.jsonl (read only)"));
     try t.expect(std.mem.find(u8, raw, " snapshot\n") != null);
-    try t.expect(std.mem.find(u8, raw, "head #8 · 10 rows · 2 notes · 0 opaque blobs · 1 context edits") != null);
+    try t.expect(std.mem.find(u8, raw, "head #8 · rows 10 · notes 2 · 0 blobs · edits 1") != null);
     try t.expect(std.mem.find(u8, raw, "{\"kind\":\"note\",\"text\":\"Tax rules live in tax.zig\"}") != null);
     try t.expectEqualStrings(bytes, viewer(&o).body.text.items);
     _ = try o.key(&ui, .{ .codepoint = '/' }, false);
@@ -1418,7 +1418,7 @@ test "context header and ledger read the file fill alike, an empty file included
         const c = &o.context.ledger;
         try t.expectEqualStrings(try a.print("file {s} ({s})", .{ try cells.bytes(a, bytes.len), fill }), c.facts[1]);
         try t.expect(std.mem.find(u8, c.ledger, try a.print("file {d} bytes / 8 MiB ({s})", .{ bytes.len, fill })) != null);
-        const blobs = try a.print("{d} opaque blobs", .{@intFromBool(bytes.len != 0)});
+        const blobs = try a.print("{d} blob", .{@intFromBool(bytes.len != 0)});
         try t.expect(std.mem.find(u8, c.ledger, blobs) != null);
     }
 }
@@ -1559,7 +1559,7 @@ test "a background pager reads a sparse archive past 4 GiB by positional windows
     try t.expect(viewer(&o).body.text.capacity <= Archive.limit);
     // A saved prefix is never copied as the whole log; a selection still copies.
     _ = try o.key(&ui, .{ .codepoint = 'y' }, false);
-    try t.expect(std.mem.startsWith(u8, ui.feedback.items, "Cannot copy an incomplete background log"));
+    try t.expect(std.mem.startsWith(u8, ui.feedback.items, "Incomplete background log"));
     // The file shrinks under the window: a short read, not bytes from elsewhere.
     const f = try tmp.dir.openFile(t.io, path, .{ .mode = .read_write });
     defer f.close(t.io);
@@ -1579,7 +1579,7 @@ test "a background pager without a readable file keeps the task's archive facts"
     var buf: [128]u8 = undefined;
     const path = try m.task.archivePath(&buf, "bg-7-1-2");
     const open_failed: m.task.Progress = .{ .observed_bytes = 4, .archive_error = .open, .log_incomplete = true };
-    for ([_]?[]const u8{ path, null }, [_][]const u8{ "FileNotFound", "no verified archive" }) |file, why| {
+    for ([_]?[]const u8{ path, null }, [_][]const u8{ "Failed: FileNotFound", "no verified archive" }) |file, why| {
         var o = try backgroundPager(a, &engine, .en, file, open_failed, null);
         defer o.deinit(a);
         try t.expect(o.pager.archive == null and o.pager.source == .background);
@@ -1591,7 +1591,7 @@ test "a background pager without a readable file keeps the task's archive facts"
     var o = try backgroundPager(a, &engine, .en, path, .{ .observed_bytes = 0 }, m.task.Id.parse("bg-7-1-2") catch unreachable);
     defer o.deinit(a);
     try o.pager.backgroundFacts(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, true);
-    try t.expectEqualStrings("FileNotFound\nsaved 9/9 B", viewer(&o).info.text.items);
+    try t.expectEqualStrings("Failed: FileNotFound\nsaved 9/9 B", viewer(&o).info.text.items);
     try o.pager.backgroundFacts(a, &engine, path, .{ .observed_bytes = 9, .saved_bytes = 9 }, false);
     try t.expectEqual(null, o.task());
 }
@@ -1909,6 +1909,174 @@ test "effort picker omits the replay row and keeps the running effort on long ID
         const notice = try screenRow(a, narrow, 5);
         try t.expect(std.mem.find(u8, notice, " s ") != null and std.mem.find(u8, notice, "/model") != null);
         o.model.notice = .none;
+    }
+}
+
+const Tabs = struct {
+    const Model = @import("model.zig");
+    const Choice = @import("../model_choice.zig");
+    const Hit = @import("../hit.zig");
+
+    fn row(id: []const u8, effort: m.Effort) Choice.Row {
+        return .{ .model = id, .levels = .initMany(&.{ .low, .high }), .effort = effort, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null, .notes = null };
+    }
+    const rows = [_]Choice.Row{ row("atlas", .low), row("beam", .high), row("nova/one", .low), row("nova/two", .high) };
+    const tabs = [_]Choice.Tab{
+        .{ .prefix = "", .label = "OpenAI", .rows = rows[0..2] },
+        .{ .prefix = "nova/", .label = "nova", .rows = rows[2..], .start = 1 },
+        .{ .prefix = "local/", .label = "local", .rows = &.{} },
+    };
+
+    fn open(a: A, draft: []const u8) !O {
+        var form = try Model.Form.init(&rows, "atlas", draft, .low, .model);
+        form.group(&tabs);
+        return .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = form } };
+    }
+
+    fn press(o: *O, ui: *View, key: v.Key) !overlays.Action {
+        return o.key(ui, key, false);
+    }
+    const next: v.Key = .{ .codepoint = v.Key.tab };
+    const back: v.Key = .{ .codepoint = v.Key.tab, .mods = .{ .shift = true } };
+};
+
+test "the picker lists one provider at a time and confirms the full ID" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "atlas", .effort = "low" };
+    defer ui.deinit();
+    var o = try Tabs.open(a, "atlas");
+    defer o.deinit(a);
+    const p = &o.model;
+    const words = &i18n.of(.en).picker;
+    const h = p.height();
+    try t.expectEqual(12, h);
+    var w = try testScreen(a, 80, h);
+    try o.render(&ui, a, w, ui.palette());
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 1), "  Switch model   OpenAI   nova   local   Tab switch provider"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 3), "  Model  1/2 "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 4), kit.glyph.select ++ " atlas"));
+    try t.expect(std.mem.find(u8, try screenText(a, w), "one") == null);
+
+    // A provider opens on its own running or default model, here the second.
+    p.notice = .{ .text = "old" };
+    try t.expect(try Tabs.press(&o, &ui, Tabs.next) == .none);
+    try t.expect(p.notice == .none);
+    w = try testScreen(a, 80, h);
+    try o.render(&ui, a, w, ui.palette());
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 3), "  Model  2/2 "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 4), "  one"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 5), kit.glyph.select ++ " two"));
+    try t.expect(std.mem.find(u8, try screenText(a, w), "nova/") == null);
+    try t.expectEqualStrings(words.replay, std.mem.trim(u8, try screenRow(a, w, h - 4), " "));
+    try t.expectEqual(m.Effort.high, p.form.effort);
+    for ([_]u21{ v.Key.enter, 's' }) |cp| {
+        const save = (try Tabs.press(&o, &ui, .{ .codepoint = cp })).model;
+        try t.expectEqual(cp != 's', save);
+        try t.expectEqualStrings("nova/two", (try p.request(a, save)).model.?);
+    }
+    // The list ends at the provider's own models.
+    _ = try Tabs.press(&o, &ui, .{ .codepoint = v.Key.down });
+    try t.expectEqualStrings("nova/two", p.form.row().model);
+    _ = try Tabs.press(&o, &ui, .{ .codepoint = v.Key.home });
+    try t.expectEqualStrings("nova/one", p.form.row().model);
+
+    _ = try Tabs.press(&o, &ui, Tabs.next);
+    for (std.enums.values(i18n.Language)) |lang| for ([_]u16{ 80, 60 }) |cols| {
+        ui.lang = lang;
+        w = try testScreen(a, cols, h);
+        try o.render(&ui, a, w, ui.palette());
+        const text = i18n.of(lang).picker.unlisted;
+        try t.expectEqualStrings(try std.mem.concat(a, u8, &.{ "  ", text[0], "local/", text[1] }), try screenRow(a, w, 3));
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 1), "0/0") == null);
+        try t.expect(std.mem.find(u8, try screenText(a, w), i18n.of(lang).picker.required) == null);
+    };
+    for ([_]u21{ v.Key.enter, 's', 'e', v.Key.left, v.Key.right, v.Key.up, v.Key.end }) |cp| try t.expect(try Tabs.press(&o, &ui, .{ .codepoint = cp }) == .none);
+    try t.expect((try Tabs.press(&o, &ui, .{ .codepoint = 'a' })).catalog);
+    try t.expectEqualStrings("local/", p.form.prefix());
+    try t.expectEqual(h, p.height());
+
+    _ = try Tabs.press(&o, &ui, Tabs.next);
+    try t.expectEqualStrings("atlas", p.form.row().model);
+    try t.expectEqual(m.Effort.low, p.form.effort);
+    _ = try Tabs.press(&o, &ui, Tabs.back);
+    try t.expectEqual(2, p.form.shown);
+    _ = try Tabs.press(&o, &ui, Tabs.back);
+    try t.expectEqualStrings("nova/two", p.form.row().model);
+
+    // A typed ID opens on its own row, not on the provider's default.
+    var typed = try Tabs.open(a, "nova/one");
+    defer typed.deinit(a);
+    try t.expectEqualStrings("nova/one", typed.model.form.row().model);
+    try t.expectEqual(1, typed.model.form.shown);
+}
+
+test "clicking a provider shows it; a control of the previous list is dead" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var map: Tabs.Hit.Map = .{ .width = 80, .height = 14 };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "atlas", .effort = "low" };
+    defer ui.deinit();
+    ui.ui.hits = &map;
+    defer ui.ui.hits = null;
+    var o = try Tabs.open(a, "atlas");
+    defer o.deinit(a);
+    try o.render(&ui, a, try testScreen(a, 80, 14), ui.palette());
+    const at = struct {
+        fn at(hits: *const Tabs.Hit.Map, col: u16, line: u16) ?Tabs.Hit.Entry {
+            return hits.at(.{ .col = col, .row = line, .button = .left, .kind = .press });
+        }
+    }.at;
+    try t.expect(at(&map, 18, 1) == null); // the shown one
+    const beam = at(&map, 4, 6).?;
+    const hint = at(&map, 42, 1).?;
+    try t.expect(try o.resolve(&ui, hint) and hint.cp == v.Key.tab);
+    try t.expect(!try o.resolve(&ui, at(&map, 27, 1).?));
+    try t.expectEqualStrings("nova/two", o.model.form.row().model);
+    try t.expect(!try o.resolve(&ui, beam) and !try o.resolve(&ui, hint));
+    try t.expectEqualStrings("nova/two", o.model.form.row().model);
+}
+
+test "60 columns always show the current provider; low windows still list them" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "atlas", .effort = "low" };
+    defer ui.deinit();
+    var o = try Tabs.open(a, "atlas");
+    defer o.deinit(a);
+    const names = [_][]const u8{ "gateway.with-a-host-longer-than-the-whole-panel-at-sixty-columns.invalid", "first-provider", "second-provider", "third-provider", "fourth-provider", "fifth" };
+    var tabs: [names.len]Tabs.Choice.Tab = undefined;
+    for (&tabs, names, 0..) |*tab, name, i| tab.* = .{ .prefix = "", .label = name, .rows = if (i == 0) &Tabs.rows else &.{} };
+    o.model.form.tabs = &tabs;
+    for ([_][]const u8{
+        "  Switch model   gateway.with-a-host-longer-than-… …",
+        "  Switch model   … first-provider   second-provider …",
+        "  Switch model   … first-provider   second-provider …",
+        "  Switch model   … second-provider   third-provider …",
+        "  Switch model   … third-provider   fourth-provider …",
+        "  Switch model   … fourth-provider   fifth",
+    }, 0..) |want, i| {
+        const w = try testScreen(a, 60, 16);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expectEqual(i, o.model.form.shown);
+        const names_row = try screenRow(a, w, 1);
+        try t.expectEqualStrings(want, names_row[0..@min(want.len, names_row.len)]);
+        const cell = w.readCell(@intCast(theme.width(want[0..if (i == 0) 17 else std.mem.find(u8, want, names[i]).?])), 1).?;
+        try t.expect(cell.style.bold);
+        _ = try Tabs.press(&o, &ui, Tabs.next);
+    }
+    for ([_]u16{ 11, 12, 13 }) |h| {
+        const w = try testScreen(a, 60, h);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(o.model.form.visible);
+        try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 1), "  Switch model   gateway"));
+        try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 4), kit.glyph.select ++ " "));
     }
 }
 

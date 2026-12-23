@@ -826,7 +826,7 @@ test "Config shows the complete directory sync warning in stacked and split layo
     for ([_]u16{ 60, 96, 120 }) |cols| {
         const win = try testWindow(a, cols, 20);
         try panel.render(a, win, theme.palette(.main), .{ .lang = .en });
-        try testing.expect(has(try rowText(a, win, 18), "Saved. Directory sync failed. Durability unconfirmed"));
+        try testing.expect(has(try rowText(a, win, 18), "Saved; directory sync failed; durability unconfirmed"));
     }
 }
 

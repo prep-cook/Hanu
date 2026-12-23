@@ -46,6 +46,12 @@ def selection(lab, name, source):
 
 
 def reports(term):
+    # Another name for /config, typed by hand.
+    os.write(term.fd, b'/settings')
+    see(term, '\u276f /config')
+    os.write(term.fd, b'\r')
+    see(term, '\u276f Provider')
+    close(term)
     at = term.submit('/config', None)
     lines = see(term, '❯ Provider')
     assert lines[0] == TABS and any(re.match(r'❯ Provider +Responses', l) for l in lines), lines

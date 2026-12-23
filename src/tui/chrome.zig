@@ -375,10 +375,10 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
     } else if (s.retry_at != 0) blk: {
         accent = pal.warning;
         const delay = try a.print("{d}ms", .{@max(0, s.retry_at - tick)});
-        break :blk try a.print("{s} {s} {d}/{d} {s} ({s})", .{ spinner, chat.retry, s.retry_n, s.retry_max, try @import("turn_status.zig").substitute(a, chat.retry_in, delay), try Doc.single(a, s.retry_reason.items) });
+        break :blk try a.print("{s} {s} {d}/{d} {s} ({s})", .{ spinner, chat.retry, s.retry_n, s.retry_max, try @import("turn_status.zig").substitute(a, chat.retry_in, delay), try Doc.single(a, try @import("turn_status.zig").problem(a, s.lang, s.retry_reason.items)) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.@"error";
-        break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ if (s.status == .blocked) i18n.of(s.lang).viewer.blocked else i18n.of(s.lang).viewer.error_state, try Doc.single(a, s.problem.items) });
+        break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ if (s.status == .blocked) i18n.of(s.lang).viewer.blocked else i18n.of(s.lang).viewer.error_state, try Doc.single(a, try @import("turn_status.zig").problem(a, s.lang, s.problem.items)) });
     } else if (s.status == .working) blk: {
         accent = pal.warning;
         if (s.running) |i| if (!s.turn.command) {
@@ -406,7 +406,10 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
     // Leave room for a key's explanation even beside a long command.
     const crowded = busy and hint.len != 0 and theme.width(state) +| 3 +| theme.width(hint) > label_width;
     const label = if (crowded or available < 3) mem.sliceTo(state, ' ') else state;
-    var used = pal.write(theme.strip(room, 0, label_width), y, 0, label, .{ .fg = if (busy) pal.text else accent });
+    // A long error or retry gives way to an answer, but its first words stay.
+    const beside = label_width -| (3 +| theme.width(hint));
+    const label_room = if (busy or warning or hint.len == 0 or beside < 8) label_width else beside;
+    var used = pal.write(theme.strip(room, 0, @intCast(label_room)), y, 0, label, .{ .fg = if (busy) pal.text else accent });
     if (busy) {
         _ = pal.write(room, y, 0, spinner, .{ .fg = accent });
         var space = label_width -| used;
@@ -475,6 +478,7 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
     // The popup sits on the composer's top rule, capped at rows - 6.
     const draft = editor.bytes.items;
     s.ui.slash.no_bg = s.role != .advisor;
+    s.ui.slash.lang = s.lang;
     const active = s.ui.slash.active(draft, editor.search != null);
     const popup: u16 = if (active) @min(s.ui.slash.rows(draft), height -| 6, rule -| 1) else 0;
     const edge = rule - popup;
@@ -501,16 +505,13 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
 /// row starts out selected.
 fn popupHits(s: *const View, w: v.Window, y: u16, draft: []const u8) void {
     const hits = s.ui.hits orelse return;
+    const f = s.ui.slash.found(draft);
     var row: usize = 0;
-    var n: usize = 0;
-    var last: ?slash.Group = null;
-    for (&slash.registry) |*c| if (s.ui.slash.matches(draft, c)) {
-        if (last != c.group) row += 1;
-        last = c.group;
+    for (0..f.len) |n| {
+        row += @intFromBool(f.headed(n));
         if (s.ui.slash.list.at(row, y)) |at| hits.add(w, at, 0, w.width, .{ .codepoint = v.Key.tab }, .{ .control = .slash, .arg = @intCast(n) });
         row += 1;
-        n += 1;
-    };
+    }
 }
 
 /// Refresh chat geometry before scrolling, without painting a second frame.

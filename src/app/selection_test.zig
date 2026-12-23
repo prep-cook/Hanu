@@ -593,7 +593,12 @@ test "a model of another provider asks for a restart, even at identical bases, a
     const current: rt.Selection = .{ .model = "one/A", .effort = .low };
     const list = try svc.load(svc.ctx, f.a(), current, null, null);
     try t.expectEqual(4, list.rows.len);
-    try t.expectEqualStrings("bare", list.unlisted.?);
+    for (list.tabs, [_]Text{ "", "one/", "two/", "bare/" }, [_]Text{ "127.0.0.1", "one", "two", "bare" }, [_]usize{ 1, 2, 1, 0 }) |tab, prefix, label, n| {
+        try t.expectEqualStrings(prefix, tab.prefix);
+        try t.expectEqualStrings(label, tab.label);
+        try t.expectEqual(n, tab.rows.len);
+        for (tab.rows) |r| try t.expect(std.mem.startsWith(u8, r.model, prefix));
+    }
     for (list.rows, [_]?Text{ "", null, null, "two" }) |r, gateway| {
         try t.expect(r.disabled == null);
         try t.expectEqualDeep(gateway, r.gateway);
@@ -611,6 +616,31 @@ test "a model of another provider asks for a restart, even at identical bases, a
     try f.write(user, "{}");
     const changed = try svc.load(svc.ctx, f.a(), current, null, null);
     for (changed.rows) |r| try t.expectEqualStrings("", r.gateway.?);
+}
+
+test "each provider starts on its running or default model; one provider has no tabs" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const Case = struct { flat: Text = "", model: Text, on: Text = "A", tabs: []const struct { Text, usize } };
+    for ([_]Case{
+        .{ .flat = "\"base_url\":\"https://flat.invalid:8443/v1\",", .model = "one/B", .tabs = &.{ .{ "flat.invalid", 0 }, .{ "one", 1 } } },
+        .{ .flat = "\"base_url\":\"https://API.DeepSeek.com/v1\",", .model = "one/B", .on = "one/C", .tabs = &.{ .{ "DeepSeek", 0 }, .{ "one", 2 } } },
+        .{ .flat = "\"base_url\":\"https://one/v1\",", .model = "one/B", .tabs = &.{ .{ "https://one/v1", 0 }, .{ "one", 1 } } },
+        .{ .model = "one/A", .on = "one/C", .tabs = &.{} },
+    }) |c| {
+        try f.write(user, try f.a().print("{{{s}\"model\":\"{s}\",\"providers\":{{\"one\":{{\"base_url\":\"https://one.invalid\",\"api_key_env\":\"KEY\"}}}}}}", .{ c.flat, c.model }));
+        try f.write(catalog, "{\"version\":1,\"models\":{\"one/C\":{},\"one/B\":{},\"one/A\":{}}}");
+        f.adapter.flags = &.{ "--model", c.on };
+        try f.start();
+        const svc = f.selection.service();
+        const list = try svc.load(svc.ctx, f.a(), .{ .model = c.on, .effort = .low }, null, null);
+        try t.expectEqual(c.tabs.len, list.tabs.len);
+        for (list.tabs, c.tabs) |tab, want| {
+            try t.expectEqualStrings(want[0], tab.label);
+            try t.expectEqual(want[1], tab.start);
+        }
+    }
 }
 
 test "a typed model needs no catalog entry; an ID --model would refuse is refused" {

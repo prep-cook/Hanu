@@ -343,6 +343,16 @@ fn newer(_: void, l: provider.catalog.Model, r: provider.catalog.Model) bool {
     return l.created.? > r.created.?;
 }
 
+/// The service setup knows at the host of `url`, else that host.
+pub fn serviceName(url: Text) Text {
+    const uri = std.Uri.parse(url) catch return "?";
+    const name = (uri.host orelse return "?").percent_encoded;
+    for (std.enums.values(Setup.Service)) |service| {
+        if (service != .compatible and std.ascii.eqlIgnoreCase(name, host(services.get(service)[1]))) return service.label();
+    }
+    return name;
+}
+
 fn host(base: Text) Text {
     const start = std.mem.find(u8, base, "://").? + 3;
     return base[start .. std.mem.findScalarPos(u8, base, start, '/') orelse base.len];

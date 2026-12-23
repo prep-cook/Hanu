@@ -359,8 +359,8 @@ pub fn event(s: *App, e: framing.Event) !void {
             const modal: ?overlays.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
-                // Outside Settings, backtab is unbound and only interrupts edit chains.
-                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or s.overlay.? != .settings)) return;
+                // Outside Settings and /model, backtab is unbound and only interrupts edit chains.
+                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or (s.overlay.? != .settings and s.overlay.? != .model))) return;
                 try s.view.syncUi();
                 if (click) |entry| {
                     const hits = s.hits.?;
@@ -425,7 +425,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     overlays.Overlay.settingsAction(o.settings.pick(click.?, e.mouse.col))
                 else
                     o.key(&s.view, k.k, k.pasted) catch |err| close: {
-                        try s.view.note(@errorName(err));
+                        try s.view.noteError(err);
                         break :close .close;
                     };
                 switch (act) {
@@ -434,10 +434,11 @@ pub fn event(s: *App, e: framing.Event) !void {
                     .catalog => |add| {
                         if (s.busy()) return;
                         const id = try kept.allocator().dupe(u8, o.model.form.row().model);
+                        const prefix = try kept.allocator().dupe(u8, o.model.form.prefix());
                         s.closeOverlay();
                         s.overlay = .{ .settings = .{ .tab = .config } };
                         opening = s.opened.load(.monotonic);
-                        config_request = .{ .picker = .{ .add = add, .id = id } };
+                        config_request = .{ .picker = .{ .add = add, .id = id, .prefix = prefix } };
                     },
                     .model => |save| model_request = try o.model.request(kept.allocator(), save),
                     .config => |action| if (action == .restart) {
@@ -504,7 +505,16 @@ pub fn event(s: *App, e: framing.Event) !void {
                     defer if (full) |text| s.a.free(text);
                     const text = full orelse s.editor.bytes.items;
                     // Only Enter in the editor runs a command. Text from anywhere else is a message.
-                    if (s.editor.isCommand()) try Commands.shell(s, text) else try Commands.submit(s, text);
+                    // So is a draft that starts with a space or a collapsed paste.
+                    if (s.editor.isCommand()) {
+                        try Commands.shell(s, text);
+                    } else if (!std.mem.startsWith(u8, s.editor.bytes.items, "/")) {
+                        try Commands.message(s, text);
+                    } else if (!try Commands.mistyped(s, text)) {
+                        var arena = std.heap.ArenaAllocator.init(s.a);
+                        defer arena.deinit();
+                        try Commands.submit(s, try @import("slash.zig").canonical(arena.allocator(), text));
+                    }
                 },
                 .recall => try Worker.recall(s),
                 .exit => s.quitting = true,
@@ -572,7 +582,7 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     // foreground process cwd. Mirror only committed cwd, never an in-flight Bash cd.
     if (s.view.cwd_dirty) {
         s.view.cwd_dirty = false;
-        std.process.setCurrentPath(s.io, s.view.cwd.items) catch |err| try s.view.note(@errorName(err));
+        std.process.setCurrentPath(s.io, s.view.cwd.items) catch |err| try s.view.noteError(err);
     }
     if (s.view.pending.items.len != 0) {
         try w.writeAll(s.view.pending.items);
@@ -733,7 +743,7 @@ fn pump(s: *App, ready: term.Ready) !bool {
 fn submitInitial(s: *App) !void {
     const msg = s.initial orelse return;
     s.initial = null;
-    try Commands.submit(s, msg);
+    if (std.mem.startsWith(u8, msg, "/")) try Commands.submit(s, msg) else try Commands.message(s, msg);
 }
 
 pub fn loop(s: *App) !void {
@@ -849,10 +859,11 @@ fn drop(gpa: A, next: *?relaunch.Next) void {
 
 const Tokens = struct { input: u64, output: u64 };
 
-pub fn writeExitLine(out: *Io.Writer, id: []const u8, tokens: ?Tokens) void {
+pub fn writeExitLine(out: *Io.Writer, lang: m.Language, id: []const u8, tokens: ?Tokens) void {
+    const words = &@import("i18n.zig").of(lang).chat;
     if (tokens) |t| {
-        out.print("Hanu session {s} · {d} input / {d} output tokens · hanu --resume {s}\n", .{ id, t.input, t.output, id }) catch {};
-    } else out.print("Hanu session {s} · hanu --resume {s} · hanu session log {s}\n", .{ id, id, id }) catch {};
+        out.print("{s} {s} · {d} {s} / {d} {s} · hanu --resume {s}\n", .{ words.exit_session, id, t.input, words.exit_input, t.output, words.exit_output, id }) catch {};
+    } else out.print("{s} {s} · hanu --resume {s} · hanu session log {s}\n", .{ words.exit_session, id, id, id }) catch {};
     out.flush() catch {};
 }
 
@@ -889,6 +900,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     var owned = false;
     var tokens: ?Tokens = null;
     var discarded = false;
+    var lang = prefs.language;
     defer {
         term.close(io, &tty);
         // From here a signal kills Hanu, so none can be missed before exec.
@@ -897,9 +909,9 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         const again = if (next.*) |n| n.reopens(opts.session_id) else false;
         if (started and owned and !again) {
             if (discarded) {
-                out.writeAll("Hanu session not saved: no messages.\n") catch {};
+                out.print("{s}\n", .{@import("i18n.zig").of(lang).chat.exit_unsaved}) catch {};
                 out.flush() catch {};
-            } else writeExitLine(out, opts.session_id, tokens);
+            } else writeExitLine(out, lang, opts.session_id, tokens);
         }
     }
     var vx = try term.init(io, gpa, base);
@@ -975,6 +987,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     app.engine = &engine;
     app.launch_dir = cwd;
     defer {
+        lang = app.view.lang;
         app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
         // The receipts of stopped background slots too, unless the terminal

@@ -1,6 +1,7 @@
 //! Turn ownership, runtime callbacks, control admission and task-window polling.
 
 const std = @import("std");
+const View = @import("view.zig");
 const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
 const Editor = @import("editor.zig").Editor;
@@ -206,7 +207,10 @@ pub fn Worker(comptime App: type) type {
 
         pub fn refusal(target: anytype, err: anyerror) !void {
             if (err == error.EffectsUnknown) return target.notify(.verify);
-            return target.note(@errorName(err));
+            const view = if (@TypeOf(target) == *View) target else &target.view;
+            const text = try @import("turn_status.zig").substitute(view.a, view.words().failed_with, @errorName(err));
+            defer view.a.free(text);
+            return target.note(text);
         }
 
         /// Without an origin, `msg` is a command the user typed.

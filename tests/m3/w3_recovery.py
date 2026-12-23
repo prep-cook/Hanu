@@ -12,7 +12,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, wait
 
 
-WORKSPACE = 'Workspace files and Git are NOT reverted.'
+WORKSPACE = 'Workspace files and Git are not reverted.'
 PARTIAL = 'incomplete · not in model context'
 SUMMARY = 'Bash: 1 call · 1 failed · 0 timed out · 0 cancelled'
 
@@ -107,10 +107,11 @@ def crash(lab):
             assert not any('result' in x for x in denied)
     with Terminal('crash', args) as t:
         warning = '▲ effects unknown (1) · /ack-effects'
+        pending = 'These commands may have run. They will not be rerun automatically.'
         initial = t.raw[:t.raw.index(t.osc('idle'))]
-        assert b'EffectsUnknown' in initial and warning.encode() in initial, 'missing first-frame warning'
+        assert pending.encode() in initial and warning.encode() in initial, 'missing first-frame warning'
         start = frame(t)
-        assert all(x in start for x in facts) and warning in start, start
+        assert all(x in start for x in [pending, *facts[1:4], '/ack-effects']) and warning in start, start
         for msg in ['DENIED', '/branch denied']:
             at = t.submit(msg, None)
             t.until(at, [b'\x1b[?2026l'])
@@ -123,7 +124,7 @@ def crash(lab):
         cleared = frame(t)
         assert 'Unlocked main #0' in cleared and WORKSPACE in cleared, cleared
         # The startup notice stays committed; the status warning and the refusal feedback go.
-        assert cleared.count('EffectsUnknown') == 1 and 'effects unknown' not in cleared and 'verify before' not in cleared, cleared
+        assert cleared.count(pending) == 1 and 'effects unknown' not in cleared and 'verify before' not in cleared, cleared
         assert (sd / 'session.jsonl').read_bytes() == journal and len(lab.wires) == before + 1
         t.submit('CONTINUE')
         assert 'continued' in frame(t)
