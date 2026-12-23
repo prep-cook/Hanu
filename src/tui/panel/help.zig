@@ -7,6 +7,7 @@ const std = @import("std");
 const v = @import("vaxis");
 const theme = @import("../theme.zig");
 const kit = @import("../ui.zig");
+const units = @import("../text_units.zig");
 const i18n = @import("../i18n.zig");
 const A = std.mem.Allocator;
 
@@ -156,18 +157,15 @@ pub fn style(pal: *const theme.Palette, w: v.Window, y: u16, mark: Mark) void {
     }
 }
 
-/// Greedy lines of at most `cols` columns. A line breaks at its last space,
-/// or next to a wide character, as between two CJK characters; a word
-/// longer than a line breaks anywhere.
+/// Greedy lines of at most `cols` columns. A line breaks at its last space
+/// or beside CJK text (`units.breaks`); a word longer than a line breaks anywhere.
 pub const Lines = struct {
     text: []const u8,
     cols: u16,
     at: usize = 0,
+    prev: units.Before = .{},
 
-    const Cut = struct { end: usize, next: usize };
-
-    /// Closing punctuation never starts a line.
-    const closing = [_][]const u8{ "，", "。", "、", "：", "；", "）", "」", ")", ",", "." };
+    const Cut = struct { end: usize, next: usize, prev: units.Before };
 
     pub fn next(it: *Lines) ?[]const u8 {
         if (it.at >= it.text.len) return null;
@@ -176,23 +174,27 @@ pub const Lines = struct {
         var col: usize = 0;
         // The last break: where this line would end and the next start.
         var cut: ?Cut = null;
-        var wide = false;
+        // Spaces beside punctuation that should not start or end a line: the last resort.
+        var loose: ?Cut = null;
         var g = v.unicode.graphemeIterator(rest);
         while (g.next()) |c| {
             const glyph = c.bytes(rest);
             const n = theme.width(glyph);
             const blank = std.mem.eql(u8, glyph, " ");
-            const shut = for (closing) |p| {
-                if (std.mem.eql(u8, p, glyph)) break true;
-            } else false;
-            if (c.start != 0 and !shut and (blank or n > 1 or wide)) cut = .{ .end = c.start, .next = c.start + @intFromBool(blank) };
+            if (c.start != 0 and (blank or units.breaks(it.prev.glyph, glyph))) {
+                const tail = std.mem.trimStart(u8, rest[c.start..], " ");
+                var ahead = v.unicode.graphemeIterator(tail);
+                const allowed = !blank or it.prev.breaksAtSpace(if (ahead.next()) |n_| n_.bytes(tail) else "");
+                (if (allowed) &cut else &loose).* = .{ .end = c.start, .next = c.start + @intFromBool(blank), .prev = it.prev };
+            }
             if (col + n > cols and c.start != 0) {
-                const brk = cut orelse Cut{ .end = c.start, .next = c.start };
+                const brk = cut orelse loose orelse Cut{ .end = c.start, .next = c.start, .prev = it.prev };
                 it.at += brk.next;
+                it.prev = brk.prev;
                 return std.mem.trimEnd(u8, rest[0..brk.end], " ");
             }
             col += n;
-            wide = n > 1;
+            if (!blank) it.prev.push(glyph);
         }
         it.at = it.text.len;
         return rest;
@@ -214,6 +216,20 @@ test "lines break at spaces, between CJK characters, never before closing punctu
     const a = ar.allocator();
     try t.expectEqualDeep(@as([]const []const u8, &.{ "cancel when", "busy" }), try lines(a, "cancel when busy", 12));
     try t.expectEqualDeep(@as([]const []const u8, &.{ "忙碌時取消，", "並暫停" }), try lines(a, "忙碌時取消，並暫停", 12));
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "取消 忙碌", "時，並暫停" }), try lines(a, "取消 忙碌時，並暫停", 10));
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "一二", "（ 三" }), try lines(a, "一二（ 三", 6));
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "二", "，。", "三" }), try lines(a, "二 ，。三", 5));
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "一二", "“ abc”" }), try lines(a, "一二“ abc”", 6));
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "aa文", "( (", "，b" }), try lines(a, "aa文 ( ( ，b", 5));
+    // Spaces at either end, nothing else or nothing at all.
+    for ([_][]const u8{ "", " ", "   ", " 一二三", "  一二，", "一二  ", " （ 一", " ab ", "，" }) |text| for (1..8) |cols| {
+        for (try lines(a, text, @intCast(cols))) |l| try t.expect(theme.width(l) <= @max(cols, 2));
+        inline for (.{ .prose, .markdown }) |mode| {
+            var d: @import("../render_text.zig") = .{ .mode = mode };
+            try d.replace(a, text);
+            try d.layout(a, @intCast(cols));
+        }
+    };
     try t.expectEqualDeep(@as([]const []const u8, &.{ "abcd", "efgh" }), try lines(a, "abcdefgh", 4));
     try t.expectEqualDeep(@as([]const []const u8, &.{"fits"}), try lines(a, "fits", 4));
 }
