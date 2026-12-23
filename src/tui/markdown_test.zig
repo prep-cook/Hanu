@@ -132,6 +132,44 @@ test "words wrap across inline styles and align under markers and in table cells
     }
 }
 
+test "a row breaks beside CJK text at a style boundary; code keeps its own breaks" {
+    const test_ = std.testing;
+    const a = test_.allocator;
+    var d: @import("render_text.zig") = .{ .mode = .markdown };
+    defer d.deinit(a);
+    const Case = struct { u16, []const u8, []const []const u8, []const usize };
+    for ([_]Case{
+        .{ 6, "ab一**二三**", &.{ "ab一二", "三" }, &.{ 0, "ab一**二".len } },
+        .{ 5, "ab一**二三**", &.{ "ab一", "二三" }, &.{ 0, "ab一**".len } },
+        .{ 6, "一二**，三**", &.{ "一二，", "三" }, &.{ 0, "一二**，".len } },
+        .{ 4, "一二**，三**", &.{ "一", "二，", "三" }, &.{ 0, "一".len, "一二**，".len } },
+        .{ 8, "一二`stats`", &.{ "一二", "stats" }, &.{ 0, "一二`".len } },
+        .{ 8, "ab `一二三`", &.{ "ab", "一二三" }, &.{ 0, "ab `".len } },
+        .{ 6, "一二（ **三**", &.{ "一二", "（ 三" }, &.{ 0, "一二".len } },
+        .{ 6, "ab`（ 三`", &.{ "ab（", "三" }, &.{ 0, "ab`（ ".len } },
+        .{ 10, "- ab 一二三四", &.{ "•ab 一二", "三四" }, &.{ 0, "- ab 一二".len } },
+    }) |case| {
+        const width, const text, const want, const starts = case;
+        errdefer std.debug.print("{d} {s}\n", .{ width, text });
+        try d.replace(a, text);
+        try d.layout(a, width);
+        try test_.expectEqual(want.len, d.rows.items.len);
+        for (d.rows.items, want, starts, 0..) |row, line, start, i| {
+            var shown: std.ArrayList(u8) = .empty;
+            defer shown.deinit(a);
+            for (rowParts(&d, i)) |part| if (part.kind != .gap) try shown.appendSlice(a, part.text);
+            try test_.expectEqualStrings(line, shown.items);
+            try test_.expectEqual(start, row.start);
+            try test_.expectEqual(if (i + 1 < starts.len) starts[i + 1] else text.len, row.end);
+        }
+    }
+    // A fence cuts at the last column, punctuation or not.
+    try d.replace(a, "```\nab 一二，三\n```");
+    try d.layout(a, 9);
+    try test_.expectEqualStrings("ab 一二", rowParts(&d, 1)[2].text);
+    try test_.expectEqualStrings("，三", rowParts(&d, 2)[2].text);
+}
+
 test "pipe tables: bytewise streaming, rendered grapheme widths, alignment and wrapping" {
     const test_ = std.testing;
     const a = test_.allocator;
@@ -195,6 +233,14 @@ test "a table keeps short columns whole and breaks no word while a longer column
             try test_.expect(found);
         }
     }
+    // Brackets and punctuation make one word with the character they belong to.
+    try d.replace(a, "| 「對」， | b |\n|---|---|\n| a | abcdefghijklmnop |");
+    try d.layout(a, 28);
+    try test_.expectEqualStrings("「對」，", rowParts(&d, 1)[2].text);
+    // An emoji ends the word before it, as it always did without CJK text.
+    try d.replace(a, "| launch🚀 | b |\n|---|---|\n| a | abcdefghijklmnop |");
+    try d.layout(a, 29);
+    try test_.expectEqualStrings("abcdefghijklmnop", rowParts(&d, d.rows.items.len - 2)[3].text);
 }
 
 test "a wrapped label or bare URL retains one borrowed target across word and grapheme breaks" {

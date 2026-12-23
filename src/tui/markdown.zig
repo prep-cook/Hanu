@@ -199,13 +199,15 @@ const Inline = struct {
 const Flow = struct {
     tokens: Inline,
     pending: ?Span = null,
+    prev: units.Before = .{},
 
     fn rest(f: *const Flow) []const u8 {
         if (f.pending orelse f.tokens.prose) |span| return span.text;
         return f.tokens.rest;
     }
 
-    // A word may cross inline style boundaries. Save both the source cursor
+    // A word may cross inline style boundaries, and a row may break at one
+    // beside CJK text (`units.breaks`). Save both the source cursor
     // and the display-list cut so a soft break can put all of it on the next row.
     const Break = struct { used: u16, count: u32, prefix: Part, next: Flow };
 
@@ -226,9 +228,25 @@ const Flow = struct {
         }
     }
 
+    /// The next visible grapheme, or "" at the end.
+    fn peek(f: Flow) []const u8 {
+        var ahead = f;
+        while (ahead.pending orelse ahead.tokens.next()) |span| {
+            ahead.pending = null;
+            var it = v.unicode.graphemeIterator(span.text);
+            while (it.next()) |g| {
+                const glyph = g.bytes(span.text);
+                if (!units.isSpace(glyph)) return glyph;
+            }
+        }
+        return "";
+    }
+
     fn take(f: *Flow, l: *Layout, start: u16, width: u16) !u16 {
         const row = &l.rows.items[l.rows.items.len - 1];
         var gap: ?Break = null;
+        // Spaces beside punctuation that should not start or end a row: the last resort.
+        var loose: ?Break = null;
         var spaced = true;
         var used: u16 = 0;
         while (f.pending orelse f.tokens.next()) |span| {
@@ -239,17 +257,23 @@ const Flow = struct {
                 const glyph = g.bytes(span.text);
                 if (!f.tokens.literal) {
                     const space = units.isSpace(glyph);
-                    if (space and !spaced) gap = .{
-                        .used = used,
-                        .count = row.count,
-                        .prefix = span.part(x, span.text[0..g.start]),
-                        .next = .{ .tokens = f.tokens, .pending = span.suffix(g.start) },
-                    };
+                    // Inside inline code only a space breaks.
+                    const inside = g.start != 0 and span.style.fg == .code;
+                    if (if (space) !spaced else used != 0 and !inside and units.breaks(f.prev.glyph, glyph)) {
+                        const next: Flow = .{ .tokens = f.tokens, .pending = span.suffix(g.start), .prev = f.prev };
+                        const allowed = !space or inside or f.prev.breaksAtSpace(next.peek());
+                        (if (allowed) &gap else &loose).* = .{
+                            .used = used,
+                            .count = row.count,
+                            .prefix = span.part(x, span.text[0..g.start]),
+                            .next = next,
+                        };
+                    }
                     spaced = space;
                 }
                 const n = v.gwidth.gwidth(glyph, .unicode);
                 if (n > width - used) {
-                    if (gap) |br| {
+                    if (gap orelse loose) |br| {
                         row.count = br.count;
                         l.parts.shrinkRetainingCapacity(row.first + row.count);
                         if (br.prefix.text.len != 0) try l.add(br.prefix);
@@ -268,6 +292,7 @@ const Flow = struct {
                     if (!f.tokens.literal and tail != g.start) try f.skipSpaces(l, start);
                     return used;
                 }
+                if (!f.tokens.literal) f.prev.push(glyph);
                 used += n;
             }
             if (span.text.len != 0) try l.add(span.part(x, span.text));
@@ -519,15 +544,18 @@ fn measure(cols: []Column, line: []const u8) void {
         var it: Inline = .{ .base = .{}, .rest = p.next() orelse break };
         var n: u16 = 0;
         var word: u16 = 0;
+        var prev: []const u8 = " ";
         while (it.next()) |span| {
             var graphemes = v.unicode.graphemeIterator(span.text);
             while (graphemes.next()) |g| {
                 const glyph = g.bytes(span.text);
                 const w = v.gwidth.gwidth(glyph, .unicode);
                 n +|= w;
-                // A wide glyph, as in CJK text, may end a row anywhere.
-                word = if (units.isSpace(glyph)) 0 else if (w > 1) w else word +| w;
+                // An emoji counts as a word of its own.
+                const emoji = w > 1 and !units.isCjk(prev) and !units.isCjk(glyph);
+                word = if (units.isSpace(glyph)) 0 else if (emoji or units.breaks(prev, glyph)) w else word +| w;
                 c.word = @max(c.word, word);
+                prev = glyph;
             }
         }
         c.natural = @max(c.natural, n);

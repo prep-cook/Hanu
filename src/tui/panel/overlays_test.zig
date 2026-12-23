@@ -1912,6 +1912,209 @@ test "effort picker omits the replay row and keeps the running effort on long ID
     }
 }
 
+test "/model and /effort stay usable on a phone and give up prices before the list" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Model = @import("model.zig");
+    const Hit = @import("../hit.zig");
+    var rows: [8]@import("../model_choice.zig").Row = undefined;
+    for (&rows, 0..) |*row, i| row.* = .{
+        .model = try a.print("model-{d}", .{i}),
+        .notes = "a note",
+        .levels = .full,
+        .effort = .max,
+        .price = .{ .input = 0, .output = 0 },
+        .context_window = 128000,
+        .context_budget = 0,
+        .max_tokens = null,
+    };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "model-0", .effort = "low" };
+    defer ui.deinit();
+    const enter: v.Key = .{ .codepoint = v.Key.enter };
+    for (std.enums.values(i18n.Language)) |lang| for ([_][2]u16{ .{ 46, 20 }, .{ 40, 16 } }) |size| {
+        const cols, const height = size;
+        errdefer std.debug.print("{t} {d}x{d}\n", .{ lang, cols, height });
+        ui.lang = lang;
+        const words = &i18n.of(lang).picker;
+        for ([_]Model.Mode{ .model, .effort }) |mode| {
+            rows[7].model = "model-7";
+            var o: O = .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = try Model.Form.init(&rows, "model-0", "model-6", .max, mode) } };
+            const h = @min(height, o.model.height());
+            var w = try testScreen(a, cols, h);
+            try o.model.render(a, w, ui.palette(), i18n.of(lang), null);
+            // The chosen level is the last of seven; an ellipsis stands for the first ones.
+            const top: u16 = if (mode == .effort) 2 else 9;
+            const level = try screenRow(a, w, top + 1);
+            try t.expect(std.mem.startsWith(u8, level, "  " ++ kit.glyph.effort ++ "  " ++ kit.glyph.ellipsis));
+            try t.expect(std.mem.endsWith(u8, level, "xhigh  [max]"));
+            const last = try screenRow(a, w, h - 1);
+            try t.expect(std.mem.startsWith(u8, last[2..], words.save) and std.mem.endsWith(u8, last, words.cancel));
+            if (mode == .model) {
+                try t.expect(std.mem.startsWith(u8, try screenRow(a, w, top), kit.glyph.select ++ " model-6"));
+                try t.expect(std.mem.endsWith(u8, try screenRow(a, w, top), "$0/$0"));
+                // One long ID anywhere in the list takes the room of the prices.
+                rows[7].model = "model-7-with-a-long-name";
+                w = try testScreen(a, cols, h);
+                try o.model.render(a, w, ui.palette(), i18n.of(lang), null);
+                try t.expect(std.mem.endsWith(u8, try screenRow(a, w, top), "128k"));
+                try t.expect(std.mem.find(u8, try screenText(a, w), "$") == null);
+                // Eleven rows hold one model and its levels.
+                w = try testScreen(a, cols, 11);
+                try o.model.render(a, w, ui.palette(), i18n.of(lang), null);
+                try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 4), kit.glyph.select ++ " model-6"));
+                try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 5), "[max]"));
+            }
+            // An early level hides the last ones instead.
+            o.model.form.effort = .none;
+            w = try testScreen(a, cols, h);
+            try o.model.render(a, w, ui.palette(), i18n.of(lang), null);
+            const first = for (0..h) |y| {
+                const line = try screenRow(a, w, @intCast(y));
+                if (std.mem.startsWith(u8, line, "  " ++ kit.glyph.effort)) break line;
+            } else return error.MissingLevels;
+            try t.expect(std.mem.find(u8, first, "[none]") != null and std.mem.endsWith(u8, first, "  " ++ kit.glyph.ellipsis));
+            // A notice that needs two rows keeps its key clickable.
+            o.model.notice = .not_default;
+            w = try testScreen(a, cols, h);
+            var hits: Hit.Map = .{ .width = cols, .height = h };
+            try o.model.render(a, w, ui.palette(), i18n.of(lang), &hits);
+            const notice = try std.mem.concat(a, u8, &.{ try screenRow(a, w, h - 3), " ", std.mem.trim(u8, try screenRow(a, w, h - 2), " ") });
+            try t.expect(std.mem.find(u8, notice, "model-0") != null and std.mem.find(u8, notice, "/model") != null);
+            try t.expect((try o.key(&ui, enter, false)) == .model);
+            // Here the wrap moves the key to the second row.
+            o.model.notice = .{ .apply = "HANU_REASONING_EFFORT sets it. Not saved. s to apply." };
+            w = try testScreen(a, cols, h);
+            hits.len = 0;
+            try o.model.render(a, w, ui.palette(), i18n.of(lang), &hits);
+            const second = try screenRow(a, w, h - 2);
+            const x: u16 = @intCast(std.mem.find(u8, second, "s to apply.").?);
+            try t.expectEqualStrings("s", w.readCell(x, h - 2).?.char.grapheme);
+            const click = hits.at(.{ .row = h - 2, .col = x, .button = .left, .kind = .press }) orelse return error.MissingKey;
+            try t.expectEqual(h - 2, click.row);
+            try t.expectEqual(x, click.left);
+            try t.expectEqual(x + 1, click.right);
+            try t.expect(!(try o.key(&ui, click.key(), false)).model);
+            // Without room for the Enter hint nothing can be confirmed.
+            for ([_][2]u16{ .{ 24, h }, .{ cols, 7 } }) |small| {
+                w = try testScreen(a, small[0], small[1]);
+                try o.model.render(a, w, ui.palette(), i18n.of(lang), null);
+                try t.expect(std.mem.startsWith(u8, std.mem.trim(u8, try screenRow(a, w, 0), " "), words.small[0..9]));
+                try t.expect((try o.key(&ui, enter, false)) == .none);
+            }
+        }
+    };
+}
+
+test "a narrow picker keeps the running ID and the restart warning, and shows no scrap of a note" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Model = @import("model.zig");
+    var rows: [2]@import("../model_choice.zig").Row = @splat(.{
+        .model = "fixture",
+        .notes = "Daily work",
+        .levels = .full,
+        .effort = .minimal,
+        .price = .{ .input = 1, .output = 1 },
+        .context_window = 64000,
+        .context_budget = 0,
+        .max_tokens = null,
+    });
+    rows[1].model = "other";
+    rows[1].gateway = "nova";
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "fixture", .effort = "minimal" };
+    defer ui.deinit();
+    for (std.enums.values(i18n.Language)) |lang| for ([_]Model.Mode{ .model, .effort }) |mode| for (34..61) |cols| {
+        errdefer std.debug.print("{t} {t} {d}\n", .{ lang, mode, cols });
+        ui.lang = lang;
+        const words = &i18n.of(lang).picker;
+        var o: O = .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = try Model.Form.init(&rows, "fixture", "other", .minimal, mode) } };
+        const h = o.model.height();
+        const w = try testScreen(a, @intCast(cols), h);
+        try o.render(&ui, a, w, ui.palette());
+        if (!o.model.form.visible) {
+            try t.expect(cols < 40);
+            continue;
+        }
+        try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 1), "fixture · minimal"));
+        if (mode == .effort) continue;
+        const warning = std.mem.trim(u8, try screenRow(a, w, h - 4), " ");
+        try t.expect(std.mem.eql(u8, warning, words.other_provider) or std.mem.eql(u8, warning, words.restarts));
+        try t.expect((try o.key(&ui, .{ .codepoint = v.Key.enter }, false)).model);
+        const row = try screenRow(a, w, 4);
+        // The whole note, or nine columns with the ellipsis, or none of it.
+        if (cols < 58 and std.mem.find(u8, row, "Daily wo") == null) try t.expect(std.mem.find(u8, row, "D") == null);
+    };
+}
+
+test "a narrow picker takes every notice, and leaves out a note cut below eight columns" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Model = @import("model.zig");
+    var row: @import("../model_choice.zig").Row = .{ .model = "fixture", .notes = "1234567中文测试", .levels = .full, .effort = .low, .price = .{ .input = 0, .output = 0 }, .context_window = 128000, .context_budget = 0, .max_tokens = null };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "fixture", .effort = "low" };
+    defer ui.deinit();
+    for (std.enums.values(i18n.Language)) |lang| for ([_]Model.Mode{ .model, .effort }) |mode| for (20..61) |cols| {
+        errdefer std.debug.print("{t} {t} {d}\n", .{ lang, mode, cols });
+        ui.lang = lang;
+        var o: O = .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = try Model.Form.init(&.{row}, "fixture", "fixture", .low, mode) } };
+        const h = o.model.height();
+        const words = &i18n.of(lang).picker;
+        inline for (comptime std.meta.fieldNames(i18n.Strings.Picker)) |field| {
+            if (@FieldType(i18n.Strings.Picker, field) == []const u8) for ([_]@TypeOf(o.model.notice){ .{ .text = @field(words, field) }, .{ .apply = @field(words, field) } }) |notice| {
+                o.model.notice = notice;
+                try o.render(&ui, a, try testScreen(a, @intCast(cols), h), ui.palette());
+            };
+        }
+        for (std.enums.values(m.Refusal.Cause)) |cause| {
+            o.model.notice = .{ .refused = .{ .cause = cause, .path = "~/.config/hanu/設定 .json" } };
+            try o.render(&ui, a, try testScreen(a, @intCast(cols), h), ui.palette());
+        }
+        o.model.notice = .not_default;
+        const w = try testScreen(a, @intCast(cols), h);
+        try o.render(&ui, a, w, ui.palette());
+        if (!o.model.form.visible) continue;
+        const shown = try screenRow(a, w, h - 3);
+        try t.expect(std.mem.startsWith(u8, shown, "  ") and shown[2] != ' ');
+    };
+    row.model = "m0";
+    ui.lang = .en;
+    for ([_]u16{ 44, 45 }, [_][]const u8{ "", "1234567中" }) |cols, want| {
+        var o: O = .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = try Model.Form.init(&.{row}, "m0", "m0", .low, .model) } };
+        const w = try testScreen(a, cols, o.model.height());
+        try o.render(&ui, a, w, ui.palette());
+        const line = try screenRow(a, w, 4);
+        errdefer std.debug.print("{d} {s}\n", .{ cols, line });
+        try t.expectEqual(want.len != 0, std.mem.find(u8, line, "1234567") != null);
+        try t.expect(std.mem.find(u8, line, want) != null);
+    }
+}
+
+test "from 60 columns the picker keeps the prices or refuses" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Model = @import("model.zig");
+    const most = std.math.maxInt(u64);
+    var row: @import("../model_choice.zig").Row = .{ .model = "a-model-with-a-name-longer-than-its-column", .notes = null, .levels = .full, .effort = .low, .price = .{ .input = 0, .output = 0 }, .context_window = 0, .context_budget = 0, .max_tokens = null };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = row.model, .effort = "low" };
+    defer ui.deinit();
+    for ([_]bool{ false, true }) |huge| {
+        if (huge) row.price = .{ .input = most, .output = most };
+        var o: O = .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = try Model.Form.init(&.{row}, row.model, row.model, .low, .model) } };
+        const w = try testScreen(a, 60, o.model.height());
+        try o.render(&ui, a, w, ui.palette());
+        try t.expectEqual(!huge, o.model.form.visible);
+        if (!huge) try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 4), "$0/$0"));
+    }
+}
+
 const Tabs = struct {
     const Model = @import("model.zig");
     const Choice = @import("../model_choice.zig");

@@ -10,6 +10,7 @@ const Doc = @import("../render_text.zig");
 const theme = @import("../theme.zig");
 const Hit = @import("../hit.zig");
 const kit = @import("../ui.zig");
+const Lines = @import("help.zig").Lines;
 const i18n = @import("../i18n.zig");
 const Words = i18n.Strings.Picker;
 const Panel = @This();
@@ -17,6 +18,8 @@ const A = std.mem.Allocator;
 const Text = []const u8;
 const levels = std.enums.values(m.Effort);
 const limit = 6;
+/// Below this many columns the panel gives things up to keep the list.
+const full_width = 56;
 
 arena: std.heap.ArenaAllocator,
 versions: [4]?[32]u8,
@@ -198,15 +201,40 @@ pub const Form = struct {
 
     fn drawLevels(f: *const Form, a: A, pal: *const theme.Palette, w: v.Window, y: u16, words: *const Words, hits: ?*Hit.Map, base: Hit.Target) !void {
         var x = pal.write(w, y, kit.item_x, kit.glyph.effort, .{ .fg = pal.accent });
+        var labels: [levels.len]struct { text: Text, i: usize } = undefined;
+        var n: usize = 0;
+        var at: usize = 0;
+        var used: u16 = 0; // through the chosen level
+        var total: u16 = 0;
         for (levels, 0..) |level, i| {
             if (!f.row().levels.contains(level)) continue;
             const chosen = level == f.effort;
             const name = if (f.mode == .embedded and level == .none) words.none else @tagName(level);
-            const label = if (chosen) try a.print("[{s}]", .{name}) else name;
+            labels[n] = .{ .text = if (chosen) try a.print("[{s}]", .{name}) else name, .i = i };
+            total += 2 + theme.width(labels[n].text);
+            if (chosen) {
+                at = n;
+                used = total;
+            }
+            n += 1;
+        }
+        // Always show the chosen level; an ellipsis stands for those at the ends that do not fit.
+        const more = 2 + theme.width(kit.glyph.ellipsis);
+        const all = w.width -| x;
+        const room = if (total <= all) all else all -| 2 * more;
+        var from: usize = 0;
+        while (used > room and from < at) : (from += 1) used -= 2 + theme.width(labels[from].text);
+        if (from != 0) x = kit.dim(pal, w, y, x + 2, kit.glyph.ellipsis);
+        for (labels[from..n], from..) |label, j| {
             const start = x + 2;
-            if (theme.width(label) > w.width -| start) break;
-            x = pal.write(w, y, start, label, .{ .fg = if (chosen) pal.focus else pal.subtle, .bold = chosen });
-            if (hits) |map| map.add(w, y, start, x, .{ .codepoint = 0 }, f.target(base).pick(.effort, i));
+            const rest: u16 = if (j + 1 == n) 0 else more;
+            if (theme.width(label.text) + rest > w.width -| start) {
+                _ = kit.dim(pal, w, y, start, kit.glyph.ellipsis);
+                return;
+            }
+            const chosen = levels[label.i] == f.effort;
+            x = pal.write(w, y, start, label.text, .{ .fg = if (chosen) pal.focus else pal.subtle, .bold = chosen });
+            if (hits) |map| map.add(w, y, start, x, .{ .codepoint = 0 }, f.target(base).pick(.effort, label.i));
         }
     }
 
@@ -251,7 +279,7 @@ pub const Form = struct {
 
     pub fn draw(f: *Form, a: A, pal: *const theme.Palette, w: v.Window, words: *const Words, hits: ?*Hit.Map, base: Hit.Target) !void {
         f.visible = false;
-        if (w.width < 56 or w.height == 0) return;
+        if (w.height == 0 or (f.mode == .embedded and w.width < full_width)) return;
         if (f.mode == .effort) {
             try f.drawLevels(a, pal, w, 0, words, hits, base);
             f.visible = true;
@@ -280,17 +308,25 @@ pub const Form = struct {
             price_width = @max(price_width, theme.width(c.price));
             id_width = @max(id_width, theme.width(c.id));
         }
+        const title = if (f.tabs.len == 0) words.title else try a.print("{s}  {d}/{d}", .{ words.title, f.picker.selected + 1, f.rows.len });
         const gap: u16 = if (w.width >= 80) 4 else 2;
-        const context_end = w.width -| (price_width + gap);
-        const room = context_end -| (context_width + gap + kit.item_x);
+        const fixed = context_width + gap + kit.item_x;
+        // Only a narrow list gives up the prices, before it cuts an ID on any page.
+        const narrow = w.width < full_width;
+        var need = @max(5, theme.width(title));
+        if (narrow) for (f.rows) |r| {
+            need = @max(need, theme.width(r.model[f.prefix().len..]));
+        };
+        const priced = !narrow or w.width -| (price_width + gap + fixed) >= need;
+        const context_end = if (priced) w.width -| (price_width + gap) else w.width;
+        const room = context_end -| fixed;
         if (room < 5) return;
         const context = w.child(.{ .width = context_end });
         id_width = @min(id_width, room);
         const heading: v.Style = .{ .fg = pal.muted };
-        const title = if (f.tabs.len == 0) words.title else try a.print("{s}  {d}/{d}", .{ words.title, f.picker.selected + 1, f.rows.len });
         _ = pal.write(w, 0, kit.item_x, title, heading);
         _ = kit.flushRight(pal, context, 0, words.context, heading, 0);
-        _ = kit.flushRight(pal, w, 0, words.prices, heading, 0);
+        if (priced) _ = kit.flushRight(pal, w, 0, words.prices, heading, 0);
         var y: u16 = 1;
         for (cells[0..page], top..) |c, i| {
             const selected = i == f.picker.selected;
@@ -299,9 +335,12 @@ pub const Form = struct {
             const style: v.Style = .{ .fg = if (selected) pal.focus else if (f.rows[i].disabled != null) pal.muted else pal.text, .bg = bg, .bold = selected };
             _ = pal.write(w, y, kit.item_x, try kit.cut(a, c.id, id_width), style);
             const subtle: v.Style = .{ .fg = pal.subtle, .bg = bg };
-            if (room > id_width + gap) _ = pal.write(w, y, kit.item_x + id_width + gap, try kit.cut(a, c.notes, room - id_width - gap), subtle);
+            // A narrow row leaves a note out rather than show less than eight columns of it.
+            const note = try kit.cut(a, c.notes, room -| (id_width + gap));
+            const scrap = narrow and note.ptr != c.notes.ptr and theme.width(note) < 8 + theme.width(kit.glyph.ellipsis);
+            if (!scrap) _ = pal.write(w, y, kit.item_x + id_width + gap, note, subtle);
             _ = kit.flushRight(pal, context, y, c.window, subtle, 0);
-            _ = kit.flushRight(pal, w, y, c.price, subtle, 0);
+            if (priced) _ = kit.flushRight(pal, w, y, c.price, subtle, 0);
             y += 1;
             if (selected) {
                 try f.drawLevels(a, pal, w, y, words, hits, base);
@@ -370,7 +409,9 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings
     const w = kit.bottomPanel(win);
     const h = win.height;
     f.visible = false;
-    if (h >= (if (effort) @as(u16, 8) else 11)) {
+    // Never confirm without room for the key that does.
+    const keys = kit.item_x + theme.width(words.save) + 2 + theme.width(words.cancel);
+    if (w.width >= keys and h >= (if (effort) @as(u16, 8) else 11)) {
         try f.draw(a, pal, w.child(.{ .y_off = 3, .height = if (effort) 1 else h - 8 }), words, hits, .{});
     }
     if (!f.visible) {
@@ -379,14 +420,24 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings
     }
     kit.panelEdge(pal, win, 0, pal.border);
     const title = if (effort) words.level else if (f.tabs.len != 0) words.switch_model else try a.print("{s}  {d}/{d}", .{ words.switch_model, f.picker.selected + 1, f.rows.len });
-    const end = pal.write(w, 1, kit.item_x, title, .{ .fg = pal.accent, .bold = true });
+    const narrow = w.width < full_width;
     const live = f.live;
     const name = try single(a, live.model);
     const level = if (live.effort) |e| @tagName(e) else "?";
-    const fixed = theme.width(words.running) + 1 + theme.width(kit.glyph.sep) + theme.width(level);
-    const id = try kit.cut(a, name, w.width -| (end + 2 + fixed));
-    const label = try a.print("{s} {s}" ++ kit.glyph.sep ++ "{s}", .{ words.running, id, level });
     const names = !effort and f.tabs.len != 0;
+    const running = try a.print("{s} ", .{words.running});
+    var head: struct { Text, Text } = .{ title, running };
+    var room: u16 = 0;
+    // A narrow header gives up "In use:" before it cuts the running ID, then
+    // the count and the title to show eight columns of it.
+    for ([_]@TypeOf(head){ head, .{ title, "" }, .{ if (effort) title else words.switch_model, "" }, .{ "", "" } }, 0..) |parts, i| {
+        head = parts;
+        const taken = theme.width(parts[0]) + theme.width(parts[1]) + theme.width(kit.glyph.sep) + theme.width(level);
+        room = w.width -| (kit.item_x + 2 + taken);
+        if (!narrow or names or room >= @min(theme.width(name), if (i == 0) std.math.maxInt(u16) else @as(u16, 8))) break;
+    }
+    const end = pal.write(w, 1, kit.item_x, head[0], .{ .fg = pal.accent, .bold = true });
+    const label = try a.print("{s}{s}" ++ kit.glyph.sep ++ "{s}", .{ head[1], try kit.cut(a, name, room), level });
     // The running model gives way to the names and their key.
     var used = end;
     if (names) {
@@ -396,38 +447,55 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings
     }
     const edge = kit.flushRight(pal, w, 1, label, .{ .fg = pal.subtle }, used +| 2) orelse w.width + 2;
     if (names) try f.drawTabs(a, pal, w.child(.{ .y_off = 1, .width = edge - 2 }), end + Form.tab_gap, words, hits);
-    const hint = if (effort) "" else if (f.row().gateway != null) words.other_provider else if (f.moved()) words.replay else "";
-    if (theme.width(hint) + kit.item_x < w.width) _ = kit.dim(pal, w, h - 4, kit.item_x, hint);
+    const fits = w.width - kit.item_x;
+    // Enter restarts Hanu here: always say so.
+    const hint = if (effort) "" else if (f.row().gateway != null)
+        (if (theme.width(words.other_provider) < fits) words.other_provider else words.restarts)
+    else if (f.moved()) words.replay else "";
+    if (theme.width(hint) < fits) _ = kit.dim(pal, w, h - 4, kit.item_x, hint);
+    // A narrow notice also takes the blank row under it.
     const notice = switch (p.notice) {
         .none => f.warning(words),
         .text, .apply => |text| text,
         .refused => |r| try r.text(a, &strings.config.refusal),
         .not_default => blk: {
-            const room = w.width - kit.item_x - 1;
-            const suffix = if (theme.width(words.not_default) + @min(theme.width(name), 8) <= room)
+            // Two rows, less what a break at a space can leave empty.
+            const space = if (narrow) 2 * fits - 12 else fits - 1;
+            const suffix = if (theme.width(words.not_default) + @min(theme.width(name), 8) <= space)
                 words.not_default
             else
                 words.not_default_short;
-            break :blk try a.print("{s} {s}", .{ try kit.cut(a, name, room -| theme.width(suffix)), suffix });
+            const shown = try kit.cut(a, name, space -| theme.width(suffix));
+            break :blk if (shown.len == 0) suffix else try a.print("{s} {s}", .{ shown, suffix });
         },
     };
     const target = f.target(.{});
     const can_apply = f.ready() and !p.busy;
     if (notice.len != 0) {
-        const right = pal.write(w, h - 3, kit.item_x, notice, .{ .fg = pal.warning });
-        if (hits) |map| {
-            if (p.notice == .none and f.row().disabled == null and f.effort == null) {
-                // Only fixed keycaps in the translated prompt, never model names.
-                for ([_]Text{ "←", "→" }, [_]u21{ v.Key.left, v.Key.right }) |cap, cp| {
-                    const index = std.mem.find(u8, words.required, cap) orelse continue;
-                    const x = kit.item_x + theme.width(words.required[0..index]);
-                    if (x < right) map.add(w, h - 3, x, x + 1, .{ .codepoint = cp }, target);
-                }
-            } else if (can_apply and (p.notice == .apply or p.notice == .not_default)) {
-                if (std.mem.findLast(u8, notice, " s ")) |index| {
-                    const x = kit.item_x + theme.width(notice[0 .. index + 1]);
-                    if (x < right) map.add(w, h - 3, x, x + 1, .{ .codepoint = 's' }, target);
-                }
+        // Only fixed keycaps in the translated prompt, never model names.
+        var caps: [2]struct { at: usize, cp: u21 } = undefined;
+        var n: usize = 0;
+        if (p.notice == .none and f.row().disabled == null and f.effort == null) {
+            for ([_]Text{ "←", "→" }, [_]u21{ v.Key.left, v.Key.right }) |cap, cp| {
+                caps[n] = .{ .at = std.mem.find(u8, notice, cap) orelse continue, .cp = cp };
+                n += 1;
+            }
+        } else if (can_apply and (p.notice == .apply or p.notice == .not_default)) {
+            if (std.mem.findLast(u8, notice, " s ")) |i| {
+                caps[0] = .{ .at = i + 1, .cp = 's' };
+                n = 1;
+            }
+        }
+        var lines: Lines = .{ .text = notice, .cols = if (narrow) fits else std.math.maxInt(u16) };
+        for ([_]u16{ h - 3, h - 2 }) |y| {
+            const line = lines.next() orelse break;
+            const right = pal.write(w, y, kit.item_x, line, .{ .fg = pal.warning });
+            const map = hits orelse continue;
+            const off = line.ptr - notice.ptr;
+            for (caps[0..n]) |cap| {
+                if (cap.at < off or cap.at >= off + line.len) continue;
+                const x = kit.item_x + theme.width(line[0 .. cap.at - off]);
+                if (x < right) map.add(w, y, x, x + 1, .{ .codepoint = cap.cp }, target);
             }
         }
     } else {

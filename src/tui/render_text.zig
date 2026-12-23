@@ -116,6 +116,8 @@ decoder: Decoder = .{},
 text_limit: usize = std.math.maxInt(usize),
 width: u16 = 0,
 laid: usize = 0,
+/// `units.Before.cjk` where the last row starts, to lay it out again.
+after_cjk: bool = false,
 
 pub fn deinit(d: *Doc, a: A) void {
     d.parts.deinit(a);
@@ -331,9 +333,18 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
     var start: usize = 0;
     if (d.width == width and d.rows.items.len != 0) {
         start = d.rows.pop().?.start;
-    } else d.rows.clearRetainingCapacity();
+    } else {
+        d.rows.clearRetainingCapacity();
+        d.after_cjk = false;
+    }
     var col: usize = 0;
-    var gap: ?struct { end: usize, next: usize, after: usize } = null;
+    const Cut = struct { end: usize, next: usize, after: usize, cjk: bool };
+    var gap: ?Cut = null;
+    // The spaces before this grapheme, and the last ones beside punctuation
+    // that should not start or end a row: the last resort.
+    var space: ?Cut = null;
+    var loose: ?Cut = null;
+    var prev: units.Before = .{ .cjk = d.after_cjk };
     const s = d.text.items;
     const suffix = s[start..];
     const origin = start;
@@ -342,35 +353,50 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
         const at = origin + g.start;
         const glyph = g.bytes(suffix);
         if (std.mem.eql(u8, glyph, "\n")) {
-            try d.rows.append(a, .{ .start = start, .end = if (col > width) gap.?.end else at });
+            try d.rows.append(a, .{ .start = start, .end = if (col > width) space.?.end else at });
             start = at + 1;
             col = 0;
             gap = null;
+            space = null;
+            loose = null;
+            prev = .{};
+            d.after_cjk = false;
             continue;
         }
         const cells = @min(width, v.gwidth.gwidth(glyph, .unicode));
         if (d.mode == .prose and col != 0 and units.isSpace(glyph)) {
             // Defer the decision until the next word; a whole run is one break.
             col += cells;
-            const end = if (gap != null and gap.?.next == at) gap.?.end else at;
-            gap = .{ .end = end, .next = at + glyph.len, .after = col };
+            const end = if (space) |run| run.end else at;
+            space = .{ .end = end, .next = at + glyph.len, .after = col, .cjk = prev.cjk };
             continue;
         }
-        if (col + cells > width) {
-            if (gap) |br| {
+        if (space) |cut| {
+            (if (prev.breaksAtSpace(glyph)) &gap else &loose).* = cut;
+            space = null;
+        } else if (d.mode == .prose and col != 0 and units.breaks(prev.glyph, glyph)) gap = .{ .end = at, .next = at, .after = col, .cjk = prev.cjk };
+        // After a break before unbreakable text, that text can still be too wide.
+        while (col + cells > width) {
+            if (gap orelse loose) |br| {
                 try d.rows.append(a, .{ .start = start, .end = br.end });
                 start = br.next;
+                d.after_cjk = br.cjk;
                 col -= br.after;
                 gap = null;
+                if (loose) |*cut| {
+                    if (cut.next > br.next) cut.after -= br.after else loose = null;
+                }
             } else {
                 try d.rows.append(a, .{ .start = start, .end = at });
                 start = at;
+                d.after_cjk = prev.cjk;
                 col = 0;
             }
         }
         col += cells;
+        prev.push(glyph);
     }
-    try d.rows.append(a, .{ .start = start, .end = if (col > width) gap.?.end else s.len });
+    try d.rows.append(a, .{ .start = start, .end = if (col > width) space.?.end else s.len });
 }
 
 pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, base: v.Style, links: ?Links) void {
@@ -485,6 +511,71 @@ test "prose skips wrap spaces without losing graphemes, raw output stays literal
     try d.layout(a, 7);
     try t.expectEqualStrings("alpha c", d.text.items[0..d.rows.items[0].end]);
     try t.expectEqualStrings("hange", d.text.items[d.rows.items[1].start..]);
+}
+
+test "prose breaks beside CJK text in both modes, with kinsoku and exact source rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    var d: Doc = .{};
+    defer d.deinit(a);
+    const Case = struct { u16, []const u8, []const []const u8 };
+    for ([_]Case{
+        // A CJK run fills the row it starts on; a Latin word still moves whole.
+        .{ 14, "修好 stats.py 的平均值", &.{ "修好 stats.py", "的平均值" } },
+        .{ 16, "修好 stats.py 的平均值", &.{ "修好 stats.py 的", "平均值" } },
+        .{ 10, "已修正stats.py檔", &.{ "已修正", "stats.py檔" } },
+        .{ 9, "alpha beta gamma", &.{ "alpha", "beta", "gamma" } },
+        // Closing punctuation takes the character before it along.
+        .{ 6, "一二三，四", &.{ "一二", "三，四" } },
+        .{ 6, "一二三。」四", &.{ "一二", "三。」", "四" } },
+        .{ 6, "一二（三四）", &.{ "一二", "（三", "四）" } },
+        // A wide character ends on the last column or moves; there is no half.
+        .{ 6, "一二三四", &.{ "一二三", "四" } },
+        .{ 5, "一二三四", &.{ "一二", "三四" } },
+        // Without a permitted break, break anywhere.
+        .{ 2, "一，二", &.{ "一", "，", "二" } },
+        // Spaces do not separate punctuation from the character it belongs to,
+        // unless nothing else can break.
+        .{ 6, "一二（ 三", &.{ "一二", "（ 三" } },
+        .{ 6, "一二“ abc”", &.{ "一二", "“ abc”" } },
+        .{ 6, "一二( abc)", &.{ "一二", "( abc)" } },
+        .{ 6, "aa文 ( (  ，b", &.{ "aa文", "( (", "，b" } },
+        .{ 6, "ab “ abcd", &.{ "ab “", "abcd" } },
+        .{ 6, "一二〘三〙", &.{ "一二", "〘三〙" } },
+        .{ 6, "一〘二〙三", &.{ "一", "〘二〙", "三" } },
+        .{ 5, "一二 ，三", &.{ "一", "二 ，", "三" } },
+        .{ 4, "一二 ，三", &.{ "一", "二", "，三" } },
+        .{ 6, "二   ，三", &.{ "二", "，三" } },
+        .{ 5, "二 ，。三", &.{ "二", "，。", "三" } },
+        .{ 5, "ab, (cd", &.{ "ab,", "(cd" } },
+        .{ 7, "一二 .env", &.{ "一二", ".env" } },
+        .{ 3, "a「二", &.{ "a", "「", "二" } },
+    }) |case| for ([_]Mode{ .prose, .markdown }) |mode| {
+        const width, const text, const want = case;
+        errdefer std.debug.print("{t} {d} {s}\n", .{ mode, width, text });
+        d.mode = mode;
+        try d.replace(a, text);
+        try d.layout(a, width);
+        var streamed: Doc = .{ .mode = mode };
+        defer streamed.deinit(a);
+        for (text) |byte| {
+            try streamed.append(a, &.{byte});
+            try streamed.layout(a, width);
+        }
+        try t.expectEqualSlices(Row, d.rows.items, streamed.rows.items);
+        try t.expectEqual(want.len, d.rows.items.len);
+        var from: usize = 0;
+        for (d.rows.items, want) |row, line| {
+            const at = std.mem.findPos(u8, text, from, line).?;
+            try t.expectEqual(at, row.start);
+            from = at + line.len;
+            try t.expectEqualStrings(line, std.mem.trimEnd(u8, text[row.start..row.end], " "));
+        }
+    };
+    d.mode = .raw;
+    try d.replace(a, "ab 一二三，四");
+    try d.layout(a, 9);
+    try t.expectEqualStrings("，四", d.text.items[d.rows.items[1].start..]);
 }
 
 test "fuzz render_text: split VT strings, Markdown, unified diff and Unicode wraps" {

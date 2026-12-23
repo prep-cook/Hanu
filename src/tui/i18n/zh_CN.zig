@@ -323,6 +323,7 @@ pub const strings: Strings = .{
         .locked = "已设置此值，未保存 · 按 s 应用",
         .flag = "已保存并应用 · 下次启动时以命令行选项为准",
         .other_provider = "选用后重启 Hanu · 对话保留",
+        .restarts = "选用后重启 Hanu",
         .providers = "Tab 切换服务商",
         .unlisted = .{ "尚未列出模型 · /model ", "ID" },
         .no_key = .{ " 无密钥 · 设置 ", " 后重启 Hanu" },
