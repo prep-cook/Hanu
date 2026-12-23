@@ -86,6 +86,7 @@ pub const Block = struct {
     edited: usize = 0,
     stop: Stop = .stopped,
     state: m.CallState = .queued,
+    ready: bool = false,
     log_incomplete: bool = false,
     archive: ?[]const u8 = null,
     /// A background result's archive facts: saved and observed bytes, cut, I/O failure.

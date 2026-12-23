@@ -374,7 +374,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             (try plan(s, c)).typed = .unsent;
             s.batch_start = s.calls.items.len;
         },
-        .tool_ready => {},
+        .tool_ready => |id| (try card(s, id)).ready = true,
         .tool_started => |id| {
             const b = orderCall(s, try card(s, id));
             b.state = .running;

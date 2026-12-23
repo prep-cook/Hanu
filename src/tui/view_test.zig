@@ -50,6 +50,7 @@ test "a single Bash call hides output until done, then shows five lines and a fo
     for (1..31) |i| try lines.print(a, "row-{d}\n", .{i});
     try projection.update(&view, .{ .tool_call = .{ .call_id = "k", .args = .{ .command = "test" } } });
     try projection.update(&view, .{ .tool_call = .{ .call_id = "j", .args = .{ .command = "true" } } });
+    try projection.update(&view, .{ .tool_ready = "j" });
     try projection.update(&view, .{ .tool_started = "k" });
     try projection.update(&view, .{ .tool_preview = .{ .id = "k", .text = lines.items, .total = lines.items.len } });
     const w = try testWindow(a, 60, 24);
@@ -74,7 +75,10 @@ test "queued calls show the next two and fold the rest into one row" {
     const a = ar.allocator();
     var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     defer view.deinit();
-    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }) |id| try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }) |id| {
+        try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = id } } });
+        try projection.update(&view, .{ .tool_ready = id });
+    }
     try projection.update(&view, .{ .tool_started = "a" });
     const w = try testWindow(a, 40, 16);
     try chrome.render(&view, a, w, &.{});
@@ -1488,6 +1492,7 @@ test "one visible row excludes a call below it and narrow labels keep their fact
     var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     try projection.update(&view, .{ .user = "request" });
     try projection.update(&view, .{ .tool_call = .{ .call_id = "a", .args = .{ .command = "first" } } });
+    try projection.update(&view, .{ .tool_ready = "a" });
     try projection.update(&view, .{ .user = "next" });
     const w = try testWindow(a, 16, 6);
     view.ui.chat.home();
@@ -2010,6 +2015,7 @@ test "inline: nothing commits before its batch is published, a same-head reconci
     try projection.update(&view, .{ .tool_summary = .{ .id = "y", .output = "y", .code = 0, .failed = false, .bytes = 1, .ms = 1 } });
     try t.expectEqualStrings("", try committedText(a, &view));
     try projection.update(&view, .{ .published = @fromBackingInt(2) });
+    try projection.update(&view, .{ .answer = "let me " });
     const batch = try committedText(a, &view);
     for ([_][]const u8{ "❯ second", "◆ let me" }) |part| try t.expect(mem.find(u8, batch, part) != null);
     // The lone call waits: a call in the next batch could join it.
@@ -2026,8 +2032,12 @@ test "inline: nothing commits before its batch is published, a same-head reconci
     try projection.update(&view, .{ .user = "third" });
     try projection.update(&view, .{ .text = "once" });
     try projection.update(&view, .{ .published = @fromBackingInt(3) });
-    try projection.update(&view, .{ .answer = "once" });
-    try t.expectEqual(1, mem.count(u8, try committedText(a, &view), "◆ once"));
+    // A paint between publication and the answer must not commit the preview.
+    try t.expect(mem.find(u8, try committedText(a, &view), "◆ once") == null);
+    try projection.update(&view, .{ .answer = "once, complete" });
+    const answer = try committedText(a, &view);
+    try t.expectEqual(1, mem.count(u8, answer, "◆ once"));
+    try t.expect(mem.find(u8, answer, "◆ once, complete") != null);
     try projection.update(&view, .{ .user = "fourth" });
     try projection.update(&view, .{ .reasoning = "hm" });
     try projection.update(&view, .{ .text = "part" });
@@ -2678,6 +2688,8 @@ test "an open group stays two rows from the first call through thinking, output 
         const cmd = if (i == 8) "sleep 3" else try a.print("echo {s}", .{id});
         const output = if (i == 8) "" else "one\ntwo\nthree\nfour\n";
         try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
+        // Dispatch reports the call before its start. A paint here must not scroll the group.
+        if (i > 1) try t.expectEqual(3, (try liveRows(a, &view, w, tick)).len);
         try projection.update(&view, .{ .tool_started = id });
         const want: []const []const u8 = &.{
             if (i == 1) "● Running 1 shell command… (Ctrl+O to expand)" else try a.print("● Running {d} shell commands… (Ctrl+O to expand)", .{i}),

@@ -42,11 +42,17 @@ pub fn Bash(comptime C: type) type {
                     run = 0;
                     continue;
                 }
+                // Dispatch also sends tool_call, immediately followed by tool_started.
+                // Only a ready preview should scroll the transcript for a queued row.
+                if (!b.ready) {
+                    b.hidden = true;
+                    continue;
+                }
                 run += 1;
                 if (run <= queued_shown) continue;
                 if (run == queued_shown + 1) {
                     var n: usize = 1;
-                    while (i + n < blocks.len and blocks[i + n].kind == .bash and blocks[i + n].state == .queued) n += 1;
+                    while (i + n < blocks.len and blocks[i + n].kind == .bash and blocks[i + n].state == .queued and blocks[i + n].ready) n += 1;
                     b.more = n;
                 } else b.hidden = true;
             }
