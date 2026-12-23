@@ -548,7 +548,9 @@ pub fn Turn(comptime Runtime: type) type {
                             // Earlier batches are committed. Only this response's effects can block replay.
                             const effect = r.session.meta.intents.len != 0 or batch.results.items.len != 0;
                             const d = r.link.afterFailure(&budget, failure.why, effect);
-                            switch (d) {
+                            const left = Accounting.retryLeft(r);
+                            r.retry_expired = d == .retry and left == 0;
+                            decide: switch (if (r.retry_expired) .stop else d) {
                                 .canceled => return error.Canceled,
                                 .stop, .incomplete => {
                                     r.provider_error = try failure.why.describe(&r.retry_buf, full and snap.background.len != 0);
@@ -563,7 +565,7 @@ pub fn Turn(comptime Runtime: type) type {
                                             .reasoning = failure.partial.reasoning_summary,
                                             .calls = failure.partial.tool_calls,
                                             .reason = r.provider_error.?,
-                                            .stop_reason = if (dropped_after_tool) .stream_dropped_after_tool else .@"error",
+                                            .stop_reason = if (r.retry_expired) .timeout else if (dropped_after_tool) .stream_dropped_after_tool else .@"error",
                                         } });
                                     }
                                     return error.ProviderFailed;
@@ -572,14 +574,16 @@ pub fn Turn(comptime Runtime: type) type {
                                     batch.planned = &.{};
                                     if (failure.why.partial) try r.report(.rollback);
                                     ticket = r.fence.issue();
-                                    try retryStatus(r, budget.used + 1, r.link.opts.policy.max_attempts, ms, failure.why);
+                                    try retryStatus(r, budget.used + 1, r.link.opts.policy.max_attempts, @min(ms, left), failure.why);
                                     const retry_key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
-                                    var waiter = try r.io.concurrent(timer, .{ Publish{ .rt = r, .key = retry_key }, ticket, ms });
+                                    var waiter = try r.io.concurrent(timer, .{ Publish{ .rt = r, .key = retry_key }, ticket, @min(ms, Accounting.retryLeft(r)) });
                                     const wake = try wait(r, retry_key, .timer, &waiter);
                                     if (Controls.takeTarget(r)) |nav| return Controls.reconcileTo(r, nav, &batch);
                                     if (!r.link.opts.policy.enabled) return error.RetryDisabled;
                                     ticket = wake orelse return error.Canceled;
-                                    continue;
+                                    if (Accounting.retryLeft(r) != 0) continue;
+                                    r.retry_expired = true;
+                                    continue :decide .stop;
                                 },
                             }
                         },

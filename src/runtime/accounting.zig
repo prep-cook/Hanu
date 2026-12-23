@@ -60,11 +60,19 @@ pub fn Accounting(comptime Runtime: type) type {
 
         pub fn beginLimits(r: *Runtime) void {
             r.limit_hit = null;
+            r.retry_expired = false;
             for (&r.limit_state.values) |*state| state.crossed = false;
         }
 
         pub fn elapsedMs(r: *const Runtime) u64 {
             return @intCast(Io.Clock.awake.now(r.io).toMilliseconds() - r.started_ms);
+        }
+
+        /// Milliseconds before a soft time limit stops retries. A hard limit cancels the turn instead.
+        pub fn retryLeft(r: *const Runtime) u64 {
+            const limits = r.opts.limits;
+            if (limits.hard) return std.math.maxInt(u64);
+            return (limits.timeout_ms orelse return std.math.maxInt(u64)) -| elapsedMs(r);
         }
 
         const Costs = struct { own: ?u64, children: ?u64, total: ?u64, truncated: bool = false };

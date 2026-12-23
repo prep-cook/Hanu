@@ -1132,6 +1132,146 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
     }
 }
 
+test "a soft time limit ends retries, not an attempt in progress" {
+    const t = std.testing;
+    const Step = struct {
+        status: []const u8 = "200 OK",
+        wait_ms: u32 = 0,
+        first: []const u8 = "",
+        pause_ms: u32 = 0,
+        rest: []const u8 = "",
+
+        fn serve(listener: *Io.net.Server, steps: []const @This()) !void {
+            for (steps) |step| {
+                const stream = try listener.accept(t.io);
+                defer stream.close(t.io);
+                var in: [8192]u8 = undefined;
+                var buffer: [1024]u8 = undefined;
+                var reader = stream.reader(t.io, &in);
+                var writer = stream.writer(t.io, &buffer);
+                var server = std.http.Server.init(&reader.interface, &writer.interface);
+                var request = try server.receiveHead();
+                _ = try request.readerExpectNone(&.{}).discardRemaining();
+                try t.io.sleep(.fromMilliseconds(step.wait_ms), .awake);
+                const w = &writer.interface;
+                try w.print("HTTP/1.1 {s}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{s}", .{ step.status, step.first });
+                try w.flush();
+                try t.io.sleep(.fromMilliseconds(step.pause_ms), .awake);
+                try w.writeAll(step.rest);
+                try w.flush();
+            }
+        }
+    };
+    const busy: Step = .{ .status = "429 Too Many Requests", .rest = "rate limited" };
+    const work: Step = .{ .rest = TestPeer.complete(
+        \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"sleep 0.4\"}"}
+    ).body };
+    const text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"draft\"}\n\n";
+    const end = TestPeer.complete("").body;
+    const Case = struct {
+        name: []const u8,
+        steps: []const Step,
+        timeout_ms: u64 = 300,
+        hard: bool = false,
+        delay_ms: u32 = 0,
+        idle_ms: u32 = 5000,
+        attempts: u8 = 3,
+        retry: bool = true,
+        huge: bool = false,
+        /// How long the reader blocks the retry report.
+        block_ms: u32 = 0,
+        max_ms: i64 = 4000,
+        requests: usize,
+        retries: usize = 0,
+        code: u8 = 1,
+        reason: []const u8 = "timeout",
+        failure: []const u8 = "ProviderFailed",
+        detail: ?[]const u8 = null,
+    };
+    const Slow = struct {
+        var block_ms: u32 = 0;
+
+        fn emit(ptr: *anyopaque, report: rt.Report) !void {
+            try HeadlessHost.emit(ptr, report);
+            if (report == .retrying) try t.io.sleep(.fromMilliseconds(block_ms), .awake);
+        }
+    };
+    for ([_]Case{
+        .{ .name = "retry wait crosses the limit", .steps = &.{ busy, busy }, .delay_ms = 10_000, .requests = 1, .retries = 1, .max_ms = 700, .detail = "http 429: rate limited" },
+        .{ .name = "second wait crosses the limit", .steps = &.{ busy, busy, busy }, .timeout_ms = 1000, .delay_ms = 600, .requests = 2, .retries = 2, .detail = "http 429: rate limited" },
+        .{ .name = "wait after a partial drop crosses the limit", .steps = &.{ .{ .first = text }, busy }, .delay_ms = 10_000, .requests = 1, .retries = 1, .detail = "drop" },
+        .{ .name = "retry report blocks", .steps = &.{ busy, busy }, .timeout_ms = 1000, .delay_ms = 10_000, .block_ms = 600, .requests = 1, .retries = 1, .max_ms = 1400, .detail = "http 429: rate limited" },
+        .{ .name = "commit fails after the limit", .steps = &.{.{ .first = text }}, .timeout_ms = 0, .huge = true, .requests = 1, .reason = "error", .failure = "ContextTooLarge" },
+        .{ .name = "not retryable", .steps = &.{.{ .status = "401 Unauthorized", .rest = "bad key" }}, .timeout_ms = 0, .requests = 1, .reason = "error", .detail = "http 401" },
+        .{ .name = "retry disabled", .steps = &.{busy}, .timeout_ms = 0, .retry = false, .requests = 1, .reason = "error", .detail = "http 429: rate limited" },
+        .{ .name = "attempts exhausted", .steps = &.{busy}, .timeout_ms = 0, .attempts = 1, .requests = 1, .reason = "error", .detail = "http 429: rate limited" },
+        .{ .name = "limit passed before the first failure", .steps = &.{ busy, busy }, .timeout_ms = 0, .requests = 1, .detail = "http 429: rate limited" },
+        .{ .name = "limit passed before a later request fails", .steps = &.{ work, busy, busy }, .requests = 2, .detail = "http 429: rate limited" },
+        .{ .name = "no response", .steps = &.{.{ .wait_ms = 30_000 }}, .idle_ms = 700, .requests = 1, .detail = "response headers timed out" },
+        .{ .name = "dropped after output", .steps = &.{ .{ .first = text, .pause_ms = 600 }, busy }, .requests = 1, .detail = "drop" },
+        .{ .name = "dropped after a tool call", .steps = &.{ work, .{ .first = text }, busy }, .requests = 2, .detail = "drop" },
+        .{ .name = "slow headers", .steps = &.{.{ .wait_ms = 600, .rest = end }}, .requests = 1, .code = 0, .reason = "done" },
+        .{ .name = "streaming", .steps = &.{.{ .first = text, .pause_ms = 600, .rest = end }}, .requests = 1, .code = 0, .reason = "done" },
+        .{ .name = "request starts after the limit", .steps = &.{ work, .{ .rest = end } }, .requests = 2, .code = 0 },
+        .{ .name = "hard limit", .steps = &.{busy}, .hard = true, .delay_ms = 600, .requests = 1, .retries = 1, .code = 124 },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var observer = view.observer();
+        observer.receive = Slow.emit;
+        var rig = try ControllerFixture.init(a, tmp.dir, observer);
+        defer rig.deinit();
+        const r = &rig.r;
+        r.opts.limits = .{ .timeout_ms = case.timeout_ms, .hard = case.hard };
+        r.link.opts.policy = .{ .enabled = case.retry, .max_attempts = case.attempts, .initial_delay_ms = case.delay_ms, .jitter = false };
+        r.link.opts.idle_timeout_ms = case.idle_ms;
+        var handoff = try rt.HandoffRun.init(a, r, "/", null);
+        var ctl: Controller = .{ .r = r, .v = &view, .active = true, .eof = true, .handoff = &handoff };
+        defer ctl.deinit();
+        var peer = try t.io.concurrent(Step.serve, .{ &rig.listener, case.steps });
+        defer peer.cancel(t.io) catch {};
+        const prompt = if (case.huge) try a.alloc(u8, m.context.max_bytes) else "go";
+        if (case.huge) @memset(@constCast(prompt), 'a');
+        Slow.block_ms = case.block_ms;
+        r.started_ms = Io.Clock.awake.now(t.io).toMilliseconds();
+        try t.expectEqual(case.code, try ctl.driveJson(prompt));
+        try t.expect(Io.Clock.awake.now(t.io).toMilliseconds() - r.started_ms < case.max_ms);
+        try t.expectEqual(case.requests, std.mem.count(u8, out.written(), "\"connecting\":"));
+        try t.expect(std.mem.find(u8, out.written(), "\"stream_dropped_after_tool\"") == null);
+        try t.expectEqual(case.retries, std.mem.count(u8, out.written(), "\"retrying\":"));
+        // Each report gives the time that is left, so the waits never add up to more than the limit.
+        var waits = std.mem.splitSequence(u8, out.written(), "\"wait_ms\":");
+        _ = waits.next();
+        var waited: u64 = 0;
+        while (waits.next()) |rest| waited += try std.fmt.parseInt(u64, std.mem.sliceTo(rest, ','), 10);
+        if (!case.hard) try t.expect(waited <= case.timeout_ms);
+        try t.expectEqual(1, std.mem.count(u8, out.written(), "\"limit\":{"));
+        const failed = std.mem.eql(u8, case.reason, "error");
+        if (!failed) try expectHandoff(a, out.written(), case.reason, 1);
+        if (case.code != 1) continue;
+        const Result = struct { result: struct { status: []const u8, stop_reason: []const u8, @"error": []const u8, error_detail: ?[]const u8, limits_crossed: []const m.LimitKind } };
+        const row = out.written()[std.mem.find(u8, out.written(), "{\"result\":").?..];
+        const result = (try std.json.parseFromSliceLeaky(Result, a, std.mem.sliceTo(row, '\n'), .{ .ignore_unknown_fields = true })).result;
+        try t.expectEqualStrings("error", result.status);
+        try t.expectEqualStrings(case.reason, result.stop_reason);
+        try t.expectEqualStrings(case.failure, result.@"error");
+        if (case.detail != null and std.mem.eql(u8, case.detail.?, "drop")) {
+            try t.expect(std.mem.find(u8, out.written(), "{\"turn_incomplete\":{\"text\":\"draft\"") != null);
+            try t.expectEqual(2, std.mem.count(u8, out.written(), "\"stop_reason\":\"timeout\""));
+            const head = try r.session.tree().get(r.session.meta.head);
+            try t.expectEqualStrings("draft", head.kind.model_turn.assistant_text);
+        }
+        if (case.detail) |detail| try t.expect(std.mem.find(u8, result.error_detail.?, detail) != null) else try t.expect(result.error_detail == null);
+        try t.expectEqualSlices(m.LimitKind, &.{.time}, result.limits_crossed);
+    }
+}
+
 test "final answer after tool rounds: retry, opt-out and exhaustion" {
     const t = std.testing;
     const first = TestPeer.complete(

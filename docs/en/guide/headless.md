@@ -27,6 +27,8 @@ With `-p` or `--json-events`:
 
 Limits are soft by default: the model is told with its next tool result and may continue, so a `*_limit` stop reason can also follow a completed turn. Even a hard limit cannot stop a request already sent; set a budget at the gateway for a strict cap. With a hard cost limit and a missing price, Hanu exits before sending anything (`CostUnenforceable`, exit `2`).
 
+A soft `--timeout` also stops retries. A retry wait ends at the limit, and no request is retried after it. A turn that would have retried then fails with the last provider error and `stop_reason` `timeout`, and Hanu exits `1` if it is the last turn. A failure that Hanu does not retry keeps its own reason. A request already sent may finish within the [provider deadlines](#provider-deadlines-and-billing).
+
 `stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`.
 
 ## Handoff
@@ -56,4 +58,4 @@ These apply to SSE and WebSocket:
 2. Once the whole request is handed to the connection, a disconnect before the final event may still be billed, and Hanu reports unknown cost. Hanu retries by default; `retry.retry_on_midstream_drop: false` stops these retries.
 3. After 30 minutes without text, reasoning, refusal or tool data, Hanu stops without retrying. The generation is billed.
 
-Retries never repeat earlier tool calls. If tools ran in the turn and a dropped or closed connection leaves a partial response, it ends as `stream_dropped_after_tool`. With `retry.respect_retry_after`, `Retry-After` (seconds or an HTTP date) is honoured up to `retry.max_delay_ms`.
+Retries never repeat earlier tool calls. If tools ran in the turn and a partial response stays incomplete after a dropped or closed connection, the turn ends as `stream_dropped_after_tool`, or as `timeout` if a soft `--timeout` stopped the retry. With `retry.respect_retry_after`, `Retry-After` (seconds or an HTTP date) is honoured up to `retry.max_delay_ms`.

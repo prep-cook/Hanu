@@ -5,6 +5,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, answer, complete, exe, locate, outputs, project, setup, tool, wait
@@ -89,6 +90,19 @@ with Lab('timeout', lambda *_: ([complete('one', tool('sleep', 'echo $$ > group;
         pass
     else:
         raise AssertionError(f'process group {pgid} survived cancellation')
+
+# A gateway that only answers 429 must not keep a soft limit waiting.
+with Lab('retry-timeout', lambda *_: ([], True), handshake=lambda n: (429, None),
+         retry={'max_attempts': 11, 'initial_delay_ms': 2000, 'max_delay_ms': 60000}) as lab:
+    began = time.monotonic()
+    rows = lab.cli(*args, '--timeout', '3s', timeout=12, code=1)
+    assert 2.5 < time.monotonic() - began < 4.5
+    first, second = [r['retrying']['wait_ms'] for r in rows if 'retrying' in r]
+    assert first == 2000 and second <= 1000, (first, second)
+    result, = [r['result'] for r in rows if 'result' in r]
+    assert (result['status'], result['stop_reason'], result['error']) == ('error', 'timeout', 'ProviderFailed'), result
+    assert '429' in result['error_detail'] and pathlib.Path(result['handoff']['json']).is_file()
+    assert len([r for r in rows if 'limit' in r]) == 1 and lab.gets + lab.posts == 2
 
 with Lab('idle', lambda *_: ([], True)) as lab:
     with subprocess.Popen([exe, '--json-events', '--timeout', '1s', '--hard-limits'], cwd=project,

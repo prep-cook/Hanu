@@ -295,6 +295,8 @@ wall_start_ms: i64,
 started_ms: i64,
 note_file: ?[]const u8 = null,
 limit_hit: ?m.LimitKind = null,
+/// A soft time limit stopped this turn's retries.
+retry_expired: bool = false,
 limit_state: std.EnumArray(m.LimitKind, Accounting.LimitState) = .initFill(.{}),
 target: ?Target = null,
 steering: [steering_bound]Mail.Input = undefined,
