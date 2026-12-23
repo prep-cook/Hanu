@@ -16,6 +16,7 @@ const max_cols = 60;
 const max_rows = 16;
 
 pub const Cache = struct {
+    as_text: bool = false,
     head: ?*Card = null,
     io: ?Io = null,
     cwd: []const u8 = "",

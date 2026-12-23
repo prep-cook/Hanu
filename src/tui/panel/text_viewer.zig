@@ -12,12 +12,15 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const Archive = @import("pager.zig");
 const Find = @import("find.zig");
+const cells = @import("../cells.zig");
 const Help = @import("help.zig");
 const ListCursor = @import("../list_cursor.zig");
 const TextViewer = @This();
 
 info: Doc = .{},
 body: Doc = .{},
+/// Requested view for a Markdown file. Keep the last painted rows until reflow.
+markdown: ?bool = null,
 find: Find = .{},
 height: u16 = 0,
 selection: Selection = .{},
@@ -59,12 +62,30 @@ pub fn rowAt(doc: *const Doc, pos: usize) usize {
         const mid = lo + (hi - lo) / 2;
         if (rows[mid].start <= pos) lo = mid + 1 else hi = mid;
     }
-    return lo -| 1;
+    const last_row = lo -| 1;
+    if (doc.mode != .markdown or rows.len == 0 or pos >= doc.text.items.len) return last_row;
+    // Wrapped table cells share a line offset but not their source bytes.
+    var i = last_row;
+    while (i > 0 and rows[i - 1].start == rows[last_row].start) i -= 1;
+    if (i != last_row) for (rows[i..lo], i..) |row, index| {
+        for (doc.parts.items[row.first..][0..row.count]) |part| {
+            if (part.kind == .content and cells.offset(part.text, doc.text.items[pos..]) != null) return index;
+        }
+    };
+    return i;
 }
 
 pub fn firstByte(o: *const TextViewer) usize {
     const row = o.top -| o.scrollHeader();
-    return if (row < o.body.rows.items.len) o.body.rows.items[row].start else 0;
+    const rows = o.body.rows.items;
+    if (row >= rows.len) return 0;
+    const at = rows[row];
+    if (row > 0 and rows[row - 1].start == at.start) {
+        for (o.body.parts.items[at.first..][0..at.count]) |part| {
+            if (part.kind == .content) return cells.offset(o.body.text.items, part.text) orelse at.start;
+        }
+    }
+    return at.start;
 }
 
 pub fn scroll(o: *TextViewer, a: A, archive: ?*Archive, by: i64) !void {
@@ -140,7 +161,9 @@ pub fn key(o: *TextViewer, ui: *View, archive: ?*Archive, whole_copy: bool, k: v
     }
     if (pasted) return true;
     const prev = k.matches('N', .{}) or k.matches('n', .{ .shift = true });
-    if (k.matches('/', .{})) {
+    if (k.matches('m', .{}) and o.markdown != null) {
+        o.markdown = !o.markdown.?;
+    } else if (k.matches('/', .{})) {
         o.find.prompt.input = .{};
     } else if (prev or k.matches('n', .{})) {
         try o.seek(ui.a, archive, prev);
@@ -230,7 +253,12 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     };
     const links = ui.links();
     const old = o.selection.port;
-    const resized = old.width != 0 and (o.height != win.height or old.width != win.width);
+    const switched = o.markdown != null and o.markdown.? != (o.body.mode == .markdown);
+    if (switched) {
+        o.body.mode = if (o.markdown.?) .markdown else .raw;
+        o.body.width = 0;
+    }
+    const resized = old.width != 0 and (switched or o.height != win.height or old.width != win.width);
     // The two documents have independent byte origins. Keep a scrolling header
     // anchored in the header, not at the first byte of the body.
     const in_header = o.top < o.scrollHeader();
@@ -266,7 +294,8 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
         o.info.paint(pal, body, y, row, .{ .fg = pal.subtle }, links);
         y += 1;
     }
-    for (o.body.rows.items[o.top -| header .. o.totalRows() - header]) |row| {
+    const first = o.top -| header;
+    for (o.body.rows.items[first .. o.totalRows() - header], first..) |row, index| {
         if (y >= footer) break;
         const bg = if (h.reader) |r| try r.row(frame, pal, theme.strip(win, margin, port.cols() -| margin), y, row.start, gutter) else v.Color.default;
         o.body.paint(pal, body, y, row, .{ .fg = pal.text, .bg = bg }, links);
@@ -275,7 +304,7 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
             const line = std.mem.countScalar(u8, o.body.text.items[0..row.start], '\n');
             if (line < marks.items.items.len) Help.style(pal, body, y, marks.items.items[line]);
         }
-        o.find.highlight(body, pal, y, o.body.text.items, row);
+        o.find.highlight(body, pal, y, &o.body, index);
         y += 1;
     }
     port.top = o.top;
@@ -292,6 +321,7 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', if (h.back) words.quit else words.close);
     if (focused) f.key(v.Key.tab, words.to_chat);
     if (ui.feedback.items.len != 0) return message(frame, &f, ui.feedback.items);
+    if (o.markdown) |rendered| f.key('m', if (rendered) words.source else words.preview);
     if (o.find.status.text(words)) |state| {
         f.add(null, state);
         f.add(null, try kit.cut(frame, try frame.print("/{s}", .{try Doc.single(frame, o.find.prompt.query.line.text())}), @min(24, win.width / 4)));

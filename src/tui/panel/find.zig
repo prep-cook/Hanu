@@ -265,29 +265,30 @@ pub fn seek(f: *Find, a: A, body: *Doc, archive: ?*Archive, info: *Doc, start: u
     }
 }
 
-pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u16, text: []const u8, row: Doc.Row) void {
+pub fn highlight(f: *const Find, win: v.Window, pal: *const theme.Palette, y: u16, doc: *const Doc, index: usize) void {
     const q = &f.prompt.query;
+    const row = doc.rows.items[index];
+    const text = doc.text.items;
     if (q.line.len == 0 or row.start == row.end) return;
     const end = @min(text.len, row.end + q.line.len - 1);
     var start = row.start -| (q.line.len - 1);
     start += q.find(text[start..end], false) orelse return;
-    var x: u16 = 0;
-    var it = v.unicode.graphemeIterator(text[row.start..row.end]);
+    const visible = Selection.Row.fromDoc(doc, index) orelse return;
+    var it = visible.glyphs();
     while (it.next()) |g| {
-        const at = row.start + g.start;
+        const at = cells.offset(text, g.text) orelse continue;
         while (at >= start + q.line.len) {
             start += 1;
             start += q.find(text[start..end], false) orelse return;
         }
-        var cell = win.readCell(x, y) orelse break;
-        if (at < start + q.line.len and at + g.len > start) {
+        var cell = win.readCell(g.first, y) orelse break;
+        if (at < start + q.line.len and at + g.text.len > start) {
             cell.style = .{
                 .fg = pal.tool_bg,
                 .bg = if (f.hit == start) pal.warning else pal.focus,
                 .bold = true,
             };
-            win.writeCell(x, y, cell);
+            win.writeCell(g.first, y, cell);
         }
-        x +|= v.gwidth.gwidth(g.bytes(text[row.start..row.end]), .unicode);
     }
 }

@@ -928,6 +928,8 @@ test "reader keeps wide glyphs clear of the gutter, paints continuations and sea
     try c.paint();
     try t.expect(c.find("click to open") == null);
     try c.click("./read.txt");
+    try c.send("m");
+    try t.expect(c.app.overlay.?.reader.text.markdown == null);
     try t.expectEqualStrings("  2 + 界界界界界界", try c.line(3));
     try t.expectEqualStrings("      界", try c.line(4));
     try t.expectEqualStrings("  3   last", try c.line(5));
@@ -947,6 +949,114 @@ test "reader keeps wide glyphs clear of the gutter, paints continuations and sea
     try t.expect(c.app.overlay.?.reader.text.find.prompt.input == null);
     try c.click("back");
     try t.expect(c.app.overlay == null);
+}
+
+test "Markdown reader opens answers rendered and line and turn requests as source" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "Notes.MarkDown", "# Intro\n**new**\n");
+    defer tmp.cleanup();
+    try c.update(.{ .answer = "See ./Notes.MarkDown" });
+    try projection.appendFiles(&c.app.view, .{ .files = &.{.{ .status = .M, .path = "Notes.MarkDown", .hunks = "@@ -1 +2 @@\n-old\n+**new**\n", .added = 1 }} });
+    try c.paint();
+    try c.click("./Notes.MarkDown");
+    try t.expectEqualStrings("  Intro", try c.line(2));
+    try t.expectEqualStrings("  new", try c.line(3));
+    const w = c.vx.window();
+    try t.expect(w.readCell(2, 2).?.style.bold);
+    try t.expect(w.readCell(10, 3).?.style.bg == .default);
+    try c.click("m source");
+    try t.expectEqualStrings("  2 + **new**", try c.line(3));
+    try c.send("q");
+    try c.click("Notes.MarkDown  +1");
+    try t.expectEqualStrings("  2 + **new**", try c.line(3));
+    try c.send("q/open Notes.MarkDown:2\r");
+    try t.expectEqualStrings("  2   **new**", try c.line(3));
+    try c.click("m preview");
+    try t.expect(c.find("1/2") != null and !selected(&c, 10, 3));
+    try c.send("q");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Notes.MarkDown", .data = "# Changed\ntext\n" });
+    try c.click("./Notes.MarkDown");
+    try t.expect(c.find("File changed after this turn") != null);
+    try t.expectEqualStrings("  Changed", try c.line(2));
+}
+
+test "Markdown reader maps source hits to visible glyphs, not hidden markup or padding" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const content = "- **粗** `x`界match! [site](https://example.org)\n![alt](local.png)\n";
+    var tmp = try readerFile(&c, "notes.MD", content);
+    defer tmp.cleanup();
+    try c.send("/open notes.MD\r");
+    try t.expectEqualStrings("  • 粗 x界match! site", try c.line(2));
+    try t.expectEqualStrings("  ![alt](local.png)", try c.line(3));
+    const doc = &c.app.overlay.?.reader.text.body;
+    try t.expect(doc.media_cache.head == null and doc.media_cache.io == null);
+    const w = c.vx.window();
+    const link = c.find("site").?;
+    try t.expectEqualStrings("https://example.org", w.readCell(link.x, link.y).?.link.uri);
+    try c.send("/match\r");
+    const pal = c.app.view.palette();
+    for (2..24) |x| try t.expectEqual(x >= 10 and x < 15, w.readCell(@intCast(x), 2).?.style.bg.eql(pal.warning));
+    for ([_][]const u8{ "粗", "x", "界" }) |s| {
+        try c.send(try c.arena.allocator().print("/{s}\r", .{s}));
+        _ = try found(&c, s, true);
+    }
+    try c.send("/**\r");
+    try t.expectEqual(2, c.app.overlay.?.reader.text.find.hit.?);
+    for (2..24) |x| {
+        const bg = w.readCell(@intCast(x), 2).?.style.bg;
+        try t.expect(!bg.eql(pal.warning) and !bg.eql(pal.focus));
+    }
+    try c.send("m");
+    _ = try found(&c, "**粗", true);
+    try c.send("m");
+    try c.send("y");
+    try t.expectEqualSlices(u8, try proto.clipboard(c.arena.allocator(), content), c.app.view.pending.items);
+    c.app.view.pending.clearRetainingCapacity();
+    try c.mouse(0, 2, 2, false);
+    try c.mouse(32, 23, 2, false);
+    try t.expectEqualStrings("粗 x界match! site", try release(&c, 23, 2));
+}
+
+test "Markdown reader preserves a scrolled source line and the current hit through reflow" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const data = &("| key | value |\n| --- | --- |\n| first | ".* ++ repeated("word ", 100) ++ "|\n# section\n".* ++ repeated("plain\n", 25) ++ "**second**\n".* ++ repeated("tail\n", 25));
+    var tmp = try readerFile(&c, "test.md", data);
+    defer tmp.cleanup();
+    c.width = 24;
+    try c.send("/open test.md\r");
+    try c.send("/first\r");
+    try t.expectEqual(2, try found(&c, "first", true));
+    try c.send("\x1b[B\x1b[B");
+    const text = &c.app.overlay.?.reader.text;
+    const byte = text.firstByte();
+    try c.send("m");
+    try t.expect(byte > 48 and text.firstByte() <= byte and text.body.rows.items[text.top].end >= byte);
+    try c.send("m");
+    try c.send("/section\r\x1b[B");
+    try t.expect(c.find("5/55") != null);
+    try c.send("m");
+    try t.expectEqualStrings("   5   plain", try c.line(2));
+    try c.send("m");
+    try c.send("/**\r");
+    try t.expectEqualStrings("  second", try c.line(2));
+    try c.send("m");
+    try c.send("/second\r");
+    const at = c.app.overlay.?.reader.text.find.hit.?;
+    for ([_]u16{ 24, 121, 136, 80 }) |width| {
+        c.width = width;
+        try c.paint();
+        try c.send("m");
+        const r = if (c.app.overlay) |*o| &o.reader else &c.app.view.ui.pane.?.file;
+        try t.expectEqual(at, r.text.find.hit.?);
+        try t.expectEqual(2, try found(&c, "second", true));
+        try t.expect(c.find("30/55") != null);
+    }
 }
 
 test "reader returns to the identical find match and fold in fullscreen or inline transcript" {

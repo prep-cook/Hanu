@@ -146,6 +146,7 @@ const Inline = struct {
     rest: []const u8,
     base: Style,
     literal: bool = false,
+    images_as_text: bool = false,
     prose: ?Span = null,
 
     fn match(it: *Inline, s: []const u8) ?struct { Span, usize } {
@@ -176,7 +177,7 @@ const Inline = struct {
                 if (ch == ')') depth -= 1;
                 if (depth != 0) continue;
                 return .{ .{
-                    .text = label,
+                    .text = if (image and it.images_as_text) s[0 .. s.len - target.len + i + 1] else label,
                     .style = style,
                     .image = if (image) target[0..i] else null,
                     .link = if (image) null else target[0..i],
@@ -347,7 +348,7 @@ const Line = struct {
 
 fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !void {
     const hang = @min(l.width - 1, line.hang);
-    var flow: Flow = .{ .tokens = .{ .rest = text, .base = line.style, .literal = line.code } };
+    var flow: Flow = .{ .tokens = .{ .rest = text, .base = line.style, .literal = line.code, .images_as_text = l.media_cache.as_text } };
     var off = start;
     while (true) {
         try l.begin(off, end);
@@ -365,7 +366,7 @@ fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !voi
 fn paragraph(l: *Layout, start: usize, end: usize, s: []const u8, line: Line) !void {
     var text = s;
     var off = start;
-    if (mem.find(u8, s, "![") != null) {
+    if (!l.media_cache.as_text and mem.find(u8, s, "![") != null) {
         var it: Inline = .{ .rest = s, .base = line.style };
         while (it.next()) |span| {
             if (span.image) |path| {
@@ -572,10 +573,10 @@ const Pipes = struct {
     }
 };
 
-fn measure(cols: []Column, line: []const u8) void {
+fn measure(cols: []Column, line: []const u8, images_as_text: bool) void {
     var p = Pipes.init(line);
     for (cols) |*c| {
-        var it: Inline = .{ .base = .{}, .rest = p.next() orelse break };
+        var it: Inline = .{ .base = .{}, .rest = p.next() orelse break, .images_as_text = images_as_text };
         var n: u16 = 0;
         var word: u16 = 0;
         var prev: []const u8 = " ";
@@ -651,7 +652,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
     var cells: [max_columns]Flow = undefined;
     var p = Pipes.init(line);
     const base: Style = if (header) .{ .bold = true, .fg = .accent, .bg = .tool_bg } else .{};
-    for (cells[0..cols.len]) |*cell| cell.* = .{ .tokens = .{ .rest = p.next() orelse "", .base = base } };
+    for (cells[0..cols.len]) |*cell| cell.* = .{ .tokens = .{ .rest = p.next() orelse "", .base = base, .images_as_text = l.media_cache.as_text } };
     var more = true;
     while (more) {
         more = false;
@@ -698,13 +699,13 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
     // When even an unpadded grid cannot hold one CJK glyph per column, keep the text.
     if (heads.next() != null or count == 0 or l.width < count * 3 + 1) return false;
     const cols = storage[0..count];
-    measure(cols, header);
+    measure(cols, header, l.media_cache.as_text);
     const body = pos.* + sep.len + 1;
     var end = body;
     while (end < s.len) {
         const line = mem.sliceTo(s[end..], '\n');
         if (!mem.startsWith(u8, mem.trimStart(u8, line, " "), "|")) break;
-        measure(cols, line);
+        measure(cols, line, l.media_cache.as_text);
         end += line.len + 1;
     }
     const pad: u16 = @intFromBool(l.width >= count * 5 + 1);
