@@ -24,7 +24,7 @@
 
 `config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。
 
-`src/exec/child.zig` 启动 Bash 和 Git 时，解除子进程对 SIGHUP、SIGINT、SIGQUIT 和 SIGTERM 的屏蔽，并恢复这些信号的默认处理方式。`src/exec/git.zig` 负责启动时的 Git 探测和工作区状态查询。`src/exec/bash.zig` 复用该模块查找可执行文件，检查子进程是否退出但不提前回收。`src/exec/turn_diff.zig` 直接调用该模块执行 Git 命令，每次扫描前清除继承的 `GIT_*` 变量。
+`src/exec/child.zig` 启动 Bash 和 Git 时，解除子进程对 SIGHUP、SIGINT、SIGQUIT 和 SIGTERM 的屏蔽，并恢复这些信号的默认处理方式。每次 Bash 调用都在独立会话中启动。`src/exec/git.zig` 负责启动时的 Git 探测和工作区状态查询。`src/exec/bash.zig` 复用该模块查找可执行文件，检查子进程是否退出但不提前回收。`src/exec/turn_diff.zig` 直接调用该模块执行 Git 命令，每次扫描前清除继承的 `GIT_*` 变量。
 
 `src/store/` 内的职责：
 

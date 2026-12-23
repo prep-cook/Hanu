@@ -788,6 +788,20 @@ if __name__ == '__main__':
     selftest()
 
 
+def no_terminal():
+    """Bash has no /dev/tty: it fails at once and the call ends by itself."""
+    cmd = "printf 'PAIN%s' TED >/dev/tty; echo write=$?; read -r line </dev/tty; echo read=$?"
+    def reply(body, i, conn):
+        return [complete(f'r{i}', tool('tty', cmd) if i == 1 else answer('finished'))], False
+
+    with Lab('no-terminal', reply) as lab, Terminal('no-terminal') as t:
+        t.submit('GO')  # The call may take 60 seconds, this wait 12.
+        out = outputs(lab.wires[1][1])[0]['output']
+        assert 'write=1\n' in out and 'read=1\n' in out, out
+        assert b'PAINTED' not in t.raw
+    print('PASS: Bash has no terminal', flush=True)
+
+
 def headless_signals():
     # Resist TERM so a second signal arrives during the escalation window.
     cmd = "trap 'echo TERM > stopping' TERM; echo $$ > ready; while :; do :; done"

@@ -184,10 +184,14 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 ### Shell 事务
 
 1. 从 `base_env` 移除顶层网关和所有命名服务商的密钥变量、worker 密钥来源变量、`HANU_WORKER_KEY`、`HANU_API_KEY_ENV`、`HANU_EXTRA_HEADERS`、`HANU_CONTEXT_FILE`、`HANU_TODO_FILE`、`HANU_NOTE_FILE`、`HANU_TASK_*`、`HANU_AGENT_*`、`HANU_MAX_*`、`HANU_TIMEOUT` 和 `HANU_HARD_LIMITS`。计算指纹前，同时移除默认和配置的 AA 密钥变量。Bash 从不接收这些变量。
-2. 每次调用合并 `base_env` 与 `snapshot.env_delta`，排除上述名称。只在前台调用中添加宿主上下文、任务、待办和交接说明路径。只有父进程使用顶层网关且已配置 worker 密钥时，前台和后台调用才会获得 `HANU_API_KEY_ENV=HANU_WORKER_KEY`、`HANU_WORKER_KEY` 中的 worker 密钥、`HANU_BASE_URL` 中的实际基础 URL 和 `HANU_MODEL` 中的模型全名。若父进程使用命名服务商且 worker 密钥非空，则只传递 `HANU_AGENT_WORKER_KEY_WITHHELD=1`，以便子进程说明未收到密钥的原因。
-3. `spawn` 使用原生 `chdir` 和 `execve`。它以 `chdir(effective_cwd)`、`setpgid(0, 0)` 和 `stdin = /dev/null` 运行 `bash -c`。使用非登录 shell 可防止 `bash -lc` 覆盖 `.venv` 的 `PATH`。显式 `cwd` 仅作用于一次调用。若子进程未创建，该调用记为失败结果并写明原因，本轮继续。`CommandTooLong` 给出命令大小和系统上限：Linux 上单个参数最多 32 页（页大小为 4 KiB 时即 128 KiB），macOS 上参数和环境变量合计最多 1 MiB。`CwdTooLong` 表示路径或其中某一级名称过长。
+2. 每次调用合并 `base_env` 与 `snapshot.env_delta`，排除上述名称和 `GPG_TTY`（pinentry 据此打开终端）。保留 `SSH_AUTH_SOCK` 等代理套接字。只在前台调用中添加宿主上下文、任务、待办和交接说明路径。只有父进程使用顶层网关且已配置 worker 密钥时，前台和后台调用才会获得 `HANU_API_KEY_ENV=HANU_WORKER_KEY`、`HANU_WORKER_KEY` 中的 worker 密钥、`HANU_BASE_URL` 中的实际基础 URL 和 `HANU_MODEL` 中的模型全名。若父进程使用命名服务商且 worker 密钥非空，则只传递 `HANU_AGENT_WORKER_KEY_WITHHELD=1`，以便子进程说明未收到密钥的原因。
+3. `spawn` 在 Linux 上使用 `fork` 和 `execve`，在 macOS 上使用 `posix_spawn`。它以 `chdir(effective_cwd)`、`setsid` 和 `stdin = /dev/null` 运行 `bash -c`。Bash 只继承输出管道和捕获文件。Linux 5.11 之前的内核还会传递 Hanu 自身继承的文件。使用非登录 shell 可防止 `bash -lc` 覆盖 `.venv` 的 `PATH`。显式 `cwd` 仅作用于一次调用。
+
+   Bash 在独立会话中运行，没有控制终端。打开 `/dev/tty` 会立即失败，因此依赖它的密码提示既不会覆盖 TUI，也不会等待按键。Bash 的 PID 同时是进程组 ID，供超时、取消和转入后台时使用。这不是沙箱：命令仍可按设备路径打开终端，密钥代理或图形化 askpass 仍可应答。
+
+   若子进程未创建，该调用记为失败结果并写明原因，本轮继续。`CommandTooLong` 给出命令大小和系统上限：Linux 上单个参数最多 32 页（页大小为 4 KiB 时即 128 KiB），macOS 上参数和环境变量合计最多 1 MiB。`CwdTooLong` 表示路径或其中某一级名称过长。
 4. 用绝对路径静默探测 `env -0`。若不支持，在执行命令前以 `126` 退出。否则安装 `EXIT` trap，将 `pwd -P` 和 `env -0` 的结果写入私有文件描述符，与命令输出分开。安装此 trap 后，Bash 3.2 可能在变量展开出错并终止时误报成功。在 Bash 4 之前的版本中，若启用了 `errexit` 且 `BASH_COMMAND` 显示的命令不是 `exit`、`\exit`、`builtin exit` 或 `command exit`，包装脚本会将退出码 `0` 改为 `1`。`eval` 返回后，包装脚本自身用 `builtin exit` 退出。
-5. 过滤私有密钥和瞬态变量（`PWD`、`SHLVL`、`HANU_*`、`HC_*`、`REX_*`）以形成 `env_delta`。局部变量和函数不持久化。只在正常退出时提交有效捕获，即使退出码非零。超时、取消或缺少捕获时保留上一份快照。若命令覆盖 trap 或调用 `exec`，绝不尝试第二次捕获。若命令已执行且 Bash 正常退出，但未能获取有效快照，Hanu 在工具结果中追加一行，说明工作目录和环境变量的更改未保存。
+5. 过滤私有密钥和瞬态变量（`PWD`、`SHLVL`、`GPG_TTY`、`HANU_*`、`HC_*`、`REX_*`）以形成 `env_delta`。局部变量和函数不持久化。只在正常退出时提交有效捕获，即使退出码非零。超时、取消或缺少捕获时保留上一份快照。若命令覆盖 trap 或调用 `exec`，绝不尝试第二次捕获。若命令已执行且 Bash 正常退出，但未能获取有效快照，Hanu 在工具结果中追加一行，说明工作目录和环境变量的更改未保存。
 
 <a id="output-capture"></a>
 ### 输出采集
@@ -213,7 +217,7 @@ Linux 后台 Bash 在运行命令前尝试将 `oom_score_adj` 设为当前值与
 <a id="34-mcp-over-stdio-hanu_mcp"></a>
 ## 3.4 通过 stdio 调用 MCP（`hanu_mcp`）
 
-只有 L3 的 `hanu mcp` 命令使用此模块。`Command.list` 和 `Command.call` 每次都各自以用户身份在独立进程组中启动一个服务，没有沙箱。在 `/` 下不经过 shell 直接执行程序。找不到可执行文件时，Linux 和 macOS 都返回 `SpawnFailed`。只传递 `PATH`、`HOME` 和显式绑定。丢弃 stderr，每行交换一条 UTF-8 JSON-RPC 2.0 消息。
+只有 L3 的 `hanu mcp` 命令使用此模块。`Command.list` 和 `Command.call` 每次都各自以用户身份在独立会话中启动一个服务，没有控制终端，也没有沙箱。在 `/` 下不经过 shell 直接执行程序。找不到可执行文件时，Linux 和 macOS 都返回 `SpawnFailed`。只传递 `PATH`、`HOME` 和显式绑定。丢弃 stderr，每行交换一条 UTF-8 JSON-RPC 2.0 消息。
 
 - 发送带 `2026-07-28` 元数据的 `server/discover`。收到非新版专用 RPC 错误时，向同一子进程发送一次 `initialize`。若 `3 s` 后仍在等待，先处理已缓冲的行，再发送 `initialize`，并保留发现请求。随时响应 `ping`。以先到的有效结果为准，即使发现结果迟到。新版错误 `-32020` 至 `-32022` 终止协商。
 - 要求服务声明工具能力。协商结果为 `2025-03-26`、`2025-06-18` 或 `2025-11-25` 时，先发送 `notifications/initialized` 再使用工具。

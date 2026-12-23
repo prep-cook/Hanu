@@ -20,7 +20,7 @@ def mark(text):
 
 
 mark(os.getpid())
-assert os.getcwd() == '/' and os.getpgrp() == os.getpid()
+assert os.getcwd() == '/' and os.getsid(0) == os.getpgrp() == os.getpid()
 assert literal == 'a b; $(false) *'
 assert os.environ['PATH'] == '/bin:/user/bin' and os.environ['HOME'] == '/user'
 assert os.environ['TOKEN'] == 'a b=$' and 'MCP_TOKEN' not in os.environ

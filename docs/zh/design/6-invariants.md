@@ -66,11 +66,12 @@
 <a id="process-and-persistence-boundaries"></a>
 ### 进程与持久化边界
 
-- 启动时将 `RLIMIT_NOFILE` 软上限提高到硬上限，不改变硬上限。Bash 子进程继承新的软上限。若内核拒绝，查找允许的最高值，重新读取并报告实际值。后台任务共用会话目录，依次检查描述符、打开归档并启动 Bash。若无法确定余量，或启动峰值后不足 64 个空闲描述符，任务不启动，已发布的 ID 以 `spawn_failed` 结算，`cause` 为 `fd_headroom`。诊断列出上限、用量、需求和预留数。前台和后台都用 `std.process.spawn` 启动 Bash。若启动失败，任务以 `spawn_failed` 结算，`cause` 记录错误名（如 `SystemResources` 或 `CommandTooLong`），没有退出码。前台调用若启动失败，则记为失败的工具结果，对应的 intent 随之结算。启动后出错时，除取消、权限错误和路径查找错误外，intent 仍视为结果未知。Hanu 不重试，也不中断其他任务。
+- 启动时将 `RLIMIT_NOFILE` 软上限提高到硬上限，不改变硬上限。Bash 子进程继承新的软上限。若内核拒绝，查找允许的最高值，重新读取并报告实际值。后台任务共用会话目录，依次检查描述符、打开归档并启动 Bash。若无法确定余量，或启动峰值后不足 64 个空闲描述符，任务不启动，已发布的 ID 以 `spawn_failed` 结算，`cause` 为 `fd_headroom`。诊断列出上限、用量、需求和预留数。前台和后台都通过 `exec/child.zig` 启动 Bash。若启动失败，任务以 `spawn_failed` 结算，`cause` 记录错误名（如 `SystemResources` 或 `CommandTooLong`），没有退出码。前台调用若启动失败，则记为失败的工具结果，对应的 intent 随之结算。启动后出错时，除取消、权限错误和路径查找错误外，intent 仍视为结果未知。Hanu 不重试，也不中断其他任务。
 - 只有父进程写归档。读管道或写磁盘时不持有邮箱锁，也不等待其他任务释放空间。
 - 设置面板每次打开后最多持有一份 Stats 快照，两个视图共用这份快照。模型图最多显示三个模型各 52 天的用量。统计报告在 Base64 编码前不得超过 1 MiB。面板关闭或被替换后，即使重新打开，也要销毁旧面板的读取结果。
 - 仅在私有缓存目录中写入 Stats 缓存。写入权限为 `0600` 的临时文件并同步，重命名以替换旧缓存，再同步目录。重命名前出错或取消时，删除临时文件并保留旧缓存。缓存失败不影响统计结果。取消请求继续向上传递。
-- V0 允许自主后台守护进程。若子进程显式脱离 PGID（例如通过 `setsid`），只回收仍在组内的后代，绝不回收无关的宿主机进程。
+- Bash 调用和 MCP 服务绝不与 Hanu 共用控制终端，各自在[独立会话](3-dataplanes.md#shell-transaction)中启动。
+- V0 允许自主后台守护进程。若子进程显式脱离 PGID（例如通过 `setsid` 或 `set -m`），只回收仍在组内的后代，绝不回收无关的宿主机进程。
 - 只回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 和 WS 链。在选择器中警告 Git 和工作区文件保持不变。
 - `cook-router` 重启或 `store: false` 缓存驱逐不能清除本地 `WorkingSnapshot` 或 `blobs/`。[全量重放](3-dataplanes.md#replay-and-segment-boundaries)要求有效的私有引用。
 - 硬运行上限不允许额外的模型轮次。最后一次尝试可能在用量到达前就已超过上限。上限是尽力而为的，无法防篡改。严格预算必须在网关执行。

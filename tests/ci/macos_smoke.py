@@ -167,6 +167,8 @@ def main():
         positive()
         interrupt()
         fx.headless_signals()
+        fx.exe = tui
+        fx.no_terminal()
 
 
 if __name__ == '__main__':

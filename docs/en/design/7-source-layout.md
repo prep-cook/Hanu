@@ -23,7 +23,7 @@ Inside `src/config/`:
 
 `src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync.
 
-`src/exec/child.zig` launches Bash and Git with SIGHUP, SIGINT, SIGQUIT and SIGTERM unblocked and their default actions restored. `src/exec/git.zig` owns the launch and status probes. `src/exec/bash.zig` shares its executable lookup and non-reaping exit check. `src/exec/turn_diff.zig` uses the Git runner directly and clears inherited `GIT_*` variables for each scan.
+`src/exec/child.zig` launches Bash and Git with SIGHUP, SIGINT, SIGQUIT and SIGTERM unblocked and their default actions restored. It gives each Bash call its own session. `src/exec/git.zig` owns the launch and status probes. `src/exec/bash.zig` shares its executable lookup and non-reaping exit check. `src/exec/turn_diff.zig` uses the Git runner directly and clears inherited `GIT_*` variables for each scan.
 
 In `src/store/`:
 
