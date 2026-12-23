@@ -20,9 +20,12 @@ In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs o
 | `Ctrl+A` / `Ctrl+E`, `Alt+B` / `Alt+F` | Line start or end; move by word |
 | `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | Erase to line start, to line end, or a word |
 | `Ctrl+Y` / `Alt+Y`, `Ctrl+_` | Paste erased or older text; undo |
+| `Ctrl+V` | Add the picture in the clipboard of the computer Hanu runs on. Linux needs `wl-paste` or `xclip` |
 | `/skill NAME` | Run a [Skill](configuration.md#skills-and-mcp) |
 
 A paste of 20 lines or 2 KiB or more shows as one `[pasted …]` token and is sent in full; over 64 KiB, the paste is refused.
+
+To send an image, drop a PNG or JPEG file on the terminal or paste its full path. The draft shows `[Image #1]`. An image can be up to 10 MiB, and the images in a session up to 16 MiB together. A message with an image cannot be queued during a turn. In a draft that starts with `!` or `/`, the path stays text.
 
 ## Run a command yourself
 

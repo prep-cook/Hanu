@@ -2070,8 +2070,17 @@ test "a replayed user message names its images by type and size" {
     defer ar.deinit();
     var view: View = .{ .a = std.testing.allocator, .io = std.testing.io, .host = "local", .model = "m", .effort = "low" };
     defer view.deinit();
-    try projection.restoreNode(&view, ar.allocator(), .{ .user_message = .{ .text = "look", .images = &.{.{ .blob = "", .type = .png, .bytes = 84 * 1024 }} } });
-    try std.testing.expectEqualStrings("look\n[image: png, 84.0 KiB]", view.blocks.items[0].doc.text.items);
+    const a = ar.allocator();
+    const images = [_]m.Image{ .{ .blob = "x", .type = .png, .bytes = 83_001 }, .{ .blob = "y", .type = .jpeg, .bytes = 1_250_000 } };
+    try projection.restoreNode(&view, a, .{ .user_message = .{ .text = "[Image #1] or [图片 #2]?", .images = &images } });
+    try projection.update(&view, .{ .user_images = .{ .text = "look", .images = images[0..1] } });
+    view.published_upto = view.blocks.items.len;
+    view.lang = .@"zh-TW";
+    const w = try testWindow(a, 46, 20);
+    _ = try transcript.commitInto(&view, a, w);
+    const want = [_][]const u8{ "❯ [Image #1] or [图片 #2]?", "  ⎿  圖片 #1 · PNG · 84 KB", "  ⎿  圖片 #2 · JPEG · 1.3 MB", "", "❯ look", "  ⎿  圖片 #1 · PNG · 84 KB", "" };
+    for (want, 0..) |row, y| try std.testing.expectEqualStrings(row, try rowText(a, w, @intCast(y)));
+    for ([_]u16{ 2, 11, 13, 16, 24, 25 }, [_]bool{ true, true, false, true, true, false }) |x, bold| try std.testing.expectEqual(bold, w.readCell(x, 0).?.style.bold);
 }
 
 /// Commit everything ready into one tall window and return its rows.

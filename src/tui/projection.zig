@@ -12,6 +12,7 @@ const cells = @import("cells.zig");
 const Block = cells.Block;
 const Kind = cells.Kind;
 const Issue = cells.Issue;
+const Labels = @import("image_input.zig").Labels;
 const A = std.mem.Allocator;
 const mem = std.mem;
 const View = @import("view.zig");
@@ -345,9 +346,9 @@ pub fn update(s: *View, e: rt.Report) !void {
             try s.pending.appendSlice(s.a, dir);
             try s.pending.appendSlice(s.a, title);
         },
-        .user => |text| {
+        .user, .user_images => {
             s.done_msg.clearRetainingCapacity();
-            _ = try s.block(.user, text, false);
+            if (e == .user) _ = try s.block(.user, e.user, false) else try illustrated(s, e.user_images.text, e.user_images.images);
             s.streams = .{};
             try s.note("");
         },
@@ -458,6 +459,23 @@ pub fn update(s: *View, e: rt.Report) !void {
             try put(s.a, &s.retry_reason, r.reason);
         },
     }
+}
+
+/// A user cell that sets the images' labels in bold and lists the images below the text.
+fn illustrated(s: *View, text: []const u8, images: []const m.Image) !void {
+    const b = &s.blocks.items[try s.block(.user, "", false)];
+    b.images = try s.a.dupe(m.Image, images);
+    for (b.images) |*image| image.blob = ""; // the report owns the hash
+    var found: Labels = .{ .text = text, .count = images.len };
+    var at: usize = 0;
+    while (found.next()) |span| {
+        try b.doc.append(s.a, text[at..span[0]]);
+        b.doc.decoder.style = .{ .bold = true };
+        try b.doc.append(s.a, text[span[0]..span[1]]);
+        b.doc.decoder.style = .{};
+        at = span[1];
+    }
+    try b.doc.append(s.a, text[at..]);
 }
 
 fn turnSummary(s: *View) !void {
@@ -712,12 +730,7 @@ pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
             s.blocks.items[s.blocks.items.len - 1].typed = .sent;
             try setCallBase(s, tool);
             try update(s, rt.Report.tool(tool, tool.head_tail_output));
-        } else if (u.images.len == 0) try update(s, .{ .user = u.text }) else {
-            var text: std.ArrayList(u8) = .empty;
-            try text.appendSlice(a, u.text);
-            for (u.images) |image| try text.print(a, "\n[image: {t}, {s}]", .{ image.type, try cells.bytes(a, image.bytes) });
-            try update(s, .{ .user = text.items });
-        },
+        } else try update(s, if (u.images.len == 0) .{ .user = u.text } else .{ .user_images = .{ .text = u.text, .images = u.images } }),
         .context_edit => unreachable,
         .model_turn => |turn| {
             if (turn.status == .interrupted) return finishIncomplete(s, turn.assistant_text, "", &.{}, .cancelled);

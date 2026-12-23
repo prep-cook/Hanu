@@ -29,6 +29,8 @@ const Opener = @import("opener.zig").Opener(App);
 const Worker = @import("worker.zig").Worker(App);
 const PanelIO = @import("panel_io.zig").PanelIO(App);
 const Commands = @import("commands.zig").Commands(App);
+const image_input = @import("image_input.zig");
+const Images = image_input.Input(App);
 const Frame = @import("frame.zig").Frame(App);
 const Terminal = term.Terminal(App);
 const App = @This();
@@ -71,6 +73,8 @@ window_asked: ?u32 = null,
 /// posts it again, and only while Progress still asks for it.
 window_refused: ?u32 = null,
 openers: Io.Group = .init,
+/// Pasted files or the clipboard, being read.
+reading: ?*Images.Job = null,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
 /// The Git probe of the launch directory /resume made.
@@ -316,7 +320,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                         if (s.overlay) |*o| if (o.* == .settings) o.settings.config.rejectHiddenInput();
                     }
                 }
-            } else if (try s.editor.endPaste(s.a) == .too_long) try s.notify(.paste_limit);
+            } else if (!try Images.paste(s) and try s.editor.endPaste(s.a) == .too_long) try s.notify(.paste_limit);
             s.paste_overlay = null;
         },
         .cursor_position => |p| {
@@ -354,6 +358,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var config_request: ?Config.Request = null;
             var model_request: ?ModelChoice.Choice = null;
             var command: ?Hit.Target = null;
+            var clip = false;
             var kept = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             defer kept.deinit();
             const modal: ?overlays.Action = blk: {
@@ -396,6 +401,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                         // A click moves the call its hint was painted for, or none.
                         if (click) |entry| if (!std.meta.eql(entry.target, Hit.Target.scoped(.{}, info.token))) return;
                         move = info.token;
+                        break :blk null;
+                    }
+                    if (s.editor.search == null and k.k.matches('v', .{ .ctrl = true })) {
+                        clip = true;
                         break :blk null;
                     }
                     if (!k.pasted and s.view.ui.fullscreen and (click != null or s.editor.search == null) and k.k.matchExact('f', .{ .ctrl = true })) {
@@ -491,9 +500,11 @@ pub fn event(s: *App, e: framing.Event) !void {
                 _ = try Worker.ctl(s, .{ .move_to_background = token });
                 return;
             }
+            if (clip) return Images.clipboard(s);
             if (!k.pasted and try Commands.slashKey(s, k.k)) return;
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             pressed = true;
+            s.editor.lang = s.view.lang;
             const browsing = s.editor.search != null or k.k.matches(v.Key.up, .{}) or k.k.matches(v.Key.down, .{});
             const action = try s.editor.press(s.a, k.k, k.pasted, s.busy(), now);
             // A draft recalled from history or search does not open the popup.
@@ -501,12 +512,15 @@ pub fn event(s: *App, e: framing.Event) !void {
             switch (action) {
                 .none => {},
                 .submit => {
+                    if (try Images.awaited(s)) return s.note(i18n.of(s.view.lang).images.reading);
                     const full = try s.editor.expand(s.a);
                     defer if (full) |text| s.a.free(text);
                     const text = full orelse s.editor.bytes.items;
                     // Only Enter in the editor runs a command. Text from anywhere else is a message.
                     // So is a draft that starts with a space or a collapsed paste.
-                    if (s.editor.isCommand()) {
+                    if (s.editor.hasImage()) {
+                        try Commands.illustrated(s, text);
+                    } else if (s.editor.isCommand()) {
                         try Commands.shell(s, text);
                     } else if (!std.mem.startsWith(u8, s.editor.bytes.items, "/")) {
                         try Commands.message(s, text);
@@ -754,6 +768,7 @@ pub fn loop(s: *App) !void {
         // A signal that arrived while the job was stopped, or between waits.
         if (Terminal.signaled(s)) break;
         try Worker.endTurn(s);
+        try Images.deliver(s);
         // After Ctrl+Z nothing touches the terminal until this job owns it.
         if (!s.held) try Terminal.reacquire(s);
         if (s.quitting) break;
@@ -1006,7 +1021,11 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     }
     try PanelIO.readTodo(&app);
     // Seed once from the selected lineage, never on a later branch switch or rewind.
-    for (app.view.blocks.items) |*b| if (b.kind == .user) try app.editor.remember(gpa, b.original_user orelse b.doc.text.items);
+    for (app.view.blocks.items) |*b| if (b.kind == .user) {
+        const text = try image_input.withoutLabels(gpa, b.original_user orelse b.doc.text.items, b.images.len);
+        defer gpa.free(text);
+        try app.editor.remember(gpa, text);
+    };
     try projection.update(&app.view, .{ .cwd = engine.position().cwd });
     try projection.update(&app.view, .{ .status = .idle });
     // Layout supplies measured grapheme widths. Do not force an unqueried global terminal mode.
@@ -1036,5 +1055,6 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
 
 test {
     _ = @import("app_test.zig");
+    _ = @import("image_test.zig");
     _ = @import("setup_test.zig");
 }

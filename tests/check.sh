@@ -212,6 +212,7 @@ else
     m3 "$tui" language.py
     m3 "$tui" look.py
     m3 "$tui" typeahead.py
+    m3 "$tui" image_paste.py
     m3 "$tui" settings.py
     m3 "$tui" model_picker.py
     m3 "$tui" providers.py

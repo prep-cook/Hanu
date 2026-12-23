@@ -705,9 +705,9 @@ test "a paste of 20 lines or 2048 bytes becomes one placeholder; 19 lines or 204
         try t.expectEqualStrings("\u{100000}", h.e.bytes.items);
         try t.expectEqual(4, h.e.cursor);
         var buf: [32]u8 = undefined;
-        try t.expectEqualStrings(if (i == 1) "[pasted 20 lines]" else "[pasted 2 KiB]", h.e.label(&buf, 0, .en));
-        const width = h.e.label(&buf, 0, .en).len;
-        for (std.enums.values(@import("hanu_model").Language)) |lang| try t.expectEqual(width, @import("theme.zig").width(h.e.label(&buf, 0, lang)));
+        try t.expectEqualStrings(if (i == 1) "[pasted 20 lines]" else "[pasted 2 KiB]", h.e.label(&buf, .{ .text = "", .slot = 0 }, .en));
+        const width = h.e.label(&buf, .{ .text = "", .slot = 0 }, .en).len;
+        for (std.enums.values(@import("hanu_model").Language)) |lang| try t.expectEqual(width, @import("theme.zig").width(h.e.label(&buf, .{ .text = "", .slot = 0 }, lang)));
     }
     // A trailing newline does not count as another line.
     h.e.clear(h.a);
@@ -771,7 +771,7 @@ test "placeholders expand on send, including two pastes and CJK text" {
     try pasteInto(&h, &dec, wide);
     try t.expectEqualStrings("看 \u{100000} 和 \u{100001}", h.e.bytes.items);
     var buf: [32]u8 = undefined;
-    try t.expectEqualStrings("[pasted 3 KiB]", h.e.label(&buf, 1, .en));
+    try t.expectEqualStrings("[pasted 3 KiB]", h.e.label(&buf, .{ .text = "", .slot = 1 }, .en));
     try dec.feed(&h, "\r");
     try t.expectEqual(1, h.submits);
     try t.expectEqualStrings(comptime "看 " ++ rep("日志 第一行\n", 20) ++ " 和 " ++ wide, h.last);

@@ -60,6 +60,8 @@ pub const Block = struct {
     kind: Kind,
     first_row: usize = 0,
     original_user: ?[]const u8 = null,
+    /// The images sent with a user message, by type and size.
+    images: []m.Image = &.{},
     ordinal: usize = 0,
     serial: usize = 0, // stable across reordering and reuse of advisory IDs
     base: []const u8 = "",
@@ -117,6 +119,7 @@ pub const Block = struct {
         a.free(b.description);
         a.free(b.base);
         if (b.original_user) |text| a.free(text);
+        a.free(b.images);
         b.preview.deinit(a);
         if (b.archive) |path| a.free(path);
         if (b.files) |*f| f.deinit(a);
@@ -466,6 +469,7 @@ pub fn anchorMetrics(b: *const Block, c: Ctx) Metrics {
         .bash => .{ .header = 1 },
         .stop => .{ .header = 1, .trailer = 1 },
         .thought => .{ .header = 1, .lines = if (thoughtOpen(c)) b.lines() else 0 },
+        .user => .{ .lines = b.lines(), .trailer = b.images.len },
         .assistant => .{ .lines = b.lines(), .trailer = @intFromBool(b.incomplete != null) },
         .summary => if (b.files) |*f| .{ .trailer = Diff.count(f, c) } else .{ .lines = b.lines() },
         else => .{ .lines = b.lines() },
@@ -531,6 +535,7 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
     const k = j - mtr.header;
     if (k >= mtr.lines + mtr.trailer) return; // breathing room
     if (k >= mtr.lines) {
+        if (b.kind == .user) return paintImage(c, w, y, b.images[k - mtr.lines], k - mtr.lines + 1);
         // The assistant's incomplete marker.
         _ = kit.dim(pal, w, y, 2, incomplete(c, b.incomplete.?));
         return;
@@ -583,6 +588,15 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
         },
         else => b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links),
     }
+}
+
+fn paintImage(c: Ctx, w: v.Window, y: u16, image: m.Image, n: usize) !void {
+    const size = if (image.bytes < 1_000_000) try c.a.print("{d} KB", .{(image.bytes + 999) / 1000}) else try c.a.print("{d:.1} MB", .{@as(f64, @floatFromInt(image.bytes)) / 1_000_000});
+    _ = kit.dim(c.pal, w, y, elbow_x, kit.glyph.elbow);
+    _ = kit.dim(c.pal, w, y, body_x, try c.a.print("{s} #{d}" ++ kit.glyph.sep ++ "{s}" ++ kit.glyph.sep ++ "{s}", .{ i18n.of(c.lang).images.name, n, switch (image.type) {
+        .png => "PNG",
+        .jpeg => "JPEG",
+    }, size }));
 }
 
 fn caption(c: Ctx, w: v.Window, y: u16, b: *const Block) !void {

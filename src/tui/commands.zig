@@ -11,6 +11,7 @@ const Settings = @import("panel/settings.zig");
 const Config = @import("panel/config.zig");
 const Editor = @import("editor.zig").Editor;
 const slash = @import("slash.zig");
+const image_input = @import("image_input.zig");
 const kit = @import("ui.zig");
 const A = std.mem.Allocator;
 const task_view = @import("tasks_view.zig");
@@ -187,8 +188,23 @@ pub fn Commands(comptime App: type) type {
             if (raw.len > Editor.limit) return s.note(s.view.words().too_long);
             if (!try Worker.joinFinished(s) or s.worker != null) return s.note(words.busy);
             s.engine.checkShell() catch |err| return if (err == error.UnsentFull) s.note(words.unsent) else Worker.refusal(s, err);
-            try Worker.startTurn(s, null, command);
+            try Worker.startTurn(s, null, command, &.{});
             try s.editor.remember(s.a, raw);
+            s.editor.clear(s.a);
+        }
+
+        /// Send a draft with images. A refusal keeps the draft.
+        pub fn illustrated(s: *App, text: []const u8) !void {
+            const words = &i18n.of(s.view.lang).images;
+            if (!try Worker.joinFinished(s) or s.worker != null or s.engine.steered != 0 or s.engine.mail().tail != 0) return s.note(words.busy);
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            defer ar.deinit();
+            const files = try s.editor.images(ar.allocator());
+            var room = s.engine.imageRoom(ar.allocator()) catch |err| return if (err == error.TooManyImageBytes) s.note(words.session) else Worker.refusal(s, err);
+            for (files) |bytes| room = std.math.sub(usize, room, bytes.len) catch return s.note(words.session);
+            try Worker.startTurn(s, .human, text, files);
+            if (s.engine.opts.link.key.len == 0) return; // the turn says why it sends nothing
+            try s.editor.remember(s.a, try image_input.withoutLabels(ar.allocator(), text, files.len));
             s.editor.clear(s.a);
         }
 
@@ -303,7 +319,7 @@ pub fn Commands(comptime App: type) type {
                     if (msg.len > Editor.limit or raw.len > Editor.limit) return s.note(s.view.words().too_long);
                     if (s.worker != null or s.engine.steered != 0 or s.engine.mail().tail != 0) {
                         cmd = .{ .enqueue = .{ .text = msg, .raw = if (msg.ptr == raw.ptr) null else raw } };
-                    } else try Worker.startTurn(s, .human, msg);
+                    } else try Worker.startTurn(s, .human, msg, &.{});
                 }
                 if (cmd) |c| {
                     const accepted = Worker.ctl(s, c) catch |err| switch (err) {
