@@ -117,7 +117,7 @@ pub fn init(s: *Self, a: A, gpa: A, io: std.Io, project: std.Io.Dir, env: *const
         .io = io,
         .env = env,
         .flags = flags,
-        .files = .{ .gpa = gpa, .io = io, .project = project, .in_project = false, .env = files_env, .flags = &.{}, .config_dir = inputs.config_dir },
+        .files = .{ .gpa = gpa, .source = .{ .io = io, .project = project, .in_project = false, .env = files_env, .flags = &.{} }, .config_dir = inputs.config_dir },
         .inputs = inputs,
         .store = config.credentials.read(a, io, inputs.home, null) catch |err| if (err == error.OutOfMemory) return err else .{},
         .current = launch,
@@ -279,7 +279,7 @@ fn outside(s: *Self, now: *const schema.Settings, comptime name: Text, comptime 
 /// The next launch must use the URL, key and API on screen, whatever overrides the user file.
 fn route(s: *Self, a: A, d: *const Setup.Draft, hint: config.files.Hint) !config.Inputs {
     if (s.start) |start| if (start.why == .unusable) return error.UnusableFile;
-    const next = try config.inputs(a, s.io, s.files.project, s.env, s.flags, hinted(hint), false);
+    const next = try config.inputs(a, s.io, s.files.source.project, s.env, s.flags, hinted(hint), false);
     if (!std.meta.eql(next.versions(), s.inputs.versions())) return error.FileChanged;
     const now = &next.settings;
     const entry = next.directory.get(now.model) orelse config.models.Entry{};
@@ -378,7 +378,7 @@ fn write(s: *Self, a: A, d: *const Setup.Draft, hint: config.files.Hint) !Panel.
     var preview: schema.Preview = .{ .options = .{ .config_json = staged.config, .models_json = staged.state.catalog } };
     var options = alone;
     options.preview = &preview;
-    const next = try config.resolve(a, s.io, s.files.project, s.env, s.flags, options);
+    const next = try config.resolve(a, s.io, s.files.source.project, s.env, s.flags, options);
     const now = &next.settings;
     _ = try config.auth.environment(next, s.env);
     _ = config.auth.workerKey(s.env, now, try s.keyOf(a, d)) catch return error.BadWorkerKey;

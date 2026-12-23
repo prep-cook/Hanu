@@ -9,6 +9,13 @@ const Text = []const u8;
 pub const Source = union(enum) { none, env: Text, saved };
 pub const Credential = struct { key: Text = "", source: Source = .none };
 
+pub const Gateway = struct {
+    cfg: Config,
+    credential: Credential,
+    aa_key: []const u8 = "",
+    worker: error{ InvalidConfig, SameWorkerKey }!WorkerKey = .none,
+};
+
 /// Null permits saved lookup. Workers without a live key stop at none.
 pub fn environment(cfg: Config, env: *const std.process.Environ.Map) !?Credential {
     const s = cfg.settings;
@@ -20,7 +27,7 @@ pub fn environment(cfg: Config, env: *const std.process.Environ.Map) !?Credentia
         }
         // A flat override is not permission to reuse a named gateway's secrets.
         const headers_source = s.sources[comptime schema.keyIndex("extra_headers")];
-        if (headers_source == .env or headers_source == .flag) for (s.providers.values()) |p| {
+        if (headers_source == .env or headers_source == .flag) for (s.providers.entries.values()) |p| {
             const key = env.get(p.api_key_env) orelse "";
             for (s.extra_headers) |h| {
                 if (key.len != 0 and std.mem.find(u8, h.value, key) != null) return error.InvalidConfig;

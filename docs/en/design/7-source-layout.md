@@ -12,16 +12,17 @@ Inside `src/provider`:
 
 Inside `src/app/`:
 
-- `settings.zig` adapts Config and model selection requests to the launch directory, environment and flags. It keeps saved secrets out of the TUI, validates collection edits offline and uses the same writer as the CLI.
-- `connection.zig` checks the catalog and credential binding for Config, prepares writes and reports the files replaced.
+- `settings.zig` adapts Config requests to the launch directory, environment and flags. It keeps saved secrets out of the TUI, validates collection edits offline and uses the same writer as the CLI. `selection.zig` builds model choices and checks them again before saving or applying them. Only TUI builds load `settings_test.zig` and `selection_test.zig`.
+- `connection.zig` borrows the launch directory, environment, flags and I/O through `Context`. It checks the catalog and credential binding for Config, prepares writes and reports the files replaced.
+- `launch_model.zig` supplies the provider label and startup pricing rules to both launch and live model selection without depending on a frontend. `output_test.zig` checks CLI output in both builds.
 - `setup.zig` decides whether a start opens setup, fills in its choices, requests the model list, checks the next launch and saves through `settings.zig`.
 - `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`.
 - `main.zig` dispatches commands. `launch.zig` checks the launch directory, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
 
 Inside `src/config/`:
 
-- `settings.zig` defines keys and reads individual layers. `config.zig` resolves them and explains each value. `edit.zig` stages edits and checks the combined preview before interactive save. `files.zig` checks and reads user files, then locks and publishes the batch. `escape.zig` escapes untrusted text for the terminal.
-- `models.zig` loads local capabilities and records the trusted API before applying project overrides. Only `catalog.zig` combines remote observations with benchmark data. All gateway requests use `config.gateway`. It selects the provider and calls `auth.zig`, which checks the environment before reading the saved key directly through `credentials.zig`.
+- `settings.zig` defines keys and reads individual layers. `config.zig` resolves them and explains each value. `edit.zig` stages one layer and validates model default saves. The Config adapter checks the combined preview before `files.zig` checks, reads, locks and publishes the batch. `escape.zig` escapes untrusted text for the terminal.
+- `providers.zig` holds named connections and matches model prefixes. `models.zig` loads local capabilities and records the trusted API before applying project overrides. Only `catalog.zig` combines remote observations with benchmark data. All gateway requests use `config.gateway`. It selects the provider and calls `auth.zig`, which checks the environment before reading the saved key directly through `credentials.zig`. The resolved `auth.Gateway` is shared with `catalog.zig`.
 
 `src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync. `src/ownership_test.zig` checks descriptor ownership.
 

@@ -1158,21 +1158,68 @@ test "setup save validates staged config and both catalogs against project, envi
         \\{"context_budget":0.5}
     });
     const edit = try config.Edit.prepare(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "model", .text = "m" }}, null);
-    var writes = config.files.Writes.initFill(null);
-    var catalog = edit.write;
-    catalog.bytes =
+    // The effective model is complete only after the Project profile is applied.
+    const catalog =
         \\{"version":1,"models":{"m":{"api":"chat_completions"}}}
     ;
-    writes.set(.@"models.json", catalog);
-    var done: config.files.Completed = .empty;
-    try t.expectError(error.InvalidConfig, edit.save(a, t.io, tmp.dir, &env, &.{}, writes, &done));
-    try env.put("HANU_CONTEXT_WINDOW", "200");
-    try t.expectError(error.UnsupportedEffort, edit.save(a, t.io, tmp.dir, &env, &.{ "--effort", "medium" }, writes, &done));
+    var preview: config.ExplainOptions = .{ .config_json = edit.write.bytes, .models_json = catalog };
+    try t.expectError(error.InvalidConfig, config.explain(a, t.io, tmp.dir, &env, preview));
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".config", .{}));
-    try edit.save(a, t.io, tmp.dir, &env, &.{ "--effort", "high" }, writes, &done);
-    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
+    try env.put("HANU_CONTEXT_WINDOW", "200");
+    preview.flags = &.{ "--effort", "medium" };
+    try t.expectError(error.UnsupportedEffort, config.explain(a, t.io, tmp.dir, &env, preview));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".config", .{}));
+    preview.flags = &.{ "--effort", "high" };
+    _ = try config.explain(a, t.io, tmp.dir, &env, preview);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".config", .{}));
+
+    var writes = config.files.Writes.initFill(null);
+    writes.set(.@"config.json", edit.write);
+    writes.set(.@"models.json", .{ .path = edit.write.path, .access = edit.write.access, .limit = config.models.file_limit, .original = null, .bytes = catalog });
+    var done: config.files.Completed = .empty;
+    try config.files.publish(a, t.io, tmp.dir, writes, &done, null);
+    try t.expect(done.contains(.@"config.json") and done.contains(.@"models.json") and !done.contains(.credentials));
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .{ .purpose = .run });
     try t.expectEqual(100, cfg.settings.context_budget);
     try t.expect(cfg.api.chat_completions == .kimi);
+}
+
+test "credentialDirectory accepts symlinks at HOME and above it" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    try tmp.dir.createDirPath(t.io, "real/home");
+    try tmp.dir.symLink(t.io, "real", "ancestor", .{ .is_directory = true });
+    try tmp.dir.symLink(t.io, "real/home", "alias", .{ .is_directory = true });
+    const alias = try t.allocator.print("{s}/alias", .{root});
+    defer t.allocator.free(alias);
+    const nested = try t.allocator.print("{s}/ancestor/home", .{root});
+    defer t.allocator.free(nested);
+    const dir = try config.files.credentialDirectory(t.io, alias, true, null);
+    dir.close(t.io);
+    const reopened = try config.files.credentialDirectory(t.io, nested, false, null);
+    reopened.close(t.io);
+}
+
+test "credentialDirectory refuses symlinks at .config and .config/hanu" {
+    for ([_][]const u8{ ".config", ".config/hanu" }) |path| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(home);
+        try tmp.dir.createDirPath(t.io, ".config/hanu");
+        const target = try t.allocator.print("{s}.real", .{path});
+        defer t.allocator.free(target);
+        try tmp.dir.rename(path, tmp.dir, target, t.io);
+        try tmp.dir.symLink(t.io, std.Io.Dir.path.basename(target), path, .{ .is_directory = true });
+        const dir = config.files.credentialDirectory(t.io, home, false, null) catch |err| switch (err) {
+            error.NotDir, error.SymLinkLoop => continue,
+            else => return err,
+        };
+        dir.close(t.io);
+        return error.FollowedSymlink;
+    }
 }
 
 fn saveKey(a: std.mem.Allocator, dir: std.Io.Dir, cfg: config.Config, key: []const u8) !void {
@@ -1642,4 +1689,36 @@ test "named provider validation, single slash split and flat override isolation"
         try t.expectError(error.ProviderBaseConflict, config.resolve(a, t.io, tmp.dir, &env, &(flags ++ .{ "--base-url", "https://flat.invalid" }), purpose));
         try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "abc-1_/" }, purpose));
     }
+}
+
+test "effort choices retain unknown support but never override API restrictions" {
+    const messages: config.models.Entry = .{ .api = .messages };
+    try t.expectEqual(null, messages.supports(.high));
+    try t.expect(messages.allowedEfforts().contains(.high));
+    for ([_]config.models.Effort{ .none, .minimal }) |level| {
+        try t.expectEqual(@as(?bool, false), messages.supports(level));
+        try t.expect(!messages.allowedEfforts().contains(level));
+    }
+    const limited: config.models.Entry = .{ .api = .messages, .efforts = &.{.low} };
+    try t.expect(limited.supports(.low).? and !limited.supports(.high).?);
+    try t.expect(limited.allowedEfforts().count() == 1 and limited.allowedEfforts().contains(.low));
+}
+
+test "all ten user-only keys reject a project reset before publication" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const names = [_][]const u8{ "providers", "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "mcp_servers", "extra_headers", "tui", "symbols", "store" };
+    var found: usize = 0;
+    for (config.keys) |key| {
+        if (!key.user_only) continue;
+        found += 1;
+        try t.expectError(error.UserOnlyKey, config.Edit.prepare(a, t.io, tmp.dir, &env, .project, &.{.{ .name = key.name, .text = null }}, null));
+    }
+    try t.expectEqual(names.len, found);
+    for (names) |name| try t.expect(config.schema.findKey(name).?.user_only);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu", .{}));
 }

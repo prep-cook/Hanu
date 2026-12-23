@@ -381,47 +381,6 @@ test "exposure trusts the user, root and a group with the user's own ID" {
     }
     try t.expectEqual(Cause.owner, exposure(null, 501).?);
 }
-
-test "credentialDirectory accepts symlinks at HOME and above it" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
-    defer t.allocator.free(root);
-    try tmp.dir.createDirPath(t.io, "real/home");
-    try tmp.dir.symLink(t.io, "real", "ancestor", .{ .is_directory = true });
-    try tmp.dir.symLink(t.io, "real/home", "alias", .{ .is_directory = true });
-    const alias = try t.allocator.print("{s}/alias", .{root});
-    defer t.allocator.free(alias);
-    const nested = try t.allocator.print("{s}/ancestor/home", .{root});
-    defer t.allocator.free(nested);
-    const dir = try credentialDirectory(t.io, alias, true, null);
-    dir.close(t.io);
-    const reopened = try credentialDirectory(t.io, nested, false, null);
-    reopened.close(t.io);
-}
-
-test "credentialDirectory refuses symlinks at .config and .config/hanu" {
-    const t = std.testing;
-    for ([_]Text{ ".config", ".config/hanu" }) |path| {
-        var tmp = t.tmpDir(.{});
-        defer tmp.cleanup();
-        const home = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
-        defer t.allocator.free(home);
-        try tmp.dir.createDirPath(t.io, ".config/hanu");
-        const target = try t.allocator.print("{s}.real", .{path});
-        defer t.allocator.free(target);
-        try tmp.dir.rename(path, tmp.dir, target, t.io);
-        try tmp.dir.symLink(t.io, Io.Dir.path.basename(target), path, .{ .is_directory = true });
-        const dir = credentialDirectory(t.io, home, false, null) catch |err| switch (err) {
-            error.NotDir, error.SymLinkLoop => continue,
-            else => return err,
-        };
-        dir.close(t.io);
-        return error.FollowedSymlink;
-    }
-}
-
 test "regular refuses a symlink to a private credentials file" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

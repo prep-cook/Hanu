@@ -13,16 +13,17 @@
 
 `src/app/` 内部按职责拆分：
 
-- `settings.zig` 用启动目录、环境变量和命令行参数处理配置页和模型选择请求。它不向 TUI 传递已保存的敏感值，离线校验列表和映射的修改，与 CLI 共用配置写入逻辑。
-- `connection.zig` 核对配置页的模型目录和凭据绑定，准备写入，并报告已替换的文件。
+- `settings.zig` 用启动目录、环境变量和命令行参数处理配置页请求。它不向 TUI 传递已保存的敏感值，离线校验列表和映射的修改，与 CLI 共用配置写入逻辑。`selection.zig` 生成模型选项，在保存或应用前重新核验。只有启用 TUI 时才加载 `settings_test.zig` 和 `selection_test.zig`。
+- `connection.zig` 通过 `Context` 借用启动目录、环境变量、命令行参数和 I/O。它核对配置页的模型目录和凭据绑定，准备写入，并报告已替换的文件。
+- `launch_model.zig` 为启动和运行时的模型选择提供服务商显示名称和启动计价规则，不依赖前端。`output_test.zig` 在两种构建中测试 CLI 输出。
 - `setup.zig` 判断启动时是否打开设置向导，填入初始选项，请求模型列表，核对下次启动的配置，并通过 `settings.zig` 保存。
 - `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。
 - `main.zig` 分派命令。`launch.zig` 检查启动目录、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
 
 `src/config/` 内部按职责拆分：
 
-- `settings.zig` 定义配置键并读取单层配置。`config.zig` 合并各层并解释值的来源。`edit.zig` 暂存修改，交互式保存前校验合并预览。`files.zig` 检查并读取用户文件，加锁后批量发布。`escape.zig` 转义要在终端显示的不可信文本。
-- `models.zig` 读取本地模型能力，在应用项目覆盖前记录可信 API。只有 `catalog.zig` 会合并远端观测和基准数据。所有网关请求均由 `config.gateway` 选择服务商，再由 `auth.zig` 检查环境变量，再通过 `credentials.zig` 直接读取保存的密钥。
+- `settings.zig` 定义配置键并读取单层配置。`config.zig` 合并各层并解释值的来源。`edit.zig` 暂存单层修改，并校验模型默认值的保存请求。配置页适配器校验合并预览后，`files.zig` 负责检查、读取、加锁和批量发布。`escape.zig` 转义要在终端显示的不可信文本。
+- `providers.zig` 保存命名服务商的连接信息并匹配模型前缀。`models.zig` 读取本地模型能力，在应用项目覆盖前记录可信 API。只有 `catalog.zig` 会合并远端观测和基准数据。所有网关请求均由 `config.gateway` 选择服务商，再由 `auth.zig` 检查环境变量，再通过 `credentials.zig` 直接读取保存的密钥。`catalog.zig` 也使用解析后的 `auth.Gateway`。
 
 `config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。`src/ownership_test.zig` 测试描述符所有权。
 
