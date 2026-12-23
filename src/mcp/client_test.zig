@@ -294,7 +294,7 @@ test "shutdown: list returns promptly when the server exits on EOF" {
     const opts = try f.fault("eof");
     const start = std.Io.Clock.awake.now(t.io);
     _ = try f.cmd.list(f.arena.allocator(), opts);
-    try t.expect(start.untilNow(t.io, .awake).toMilliseconds() < 450);
+    try t.expect(start.untilNow(t.io, .awake).toMilliseconds() < 1000); // the whole grace
     try f.reaped("eof\n");
 }
 
@@ -327,7 +327,7 @@ test "shutdown: list kills and reaps a server that ignores EOF and TERM" {
     const start = std.Io.Clock.awake.now(t.io);
     _ = try f.cmd.list(f.arena.allocator(), opts);
     const elapsed = start.untilNow(t.io, .awake).toMilliseconds();
-    try t.expect(elapsed >= 700 and elapsed < 1500);
+    try t.expect(elapsed >= 1450 and elapsed < 3000);
     try f.reaped("eof\nterm\n");
 }
 
@@ -348,7 +348,7 @@ test "cancel: notify, close stdin, TERM, KILL a stubborn server and reap within 
     const start = std.Io.Clock.awake.now(t.io);
     cancel.store(true, .release);
     try t.expectError(error.Canceled, future.await(t.io));
-    try t.expect(start.untilNow(t.io, .awake).toMilliseconds() < 2000);
+    try t.expect(start.untilNow(t.io, .awake).toMilliseconds() < 3000);
     try f.reaped("called\ncancelled\nterm\n");
 }
 

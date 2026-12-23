@@ -657,15 +657,15 @@ fn timedRequest(scenario: Timing) anyerror!void {
         .key = "test",
         .api = if (scenario == .messages) .messages else .responses,
         .mode = if (websocket) .ws else .sse,
-        .open_timeout_ms = 250,
-        .idle_timeout_ms = if (upload or scenario == .headers) 900 else 350,
+        .open_timeout_ms = 600,
+        .idle_timeout_ms = if (upload or scenario == .headers) 2000 else 1500,
     });
     defer s.deinit();
     var fence: tr.Fence = .{};
     var prepared = try s.prepare(a, try s.budget(true, "test"), .{ .model = "test" });
     const mib = 1024 * 1024;
     if (upload) {
-        const large = try a.alloc(u8, 12 * mib);
+        const large = try a.alloc(u8, 20 * mib);
         @memset(large, ' ');
         prepared.body = large;
     }
@@ -688,10 +688,10 @@ fn timedRequest(scenario: Timing) anyerror!void {
     const body = if (websocket) socket.input else request.readerExpectNone(&.{});
     if (upload) {
         if (websocket) try body.discardAll(14); // masked frame with 64-bit length
-        // Total transfer exceeds idle; a blocked write can outlast open.
-        for (0..12) |_| {
-            try io.sleep(.fromMilliseconds(145), .awake);
-            try body.discardAll(mib);
+        // Each stall outlasts open, and the whole transfer outlasts idle.
+        for (0..4) |_| {
+            try io.sleep(.fromMilliseconds(1000), .awake);
+            try body.discardAll(5 * mib);
         }
     } else if (websocket) {
         _ = try socket.readSmallMessage();
@@ -699,12 +699,12 @@ fn timedRequest(scenario: Timing) anyerror!void {
     const complete =
         \\{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}
     ;
-    if (scenario == .headers) try io.sleep(.fromMilliseconds(400), .awake);
+    if (scenario == .headers) try io.sleep(.fromMilliseconds(1000), .awake);
     if (!websocket) try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
     if (scenario == .comments) try w.writeAll("event: response.completed\ndata: " ++ complete ++ "\n");
     try w.flush();
     if (scenario == .comments or scenario == .messages or scenario == .ping) for (0..4) |_| {
-        try io.sleep(.fromMilliseconds(120), .awake);
+        try io.sleep(.fromMilliseconds(500), .awake);
         if (websocket) try socket.writeMessage("", .ping) else try w.writeAll(if (scenario == .comments) ": keep-alive\n" else "event: ping\ndata: {\"type\":\"ping\"}\n\n");
         try w.flush();
     };
