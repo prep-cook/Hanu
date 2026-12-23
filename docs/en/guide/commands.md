@@ -59,7 +59,15 @@ In fullscreen chat or the expanded transcript, click an underlined path in an an
 
 `/open` tries the launch directory first, then the Git worktree root. It also accepts absolute paths, `~/`, spaces and symbolic links. Text files must use UTF-8, contain no NUL bytes and fit in 1 MiB before and after tab expansion.
 
-To see a picture on its own page, click its preview or filename in fullscreen chat or the expanded transcript. In inline or fullscreen mode, you can also type `/open chart.png`. Hanu opens PNG, JPEG, BMP, GIF and QOI files up to 8 MiB and 4096 pixels per side. It shows a half-block preview first. On terminals that support Kitty graphics and Unicode placeholders, a sharper picture replaces it. In tmux this requires `allow-passthrough`. Press `y` to copy the path. Press `Esc` or `q` to return to the previous view.
+To see a picture on its own page, click its preview or filename in fullscreen chat or the expanded transcript. In inline or fullscreen mode, you can also type `/open chart.png`. Hanu opens PNG, JPEG, BMP, GIF and QOI files up to 8 MiB and 4096 pixels per side. It shows a half-block preview first. On terminals that support Kitty graphics and Unicode placeholders, a sharper picture replaces it. Press `y` to copy the path. Press `Esc` or `q` to return to the previous view.
+
+Inside tmux, the sharper picture needs tmux 3.3 or later and this line in `~/.tmux.conf`. It lets programs in tmux send control sequences straight to your terminal.
+
+```tmux
+set -g allow-passthrough on
+```
+
+Run `tmux source-file ~/.tmux.conf` to apply it, then open the picture again. If the half blocks stay, the terminal you attached from may not support Kitty graphics, or a slow connection delayed its answer.
 
 In fullscreen chat, a window at least 121 columns wide shows the text file on the right. You can send messages and watch the reply on the left. Click another path to read a different file. A narrower window shows just the file. Resizing keeps your place on both sides.
 
