@@ -58,6 +58,21 @@ hanu setup                              # 修改外观、服务商、密钥或�
 
 <p align="center"><img src="docs/assets/reader.zh-CN.png" alt="左侧是全屏对话，文件名带下划线；右侧打开 src/timer.zig 第 17 行，修改的行已标出"></p>
 
+全屏模式下，点击图片预览即可整页查看原图。任何模式都可以用 `/open chart.png` 打开图片。支持 Kitty 图形协议的终端（如 kitty、Ghostty）显示清晰的原图，其他终端用色块显示。
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/assets/preview.zh-CN.png" alt="对话中的图表预览由色块拼成，标题提示点击打开"></td>
+<td width="50%" valign="top"><img src="docs/assets/picture.zh-CN.png" alt="同一张图表整页显示，每个数字都清晰可读"></td>
+</tr>
+</table>
+
+在 tmux 中查看清晰的原图，还须在 `~/.tmux.conf` 中加入下面这一行，然后执行 `tmux source-file ~/.tmux.conf`。
+
+```tmux
+set -g allow-passthrough on
+```
+
 ## 内存占用
 
 Hanu 是一个原生可执行文件，底层没有 JavaScript 或其他运行时。首屏绘制后的空闲内存：

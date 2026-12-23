@@ -58,6 +58,21 @@ In fullscreen mode, click a file name to read the file at the line in question. 
 
 <p align="center"><img src="docs/assets/reader.en.png" alt="Fullscreen chat on the left with underlined file names, and src/timer.zig open at line 17 on the right with the changed lines marked"></p>
 
+Click a picture's preview in fullscreen mode to see the picture itself on a full page. `/open chart.png` works in any mode. Terminals with Kitty graphics, such as kitty and Ghostty, show it sharply. Others show color blocks.
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/assets/preview.en.png" alt="A chart in the chat as a blocky preview, with click to open in its title"></td>
+<td width="50%" valign="top"><img src="docs/assets/picture.en.png" alt="The same chart on a full page, sharp enough to read every number"></td>
+</tr>
+</table>
+
+Inside tmux, the sharp picture also needs this line in `~/.tmux.conf`. Then run `tmux source-file ~/.tmux.conf`.
+
+```tmux
+set -g allow-passthrough on
+```
+
 ## Memory use
 
 Hanu is one native binary with no JavaScript or other runtime underneath. Idle memory after the first screen:
