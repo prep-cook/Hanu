@@ -56,7 +56,7 @@ pub fn Bash(comptime C: type) type {
         fn joins(b: *const Block) enum { call, pass, stop } {
             if (b.dropped) return .pass;
             return switch (b.kind) {
-                .bash => switch (b.state) {
+                .bash => if (b.typed != null) .stop else switch (b.state) {
                     .queued => .pass,
                     .not_started => .stop,
                     else => .call,
@@ -174,7 +174,16 @@ pub fn Bash(comptime C: type) type {
             // The viewer shows retained output; the archive opens from /logs.
             if (b.archive != null and b.finished() and c.fold == .expanded)
                 p.fold = .{ .text = try c.a.print(kit.glyph.ellipsis ++ " {s} · {s}", .{ i18n.of(c.lang).chat.full_log, try C.bytes(c.a, b.total) }), .style = .{ .fg = c.pal.muted } };
+            if (b.typed != null and b.failure() and asksPassword(b, p))
+                p.note = .{ .text = i18n.of(c.lang).shell.password, .style = .{ .fg = c.pal.warning } };
             return p;
+        }
+
+        /// The rows on screen mention a password.
+        fn asksPassword(b: *const Block, p: C.Body) bool {
+            const text = if (p.tail == 0) b.doc.text.items else b.doc.text.items[b.doc.rows.items[b.lines() - p.tail].start..];
+            for ([_][]const u8{ "password", "passphrase" }) |word| if (std.ascii.findIgnoreCase(text, word) != null) return true;
+            return false;
         }
 
         fn outputBody(b: *const Block, c: Ctx) !C.Body {
@@ -186,7 +195,8 @@ pub fn Bash(comptime C: type) type {
             switch (b.state) {
                 .queued => return .{},
                 .not_started => return .{ .label = .{ .text = words.not_started, .style = .{ .fg = pal.muted } } },
-                .running => return .{ .head = if (fold == .expanded) n else 0, .text = quiet },
+                // A login code must show while its command still waits.
+                .running => return .{ .head = if (fold == .expanded) n else 0, .tail = if (fold != .expanded and b.typed != null) @min(n, C.ok_lines) else 0, .text = quiet },
                 .handed_to_background => return .{
                     .tail = if (fold == .expanded) n else @min(n, C.ok_lines),
                     .fold = if (fold != .expanded and n > C.ok_lines) try C.expand(c, n - C.ok_lines, true, "") else null,
@@ -267,10 +277,15 @@ pub fn Bash(comptime C: type) type {
             };
         }
 
+        /// Where the title's text starts: after the dot, `! ` or `Bash(`.
+        fn titleX(b: *const Block) u16 {
+            return if (b.description.len != 0) 2 else if (b.typed != null) 4 else head_x;
+        }
+
         pub fn layout(b: *Block, ctx: Ctx, width: u16) !void {
             const c = if (b.group.expanded) full(ctx) else ctx;
-            // A described title starts at column 2; `Bash(cmd)` leaves room for `)`.
-            const cols = if (b.description.len != 0) width -| 2 else width -| head_x -| 1;
+            // `Bash(cmd)` leaves room for `)`.
+            const cols = width -| titleX(b) -| @intFromBool(titleX(b) == head_x);
             if (b.preview_cols != cols) {
                 const text = if (b.description.len != 0)
                     try kit.cut(c.a, try Doc.single(c.a, b.description), cols)
@@ -346,6 +361,9 @@ pub fn Bash(comptime C: type) type {
                 var x: u16 = 2;
                 if (b.description.len != 0) {
                     x = pal.write(w, y, x, b.preview.items, .{ .fg = if (live) pal.muted else pal.text, .bold = !live });
+                } else if (b.typed != null) {
+                    _ = pal.write(w, y, x, "!", .{ .fg = pal.warning, .bold = true });
+                    x = pal.write(w, y, titleX(b), b.preview.items, .{ .fg = pal.text, .bold = true });
                 } else {
                     x = pal.write(w, y, x, "Bash", .{ .fg = if (live) pal.muted else pal.text, .bold = !live });
                     x = pal.write(w, y, x, "(", .{ .fg = pal.muted });
@@ -469,7 +487,7 @@ pub fn Bash(comptime C: type) type {
         fn selectCall(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row {
             if (j == 0) {
                 if (b.preview.items.len == 0) return null;
-                return .{ .text = b.preview.items, .x = if (b.description.len != 0) 2 else head_x, .limit = width };
+                return .{ .text = b.preview.items, .x = titleX(b), .limit = width };
             }
             const shown = commandRows(b, c);
             if (j - 1 < shown) {

@@ -442,6 +442,11 @@ pub fn event(s: *App, e: framing.Event) !void {
                     .model => |save| model_request = try o.model.request(kept.allocator(), save),
                     .config => |action| if (action == .restart) {
                         if (!s.busy()) {
+                            if (s.engine.unsent.results.items.len != 0) {
+                                s.closeOverlay();
+                                try s.view.note(i18n.of(s.view.lang).shell.unsent);
+                                break :blk .close;
+                            }
                             var next = try s.same();
                             errdefer next.free(s.a);
                             next.choice = try Commands.choice(s);
@@ -497,7 +502,9 @@ pub fn event(s: *App, e: framing.Event) !void {
                 .submit => {
                     const full = try s.editor.expand(s.a);
                     defer if (full) |text| s.a.free(text);
-                    try Commands.submit(s, full orelse s.editor.bytes.items);
+                    const text = full orelse s.editor.bytes.items;
+                    // Only Enter in the editor runs a command. Text from anywhere else is a message.
+                    if (s.editor.isCommand()) try Commands.shell(s, text) else try Commands.submit(s, text);
                 },
                 .recall => try Worker.recall(s),
                 .exit => s.quitting = true,

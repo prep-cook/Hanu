@@ -148,7 +148,7 @@ pub fn Inventory(comptime verify: anytype) type {
             for (sv.batches) |b| if (b.verified and b.published) {
                 for (b.nodes) |*n| {
                     if (n.ts_ms > (found.last orelse 0)) found.last = n.ts_ms;
-                    if (found.first == null and n.kind == .user_message) found.first = n.kind.user_message.text;
+                    if (found.first == null and n.kind == .user_message and n.kind.user_message.shell == null) found.first = n.kind.user_message.text;
                 }
             };
             if (found.last == null) found.last = sv.journal_mtime_ms;

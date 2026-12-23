@@ -9,7 +9,7 @@
 | `NodeKind` | 持久化内容 |
 |---|---|
 | `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、排除的密钥变量名（仅新会话）、模型名和系统提示词哈希 |
-| `user_message` | 文本及来源 `prompt` 或 `steer` |
+| `user_message` | 文本及来源 `prompt` 或 `steer`。[用户执行的命令](4-runtime.md#user-commands)没有文本，结果保存在 `shell` 中 |
 | `model_turn` | `model`（用于计费的模型全名）、`provider`（指定服务商时）、`effort`、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` / `interrupted` |
 | `bash_handover` | 不进入投影的闭合回执：调用 ID、任务 ID（含 epoch 和调用序号）、槽号、分支、命令哈希、超时、字节数、交接时的输出和 `handed_to_background` |
 | `tool_exec` | `call_id`、命令、可选 `description`、有效 cwd、退出、超时或取消状态，转入后台时改记 `task_id`、头尾文本、字节数、归档路径/完整性、归档不完整时的 `saved_bytes`、耗时、可选下一份 shell 快照 |
@@ -79,6 +79,8 @@ Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。�
 在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录；不在任何 Git 工作树内时，只检查 `start_dir`。将找到的第一个真实路径严格位于该根目录内的普通文件 `AGENTS.md`（允许根内符号链接，忽略逃逸到根外的符号链接）追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
 
 当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls [--cursor N]` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。每次请求都报告 `running: N`。用 `hanu task ls` 查看省略的通知。
+
+交互式运行还有一行说明，告诉模型：用户可以执行 `! command`，输出随下一条消息到达，命令没有终端。无界面模式的提示词字节不变。
 
 交互式运行会注入 `$HANU_TODO_FILE`（`working/todo.md`）及其提示词说明，无界面模式则省略。Bash 每行写入一项：`- [x]` 已完成，`- [>]` 当前，或 `- [ ]` 待办。每次 Bash 调用结算后，宿主在视图锁外最多读取 64 KiB，并保留最多 200 项。它忽略格式错误的行，并在内存中为状态变化记录时间戳。项数不变时，每项沿用同一位置旧项的时间戳，所以改写过措辞的项仍保留计时；项数变化时，每项沿用文本相同的旧项的时间戳。导航对账（`/clear`、`/rewind`、`/branch`）在同谱系与跨谱系路径上都会移除 `working/todo.md` 并清空 TUI 计划。计划从不进入模型上下文。
 

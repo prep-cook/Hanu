@@ -196,6 +196,44 @@ test "the command is cut to one line and the elbow keeps wide and combining glyp
     }
 }
 
+test "a command the user typed stands alone, shows its last lines live, and says when it asked for a password" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const c: Ctx = .{ .gpa = a, .a = a, .pal = theme.palette(.main), .fold = .live };
+    const words = &i18n.of(.en).shell;
+    var b = try testBash(a, "gh auth login --web", .running, 9);
+    b.typed = .unsent;
+    const live = try render(a, &b, c, 60);
+    try t.expectEqualStrings("● ! gh auth login --web", live[0]);
+    try t.expectEqualStrings("  ⎿  row-5", live[1]);
+    try t.expectEqualStrings("     row-9", live[5]);
+    try t.expectEqual(7, live.len);
+    const w = try testWindow(a, 60, 1);
+    try paint(&b, c, w, 0, 0);
+    try t.expectEqualDeep(c.pal.warning, w.readCell(2, 0).?.style.fg);
+    b.state = .ok;
+    try t.expectEqual(null, mem.find(u8, try mem.join(a, "\n", try render(a, &b, c, 60)), words.password));
+    b.state = .failed;
+    b.code = 1;
+    try t.expectEqual(null, mem.find(u8, try mem.join(a, "\n", try render(a, &b, c, 60)), words.password));
+    // Only the rows on screen count: a password line, then the same one folded away.
+    for ([_][]const u8{ "sudo: a Password is required\n", "sudo: a Password is required\n" ++ "x\nx\nx\nx\nx\nx\n", "pretty terminal\n" }, [_]bool{ true, false, false }) |text, shown| {
+        var asked = try testBash(a, "sudo true", .failed, 0);
+        asked.typed = .unsent;
+        asked.code = 1;
+        try asked.doc.replace(a, text);
+        const cell = try render(a, &asked, c, 60);
+        try t.expectEqual(shown, mem.eql(u8, words.password, mem.trimStart(u8, cell[cell.len - 2], " ")));
+    }
+    // Never folded into a group with the model's calls.
+    var list = [_]Block{ try testBash(a, "one", .ok, 1), try testBash(a, "two", .ok, 1), b, try testBash(a, "three", .ok, 1), try testBash(a, "four", .ok, 1) };
+    foldGroups(&list, false, .committed);
+    try t.expect(list[2].group.role == .none);
+    for ([_]usize{ 0, 3 }) |i| try t.expectEqual(2, list[i].group.calls);
+}
+
 test "a described call shows its description, then `$ cmd` cut at three lines, then the output" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

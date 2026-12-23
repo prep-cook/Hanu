@@ -58,7 +58,7 @@ pub fn build(a: std.mem.Allocator, start_dir: []const u8, os: []const u8, shell:
     } else try out.append(a, '?');
     try out.print(a, "\nos: {s}\nshell: {s}\n\n{s}\n\n", .{ os, shell, instruction });
     switch (opts.mode) {
-        .interactive => try out.appendSlice(a, "Keep your plan in $HANU_TODO_FILE, one item per line: \"- [x] done\", \"- [>] current\", \"- [ ] pending\".\n\n"),
+        .interactive => try out.appendSlice(a, "Keep your plan in $HANU_TODO_FILE, one item per line: \"- [x] done\", \"- [>] current\", \"- [ ] pending\".\n\nThe user can run a command here by typing `! command`, e.g. `! gh auth login --web`; you see its output with their next message. It has no terminal: for passwords or full-screen programs, ask them to use another terminal.\n\n"),
         .unattended => try out.appendSlice(a, "This run is unattended: no one will reply until it ends. Do the task now; do not stop to ask for approval.\n\n"),
         .steerable => {},
     }

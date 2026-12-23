@@ -403,14 +403,14 @@ test "hard limits block before consuming input, with time then cost then turns p
     try t.expect(r.session.meta.status == .blocked and r.session.meta.head == .root and !r.session.active);
 }
 
-const TestPeer = struct {
+pub const TestPeer = struct {
     const t = std.testing;
 
-    fn receive(listener: *Io.net.Server, a: A, items: []const u8) ![]const u8 {
+    pub fn receive(listener: *Io.net.Server, a: A, items: []const u8) ![]const u8 {
         return respond(listener, a, .ok, items);
     }
 
-    fn respond(listener: *Io.net.Server, a: A, status: std.http.Status, items: []const u8) ![]const u8 {
+    pub fn respond(listener: *Io.net.Server, a: A, status: std.http.Status, items: []const u8) ![]const u8 {
         const stream = try listener.accept(t.io);
         defer stream.close(t.io);
         var in: [8192]u8 = undefined;
@@ -1503,7 +1503,7 @@ test "a watch that ran and then lost its status is unknown, not spawn_failed" {
     try t.expect(r.session.unknown() and r.session.meta.pending_bg.len == 1);
 }
 
-const test_advisor: Options = .{
+pub const test_advisor: Options = .{
     .link = .{ .url = "http://fixture.invalid", .key = "" },
     .model = "fixture",
     .session_id = "local",
@@ -1535,7 +1535,7 @@ test "failed settlement retains joined receipt; spawn_failed publishes and slot 
     const sampled = slot.result.?.finish;
     try t.expectEqual(0, r.queue.completions(t.io).ready);
     try t.expect(r.session.meta.pending_bg.len == 1 and std.meta.eql(token, r.session.local.get(0).?));
-    try t.expectError(error.TurnActive, r.session.acknowledgeEffects());
+    try t.expectError(error.TurnActive, r.session.acknowledgeEffects(&.{}));
     slot.result.?.exit_code = null;
     try t.expect(try r.drainBackground());
     try t.expectEqual(.spawn_failed, (try r.session.tree().get(r.session.meta.head)).kind.background_result.status);
@@ -3424,6 +3424,7 @@ test "session instructions stay fixed across turns and only interactive runs exp
         const line = "This run is unattended: no one will reply until it ends. Do the task now; do not stop to ask for approval.";
         try t.expectEqual(@as(usize, @intFromBool(!interactive)), std.mem.count(u8, first, line));
         try t.expectEqual(interactive, std.mem.find(u8, first, "HANU_TODO_FILE") != null);
+        try t.expectEqual(interactive, std.mem.find(u8, first, "by typing `! command`") != null);
         try t.expectEqualStrings(first, try requestInstructions(&r, &listener, a));
 
         const g = try r.session.begin(a, .human);

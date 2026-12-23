@@ -85,10 +85,11 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8, edi
     var storage: [3]kit.Hint = undefined;
     var hints: std.ArrayList(kit.Hint) = .initBuffer(&storage);
     const draft = editor.bytes.items;
+    const shell = editor.isCommand();
     if (draft.len != 0) {
         if (mem.startsWith(u8, mem.trimStart(u8, draft, &std.ascii.whitespace), "/")) return;
-        if (!m.isBlank(draft) and draft.len + editor.extra <= Editor.limit and s.unknown_effects == 0 and s.unknown_bg == 0 and dock.unknown == 0 and s.queued < s.steering.items.len)
-            hints.appendAssumeCapacity(.{ .text = if (busy) words.enqueue else words.send, .key = .{ .codepoint = v.Key.enter } });
+        if (!m.isBlank(if (shell) draft[1..] else draft) and !(shell and busy) and draft.len + editor.extra <= Editor.limit and s.unknown_effects == 0 and s.unknown_bg == 0 and dock.unknown == 0 and s.queued < s.steering.items.len)
+            hints.appendAssumeCapacity(.{ .text = if (shell) i18n.of(s.lang).shell.run else if (busy) words.enqueue else words.send, .key = .{ .codepoint = v.Key.enter } });
         hints.appendAssumeCapacity(.{ .text = words.newline, .key = .{ .codepoint = v.Key.enter, .mods = .{ .alt = true } } });
     }
     const progress: kit.Hint = .{ .text = words.progress, .key = kit.ctrl('t') };
@@ -134,7 +135,8 @@ fn draftLayout(s: *View, a: A, ed: *Doc, width: u16, editor: *const Editor) !usi
 fn composer(s: *View, a: A, cols: u16, height: u16, editor: *const Editor, paint: ?v.Window) !u16 {
     const pal = s.palette();
     var ed: Doc = .{};
-    const prompt: u16 = if (cols > 2) 2 else 0;
+    // The `!` of a command takes the prompt mark's place.
+    const prompt: u16 = if (cols > 2 and !editor.isCommand()) 2 else 0;
     const ew = cols - prompt;
     // An empty draft takes one row. Don't allocate for each wheel step.
     const empty = paint == null and editor.bytes.items.len == 0;
@@ -170,6 +172,7 @@ fn composer(s: *View, a: A, cols: u16, height: u16, editor: *const Editor, paint
         .bg = pal.composer_bg,
         .bold = true,
     });
+    if (editor.isCommand() and from == 0) _ = pal.write(w, y, 0, "!", .{ .fg = pal.warning, .bg = pal.composer_bg, .bold = true });
     if (editor.bytes.items.len == 0) {
         const words = &i18n.of(s.lang).chat;
         const label = if (busy) words.queue else words.message;
@@ -350,7 +353,7 @@ fn hasStatus(s: *const View, dock: Dock) bool {
         (dock.rows == 0 and dock.count != dock.unknown);
 }
 
-const Input = struct { searching: bool = false, popup: bool = false };
+const Input = struct { searching: bool = false, popup: bool = false, command: bool = false };
 
 pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, input: Input) !void {
     const chat = &i18n.of(s.lang).chat;
@@ -378,10 +381,10 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
         break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ if (s.status == .blocked) i18n.of(s.lang).viewer.blocked else i18n.of(s.lang).viewer.error_state, try Doc.single(a, s.problem.items) });
     } else if (s.status == .working) blk: {
         accent = pal.warning;
-        if (s.running) |i| {
+        if (s.running) |i| if (!s.turn.command) {
             if (try runningLabel(s, a, &s.blocks.items[i])) |label| break :blk try a.print("{s} {s}", .{ spinner, label });
-        }
-        break :blk try a.print("{s} {s}" ++ kit.glyph.ellipsis, .{ spinner, i18n.of(s.lang).turn.live[s.turn.verb] });
+        };
+        break :blk try a.print("{s} {s}" ++ kit.glyph.ellipsis, .{ spinner, if (s.turn.command) i18n.of(s.lang).shell.running else i18n.of(s.lang).turn.live[s.turn.verb] });
     } else "";
     const busy = s.status == .working and s.retry_at == 0 and !warning;
     const words = &i18n.of(s.lang).turn;
@@ -412,7 +415,10 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
         if (plan.len != 0) space -|= 3 + theme.width(plan);
         if (item.len != 0) space -|= 3 + theme.width(item);
         const elapsed: u64 = @intCast(@max(0, tick - s.began));
-        const detail = try s.turn.detail(a, words, try Doc.single(a, s.effort), elapsed, space);
+        const detail = if (s.turn.command)
+            (if (elapsed < 5000) "" else try a.print(" ({s})", .{try @import("turn_status.zig").duration(a, elapsed, words)}))
+        else
+            try s.turn.detail(a, words, try Doc.single(a, s.effort), elapsed, space);
         if (theme.width(detail) <= counter_room) used = kit.dim(pal, room, y, used, detail);
     }
     for (keys) |key| {
@@ -436,6 +442,10 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
             if (used != 0) used = kit.separator(pal, left, y, used, .default);
             used = pal.write(left, y, used, hint, .{ .fg = if (action) pal.muted else pal.focus });
         }
+    }
+    if (input.command and hint.len == 0) {
+        if (used != 0) used = kit.separator(pal, left, y, used, .default);
+        used = kit.dim(pal, left, y, used, i18n.of(s.lang).shell.hint);
     }
     // The plan while busy, after everything above: errors, retries and
     // pending effects replace the busy state and with it this segment.
@@ -470,7 +480,8 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
     const edge = rule - popup;
     const bare = Dock.layout(edge, s, s.steering.len, 1);
     const with_status = Dock.layout(edge, s, s.steering.len, 2);
-    const status = edge >= 2 and (hasStatus(s, bare) or hasStatus(s, with_status));
+    const shell = editor.isCommand() and s.status != .working;
+    const status = edge >= 2 and (shell or hasStatus(s, bare) or hasStatus(s, with_status));
     var dock = if (status) with_status else bare;
     dock.commands = draft.len == 0 and editor.search == null;
     const status_y: ?u16 = if (status) dock.top - 1 else null;
@@ -483,7 +494,7 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
     const above = status_y orelse dock.top;
     const search = Search.layout(editor, above);
     const limit = if (search.top != 0) search.top else above;
-    return .{ .popup = popup, .input = .{ .popup = active, .searching = editor.search != null }, .dock = dock, .status_y = status_y, .squeezed = squeezed, .search = search, .limit = if (height == 1) 0 else limit };
+    return .{ .popup = popup, .input = .{ .popup = active, .searching = editor.search != null, .command = shell }, .dock = dock, .status_y = status_y, .squeezed = squeezed, .search = search, .limit = if (height == 1) 0 else limit };
 }
 
 /// A click on a command completes it like Tab. It never runs one: the first

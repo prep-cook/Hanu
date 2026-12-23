@@ -550,11 +550,14 @@ pub fn PanelIO(comptime App: type) type {
                     else => break :check .damaged,
                 };
             } orelse {
-                // As in /tui: replacing the process would kill the running command.
-                if (!try Worker.joinFinished(s) or s.worker != null) {
+                // As in /tui: replacing the process would kill the running command
+                // and lose the output of a user's command.
+                const running = !try Worker.joinFinished(s) or s.worker != null;
+                if (running or s.engine.unsent.results.items.len != 0) {
                     try s.view.mutex.lock(s.io);
                     defer s.view.mutex.unlock(s.io);
-                    return s.view.showFeedback(i18n.of(s.view.lang).tui.turn);
+                    const words = i18n.of(s.view.lang);
+                    return s.view.showFeedback(if (running) words.tui.turn else words.shell.unsent);
                 }
                 const id = try s.a.dupe(u8, p.id);
                 errdefer s.a.free(id);

@@ -133,7 +133,7 @@ pub fn Controls(comptime Runtime: type) type {
                     if (!r.session.unknown()) return r.report(.{ .diagnostic = "No pending effects to acknowledge" });
                     if (r.slots.ids.count() != 0) return r.report(.{ .diagnostic = "Unsettled background receipts; reopen before /ack-effects" });
                     Tasks.disarm(r);
-                    const cleared = try r.session.acknowledgeEffects();
+                    const cleared = try r.session.acknowledgeEffects(r.unsent.results.items);
                     r.slots.deinit();
                     Tasks.refreshTasks(r);
                     r.link.reset();
@@ -225,7 +225,9 @@ pub fn Controls(comptime Runtime: type) type {
                 }
                 r.control_generation += 1;
             }
+            const moved = navigate and (target.head != r.session.meta.head or !std.mem.eql(u8, target.branch, r.session.meta.branch));
             const view = try r.session.selectHead(target.branch, target.head, joined);
+            if (moved) r.unsent.clear();
             if (navigate) Files.clearTodo(r);
             r.link.reset();
             if (target.action != .cancel or !r.opts.interactive or r.exiting.load(.acquire)) dropSteering(r);

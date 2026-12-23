@@ -3072,6 +3072,12 @@ test "/resume opens no other session while a turn runs, and does once it ends" {
         try t.expectEqualStrings("other", s.overlay.?.sessions.index.chosen().?.id);
     }
     s.worker = null;
+    // Nor while the output of a user's command waits for a message.
+    try r.unsent.results.append(r.unsent.mem.allocator(), .{ .call_id = "user", .command = "true", .effective_cwd = "/", .head_tail_output = "" });
+    try s.decoder.feed(&s, "\r");
+    try t.expect(!s.quitting and s.next == null);
+    try t.expectEqualStrings(i18n.of(s.view.lang).shell.unsent, s.view.feedback.items);
+    r.unsent.clear();
     try s.decoder.feed(&s, "\r");
     try t.expect(s.quitting);
     try t.expectEqualStrings("other", s.next.?.id);
@@ -6139,4 +6145,129 @@ test "/resume clicks: the 500 ms guard outlasts a filter typed between two click
     PanelClicks.ms += 500;
     try app.event(.{ .mouse = back });
     try t.expect(hits.press != null);
+}
+
+test "only Enter in the editor runs `!`; a leading space, a hidden paste, a queued draft and the command line send text" {
+    const t = std.testing;
+    const Trace = struct {
+        app: *App,
+        users: std.ArrayList(u8) = .empty,
+
+        fn receive(ptr: *anyopaque, e: rt.Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (e == .user) try self.users.print(t.allocator, "{s}|", .{e.user});
+            if (e == .connecting) return error.StopBeforeTransport;
+            try Worker.observe(self.app, e);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var opts = edit_opts;
+    opts.link.key = "fixture";
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    var trace: Trace = .{ .app = &s };
+    defer trace.users.deinit(t.allocator);
+    r.observer = .{ .ptr = &trace, .receive = Trace.receive };
+
+    const pasted = "! touch pasted" ++ comptime rep("\n", 20);
+    const hidden = "touch hidden" ++ comptime rep("\n", 20);
+    for ([_][]const u8{ " ! touch space\r", "\x1b[200~" ++ pasted ++ "\x1b[201~\r", "!\x1b[200~" ++ hidden ++ "\x1b[201~\r" }) |typed| {
+        try s.decoder.feed(&s, typed);
+        s.worker.?.await(t.io);
+        try t.expect(try Worker.joinFinished(&s));
+    }
+    s.initial = "! touch argument";
+    try s.decoder.feed(&s, "x");
+    s.worker.?.await(t.io);
+    try t.expect(try Worker.joinFinished(&s));
+    try t.expectEqualStrings(" ! touch space|" ++ pasted ++ "|!" ++ hidden ++ "|! touch argument|", trace.users.items);
+    try t.expectEqual(0, r.unsent.results.items.len);
+    s.editor.clear(s.a);
+
+    // Nothing to run: the draft stays.
+    try s.decoder.feed(&s, "!  \r");
+    try t.expect(s.worker == null);
+    try t.expectEqualStrings("!  ", s.editor.bytes.items);
+    s.editor.clear(s.a);
+
+    // Refused while a turn runs, with the draft kept and nothing queued.
+    s.worker = .{ .any_future = null, .result = {} };
+    s.finished.store(false, .release);
+    try s.decoder.feed(&s, "! echo ran\r");
+    try t.expectEqualStrings("! echo ran", s.editor.bytes.items);
+    try t.expectEqualStrings(i18n.of(.en).shell.busy, s.view.hint.items);
+    try t.expect(r.queue.popCommandMatching(s.io, .all) == null);
+    s.worker = null;
+
+    try s.decoder.feed(&s, "\r");
+    s.worker.?.await(t.io);
+    try t.expect(try Worker.joinFinished(&s));
+    try t.expect(s.editor.bytes.items.len == 0 and s.view.status == .idle);
+    try t.expectEqualStrings("! echo ran", s.editor.history.items[s.editor.history.items.len - 1]);
+    try t.expectEqualStrings("echo ran", r.unsent.results.items[0].command);
+    const cell = &s.view.blocks.items[s.view.blocks.items.len - 1];
+    try t.expect(cell.typed == .unsent and cell.state == .ok);
+    // It is out of a later cancel's reach, and /tui must not lose it.
+    projection.dropUnpublished(&s.view);
+    try t.expectEqual(.bash, s.view.blocks.items[s.view.blocks.items.len - 1].kind);
+    try t.expectEqualStrings(i18n.of(.en).shell.unsent, (try Commands.unsettled(&s)).?);
+    // Nor may a restart from /config.
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    const config = &s.overlay.?.settings.config;
+    config.rows = &.{.{ .key = "transport", .value = "sse", .source = "user" }};
+    config.mode = .restart;
+    config.net.restart = true;
+    config.net.visible = true;
+    try s.decoder.feed(&s, "\r");
+    try t.expect(!s.quitting and s.next == null and s.overlay == null);
+    try t.expectEqualStrings(i18n.of(.en).shell.unsent, s.view.hint.items);
+
+    // 32 wait: the next one is refused with its draft.
+    try r.unsent.results.appendNTimes(r.unsent.mem.allocator(), r.unsent.results.items[0], 31);
+    try s.decoder.feed(&s, "! true\r");
+    try t.expect(s.worker == null);
+    try t.expectEqualStrings("! true", s.editor.bytes.items);
+    try t.expectEqualStrings(i18n.of(.en).shell.unsent, s.view.hint.items);
+
+    // Leaving the branch drops them, and the screen says so.
+    try r.post(.{ .branch = .{ .name = "other" } });
+    try r.drainCommands();
+    try t.expectEqual(0, r.unsent.results.items.len);
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, i18n.of(.en).shell.dropped));
+}
+
+test "a command being typed shows `!` for the prompt, what Enter does and where passwords go" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    try s.editor.set(s.a, "! ls 界");
+    for ([_]u16{ 120, 60 }) |cols| for (std.enums.values(i18n.Language)) |lang| {
+        s.view.lang = lang;
+        const words = &i18n.of(lang).shell;
+        const win = try Frame.sheet(a, cols, 16);
+        try chrome.render(&s.view, a, win, &s.editor);
+        try t.expectEqualStrings("! ls 界", try screenRow(a, win, 13));
+        try t.expectEqualDeep(s.view.palette().warning, win.readCell(0, 13).?.style.fg);
+        try t.expect(std.mem.find(u8, try screenRow(a, win, 15), words.run) != null);
+        const status = try screenRow(a, win, 11);
+        try t.expect(std.mem.find(u8, status, words.hint) != null);
+    };
+    s.view.status = .working;
+    const win = try Frame.sheet(a, 120, 16);
+    try chrome.render(&s.view, a, win, &s.editor);
+    for (0..16) |y| {
+        const row = try screenRow(a, win, @intCast(y));
+        for ([_][]const u8{ i18n.of(s.view.lang).shell.run, i18n.of(s.view.lang).shell.hint }) |text| try t.expect(std.mem.find(u8, row, text) == null);
+    }
 }

@@ -527,6 +527,7 @@ pub const strings: Strings = .{
             .{ .title = "发送与队列", .rows = &.{
                 .{ .key = "Enter", .about = "发送" },
                 .{ .key = "Alt+Enter / Shift+Enter", .about = "换行" },
+                .{ .key = "! 命令", .about = "执行命令，输出会发给模型" },
                 .{ .key = "Esc / Ctrl+C", .about = "忙碌时取消，并暂停未发送的输入" },
                 .{ .key = "Ctrl+B", .about = "将正在执行的 Bash 命令转到后台" },
                 .{ .key = "Alt+↑", .about = "编辑最新的队列输入（限空白草稿）" },
@@ -696,6 +697,15 @@ pub const strings: Strings = .{
         .stopped = "已停止",
         .cancel_failed = "取消失败",
         .already_finished = "已结束",
+    },
+    .shell = .{
+        .hint = "输出会发给模型 · 不支持输入密码",
+        .password = "不支持输入密码",
+        .run = "Enter 执行",
+        .running = "执行中",
+        .busy = "这一轮结束后才能执行命令",
+        .unsent = "命令输出尚未发送，请先发送消息",
+        .dropped = "未发送的命令输出已丢弃。",
     },
     .setup = .{
         .welcome = "欢迎使用 Hanu",

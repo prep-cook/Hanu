@@ -66,7 +66,7 @@ pub const Tree = struct {
 /// What a step did: its user message, else its first command or the start of
 /// its answer.
 fn summary(a: A, batch: []const m.EventNode) ![]const u8 {
-    for (batch) |n| if (n.kind == .user_message) return line(a, n.kind.user_message.text);
+    for (batch) |n| if (n.kind == .user_message and n.kind.user_message.shell == null) return line(a, n.kind.user_message.text);
     for (batch) |n| if (n.kind == .model_turn) {
         const turn = n.kind.model_turn;
         if (turn.tool_calls.len != 0) return line(a, try a.print("$ {s}", .{std.mem.trim(u8, turn.tool_calls[0].args.command, blank)}));

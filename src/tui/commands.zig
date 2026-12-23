@@ -147,6 +147,19 @@ pub fn Commands(comptime App: type) type {
             try ui.copyDoc(&doc, doc.text.items);
         }
 
+        /// Run `!COMMAND`. A refusal keeps the draft.
+        pub fn shell(s: *App, raw: []const u8) !void {
+            const command = std.mem.trim(u8, raw[1..], &std.ascii.whitespace);
+            if (command.len == 0) return;
+            const words = &i18n.of(s.view.lang).shell;
+            if (raw.len > Editor.limit) return s.note(s.view.words().too_long);
+            if (!try Worker.joinFinished(s) or s.worker != null) return s.note(words.busy);
+            s.engine.checkShell() catch |err| return if (err == error.UnsentFull) s.note(words.unsent) else Worker.refusal(s, err);
+            try Worker.startTurn(s, null, command);
+            try s.editor.remember(s.a, raw);
+            s.editor.clear(s.a);
+        }
+
         pub fn submit(s: *App, raw: []const u8) !void {
             if (m.isBlank(raw)) return;
             const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
@@ -320,6 +333,7 @@ pub fn Commands(comptime App: type) type {
         pub fn unsettled(s: *App) !?[]const u8 {
             const words = &i18n.of(s.view.lang).tui;
             if (!try Worker.joinFinished(s) or s.worker != null) return words.turn;
+            if (s.engine.unsent.results.items.len != 0) return i18n.of(s.view.lang).shell.unsent;
             if (s.engine.steered != 0 or s.engine.mail().tail != 0) return words.queued;
             if (s.engine.readiness().pending != 0 or s.engine.canAutoWake()) return words.tasks;
             return null;

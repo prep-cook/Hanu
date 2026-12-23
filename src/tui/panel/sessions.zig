@@ -105,7 +105,7 @@ pub fn showTranscript(s: *Sessions, project: []const u8, id: []const u8, tv: *Vi
 pub fn previewFacts(s: *const Sessions, a: A, e: *const Index.Entry, nodes: []const *const m.EventNode) ![]const u8 {
     var n: usize = 0;
     for (nodes) |node| switch (node.kind) {
-        .user_message => n += 1,
+        .user_message => |u| n += @intFromBool(u.shell == null),
         .model_turn => |t| n += @intFromBool(t.assistant_text.len != 0),
         else => {},
     };

@@ -69,6 +69,8 @@ pub const Block = struct {
     doc: Doc = .{},
     id: []const u8 = "",
     cmd: []const u8 = "",
+    /// The user ran it with `!`; `unsent` until a message carries its output.
+    typed: ?enum { unsent, sent } = null,
     /// The call's `description`, its title instead of `Bash(cmd)` when set.
     description: []const u8 = "",
     /// The command under a described title, filled when first shown.
@@ -290,7 +292,7 @@ pub const Label = struct { text: []const u8, style: v.Style, hint: ?Hint = null 
 pub const Hint = union(enum) { fold, logs, thinking, group: *const Block };
 
 /// Output rows below a Bash header. Rows are document rows: the first `head`,
-/// then the fold line, then the last `tail`. A label takes the elbow row.
+/// then the fold line, then the last `tail` and a note. A label takes the elbow row.
 pub const Body = struct {
     /// Which call a label speaks of, before it on the label row.
     step: ?Label = null,
@@ -298,13 +300,14 @@ pub const Body = struct {
     head: usize = 0,
     fold: ?Label = null,
     tail: usize = 0,
+    note: ?Label = null,
     text: v.Style = .{},
     elbow: bool = true,
     /// Rows take their style from the diff sign that starts their line.
     diff: bool = false,
 
     pub fn count(p: Body) usize {
-        return @intFromBool(p.label != null) + p.head + @intFromBool(p.fold != null) + p.tail;
+        return @intFromBool(p.label != null) + p.head + @intFromBool(p.fold != null) + p.tail + @intFromBool(p.note != null);
     }
 };
 
@@ -334,6 +337,10 @@ pub fn paintBody(c: Ctx, w: v.Window, y: u16, d: *const Doc, p: Body, row: usize
             return;
         }
         k -= 1;
+    }
+    if (k == p.tail) {
+        _ = pal.write(out, y, 0, p.note.?.text, p.note.?.style);
+        return;
     }
     docRow(c, out, y, d, p, docLines(d) - p.tail + k);
 }
@@ -375,6 +382,7 @@ pub fn selectBody(d: *const Doc, p: Body, row_: usize, width: u16) ?Selection.Ro
             if (k == 0) return null;
             k -= 1;
         }
+        if (k == p.tail) return null;
         row = docLines(d) - p.tail + k;
         joined = k != 0 or (p.fold == null and p.head + p.tail == docLines(d));
     }

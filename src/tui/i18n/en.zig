@@ -513,6 +513,7 @@ pub const strings: Strings = .{
             .{ .title = "Send & queue", .rows = &.{
                 .{ .key = "Enter", .about = "send" },
                 .{ .key = "Alt+Enter / Shift+Enter", .about = "new line" },
+                .{ .key = "! command", .about = "run a command here; the output is saved and sent to the model" },
                 .{ .key = "Esc / Ctrl+C", .about = "cancel when busy, pausing unsent inputs" },
                 .{ .key = "Ctrl+B", .about = "move the running Bash command to the background" },
                 .{ .key = "Alt+↑", .about = "edit newest queued input (on an empty draft)" },
@@ -682,6 +683,15 @@ pub const strings: Strings = .{
         .stopped = "stopped",
         .cancel_failed = "cancel failed",
         .already_finished = "already finished",
+    },
+    .shell = .{
+        .hint = "Output goes to the model · no password input",
+        .password = "Password input is not supported",
+        .run = "Enter run",
+        .running = "Running",
+        .busy = "Run the command when the current turn ends",
+        .unsent = "Command output is waiting. Send a message first",
+        .dropped = "Unsent command output was discarded. ",
     },
     .setup = .{
         .welcome = "Welcome to Hanu",

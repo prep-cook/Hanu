@@ -940,8 +940,8 @@ test "/help: headings, keys and one description column inside the margins at 120
                 rows += 1;
             }
         }
-        try t.expectEqual(@as(usize, if (full) 22 else 21), rows);
-        try t.expectEqualStrings("Ctrl+B", words.help.groups[0].rows[3].key);
+        try t.expectEqual(@as(usize, if (full) 23 else 22), rows);
+        try t.expectEqualStrings("Ctrl+B", words.help.groups[0].rows[4].key);
         // The warning in its colour, after the glyph.
         const warn = for (2..59) |y| {
             if (std.mem.startsWith(u8, try screenRow(a, w, @intCast(y)), "  " ++ kit.glyph.warn ++ " ")) break @as(u16, @intCast(y));

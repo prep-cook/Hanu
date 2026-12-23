@@ -527,6 +527,7 @@ pub const strings: Strings = .{
             .{ .title = "傳送與佇列", .rows = &.{
                 .{ .key = "Enter", .about = "傳送" },
                 .{ .key = "Alt+Enter / Shift+Enter", .about = "換行" },
+                .{ .key = "! 命令", .about = "執行命令，輸出會傳給模型" },
                 .{ .key = "Esc / Ctrl+C", .about = "忙碌時取消，並暫停未送出的輸入" },
                 .{ .key = "Ctrl+B", .about = "將執行中的 Bash 命令移到背景" },
                 .{ .key = "Alt+↑", .about = "編輯最新的佇列輸入（限空白草稿）" },
@@ -696,6 +697,15 @@ pub const strings: Strings = .{
         .stopped = "已停止",
         .cancel_failed = "取消失敗",
         .already_finished = "已結束",
+    },
+    .shell = .{
+        .hint = "輸出會傳給模型 · 不支援輸入密碼",
+        .password = "不支援輸入密碼",
+        .run = "Enter 執行",
+        .running = "執行中",
+        .busy = "這一輪結束後才能執行命令",
+        .unsent = "命令輸出尚未傳送，請先傳送訊息",
+        .dropped = "未傳送的命令輸出已捨棄。",
     },
     .setup = .{
         .welcome = "歡迎使用 Hanu",
