@@ -154,10 +154,11 @@ fn collection(a: A, root: Value, key: Text, entries: []const Panel.Entry, saving
     return std.json.Stringify.valueAlloc(a, obj, .{});
 }
 
-fn readOriginal(ctx: *const connection.Context, tmp: A, target: config.files.Target, expected: ?[32]u8, raw: *?Text) !Value {
-    _ = try config.explain(tmp, ctx.io, ctx.project, ctx.env, .{ .target = target, .flags = ctx.flags, .target_bytes = raw });
-    if (!std.meta.eql(expected, config.version(raw.*))) return error.FileChanged;
-    return json(tmp, raw.* orelse "{}");
+fn readOriginal(ctx: *const connection.Context, tmp: A, options: config.ExplainOptions, expected: ?[32]u8) !Value {
+    _ = try config.explain(tmp, ctx.io, ctx.project, ctx.env, options);
+    const raw = options.target_bytes.?.*;
+    if (!std.meta.eql(expected, config.version(raw))) return error.FileChanged;
+    return json(tmp, raw orelse "{}");
 }
 
 fn apply(ptr: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
@@ -178,7 +179,7 @@ fn apply(ptr: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
         var changes = try tmp.alloc(config.Edit.Change, req.changes.len + @intFromBool(net.edit != null));
         var original: ?Value = null;
         if (net.edit) |staged| {
-            original = try readOriginal(ctx, tmp, target, req.version, &raw);
+            original = try readOriginal(ctx, tmp, options, req.version);
             const before = try std.json.Stringify.valueAlloc(tmp, original.?.object.get("providers"), .{});
             const after = try connection.providers(tmp, raw orelse "{}", original.?, staged);
             changes[req.changes.len] = .{ .name = "providers", .text = after.text };
@@ -203,7 +204,7 @@ fn apply(ptr: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                     for (entries, indices) |e, *index| index.* = e.saved_index;
                     dst.path_indices = indices;
                 }
-                if (original == null) original = try readOriginal(ctx, tmp, target, req.version, &raw);
+                if (original == null) original = try readOriginal(ctx, tmp, options, req.version);
                 const before = try std.json.Stringify.valueAlloc(tmp, original.?.object.get(change.key), .{});
                 dst.text = try collection(tmp, original.?, change.key, entries, req.action == .save);
                 for (config.keys, 0..) |k, i| if (std.mem.eql(u8, k.name, change.key)) {
