@@ -45,12 +45,12 @@ hanu setup                              # 修改外观、服务商、密钥或�
 
 输入请求后按 `Enter`。`Esc` 取消当前轮次，`/help` 查看按键，`/exit` 退出。
 
-`hanu -c` 继续上一个会话。对话中 `/model` 切换模型或服务商，`/tui fullscreen` 进入全屏。已有 `credentials` 文件时，向导也不会自动打开。
+`hanu -c` 继续上一个会话。对话中 `/model` 切换模型，按 `Tab` 切换服务商；`/tui fullscreen` 进入全屏。已有 `credentials` 文件时，向导也不会自动打开。
 
 <table>
 <tr>
 <td width="50%" valign="top"><img src="docs/assets/setup.zh-CN.png" alt="hanu setup 的第一屏：选择自动、深色或浅色外观，下方有预览"></td>
-<td width="50%" valign="top"><img src="docs/assets/model.zh-CN.png" alt="/model 选择器列出 OpenAI 和 Anthropic 模型的上下文与价格，并可调整推理强度"></td>
+<td width="50%" valign="top"><img src="docs/assets/model.zh-CN.png" alt="/model 选择器：可切换 OpenAI 和 Anthropic，列出模型的上下文与价格，并可调整推理强度"></td>
 </tr>
 </table>
 
