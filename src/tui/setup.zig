@@ -38,6 +38,11 @@ pub const Service = enum {
     fn asksUrl(s: Service) bool {
         return s == .compatible or s == .glm or s == .kimi;
     }
+
+    /// The same in every language, like the names in the config.
+    pub fn label(s: Service) Text {
+        return i18n.of(.en).setup.services[@backingInt(s)];
+    }
 };
 
 /// What is configured for one service when setup opens.

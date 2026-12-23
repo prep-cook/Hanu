@@ -82,8 +82,8 @@ with Lab('red', reply) as red, Lab('blue', reply) as blue:
     with Terminal('named-picker', []) as t:
         os.write(t.fd, b'/model\r')
         see(t, 'Switch model')
-        os.write(t.fd, b'\x1b[B')
-        see(t, 'Conversation preserved; restart required')
+        os.write(t.fd, b'\t')
+        see(t, 'Conversation preserved')
         os.write(t.fd, b'q')
         see(t, 'Message Hanu')
     red.model = 'vendor/x'
@@ -313,7 +313,7 @@ touch $1.ok
     red.wires.clear(), blue.wires.clear()
     with Terminal('gateways', ['--model', 'x', '--effort', 'low']) as t:
         t.submit('one')
-        keys(t, b'/model local/x\r', 'Conversation preserved; restart required')
+        keys(t, b'/model local/x\r', 'Conversation preserved')
         restarts(t, b']s')
         see(t, 'one')  # the conversation is back
         assert json.loads(config.read_text())['model'] == 'local/x'
@@ -325,11 +325,13 @@ touch $1.ok
         assert any('cost $0.000026 ' in row for row in rows), rows
         close(t)
         # Enter also makes it the default, and the launch's own --model no longer decides.
-        keys(t, b'/model other/x\r', 'Conversation preserved; restart required')
+        # The list holds the running provider's models; Tab shows the next one's.
+        assert not any('other/x' in row for row in keys(t, b'/model\r', 'Model  1/1'))
+        assert not any('other/x' in row for row in keys(t, b'\t', 'Conversation preserved'))
         restarts(t, b'\r')
         assert json.loads(config.read_text())['model'] == 'other/x'
         t.submit('three')
-        keys(t, b'/model x\r', 'Conversation preserved; restart required')
+        keys(t, b'/model x\r', 'Conversation preserved')
         restarts(t, b's')
         t.submit('four')
         # The same gateway stays in this process.
@@ -360,11 +362,11 @@ touch $1.ok
     os.environ['BLUE_KEY'] = ''
     with Terminal('refused', []) as t:
         keys(t, b'/model\r', 'Switch model')
-        keys(t, b'q/model local/x\r', 'Conversation preserved; restart required')
+        keys(t, b'q/model local/x\r', 'Conversation preserved')
         keys(t, b'\r', 'local has no key. Set BLUE_KEY')
         keys(t, b'\x1b', 'Message Hanu')
         t.submit('busy', 'working')
-        keys(t, b'/model other/x\r', 'Conversation preserved; restart required')
+        keys(t, b'/model other/x\r', 'Conversation preserved')
         keys(t, b'\r', 'Cannot switch until the turn ends')
         at = len(t.raw)
         hold.touch()
@@ -399,8 +401,11 @@ touch $1.ok
             assert not credentials.exists() and config.read_bytes() == before
             keys(t, b'\r', 'Restart now')
             close(t)
-            keys(t, b'/model\r', 'No models listed for third. Type /model third/ID.')
-            keys(t, b'q/model third/x\r', 'Conversation preserved; restart required')
+            keys(t, b'/model\r', 'Tab switch provider')
+            keys(t, b'\x1b[Z', 'No models listed · /model third/ID')
+            assert any('third/' in row for row in keys(t, b'a', 'Add model'))
+            close(t)
+            keys(t, b'/model third/x\r', 'Conversation preserved')
             restarts(t, b's')
             t.submit('hello')
             assert sent(green) == ['hello']
@@ -414,9 +419,9 @@ touch $1.ok
             keys(t, b'\r', 'Restart now')
             close(t)
             assert credentials.read_bytes() == kept
-            keys(t, b'/model x\r', 'Conversation preserved; restart required')
+            keys(t, b'/model x\r', 'Conversation preserved')
             restarts(t, b's')
-            keys(t, b'/model third/x\r', 'Conversation preserved; restart required')
+            keys(t, b'/model third/x\r', 'Conversation preserved')
             keys(t, b's', 'third has no key. Set GREEN_KEY')
             keys(t, b'\x1b', 'Message Hanu')
             assert sent(green) == ['hello']

@@ -114,7 +114,7 @@ pub const Request = struct {
     changes: []const Change = &.{},
     preview: Text = "",
     connection: Connection.Update = .{},
-    picker: ?struct { add: bool, id: Text } = null,
+    picker: ?struct { add: bool, id: Text, prefix: Text = "" } = null,
 };
 pub const Result = struct {
     rows: []const Row,
@@ -320,6 +320,7 @@ pub fn accept(c: *Config, arena: std.heap.ArenaAllocator, req: Request, result: 
             return;
         }
         Connection.edit(c, requested.add);
+        if (requested.add) c.net.fields.getPtr(.id).set(requested.prefix);
     }
 }
 

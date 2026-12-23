@@ -194,11 +194,10 @@ pub const Overlay = union(enum) {
             .transcript => return viewerKey(ui, k, pasted),
             .progress => return progressKey(&o.progress, ui, k, pasted),
             .model => |*p| {
-                if (!pasted and p.form.mode == .model and p.form.visible and (k.matchExact('a', .{}) or k.matchExact('e', .{}))) return .{ .catalog = k.codepoint == 'a' };
-                const before = p.form.picker.selected;
-                const effort = p.form.effort;
+                if (!pasted and p.form.mode == .model and p.form.visible and (k.matchExact('a', .{}) or (p.form.rows.len != 0 and k.matchExact('e', .{})))) return .{ .catalog = k.codepoint == 'a' };
+                const before = p.form;
                 const action = p.form.key(k, pasted);
-                if (before != p.form.picker.selected or effort != p.form.effort) p.notice = .none;
+                if (before.shown != p.form.shown or before.picker.selected != p.form.picker.selected or before.effort != p.form.effort) p.notice = .none;
                 return switch (action) {
                     .none => .none,
                     .cancel => .close,

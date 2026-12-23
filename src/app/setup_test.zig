@@ -87,6 +87,18 @@ test "each service writes its own URL and API, and the next launch uses them" {
     };
 }
 
+test "a base URL is named after the service setup knows, else after its host" {
+    for ([_][2]Text{
+        .{ "https://api.openai.com/v1", "OpenAI" },
+        .{ "https://api.anthropic.com", "Anthropic" },
+        .{ "https://API.deepseek.com/beta", "DeepSeek" },
+        .{ "https://api.z.ai/api/paas/v4", "GLM" },
+        .{ "https://api.moonshot.ai/v1", "Kimi" },
+        .{ "http://127.0.0.1:8080/v1", "127.0.0.1" },
+        .{ "nowhere", "?" },
+    }) |c| try t.expectEqualStrings(c[1], Self.serviceName(c[0]));
+}
+
 test "setup opens for a chat without config and key, and for nothing else" {
     var f: Fixture = undefined;
     try f.init();

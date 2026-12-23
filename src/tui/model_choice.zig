@@ -23,11 +23,22 @@ pub const Row = struct {
     disabled: ?enum { restart, budget } = null,
 };
 
+/// One provider in `/model`.
+pub const Tab = struct {
+    /// What its model IDs start with; empty for the flat gateway.
+    prefix: Text,
+    label: Text,
+    /// Its part of the catalog's rows.
+    rows: []const Row,
+    /// Its running or default model, else its first.
+    start: usize = 0,
+};
+
 pub const Catalog = struct {
     rows: []Row,
     versions: [4]?[32]u8,
-    /// A configured provider with no row, if any.
-    unlisted: ?Text = null,
+    /// Empty with a single provider. Together the tabs hold every row in order.
+    tabs: []const Tab = &.{},
 };
 
 pub const Choice = struct {

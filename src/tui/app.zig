@@ -359,8 +359,8 @@ pub fn event(s: *App, e: framing.Event) !void {
             const modal: ?overlays.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
-                // Outside Settings, backtab is unbound and only interrupts edit chains.
-                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or s.overlay.? != .settings)) return;
+                // Outside Settings and /model, backtab is unbound and only interrupts edit chains.
+                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or (s.overlay.? != .settings and s.overlay.? != .model))) return;
                 try s.view.syncUi();
                 if (click) |entry| {
                     const hits = s.hits.?;
@@ -434,10 +434,11 @@ pub fn event(s: *App, e: framing.Event) !void {
                     .catalog => |add| {
                         if (s.busy()) return;
                         const id = try kept.allocator().dupe(u8, o.model.form.row().model);
+                        const prefix = try kept.allocator().dupe(u8, o.model.form.prefix());
                         s.closeOverlay();
                         s.overlay = .{ .settings = .{ .tab = .config } };
                         opening = s.opened.load(.monotonic);
-                        config_request = .{ .picker = .{ .add = add, .id = id } };
+                        config_request = .{ .picker = .{ .add = add, .id = id, .prefix = prefix } };
                     },
                     .model => |save| model_request = try o.model.request(kept.allocator(), save),
                     .config => |action| if (action == .restart) {

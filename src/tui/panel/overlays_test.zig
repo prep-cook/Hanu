@@ -1912,6 +1912,174 @@ test "effort picker omits the replay row and keeps the running effort on long ID
     }
 }
 
+const Tabs = struct {
+    const Model = @import("model.zig");
+    const Choice = @import("../model_choice.zig");
+    const Hit = @import("../hit.zig");
+
+    fn row(id: []const u8, effort: m.Effort) Choice.Row {
+        return .{ .model = id, .levels = .initMany(&.{ .low, .high }), .effort = effort, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null, .notes = null };
+    }
+    const rows = [_]Choice.Row{ row("atlas", .low), row("beam", .high), row("nova/one", .low), row("nova/two", .high) };
+    const tabs = [_]Choice.Tab{
+        .{ .prefix = "", .label = "OpenAI", .rows = rows[0..2] },
+        .{ .prefix = "nova/", .label = "nova", .rows = rows[2..], .start = 1 },
+        .{ .prefix = "local/", .label = "local", .rows = &.{} },
+    };
+
+    fn open(a: A, draft: []const u8) !O {
+        var form = try Model.Form.init(&rows, "atlas", draft, .low, .model);
+        form.group(&tabs);
+        return .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = form } };
+    }
+
+    fn press(o: *O, ui: *View, key: v.Key) !overlays.Action {
+        return o.key(ui, key, false);
+    }
+    const next: v.Key = .{ .codepoint = v.Key.tab };
+    const back: v.Key = .{ .codepoint = v.Key.tab, .mods = .{ .shift = true } };
+};
+
+test "the picker lists one provider at a time and confirms the full ID" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "atlas", .effort = "low" };
+    defer ui.deinit();
+    var o = try Tabs.open(a, "atlas");
+    defer o.deinit(a);
+    const p = &o.model;
+    const words = &i18n.of(.en).picker;
+    const h = p.height();
+    try t.expectEqual(12, h);
+    var w = try testScreen(a, 80, h);
+    try o.render(&ui, a, w, ui.palette());
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 1), "  Switch model   OpenAI   nova   local   Tab switch provider"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 3), "  Model  1/2 "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 4), kit.glyph.select ++ " atlas"));
+    try t.expect(std.mem.find(u8, try screenText(a, w), "one") == null);
+
+    // A provider opens on its own running or default model, here the second.
+    p.notice = .{ .text = "old" };
+    try t.expect(try Tabs.press(&o, &ui, Tabs.next) == .none);
+    try t.expect(p.notice == .none);
+    w = try testScreen(a, 80, h);
+    try o.render(&ui, a, w, ui.palette());
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 3), "  Model  2/2 "));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 4), "  one"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 5), kit.glyph.select ++ " two"));
+    try t.expect(std.mem.find(u8, try screenText(a, w), "nova/") == null);
+    try t.expectEqualStrings(words.replay, std.mem.trim(u8, try screenRow(a, w, h - 4), " "));
+    try t.expectEqual(m.Effort.high, p.form.effort);
+    for ([_]u21{ v.Key.enter, 's' }) |cp| {
+        const save = (try Tabs.press(&o, &ui, .{ .codepoint = cp })).model;
+        try t.expectEqual(cp != 's', save);
+        try t.expectEqualStrings("nova/two", (try p.request(a, save)).model.?);
+    }
+    // The list ends at the provider's own models.
+    _ = try Tabs.press(&o, &ui, .{ .codepoint = v.Key.down });
+    try t.expectEqualStrings("nova/two", p.form.row().model);
+    _ = try Tabs.press(&o, &ui, .{ .codepoint = v.Key.home });
+    try t.expectEqualStrings("nova/one", p.form.row().model);
+
+    _ = try Tabs.press(&o, &ui, Tabs.next);
+    for (std.enums.values(i18n.Language)) |lang| for ([_]u16{ 80, 60 }) |cols| {
+        ui.lang = lang;
+        w = try testScreen(a, cols, h);
+        try o.render(&ui, a, w, ui.palette());
+        const text = i18n.of(lang).picker.unlisted;
+        try t.expectEqualStrings(try std.mem.concat(a, u8, &.{ "  ", text[0], "local/", text[1] }), try screenRow(a, w, 3));
+        try t.expect(std.mem.find(u8, try screenRow(a, w, 1), "0/0") == null);
+        try t.expect(std.mem.find(u8, try screenText(a, w), i18n.of(lang).picker.required) == null);
+    };
+    for ([_]u21{ v.Key.enter, 's', 'e', v.Key.left, v.Key.right, v.Key.up, v.Key.end }) |cp| try t.expect(try Tabs.press(&o, &ui, .{ .codepoint = cp }) == .none);
+    try t.expect((try Tabs.press(&o, &ui, .{ .codepoint = 'a' })).catalog);
+    try t.expectEqualStrings("local/", p.form.prefix());
+    try t.expectEqual(h, p.height());
+
+    _ = try Tabs.press(&o, &ui, Tabs.next);
+    try t.expectEqualStrings("atlas", p.form.row().model);
+    try t.expectEqual(m.Effort.low, p.form.effort);
+    _ = try Tabs.press(&o, &ui, Tabs.back);
+    try t.expectEqual(2, p.form.shown);
+    _ = try Tabs.press(&o, &ui, Tabs.back);
+    try t.expectEqualStrings("nova/two", p.form.row().model);
+
+    // A typed ID opens on its own row, not on the provider's default.
+    var typed = try Tabs.open(a, "nova/one");
+    defer typed.deinit(a);
+    try t.expectEqualStrings("nova/one", typed.model.form.row().model);
+    try t.expectEqual(1, typed.model.form.shown);
+}
+
+test "clicking a provider shows it; a control of the previous list is dead" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var map: Tabs.Hit.Map = .{ .width = 80, .height = 14 };
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "atlas", .effort = "low" };
+    defer ui.deinit();
+    ui.ui.hits = &map;
+    defer ui.ui.hits = null;
+    var o = try Tabs.open(a, "atlas");
+    defer o.deinit(a);
+    try o.render(&ui, a, try testScreen(a, 80, 14), ui.palette());
+    const at = struct {
+        fn at(hits: *const Tabs.Hit.Map, col: u16, line: u16) ?Tabs.Hit.Entry {
+            return hits.at(.{ .col = col, .row = line, .button = .left, .kind = .press });
+        }
+    }.at;
+    try t.expect(at(&map, 18, 1) == null); // the shown one
+    const beam = at(&map, 4, 6).?;
+    const hint = at(&map, 42, 1).?;
+    try t.expect(try o.resolve(&ui, hint) and hint.cp == v.Key.tab);
+    try t.expect(!try o.resolve(&ui, at(&map, 27, 1).?));
+    try t.expectEqualStrings("nova/two", o.model.form.row().model);
+    try t.expect(!try o.resolve(&ui, beam) and !try o.resolve(&ui, hint));
+    try t.expectEqualStrings("nova/two", o.model.form.row().model);
+}
+
+test "60 columns always show the current provider; low windows still list them" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "atlas", .effort = "low" };
+    defer ui.deinit();
+    var o = try Tabs.open(a, "atlas");
+    defer o.deinit(a);
+    const names = [_][]const u8{ "gateway.with-a-host-longer-than-the-whole-panel-at-sixty-columns.invalid", "first-provider", "second-provider", "third-provider", "fourth-provider", "fifth" };
+    var tabs: [names.len]Tabs.Choice.Tab = undefined;
+    for (&tabs, names, 0..) |*tab, name, i| tab.* = .{ .prefix = "", .label = name, .rows = if (i == 0) &Tabs.rows else &.{} };
+    o.model.form.tabs = &tabs;
+    for ([_][]const u8{
+        "  Switch model   gateway.with-a-host-longer-than-… …",
+        "  Switch model   … first-provider   second-provider …",
+        "  Switch model   … first-provider   second-provider …",
+        "  Switch model   … second-provider   third-provider …",
+        "  Switch model   … third-provider   fourth-provider …",
+        "  Switch model   … fourth-provider   fifth",
+    }, 0..) |want, i| {
+        const w = try testScreen(a, 60, 16);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expectEqual(i, o.model.form.shown);
+        const names_row = try screenRow(a, w, 1);
+        try t.expectEqualStrings(want, names_row[0..@min(want.len, names_row.len)]);
+        const cell = w.readCell(@intCast(theme.width(want[0..if (i == 0) 17 else std.mem.find(u8, want, names[i]).?])), 1).?;
+        try t.expect(cell.style.bold);
+        _ = try Tabs.press(&o, &ui, Tabs.next);
+    }
+    for ([_]u16{ 11, 12, 13 }) |h| {
+        const w = try testScreen(a, 60, h);
+        try o.render(&ui, a, w, ui.palette());
+        try t.expect(o.model.form.visible);
+        try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 1), "  Switch model   gateway"));
+        try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 4), kit.glyph.select ++ " "));
+    }
+}
+
 const ClickCase = struct {
     panel: Kind,
     setup: []const u21 = &.{},

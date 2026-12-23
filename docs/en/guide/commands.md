@@ -55,7 +55,7 @@ In inline mode, finished output stays in the terminal scrollback.
 
 | Command | Effect |
 |---|---|
-| `/model` | Pick a model from any provider: `↑`/`↓` model, `←`/`→` effort, `Enter` save as default, `s` this session only. `a` adds and `e` edits a model |
+| `/model` | Pick a model: `Tab`/`Shift+Tab` provider, `↑`/`↓` model, `←`/`→` effort, `Enter` save as default, `s` this session only. `a` adds and `e` edits a model |
 | `/model [PROVIDER/]ID` | Use a model that is not listed |
 | `/effort` | Change reasoning effort only. `Enter` saves only while you use your default model; `s` this session only |
 
@@ -111,7 +111,7 @@ In fullscreen:
 **What can be clicked elsewhere.** Inline chat leaves the mouse to the terminal. `/model`, `/effort`, `/resume`, full-window views and fullscreen capture it:
 
 - Click a footer label to press its key.
-- Click a row or option to select it, and click a row again to act like `Enter` (in `/rewind`, this rewinds). In `/model` and `/effort`, clicking only selects.
+- Click a row or option to select it, and click a row again to act like `Enter` (in `/rewind`, this rewinds). In `/model` and `/effort`, clicking only selects; in `/model`, click a provider name to show its models.
 - In settings, click a tab or field. Double-clicking never approves HTTP, saves a key or restarts. The `/ack-effects` and `/bg cancel` hints and the exit reminder ignore clicks.
 
 **Selecting text.** In inline chat, select and `Cmd`/`Ctrl`-click links as usual. In fullscreen chat and full-window views other than Progress and settings, drag, double-click or triple-click to copy on release (OSC 52). In those views `y` also copies the selection; in chat it types a letter. `Ctrl`+click opens a link (over SSH it copies the link). For the terminal's own selection, including in `/model` and `/resume`, hold your terminal's bypass key while dragging: usually `Shift`, or `Option` in some macOS terminals.

@@ -451,8 +451,41 @@ pub const Selection = struct {
         };
     }
 
-    fn less(_: void, l: Model.Row, r: Model.Row) bool {
-        return std.mem.lessThan(u8, l.model, r.model);
+    /// The flat gateway first, then the named providers in config order.
+    fn rank(settings: *const schema.Settings, id: Text) usize {
+        return if (settings.providerOf(id)) |name| settings.providers.getIndex(name).? + 1 else 0;
+    }
+
+    fn less(settings: *const schema.Settings, l: Model.Row, r: Model.Row) bool {
+        const at, const other = .{ rank(settings, l.model), rank(settings, r.model) };
+        return if (at == other) std.mem.lessThan(u8, l.model, r.model) else at < other;
+    }
+
+    /// `rows` in the order of `less`. The flat gateway counts once it lists a model or its URL is set.
+    fn tabs(a: A, settings: *const schema.Settings, rows: []const Model.Row, live: Text, default: Text) ![]const Model.Tab {
+        const names = settings.providers.keys();
+        var list: std.ArrayList(Model.Tab) = try .initCapacity(a, names.len + 1);
+        var rest = rows;
+        for (0..names.len + 1) |i| {
+            var n: usize = 0;
+            while (n < rest.len and rank(settings, rest[n].model) == i) n += 1;
+            defer rest = rest[n..];
+            if (i == 0 and n == 0 and settings.sources[comptime schema.keyIndex("base_url")] == .default) continue;
+            const host = @import("setup.zig").serviceName(settings.base_url);
+            // Two tabs never share a name.
+            const label = if (i != 0) names[i - 1] else if (settings.providers.contains(host)) settings.base_url else host;
+            var tab: Model.Tab = .{ .prefix = if (i == 0) "" else try a.print("{s}/", .{label}), .label = try a.dupe(u8, label), .rows = rest[0..n] };
+            for ([_]Text{ default, live }) |id| for (tab.rows, 0..) |r, at| if (eql(u8, r.model, id)) {
+                tab.start = at;
+            };
+            list.appendAssumeCapacity(tab);
+        }
+        return if (list.items.len > 1) list.items else &.{};
+    }
+
+    fn userDefault(snap: *const Snapshot) Text {
+        const user = snap.inputs.layers.get(.user);
+        return if (user.raw == null) (schema.Settings{}).model else user.id;
     }
 
     fn validId(settings: *const schema.Settings, id: Text) bool {
@@ -485,13 +518,9 @@ pub const Selection = struct {
             if (r.notes) |notes| r.notes = try a.dupe(u8, notes);
             if (r.gateway) |name| r.gateway = try a.dupe(u8, name);
         }
-        std.mem.sort(Model.Row, rows, {}, less);
-        const unlisted = for (snap.inputs.settings.providers.keys()) |name| {
-            for (rows) |r| {
-                if (eql(u8, snap.inputs.settings.providerOf(r.model) orelse "", name)) break;
-            } else break try a.dupe(u8, name);
-        } else null;
-        return .{ .rows = rows, .versions = snap.inputs.versions(), .unlisted = unlisted };
+        const settings = &snap.inputs.settings;
+        std.mem.sort(Model.Row, rows, settings, less);
+        return .{ .rows = rows, .versions = snap.inputs.versions(), .tabs = try tabs(a, settings, rows, live.model, userDefault(&snap)) };
     }
 
     /// Resolve the launch that reopens this session with `choice` typed, over the staged User
@@ -546,9 +575,7 @@ pub const Selection = struct {
         _ = config.bind(&disk, snap.inputs.layers, snap.inputs.directory.get(disk.model) orelse .{}, false) catch null;
         const model_key = comptime schema.keyIndex("model");
         const effort_key = comptime schema.keyIndex("reasoning_effort");
-        const user = snap.inputs.layers.get(.user);
-        const default_model = if (user.raw == null) (schema.Settings{}).model else user.id;
-        const needs_model = choice.model == null and !eql(u8, live.model, default_model);
+        const needs_model = choice.model == null and !eql(u8, live.model, userDefault(&snap));
         if ((choice.model != null or needs_model) and disk.sources[model_key] == .env) return .{ .install = null, .env = schema.keys[model_key].env };
         if (disk.sources[effort_key] == .env) return .{ .install = null, .env = schema.keys[effort_key].env };
         if (needs_model) return error.NotDefaultModel;

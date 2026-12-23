@@ -4865,8 +4865,11 @@ test "a model on another gateway reopens this session with the pick; a refusal k
         fn load(ctx: *const anyopaque, a: A, _: rt.Selection, _: ?[]const u8, _: ?*?m.Refusal) !Choice.Catalog {
             const f: *const @This() = @ptrCast(@alignCast(ctx));
             const rows = try a.alloc(Choice.Row, 2);
-            for (rows, [_][]const u8{ "gw/x", "m" }, [_]?[]const u8{ "gw", if (f.moved) "" else null }) |*row, id, gateway| row.* = .{ .model = id, .gateway = gateway, .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
-            return .{ .rows = rows, .versions = @splat(null), .unlisted = "gw" };
+            for (rows, [_][]const u8{ "m", "gw/x" }, [_]?[]const u8{ if (f.moved) "" else null, "gw" }) |*row, id, gateway| row.* = .{ .model = id, .gateway = gateway, .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
+            return .{ .rows = rows, .versions = @splat(null), .tabs = try a.dupe(Choice.Tab, &.{
+                .{ .prefix = "", .label = "flat.invalid", .rows = rows[0..1] },
+                .{ .prefix = "gw/", .label = "gw", .rows = rows[1..] },
+            }) };
         }
         fn confirm(ctx: *const anyopaque, _: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
             const f: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
@@ -4903,11 +4906,15 @@ test "a model on another gateway reopens this session with the pick; a refusal k
     try t.expect(s.overlay.?.model.form.row().levels.eql(r.levels));
     s.closeOverlay();
     gateways.moved = false;
+    try s.decoder.feed(&s, "/model gw/x\r");
+    try t.expect(s.overlay.?.model.form.shown == 1 and s.overlay.?.model.form.row().gateway != null);
+    s.closeOverlay();
     try s.decoder.feed(&s, "/model\r");
     const win = try Frame.sheet(a, 60, 12);
+    try t.expectEqual(0, s.overlay.?.model.form.shown);
     try s.overlay.?.render(&s.view, a, win, s.view.palette());
-    try t.expectEqualStrings("  No models listed for gw. Type /model gw/ID.", try screenRow(a, win, 8));
-    try s.decoder.feed(&s, "\x1b[A");
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 1), "  Switch model   flat.invalid   gw "));
+    try s.decoder.feed(&s, "\t\t\x1b[Z");
     try s.overlay.?.render(&s.view, a, win, s.view.palette());
     try t.expectEqualStrings("  Conversation preserved; restart required", try screenRow(a, win, 8));
 
