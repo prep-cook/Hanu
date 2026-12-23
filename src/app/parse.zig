@@ -45,6 +45,7 @@ const Usage = error{
     ConflictingOptions,
     UnexpectedArgument,
     MissingPrompt,
+    ImageNeedsPrompt,
     InvalidSession,
     InvalidConfig,
     InvalidMcpArguments,
@@ -221,6 +222,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         args.carry = state.flags.items;
         args.flags = try choose(a, args.carry, args.resume_choice);
         args.columns = state.columns.items;
+        args.images = state.images.items;
         if (args.command) |c| try state.checkObject(c) else try state.checkRun();
     }
     return args.*;
@@ -254,6 +256,7 @@ const State = struct {
     args: Args = .{},
     flags: std.ArrayList(Text) = .empty,
     columns: std.ArrayList(Text) = .empty,
+    images: std.ArrayList(Text) = .empty,
     spelled: std.EnumArray(Option, ?Text) = .initFill(null),
     n: usize = 0,
 
@@ -310,6 +313,7 @@ const State = struct {
                 }
             },
             .handoff => args.handoff_dir = v,
+            .image => try st.images.append(st.arena, v),
             .literal, .once => {
                 if (opt == .literal and (!st.tty or rest.len != 0)) {
                     if (st.tty) diag.arg = rest[0];
@@ -367,6 +371,7 @@ const State = struct {
             diag.other = st.spelled.get(pair[1]).?;
             return error.ConflictingOptions;
         };
+        if (args.images.len != 0 and (!args.print_once or runtime.isBlank(args.prompt.?))) return error.ImageNeedsPrompt;
         if (args.pick and (args.prompt != null or args.json)) return error.ResumeNeedsId;
         // Only a relaunch passes them, always with --resume: anywhere else they are unknown.
         for ([_]Option{ .resume_project, .resume_choice }) |opt| if (st.spelled.get(opt) != null and args.session == null) {
@@ -516,6 +521,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
             try w.print("error: option '{f}' is given more than once\n", .{output.safe(d.arg)}),
         error.ConflictingOptions => try w.print("error: '{s}' and '{s}' cannot be combined\n", .{ d.arg, d.other }),
         error.UnexpectedArgument => try w.print("error: unexpected argument '{f}'\n", .{output.safe(d.arg)}),
+        error.ImageNeedsPrompt => try w.writeAll("error: --image requires -p PROMPT\n"),
         error.MissingPrompt => try w.writeAll("error: no prompt: use -p PROMPT, --json-events or --resume SESSION\n"),
         error.InvalidSession => try w.print("error: invalid session id '{f}'\n", .{output.safe(d.arg)}),
         error.InvalidMcpArguments => try w.writeAll("error: expected one JSON object of at most 64 KiB\n"),

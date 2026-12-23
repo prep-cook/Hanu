@@ -21,6 +21,7 @@ pub const Launch = struct {
     forked_from: ?[]const u8 = null,
     started: ?*bool = null,
     prompt: ?[]const u8 = null,
+    images: []const []const u8 = &.{},
     json: bool = false,
     in: Io.File = Io.File.stdin(),
     out: *Io.Writer,
@@ -166,7 +167,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
     defer engine.deinit();
     var run_arena = std.heap.ArenaAllocator.init(gpa);
     defer run_arena.deinit();
-    var c: Controller = .{ .r = &engine, .v = &view, .active = launch.prompt != null and control == null };
+    var c: Controller = .{ .r = &engine, .v = &view, .images = launch.images, .active = launch.prompt != null and control == null };
     defer c.deinit();
     var export_run: rt.HandoffRun = undefined;
     const note = launch.handoff_note and !opts.limits.hard;

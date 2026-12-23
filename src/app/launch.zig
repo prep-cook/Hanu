@@ -133,6 +133,18 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const json = parsed.json;
     const interactive = runsTui(parsed, tty);
     const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
+    if (control != null and parsed.images.len != 0) return reportFailure(json, out, error.InvalidCommand, "--image needs a prompt, not a command");
+    var image_path: []const u8 = "";
+    const images = readImages(arena, init.io, parsed.images, &image_path) catch |err| {
+        const why = switch (err) {
+            error.ImageTooLarge => "larger than 10 MiB",
+            error.TooManyImageBytes => "larger than 16 MiB together with the images before it",
+            error.UnsafeFile => "not a regular file",
+            error.UnsupportedImage => "not a PNG or JPEG file",
+            else => @errorName(err),
+        };
+        return reportFailure(json, out, err, try arena.print("image '{f}': {s}", .{ output.safe(image_path), why }));
+    };
     const session_root = if (session != null) try config.sessionRoot(arena, init.io, project, init.environ_map) else null;
     if (!sameProject(parsed.resume_project, session_root)) {
         const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
@@ -321,6 +333,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .forked_from = if (parsed.fork) session else null,
         .started = &launch.started,
         .prompt = prompt,
+        .images = images,
         .json = json,
         .heartbeat_ms = parsed.heartbeat_ms,
         .heartbeat_fd = if (json) std.Io.File.stdout().handle else std.Io.File.stderr().handle,
@@ -330,6 +343,31 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .out = out,
         .err = err_writer,
     });
+}
+
+/// Check the size of every file before reading any. On failure `at` names the file.
+fn readImages(a: std.mem.Allocator, io: std.Io, paths: []const []const u8, at: *[]const u8) ![]const []const u8 {
+    const images = try a.alloc([]u8, paths.len);
+    const sizes = try a.alloc(usize, paths.len);
+    var files: std.ArrayList(std.Io.File) = try .initCapacity(a, paths.len);
+    defer for (files.items) |file| file.close(io);
+    var room: usize = runtime.Image.max_replay;
+    for (paths, sizes) |path, *size| {
+        at.* = path;
+        const file = try config.files.follow(io, .cwd(), path);
+        files.appendAssumeCapacity(file);
+        const length = try file.length(io);
+        if (length > runtime.Image.max_bytes) return error.ImageTooLarge;
+        size.* = @intCast(length);
+        room = std.math.sub(usize, room, size.*) catch return error.TooManyImageBytes;
+    }
+    for (paths, files.items, sizes, images) |path, file, size, *bytes| {
+        at.* = path;
+        bytes.* = try a.alloc(u8, size);
+        if (try file.readPositionalAll(io, bytes.*, 0) != size) return error.FileChanged;
+        if (runtime.Image.typeOf(bytes.*) == null) return error.UnsupportedImage;
+    }
+    return images;
 }
 
 /// Whether this run starts the TUI; `tty` already folds in a build without it.

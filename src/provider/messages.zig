@@ -104,6 +104,7 @@ const History = struct {
 
 pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     try in.rejectBackground();
+    try in.rejectImages();
     if (in.effort) |effort| {
         if (eq(u8, effort, "none")) return error.MessagesUnsupportedEffortNone;
         if (eq(u8, effort, "minimal")) return error.MessagesUnsupportedEffortMinimal;
@@ -113,7 +114,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     for (in.history) |row| try history.add(row, in.blobs);
     if (history.pending.len != 0) return error.UnclosedCalls;
     if (in.environment_notice) try history.append(.user, .{ .text = "Host: " ++ m.feedback.environment_notice });
-    for (in.messages) |text| try history.add(.{ .kind = .user, .text = text }, &.{});
+    for (in.messages) |msg| try history.add(.{ .kind = .user, .text = msg.text }, &.{});
     const cache = .{ .type = "ephemeral" };
     const system = .{ .type = "text", .text = try common.wireText(a, in.instructions), .cache_control = cache };
     const tool = .{ .name = "bash", .description = common.bash_description, .input_schema = common.ArgSchema };

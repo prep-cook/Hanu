@@ -22,6 +22,8 @@ pub const host_os = switch (builtin.os.tag) {
 };
 
 pub const Role = m.Role;
+pub const Image = m.Image;
+pub const isBlank = m.isBlank;
 pub const ServedModel = provider.codec.ServedModel;
 pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
@@ -407,6 +409,7 @@ pub const stats = Store.stats;
 
 const Turn = @import("turn.zig").Turn(Runtime);
 pub const run = Turn.run;
+pub const runWithImages = Turn.runWithImages;
 pub const Batch = Turn.Batch;
 
 const Shell = @import("shell.zig").Shell(Runtime);
@@ -584,6 +587,7 @@ test {
     _ = project_instructions;
     _ = @import("engine_test.zig");
     _ = @import("handover_test.zig");
+    _ = @import("image_test.zig");
     _ = bg;
     _ = @import("recovery_test.zig");
     _ = @import("shell_test.zig");

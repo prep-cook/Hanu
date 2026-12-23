@@ -712,7 +712,12 @@ pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
             s.blocks.items[s.blocks.items.len - 1].typed = .sent;
             try setCallBase(s, tool);
             try update(s, rt.Report.tool(tool, tool.head_tail_output));
-        } else try update(s, .{ .user = u.text }),
+        } else if (u.images.len == 0) try update(s, .{ .user = u.text }) else {
+            var text: std.ArrayList(u8) = .empty;
+            try text.appendSlice(a, u.text);
+            for (u.images) |image| try text.print(a, "\n[image: {t}, {s}]", .{ image.type, try cells.bytes(a, image.bytes) });
+            try update(s, .{ .user = text.items });
+        },
         .context_edit => unreachable,
         .model_turn => |turn| {
             if (turn.status == .interrupted) return finishIncomplete(s, turn.assistant_text, "", &.{}, .cancelled);

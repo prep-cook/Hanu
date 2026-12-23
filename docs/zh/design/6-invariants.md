@@ -47,6 +47,7 @@
 | L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
 | L1 `store/stats` | 序列化后的 JSON 缓存（含元数据） | `16 MiB` | 解码前检查文件大小。按日志修改时间从早到晚淘汰整个会话的缓存记录。按保留记录序列化后的实际大小分配写入缓冲区。下次打开时重新校验这些日志。 |
 | L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
+| L2 `turn` | 图片 | 每张 `10 MiB` / 选定历史与待发送输入合计 `16 MiB`，按 base64 编码前计算（编码后约 `21.4 MiB`） | 检查全部文件的大小后才读取内容。新图片超限时，在轮次开始前拒绝。每次请求前累加记录的字节数，读取 blob 时不超过其记录的大小。 |
 | L3 `config` | Skills 索引（不是扫描时间） | `64` 条 / 每条 `160` 个码点 | 排序去重。`hanu skill list` 对截断发出警告。 |
 
 <a id="62-recovery-and-side-effects"></a>

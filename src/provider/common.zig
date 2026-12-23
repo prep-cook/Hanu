@@ -47,6 +47,9 @@ pub const Usage = struct {
     }
 };
 
+/// A user message not yet in the history.
+pub const Message = struct { text: []const u8, images: []const m.Image = &.{} };
+
 pub const Input = struct {
     probe: bool = false,
     max_tokens: ?u32 = null,
@@ -58,7 +61,7 @@ pub const Input = struct {
     background: []const m.BackgroundResult = &.{},
     history: []const m.context.Row = &.{},
     blobs: []const m.context.ResolvedBlob = &.{},
-    messages: []const []const u8 = &.{},
+    messages: []const Message = &.{},
     environment_notice: bool = false,
     instructions: []const u8 = "",
     model: []const u8,
@@ -68,6 +71,11 @@ pub const Input = struct {
 
     pub fn rejectBackground(in: Input) !void {
         if (in.running != null or in.live.len != 0 or in.starts.len != 0 or in.background.len != 0) return error.BackgroundReplayUnsupported;
+    }
+
+    pub fn rejectImages(in: Input) !void {
+        for (in.history) |row| if (row.images) |images| if (images.len != 0) return error.ImagesUnsupported;
+        for (in.messages) |msg| if (msg.images.len != 0) return error.ImagesUnsupported;
     }
 };
 

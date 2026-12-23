@@ -33,8 +33,58 @@ const tool = .{
     .strict = false,
 };
 
-fn value(a: A, v: anytype) !std.json.Value {
-    return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, v, .{}), .{});
+const Entry = union(enum) {
+    json: std.json.Value,
+    user: struct { role: []const u8 = "user", content: Content },
+
+    pub fn jsonStringify(entry: Entry, j: *std.json.Stringify) !void {
+        switch (entry) {
+            inline else => |v| try j.write(v),
+        }
+    }
+};
+
+const Content = struct {
+    text: []const u8,
+    images: []const Picture,
+
+    pub fn jsonStringify(content: Content, j: *std.json.Stringify) !void {
+        try j.beginArray();
+        try j.write(.{ .type = "input_text", .text = content.text });
+        for (content.images) |image| try j.write(.{ .type = "input_image", .image_url = image });
+        try j.endArray();
+    }
+};
+
+/// A data URL, encoded straight into the request body.
+const Picture = struct {
+    type: m.Image.Type,
+    data: []const u8,
+
+    pub fn jsonStringify(image: Picture, j: *std.json.Stringify) !void {
+        try j.beginWriteRaw();
+        try j.writer.print("\"data:image/{t};base64,", .{image.type});
+        std.base64.standard.Encoder.encodeWriter(j.writer, image.data) catch return error.WriteFailed;
+        try j.writer.writeByte('"');
+        j.endWriteRaw();
+    }
+};
+
+fn value(a: A, v: anytype) !Entry {
+    return .{ .json = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, v, .{}), .{}) };
+}
+
+fn userEntry(a: A, text: []const u8, images: []const m.Image, blobs: []const m.context.ResolvedBlob) !Entry {
+    const wire = try common.wireText(a, text);
+    if (images.len == 0) return value(a, .{ .role = "user", .content = wire });
+    const pictures = try a.alloc(Picture, images.len);
+    for (images, pictures) |image, *picture| {
+        const hash = m.BlobHash.parse(image.blob) catch return error.ImageUnavailable;
+        picture.* = for (blobs) |blob| {
+            if (blob.hash.eql(hash) and blob.bytes.len == image.bytes and m.Image.typeOf(blob.bytes) == image.type) break .{ .type = image.type, .data = blob.bytes };
+        } else return error.ImageUnavailable;
+    }
+    return .{ .user = .{ .content = .{ .text = wire, .images = pictures } } };
 }
 
 fn hydrate(a: A, ref: []const u8, in: common.Input) !?std.json.Value {
@@ -47,13 +97,13 @@ fn hydrate(a: A, ref: []const u8, in: common.Input) !?std.json.Value {
     return item;
 }
 
-fn developer(a: A, items: *std.ArrayList(std.json.Value), content: []const u8) !void {
+fn developer(a: A, items: *std.ArrayList(Entry), content: []const u8) !void {
     if (content.len > 1024) return error.InvalidBackground;
     try items.append(a, try value(a, .{ .role = "developer", .content = content }));
 }
 
 pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previous: ?[]const u8) ![]u8 {
-    var items: std.ArrayList(std.json.Value) = .empty;
+    var items: std.ArrayList(Entry) = .empty;
     if (previous != null) for (in.history) |row| if (row.kind != .tool_output) return error.InvalidContinuation;
     if (in.running == null and (in.starts.len != 0 or in.live.len != 0)) return error.InvalidBackground;
     const budget = 15;
@@ -93,11 +143,11 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
         .note => try items.append(a, try value(a, .{ .role = "assistant", .content = try common.noteText(a, row) })),
         .user => {
             if (row.environment_notice orelse false) try developer(a, &items, m.feedback.environment_notice);
-            try items.append(a, try value(a, .{ .role = "user", .content = try common.wireText(a, row.text orelse return error.InvalidRow) }));
+            try items.append(a, try userEntry(a, row.text orelse return error.InvalidRow, row.images orelse &.{}, in.blobs));
         },
         .assistant => {
             for (row.refs()) |ref| {
-                if (try hydrate(a, ref, in)) |item| try items.append(a, item);
+                if (try hydrate(a, ref, in)) |item| try items.append(a, .{ .json = item });
             }
             if (row.text) |text| if (text.len > 0) {
                 try items.append(a, try value(a, .{ .role = "assistant", .content = try common.wireText(a, text) }));
@@ -141,8 +191,14 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
     }
     if (in.running != null or omitted != 0) try developer(a, &items, try m.feedback.backgroundSummary(a, in.running, in.memory, omitted));
     if (in.environment_notice) try developer(a, &items, m.feedback.environment_notice);
-    for (in.messages) |msg| try items.append(a, try value(a, .{ .role = "user", .content = try common.wireText(a, msg) }));
-    return std.json.Stringify.valueAlloc(a, .{
+    for (in.messages) |msg| try items.append(a, try userEntry(a, msg.text, msg.images, in.blobs));
+    // Reserve the images' base64 so that a growing body never copies it.
+    var room: usize = 4096;
+    for (items.items) |item| if (item == .user) for (item.user.content.images) |image| {
+        room += std.base64.standard.Encoder.calcSize(image.data.len);
+    };
+    var body: std.Io.Writer.Allocating = try .initCapacity(a, room);
+    try std.json.Stringify.value(.{
         .type = if (wire == .ws) @as(?[]const u8, "response.create") else null,
         .stream = if (wire == .sse) @as(?bool, true) else null,
         .model = in.model,
@@ -154,7 +210,8 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
         .store = in.store,
         .previous_response_id = previous,
         .prompt_cache_key = in.cache_key,
-    }, .{ .emit_null_optional_fields = false });
+    }, .{ .emit_null_optional_fields = false }, &body.writer);
+    return body.written();
 }
 
 // Responses has no billed writes. Never decode the internal write count from the wire.

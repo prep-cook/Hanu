@@ -225,7 +225,7 @@ test "full replay distinguishes context notes from user and steering input" {
         \\{"kind":"note","text":"closed"}
     ;
     _ = try m.context.validateForTurn(a, draft, &.{}, &.{}, null);
-    const in: common.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"steer"} };
+    const in: common.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{.{ .text = "steer" }} };
     for ([_]seg.Wire{ .ws, .sse }) |wire| {
         const body = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, wire, in, null), .{});
         const items = body.object.get("input").?.array.items;
@@ -248,7 +248,7 @@ test "WS and SSE keep byte-array history and steering text as strings" {
         \\{"kind":"assistant","text":[97,255]}
     ;
     _ = try m.context.validateForTurn(a, draft, &.{}, &.{}, null);
-    const in: common.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{"s\xff"} };
+    const in: common.Input = .{ .model = "m", .history = try c.rows(a, draft, null), .messages = &.{.{ .text = "s\xff" }} };
     for ([_]seg.Wire{ .ws, .sse }) |wire| {
         const body = try std.json.parseFromSliceLeaky(std.json.Value, a, try c.encode(a, wire, in, null), .{});
         const items = body.object.get("input").?.array.items;
@@ -324,7 +324,7 @@ test "developer background replay is typed and cannot promote command or stdout 
         .model = "test",
         .history = &history,
         .background = &.{result},
-        .messages = &.{"next"},
+        .messages = &.{.{ .text = "next" }},
     };
     for ([_]seg.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
@@ -403,7 +403,7 @@ test "S1 newest starts and results share the replay budget without weakening lin
             .log_incomplete = false,
         };
     }
-    var input: common.Input = .{ .model = "m", .history = &rows, .background = &results, .messages = &.{"next"} };
+    var input: common.Input = .{ .model = "m", .history = &rows, .background = &results, .messages = &.{.{ .text = "next" }} };
     for ([_]seg.Wire{ .sse, .ws }) |wire| {
         const bytes = try c.encode(a, wire, input, null);
         try t.expect(std.mem.find(u8, bytes, "+2 more, see `hanu task ls`") != null);
@@ -567,12 +567,26 @@ test "S3 replay wide archive counters on every attempt within the notice bound" 
     }
 }
 
+test "Chat and Messages refuse an image in new input or in history" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const images = [_]m.Image{try .init(a, "\xff\xd8\xff")};
+    for ([_]common.Input{
+        .{ .model = "m", .messages = &.{.{ .text = "look", .images = &images }} },
+        .{ .model = "m", .history = &.{.{ .kind = .user, .text = "look", .images = &images }} },
+    }) |in| {
+        try t.expectError(error.ImagesUnsupported, @import("chat.zig").encode(a, .glm, "https://example.org/v1", in));
+        try t.expectError(error.ImagesUnsupported, @import("messages.zig").encode(a, "https://example.org/v1", in));
+    }
+}
+
 test "environment notice has identical bytes on send and replay across codecs" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const endpoint = "https://example.org/v1";
-    const live: common.Input = .{ .model = "m", .instructions = "fixed", .environment_notice = true, .messages = &.{ "first", "second" } };
+    const live: common.Input = .{ .model = "m", .instructions = "fixed", .environment_notice = true, .messages = &.{ .{ .text = "first" }, .{ .text = "second" } } };
     const replay: common.Input = .{ .model = "m", .instructions = "fixed", .history = &.{
         .{ .kind = .user, .text = "first", .environment_notice = true },
         .{ .kind = .user, .text = "second" },
@@ -601,7 +615,7 @@ test "interrupted history sends exact next request messages on all three APIs" {
         .{ .id = @fromBackingInt(2), .parent_id = @fromBackingInt(1), .kind = .{ .model_turn = .{ .assistant_text = "part", .status = .interrupted } } },
     };
     const snap = try m.context.materialize(a, .{ .nodes = &nodes }, nodes[2].id, &.{});
-    const in: common.Input = .{ .model = "m", .history = try c.rows(a, snap.bytes, null), .messages = &.{"continue"} };
+    const in: common.Input = .{ .model = "m", .history = try c.rows(a, snap.bytes, null), .messages = &.{.{ .text = "continue" }} };
     const plain =
         \\[{"role":"user","content":"ask"},{"role":"assistant","content":"part\n\n[The user interrupted this response here.]"},{"role":"user","content":"continue"}]
     ;

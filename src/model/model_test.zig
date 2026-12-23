@@ -510,3 +510,97 @@ test "a user message without a command result keeps its bytes; one with it reads
     const text = try std.json.Stringify.valueAlloc(a, kind, .{});
     try t.expectEqualDeep(kind, try std.json.parseFromSliceLeaky(m.NodeKind, a, text, .{}));
 }
+
+const png = "\x89PNG\r\n\x1a\n";
+
+test "an image is a PNG or JPEG by signature, up to 10 MiB, and 16 MiB fit one replay" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try t.expectEqual(.png, (try m.Image.init(a, png)).type);
+    try t.expectEqual(.jpeg, (try m.Image.init(a, "\xff\xd8\xff\xe0")).type);
+    for ([_][]const u8{ "", "GIF89a", png[0..7], "\xff\xd8", "photo.png" }) |bad| try t.expectError(error.UnsupportedImage, m.Image.init(a, bad));
+    const data = try a.alloc(u8, m.Image.max_bytes + 1);
+    @memset(data, 0);
+    @memcpy(data[0..png.len], png);
+    try t.expectError(error.ImageTooLarge, m.Image.init(a, data));
+    var image = try m.Image.init(a, data[0..m.Image.max_bytes]);
+    try t.expectEqual(10 << 20, image.bytes);
+    const room = try m.Image.fit(m.Image.max_replay, &.{image});
+    image.bytes = 6 << 20;
+    try t.expectEqual(0, try m.Image.fit(room, &.{image}));
+    image.bytes += 1;
+    try t.expectError(error.TooManyImageBytes, m.Image.fit(room, &.{image}));
+}
+
+test "edits keep, move or drop the parent's images and never add one" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const x = try m.Image.init(a, png ++ "x");
+    const y = try m.Image.init(a, png ++ "y");
+    const row = struct {
+        fn of(arena: std.mem.Allocator, text: []const u8, images: []const m.Image) ![]const u8 {
+            return arena.print("{{\"kind\":\"user\",\"text\":\"{s}\",\"images\":{f}}}\n{{\"kind\":\"assistant\",\"text\":\"\"}}\n", .{ text, std.json.fmt(images, .{}) });
+        }
+    }.of;
+    const dropped = "{\"kind\":\"user\",\"text\":\"one\"}\n{\"kind\":\"assistant\",\"text\":\"\"}\n";
+    const kinds = [_]m.NodeKind{
+        .{ .session_init = .{ .initial_shell = .{ .cwd = "/" }, .model = "m", .base_env_hash = h, .prompt_hash = h } },
+        .{ .user_message = .{ .text = "one", .images = &.{ x, y } } },
+        .{ .model_turn = .{} },
+        .{ .user_message = .{ .text = "two", .images = &.{x} } },
+        .{ .model_turn = .{ .status = .interrupted, .assistant_text = "cut" } },
+        .{ .user_message = .{ .text = "lost", .images = &.{y} } },
+        .{ .model_turn = .{ .status = .incomplete } },
+        .{ .user_message = .{ .text = "plain" } },
+        .{ .model_turn = .{} },
+        .{ .context_edit = .{ .prev_hash = h, .snapshot_blob = m.BlobHash.of(dropped) } },
+        .{ .context_edit = .{ .prev_hash = h, .snapshot_blob = m.BlobHash.of(try row(a, "one", &.{x})) } },
+    };
+    var nodes: [kinds.len]m.EventNode = undefined;
+    for (&nodes, kinds, 0..) |*n, kind, i| n.* = .{ .id = @fromBackingInt(@intCast(i)), .parent_id = if (i == 0) null else @fromBackingInt(@intCast(i - 1)), .kind = kind };
+    try t.expectEqualDeep(kinds[1], try std.json.parseFromSliceLeaky(m.NodeKind, a, try std.json.Stringify.valueAlloc(a, kinds[1], .{}), .{}));
+
+    // An interrupted turn keeps its image. An incomplete one drops its message and image.
+    const snap = try c.materialize(a, .{ .nodes = &nodes }, @fromBackingInt(8), &.{});
+    try t.expectEqualDeep(@as([]const m.Image, &.{ x, y, x }), snap.images);
+    try t.expect(std.mem.startsWith(u8, snap.bytes, try row(a, "one", &.{ x, y })));
+    try t.expect(std.mem.endsWith(u8, snap.bytes, "}\n{\"kind\":\"user\",\"text\":\"plain\"}\n{\"kind\":\"assistant\",\"text\":\"\"}\n"));
+    try t.expect(std.mem.find(u8, snap.bytes, "lost") == null);
+    try t.expectEqual(2, (try c.materialize(a, .{ .nodes = &nodes }, @fromBackingInt(3), &.{})).images.len); // its turn is open
+
+    var forged = x;
+    forged.bytes -= 1;
+    var retyped = x;
+    retyped.type = .jpeg;
+    const z = try m.Image.init(a, png ++ "z");
+    for ([_]struct { []const m.Image, ?anyerror }{
+        .{ &.{ x, y, x }, null },
+        .{ &.{ x, x, y }, null },
+        .{ &.{y}, null },
+        .{ &.{}, null },
+        .{ &.{ y, y }, error.UnauthorizedImage },
+        .{ &.{ x, x, x }, error.UnauthorizedImage },
+        .{ &.{z}, error.UnauthorizedImage },
+        .{ &.{forged}, error.UnauthorizedImage },
+        .{ &.{retyped}, error.UnauthorizedImage },
+    }) |case| {
+        const checked = c.validateEdit(a, try row(a, "moved", case[0]), &.{}, &.{}, null, &.{}, snap.images, null);
+        if (case[1]) |err| try t.expectError(err, checked) else _ = try checked;
+    }
+    try t.expectError(error.InvalidRow, c.validateEdit(a, "{\"kind\":\"note\",\"text\":\"\",\"images\":[]}\n", &.{}, &.{}, null, &.{}, snap.images, null));
+
+    // The second edit's parent no longer holds the image that the first one dropped.
+    const blobs = [_]c.ResolvedBlob{ .{ .hash = m.BlobHash.of(dropped), .bytes = dropped }, .{ .hash = kinds[10].context_edit.snapshot_blob, .bytes = try row(a, "one", &.{x}) } };
+    try t.expectEqual(0, (try c.materialize(a, .{ .nodes = &nodes }, @fromBackingInt(9), &blobs)).images.len);
+    try t.expectError(error.UnauthorizedImage, c.materialize(a, .{ .nodes = &nodes }, @fromBackingInt(10), &blobs));
+
+    const summary = try c.editSummary(a, try row(a, "one", &.{x}), dropped);
+    try t.expect(summary.users_removed == 1 and summary.users_added == 1);
+    try t.expectEqual(0, (try c.editSummary(a, try row(a, "one", &.{}), dropped)).users_removed);
+    // Text that spells out a row with an image is still another row.
+    const spelled = try std.json.Stringify.valueAlloc(a, .{ "one", &[_]m.Image{x} }, .{});
+    const plain = try a.print("{{\"kind\":\"user\",\"text\":{f}}}\n{{\"kind\":\"assistant\",\"text\":\"\"}}\n", .{std.json.fmt(spelled, .{})});
+    try t.expectEqual(1, (try c.editSummary(a, try row(a, "one", &.{x}), plain)).users_removed);
+}

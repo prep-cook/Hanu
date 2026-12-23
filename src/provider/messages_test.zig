@@ -33,7 +33,7 @@ fn charge(u: c.Usage) m.MeterSnapshot {
 }
 
 fn request(a: A) !msg.Stream {
-    return (try msg.encode(a, endpoint, .{ .model = model, .instructions = "sys", .messages = &.{"go"} })).stream;
+    return (try msg.encode(a, endpoint, .{ .model = model, .instructions = "sys", .messages = &.{.{ .text = "go" }} })).stream;
 }
 
 fn feed(s: *msg.Stream, data: Text) !c.Update {
@@ -65,7 +65,7 @@ test "Messages request: grouped roles, notes, auto Bash, adaptive effort and onl
             .effort = effort,
             .cache_key = "unused",
             .history = &.{ .{ .kind = .user, .text = "go" }, .{ .kind = .assistant, .text = "ok" }, .{ .kind = .note, .text = "n" } },
-            .messages = &.{ "a", "b" },
+            .messages = &.{ .{ .text = "a" }, .{ .text = "b" } },
         });
         const root = try json(a, req.body);
         try t.expectEqual(10, root.count());
@@ -96,7 +96,7 @@ test "Messages omit output_config for the API default effort" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const req = try msg.encode(a, endpoint, .{ .model = model, .messages = &.{"go"} });
+    const req = try msg.encode(a, endpoint, .{ .model = model, .messages = &.{.{ .text = "go" }} });
     try t.expect(!(try json(a, req.body)).contains("output_config"));
 }
 
@@ -169,7 +169,7 @@ test "Messages M3: signed resume preserves ordered blocks, original inputs, resu
         .{ .kind = .tool_output, .call_id = first, .output = "one\n[meter]" },
         .{ .kind = .tool_output, .call_id = second, .output = "two" },
     };
-    var input: c.Input = .{ .model = model, .instructions = "sys", .blobs = v.blobs, .history = &rows, .messages = &.{"steer"} };
+    var input: c.Input = .{ .model = model, .instructions = "sys", .blobs = v.blobs, .history = &rows, .messages = &.{.{ .text = "steer" }} };
     const replay = try msg.encode(a, endpoint, input);
     const messages = (try json(a, replay.body)).get("messages").?.array.items;
     try t.expectEqual(3, messages.len);
@@ -205,7 +205,7 @@ test "Messages M3: signed resume preserves ordered blocks, original inputs, resu
     try t.expectEqual(89, charge(answer.usage.?).cost_microusd.?);
     const answer_ref = answer.blobs[0].hash.hex();
     const next = rows ++ [_]m.context.Row{ .{ .kind = .user, .text = "steer" }, .{ .kind = .assistant, .text = "OK", .opaque_ref = &answer_ref } };
-    const resumed = try msg.encode(a, endpoint, .{ .model = model, .instructions = "sys", .history = &next, .blobs = &.{ v.blobs[0], answer.blobs[0] }, .messages = &.{"again"} });
+    const resumed = try msg.encode(a, endpoint, .{ .model = model, .instructions = "sys", .history = &next, .blobs = &.{ v.blobs[0], answer.blobs[0] }, .messages = &.{.{ .text = "again" }} });
     const prefix = (try json(a, resumed.body)).get("messages").?.array.items;
     for (messages, prefix[0..messages.len]) |old, new| try expectJson(a, try std.json.Stringify.valueAlloc(a, old, .{}), new);
 
@@ -521,7 +521,7 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
         .model = model,
         .instructions = "sys",
         .history = &.{.{ .kind = .note, .text = "old note" }},
-        .messages = &.{"go"},
+        .messages = &.{.{ .text = "go" }},
     })).stream;
     var f = try Fixture.init(a, "thinking");
     const turn = while (true) {
@@ -539,7 +539,7 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
         .instructions = "sys",
         .history = &.{ .{ .kind = .user, .text = "go" }, .{ .kind = .assistant, .text = "OK", .opaque_ref = &ref } },
         .blobs = turn.blobs,
-        .messages = &.{"again"},
+        .messages = &.{.{ .text = "again" }},
     });
     const assistant = (try json(a, req.body)).get("messages").?.array.items[1].object;
     const block = assistant.get("content").?.array.items[0].object;
@@ -669,7 +669,7 @@ test "Messages probe accepts a validated one-token stop, not other incomplete re
     defer ar.deinit();
     const a = ar.allocator();
     for ([_]Text{ "max_tokens", "end_turn", "refusal", "pause_turn", "model_context_window_exceeded" }, 0..) |reason, i| {
-        var req = try msg.encode(a, endpoint, .{ .model = model, .effort = "low", .probe = true, .max_tokens = 64_000, .messages = &.{"Reply OK."} });
+        var req = try msg.encode(a, endpoint, .{ .model = model, .effort = "low", .probe = true, .max_tokens = 64_000, .messages = &.{.{ .text = "Reply OK." }} });
         const root = try json(a, req.body);
         try t.expectEqual(1, root.get("max_tokens").?.integer);
         try t.expect(!root.contains("tools") and !root.contains("tool_choice"));

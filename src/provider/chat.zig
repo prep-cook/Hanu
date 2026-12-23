@@ -73,6 +73,7 @@ fn assistant(s: *Stream, row: m.context.Row, blobs: []const m.context.ResolvedBl
 /// the same producer and preceding assistant as the request it will complete.
 pub fn encode(a: A, profile: common.Profile, endpoint: []const u8, in: common.Input) !Request {
     try in.rejectBackground();
+    try in.rejectImages();
     var stream: Stream = .{
         .arena = a,
         .scratch = .init(a),
@@ -96,7 +97,7 @@ pub fn encode(a: A, profile: common.Profile, endpoint: []const u8, in: common.In
         },
     });
     if (in.environment_notice) try messages.append(a, try Message.text(a, "system", m.feedback.environment_notice));
-    for (in.messages) |msg| try messages.append(a, try Message.text(a, "user", msg));
+    for (in.messages) |msg| try messages.append(a, try Message.text(a, "user", msg.text));
     const tool = .{ .type = "function", .function = .{ .name = "bash", .description = common.bash_description, .parameters = common.ArgSchema } };
     const body = try stringify(a, .{
         .model = in.model,

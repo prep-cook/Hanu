@@ -2065,6 +2065,15 @@ test "a user's command commits inline when it ends, and replays as the same cell
     try t.expectEqualStrings("a.txt\n", b.doc.text.items);
 }
 
+test "a replayed user message names its images by type and size" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var view: View = .{ .a = std.testing.allocator, .io = std.testing.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    try projection.restoreNode(&view, ar.allocator(), .{ .user_message = .{ .text = "look", .images = &.{.{ .blob = "", .type = .png, .bytes = 84 * 1024 }} } });
+    try std.testing.expectEqualStrings("look\n[image: png, 84.0 KiB]", view.blocks.items[0].doc.text.items);
+}
+
 /// Commit everything ready into one tall window and return its rows.
 fn committedRows(a: A, view: *View, cols: u16) ![]const []const u8 {
     const w = try testWindow(a, cols, 200);

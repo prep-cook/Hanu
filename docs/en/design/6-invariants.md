@@ -45,6 +45,7 @@
 | L1 `provider` | Retries | `max_attempts <= 64`, `max_delay_ms <= 300000` | See [§3.2](3-dataplanes.md#retries-and-io) for fallback and backoff. |
 | L1 `store/stats` | Serialized JSON cache including metadata | `16 MiB` | Check size before decoding. Evict whole sessions oldest journal mtime first. Measure the remaining JSON before allocating the write buffer. Verify evicted journals again on the next open. |
 | L1 `store` | Draft and final closed projection | `8 MiB` | Preserve only the bounded read prefix of an oversized draft in `.rejected`. See [§2.2](2-model.md#22-closed-history) for rollback. |
+| L2 `turn` | Images | `10 MiB` each / `16 MiB` in total across selected history and pending input, before base64 (about `21.4 MiB` after) | Check all file sizes before reading any. Refuse a new image before the turn starts. Add up the recorded sizes before each request and read no blob past its recorded size. |
 | L3 `config` | Skills index, not scan time | `64` entries / `160` codepoints each | Sort and deduplicate. `hanu skill list` warns on truncation. |
 
 ## 6.2 Recovery and side effects

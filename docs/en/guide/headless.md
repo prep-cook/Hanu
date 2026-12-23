@@ -2,6 +2,14 @@
 
 `hanu -p 'PROMPT'` runs one turn: the final answer goes to stdout, diagnostics to stderr, and stdin is not read. Add `-c` or `--resume SID` to continue a session.
 
+## Images
+
+`hanu -p 'What is wrong here?' --image shot.png` sends a PNG or JPEG file with the prompt. Repeat `--image` to send more. Hanu reads the type from the first bytes, not the file name, and sends the file unchanged.
+
+- Each image can be up to 10 MiB. The images in the current history can total 16 MiB. If a new image would exceed the total, Hanu sends nothing; rewind to before an earlier image to make room.
+- Only the Responses API accepts images. With another API, Hanu refuses a new image and any session whose history contains one. Rewind to before the image to continue there.
+- The session keeps the image and sends it again whenever it replays the history. Older versions of Hanu cannot open a session that contains an image.
+
 ## JSON events
 
 `--json-events` reads one JSON object per stdin line: `{"user":"text"}`, `{"cancel":true}` or `{"control":"/retry off"}`.

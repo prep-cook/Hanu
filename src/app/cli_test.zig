@@ -246,6 +246,14 @@ test "only the /resume relaunch names the project it checked" {
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "session", "list", "--resume-project", "a" }, false));
 }
 
+test "--image needs -p with a prompt" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_][]const Text{ &.{ "hanu", "look", "--image", "a.png" }, &.{ "hanu", "--json-events", "--image", "a.png" }, &.{ "hanu", "-p", " ", "--image", "a.png" } }) |argv|
+        try t.expectError(error.ImageNeedsPrompt, testParse(ar.allocator(), argv, true));
+}
+
 test "--resume without an id opens the picker in a terminal; elsewhere it still needs one" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -294,6 +302,7 @@ test "parser carries every config flag spelling and keeps repeated options in ar
             .value => if (eq(u8, flag, "--transport")) "ws" else if (eq(u8, flag, "--theme")) "light" else "30",
             .literal,
             .once,
+            .image,
             .resume_id,
             .fork,
             .events,
@@ -483,6 +492,7 @@ test "chat lines parse as before" {
         prompt: ?Text = null,
         json: bool = false,
         once: bool = false,
+        images: []const Text = &.{},
         flags: []const Text = &.{},
     };
     const cases = [_]Want{
@@ -492,6 +502,7 @@ test "chat lines parse as before" {
         .{ .argv = &.{ "hanu", "advisor" }, .tty = true, .action = .run, .role = .advisor },
         .{ .argv = &.{ "hanu", "-p", "explain" }, .action = .run, .prompt = "explain", .once = true },
         .{ .argv = &.{ "hanu", "-p", "list", "--json-events" }, .action = .run, .prompt = "list", .once = true, .json = true },
+        .{ .argv = &.{ "hanu", "-p", "look", "--image", "a.png", "--image", "b.jpg" }, .action = .run, .prompt = "look", .once = true, .images = &.{ "a.png", "b.jpg" } },
         .{ .argv = &.{ "hanu", "--json-events" }, .action = .run, .json = true },
         .{ .argv = &.{ "hanu", "--resume", "sid" }, .action = .run, .session = "sid" },
         .{ .argv = &.{ "hanu", "--resume", "sid", "-p", "/rewind 3" }, .action = .run, .session = "sid", .prompt = "/rewind 3", .once = true },
@@ -508,6 +519,7 @@ test "chat lines parse as before" {
         try t.expectEqual(w.role, got.role);
         try t.expectEqual(w.json, got.json);
         try t.expectEqual(w.once, got.print_once);
+        try t.expectEqualDeep(w.images, got.images);
         if (w.session) |s| try t.expectEqualStrings(s, got.session.?) else try t.expect(got.session == null);
         if (w.prompt) |s| try t.expectEqualStrings(s, got.prompt.?) else try t.expect(got.prompt == null);
         try t.expectEqual(w.flags.len, got.flags.len);
@@ -595,6 +607,7 @@ test "chat usage errors name the argument, suggest a near match and exit 2 on st
         .{ .argv = &.{ "hanu", "-v" }, .err = "error: unknown option '-v'\nDid you mean '-V'?\n" ++ hint },
         .{ .argv = &.{ "hanu", "--theme" }, .tty = true, .err = "error: option '--theme' needs a value\n" ++ hint },
         .{ .argv = &.{ "hanu", "agent" }, .err = "error: no prompt: use -p PROMPT, --json-events or --resume SESSION\nRun 'hanu agent --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "look", "--image", "x" }, .tty = true, .err = "error: --image requires -p PROMPT\n" ++ hint },
         .{ .argv = &.{ "hanu", "-p", "x", "extra" }, .err = "error: unexpected argument 'extra'\n" ++ hint },
         .{ .argv = &.{ "hanu", "--resume", "a/b" }, .err = "error: invalid session id 'a/b'\n" ++ hint },
     };

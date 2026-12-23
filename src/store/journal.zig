@@ -340,6 +340,7 @@ pub fn Replay(comptime Session: type) type {
             for (source.ends.items) |end| {
                 const batch = source.nodes.items[start .. @backingInt(end) + 1];
                 start += batch.len;
+                for (batch) |node| if (node.kind == .user_message) for (node.kind.user_message.images) |image| try linkBlob(&source, dest, try .parse(image.blob));
                 for (batch) |node| switch (node.kind) {
                     .model_turn => |turn| for (turn.opaque_blobs) |h| try linkBlob(&source, dest, h),
                     .context_edit => |edit| try linkBlob(&source, dest, edit.snapshot_blob),
@@ -421,8 +422,14 @@ pub fn Replay(comptime Session: type) type {
         pub fn writeLog(a: A, io: Io, dir: Io.Dir, w: *Io.Writer) !void {
             var s = try handles(a, io, dir, .inspect);
             defer s.close();
-            for (try publishedLineage(&s, null)) |node| {
-                try std.json.Stringify.value(node.*, .{}, w);
+            for (try publishedLineage(&s, null)) |published| {
+                var node = published.*;
+                if (node.kind == .user_message) {
+                    const images = try s.meta_mem.allocator().dupe(m.Image, node.kind.user_message.images);
+                    for (images) |*image| image.blob = "";
+                    node.kind.user_message.images = images;
+                }
+                try std.json.Stringify.value(node, .{}, w);
                 try w.writeByte('\n');
             }
         }
@@ -486,7 +493,7 @@ pub fn Replay(comptime Session: type) type {
             const prior = try project(s, a, s.tree(), node.parent_id.?);
             if (!prior.closed or !m.BlobHash.of(prior.bytes).eql(edit.prev_hash)) return error.InvalidEditBase;
             const after = try fs.readBlob(a, s.io, s.blobs, edit.snapshot_blob, c.max_bytes);
-            _ = try c.validateEdit(a, after, prior.allowed, &.{}, null, prior.background, null);
+            _ = try c.validateEdit(a, after, prior.allowed, &.{}, null, prior.background, prior.images, null);
             return .{ .before = prior.bytes, .after = after };
         }
 
@@ -567,6 +574,8 @@ pub fn Replay(comptime Session: type) type {
                     .user_message => |msg| {
                         if (i + 1 == batch.len) return error.OpenTurn;
                         if (msg.shell) |tool| if (msg.text.len != 0 or tool.next_shell != null or tool.task_id != null) return error.InvalidBatch;
+                        for (msg.images) |image| if (msg.source == .steer or image.bytes > m.Image.max_bytes) return error.InvalidBatch;
+                        _ = m.Image.fit(m.Image.max_replay, msg.images) catch return error.InvalidBatch;
                     },
                     .session_init => {},
                 }

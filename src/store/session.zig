@@ -132,6 +132,11 @@ pub fn getBlob(s: *const Session, a: A, h: m.BlobHash) ![]const u8 {
     return fs.readBlob(a, s.io, s.blobs, h, max_record);
 }
 
+/// Never reads past the size in the descriptor.
+pub fn getImage(s: *const Session, a: A, image: m.Image) ![]const u8 {
+    return fs.readBlob(a, s.io, s.blobs, try .parse(image.blob), image.bytes);
+}
+
 pub fn putBlob(s: *Session, bytes: []const u8) !m.BlobHash {
     if (!s.usable) return error.ReopenRequired;
     if (bytes.len > max_record) return error.BlobTooLarge;
@@ -213,9 +218,11 @@ pub fn setStatus(s: *Session, state: std.meta.Tag(m.ProgramStatus)) !void {
 }
 
 fn publish(s: *Session, a: A, nodes: []const m.EventNode, proposed: Meta) !m.Budget {
-    // Check new private refs at publication. Recovery must allow rewinding past a damaged blob.
-    for (nodes) |node| if (node.kind == .model_turn) {
-        for (node.kind.model_turn.opaque_blobs) |h| s.gpa.free(try s.getBlob(s.gpa, h));
+    // Check new blobs at publication. Recovery must allow rewinding past a damaged one.
+    for (nodes) |node| switch (node.kind) {
+        .model_turn => |turn| for (turn.opaque_blobs) |h| s.gpa.free(try s.getBlob(s.gpa, h)),
+        .user_message => |msg| for (msg.images) |image| s.gpa.free(try s.getImage(s.gpa, image)),
+        else => {},
     };
     const head = nodes[nodes.len - 1].id;
     const snap = try replay.project(s, a, .{ .nodes = s.nodes.items, .pending = nodes }, head);
@@ -571,7 +578,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     if (edit.oversize) diagnosis = .{ .err = error.ContextTooLarge, .at = .draft };
     if (diagnosis == null and !m.BlobHash.of(edit.bytes).eql(g.pre_hash)) {
         var pos: c.Position = undefined;
-        if (c.validateEdit(a, edit.bytes, g.snapshot.allowed, ids, &pos, g.snapshot.background, null)) |file| {
+        if (c.validateEdit(a, edit.bytes, g.snapshot.allowed, ids, &pos, g.snapshot.background, g.snapshot.images, null)) |file| {
             edited = file;
             storage[0].kind = .{ .context_edit = .{ .prev_hash = g.pre_hash, .snapshot_blob = try s.putBlob(edit.bytes) } };
         } else |err| {

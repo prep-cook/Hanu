@@ -18,7 +18,7 @@
 ├── handoff/<nonce>-note.md            # Optional model note per run
 ├── agents/<parent_run>/<child_run>.json  # latest usage per worker process
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
-├── blobs/<sha256>                 # Shared by edit baselines and private replay blobs
+├── blobs/<sha256>                 # Shared by edit baselines, images and private replay blobs
 └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
 
@@ -69,7 +69,7 @@ Both frontends probe Git once per launch in the launch directory, including `-c`
 A live Bash move has its own checksummed `bash_handover` batch. After journal sync, one metadata replacement advances `head`, the branch tip and `record_tip`, replaces only this intent with a `pending_bg` entry and names the handover as its origin. Advance the Guard’s base head without changing its epoch, draft or projection. Validate `bg-<epoch>-<ordinal>-17` against that exact origin. Operations 1–16 still require a successful watch origin. Protect both possible archive paths while ownership changes.
 
 - `meta.json` tracks `status`, `turn_count`, `usage` (including `cost_microusd`), `context_edits` and `cwd`. `session_init` holds the initial model name. Recovery validates the log and published boundary before truncating a partial trailing line and rebuilding projection and telemetry for the selected lineage.
-- Check new private blobs at commit and selected blobs at full replay ([§2.2](2-model.md#private-replay-data)). Recovery skips blob reads so users can rewind before a corrupt or missing blob.
+- Check new private blobs and images at commit and selected blobs at full replay ([§2.2](2-model.md#private-replay-data)). Recovery skips blob reads so users can rewind before a corrupt or missing blob.
 - Before journal mutation, check encoded sizes against §6.1. Creation, reads, writes and recovery use the same structural limits. Before tail repair, index IDs, branch ancestry, origin batches and prior settlements. Validate role, epoch, timeout, command hash, slot uniqueness and the matching ancestor. Preserve checksums, `record_tip` and unpublished exclusions. Omit absent optional fields from canonical encoding so valid earlier records open directly. Journals with `model_turn` records that lack `model` fail checksum verification. On `RecordHashMismatch`, `--resume` warns that the journal may be damaged or from an older Hanu and suggests starting a new session.
 - An `interrupted` batch contains only staged user messages, if any, and one answer with nonblank raw text. Store no calls, reasoning or private blobs for that answer. Export and handoff use the projected text for `last_answer`. The `complete` flag still describes journal integrity. Older versions cannot read the new status.
 - Only exclusive recovery after validation collects orphan archives. Mark published references across all branches and protect possible artifacts of pending IDs and unresolved intents. Through pinned directories opened without following symlinks, remove only recognized, unreferenced regular files. Skip uncertain files and retry after `/ack-effects`. Inspection and fork never sweep the source.
@@ -127,6 +127,8 @@ Messages merges each cumulative usage field by maximum from `message_start.messa
 ### Replay and segment boundaries
 
 Only Responses uses `previous_response_id`, WS segment clocks and the session ID as `prompt_cache_key`. `Link.roll` and `Budget.failed` in `segment.zig` make pure decisions. SSE always sends full history. Segment limits cannot guarantee socket lifetime.
+
+A Responses user message with images sends its text as `input_text`, then each image as an `input_image` data URL. A WS continuation sends only the images in new messages. Write the base64 straight into the request body.
 
 Confirming `/model` or `/effort` leaves the link intact. Before the next request, `Session.budget` compares the requested model ID with the last request’s ID. A different ID resets the link and forces full replay. Changing only effort or switching A → B → A without sending preserves a healthy, unexpired WS prefix.
 

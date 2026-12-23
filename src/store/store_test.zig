@@ -3328,3 +3328,119 @@ test "interrupted journal entries reject blank text, calls, private blobs and re
         try t.expectError(error.InvalidBatch, S.verify(t.allocator, t.io, tmp.dir));
     }
 }
+
+test "image blobs are checked at publication, follow a fork and never block a rewind" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const src = try tmp.dir.createDirPathOpen(t.io, "source", .{});
+    defer src.close(t.io);
+    const data = "\x89PNG\r\n\x1a\nx";
+    const image = try m.Image.init(a, data);
+    const batch = [_]m.NodeKind{ .{ .user_message = .{ .text = "look", .images = &.{image} } }, turn[1] };
+    {
+        var s = try S.create(t.allocator, t.io, src, .{}, init(), .agent);
+        defer s.close();
+        const g = try s.begin(a, .human);
+        try t.expectError(error.FileNotFound, s.commit(g, &batch, 0));
+        _ = try s.putBlob(data);
+        const sent = try s.commit(g, &batch, 0);
+        var log: std.Io.Writer.Allocating = .init(a);
+        try S.writeLog(t.allocator, t.io, src, &log.writer);
+        try t.expect(std.mem.find(u8, log.written(), "\"images\":[{\"type\":\"png\",\"bytes\":9}]") != null);
+
+        const dst = try tmp.dir.createDirPathOpen(t.io, "copy", .{});
+        defer dst.close(t.io);
+        var failure: S.ForkFailure = .{};
+        try S.fork(t.allocator, t.io, src, "source", dst, &failure);
+        var copy = try S.recover(t.allocator, t.io, dst, .{}, init().base_env_hash, .{});
+        defer copy.close();
+        try t.expectEqualStrings(data, try copy.getImage(a, (try copy.snapshot(a)).images[0]));
+
+        // An edit drops the image; a later one cannot bring it back, even in a forged record.
+        const with = (try s.snapshot(a)).bytes;
+        const keep = try s.begin(a, .human);
+        try fs.atomic(t.io, s.working, "context.jsonl", try std.mem.concat(a, u8, &.{ note, with }));
+        try t.expect((try s.commit(keep, &turn, 1)).edit != null);
+        try t.expectEqual(1, (try s.snapshot(a)).images.len);
+        const drop = try s.begin(a, .human);
+        try fs.atomic(t.io, s.working, "context.jsonl", note);
+        try t.expect((try s.commit(drop, &turn, 1)).edit != null);
+        const back = try s.begin(a, .human);
+        try fs.atomic(t.io, s.working, "context.jsonl", with);
+        try t.expectEqual(error.UnauthorizedImage, (try s.commit(back, &turn, 2)).diagnostic.?.err);
+        const at = s.nodes.items.len;
+        const forged = [_]m.EventNode{
+            .{ .id = @fromBackingInt(@intCast(at)), .parent_id = s.meta.head, .kind = .{ .context_edit = .{ .prev_hash = s.meta.context_hash, .snapshot_blob = try s.putBlob(with) } } },
+            .{ .id = @fromBackingInt(@intCast(at + 1)), .parent_id = @fromBackingInt(@intCast(at)), .kind = turn[1] },
+        };
+        const digest = try @import("journal.zig").digestOf(a, &forged);
+        const line = try std.json.Stringify.valueAlloc(a, .{ .hash = &digest.hex(), .nodes = &forged }, .{});
+        _ = try s.selectHead("main", sent.head, null);
+        var record = std.heap.ArenaAllocator.init(t.allocator);
+        defer record.deinit();
+        try t.expectError(error.UnauthorizedImage, replay.ingest(&s, &record, try S.Record.parse(record.allocator(), line), line, 0));
+    }
+    var s = try S.recover(t.allocator, t.io, src, .{}, init().base_env_hash, .{});
+    defer s.close();
+    for ([_][]const u8{ data ++ "longer", "\x89PNG\r\n\x1a\ny" }) |damaged| {
+        try s.blobs.writeFile(t.io, .{ .sub_path = image.blob, .data = damaged });
+        // The recorded size also bounds the read.
+        var room: [data.len]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&room);
+        try t.expectError(error.BlobMismatch, s.getImage(fixed.allocator(), image));
+    }
+    _ = try s.selectHead("main", .root, null);
+    try t.expect((try s.commit(try s.begin(a, .human), &turn, 3)).diagnostic == null);
+}
+
+test "a journal with a changed image, a steering image or images over a limit is refused" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const data = "\x89PNG\r\n\x1a\nx";
+    const image = try m.Image.init(a, data);
+    var full = image;
+    full.bytes = m.Image.max_bytes;
+    var over = image;
+    over.bytes = m.Image.max_bytes + 1;
+    var rest = image;
+    rest.bytes = m.Image.max_replay - m.Image.max_bytes;
+    var past = rest;
+    past.bytes += 1;
+    for ([_]struct { m.NodeKind, bool }{
+        .{ .{ .user_message = .{ .text = "", .images = &.{ full, rest } } }, true },
+        .{ .{ .user_message = .{ .text = "", .images = &.{ full, past } } }, false },
+        .{ .{ .user_message = .{ .text = "", .images = &.{over} } }, false },
+        .{ .{ .user_message = .{ .text = "", .source = .steer, .images = &.{image} } }, false },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        const nodes = [_]m.EventNode{
+            .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = case[0] },
+            .{ .id = @fromBackingInt(2), .parent_id = @fromBackingInt(1), .kind = turn[1] },
+        };
+        const digest = try @import("journal.zig").digestOf(a, &nodes);
+        const line = try std.json.Stringify.valueAlloc(a, .{ .hash = &digest.hex(), .nodes = &nodes }, .{});
+        var record = std.heap.ArenaAllocator.init(t.allocator);
+        defer record.deinit();
+        const read = replay.ingest(&s, &record, try S.Record.parse(record.allocator(), line), line, 0);
+        if (case[1]) try read else try t.expectError(error.InvalidBatch, read);
+    }
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        _ = try s.putBlob(data);
+        _ = try s.commit(try s.begin(a, .human), &.{ .{ .user_message = .{ .text = "look", .images = &.{image} } }, turn[1] }, 0);
+    }
+    const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = try std.mem.replaceOwned(u8, a, journal, "\"bytes\":9}", "\"bytes\":8}") });
+    try t.expectError(error.RecordHashMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+}

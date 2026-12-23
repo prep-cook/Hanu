@@ -315,12 +315,14 @@ pub fn Turn(comptime Runtime: type) type {
             budget: provider.segment.Budget,
             snap: m.context.WorkingSnapshot,
             tail: ?usize,
-            msgs: []const []const u8,
+            msgs: []const provider.Message,
             sample: ?m.task.Facts,
             starts: []const m.task.Start,
             live: []const m.task.LiveNotice,
         ) !tr.Session.Request {
             const full = tail == null;
+            var room = try m.Image.fit(m.Image.max_replay, snap.images);
+            for (msgs) |msg| room = try m.Image.fit(room, msg.images);
             const rows = try provider.codec.rows(tmp, snap.bytes, tail);
             return r.link.prepare(tmp, budget, .{
                 .instructions = r.prompt,
@@ -331,7 +333,7 @@ pub fn Turn(comptime Runtime: type) type {
                 .memory = if (sample) |v| v.memory else .{},
                 .starts = starts,
                 .live = live,
-                .blobs = if (full) try loadBlobs(r, tmp, rows) else &.{},
+                .blobs = try loadBlobs(r, tmp, rows, msgs),
                 .messages = msgs,
                 .model = r.opts.wireModel(),
                 .effort = r.opts.reasoning_effort,
@@ -340,20 +342,38 @@ pub fn Turn(comptime Runtime: type) type {
             });
         }
 
-        pub fn loadBlobs(r: *Runtime, a: A, rows: []const m.context.Row) ![]const m.context.ResolvedBlob {
+        /// The blobs that `rows` and `msgs` name. A WS continuation has no such rows.
+        pub fn loadBlobs(r: *Runtime, a: A, rows: []const m.context.Row, msgs: []const provider.Message) ![]const m.context.ResolvedBlob {
             var out: std.ArrayList(m.context.ResolvedBlob) = .empty;
             var seen = std.AutoHashMap([32]u8, void).init(a);
-            for (rows) |row| for (row.refs()) |ref| {
-                // Leave damaged refs unresolved. The codec rejects them when it builds the request.
-                const h = m.BlobHash.parse(ref) catch continue;
-                if ((try seen.getOrPut(h.digest)).found_existing) continue;
-                const bytes = r.session.getBlob(a, h) catch |err| switch (err) {
-                    error.FileNotFound, error.BlobMismatch, error.FileChanged, error.NotRegular => continue,
-                    else => return err,
-                };
-                try out.append(a, .{ .hash = h, .bytes = bytes });
-            };
+            for (rows) |row| {
+                for (row.refs()) |ref| try loadBlob(r, a, &out, &seen, ref, null);
+                for (row.images orelse &.{}) |image| try loadBlob(r, a, &out, &seen, image.blob, image);
+            }
+            for (msgs) |msg| for (msg.images) |image| try loadBlob(r, a, &out, &seen, image.blob, image);
             return out.items;
+        }
+
+        fn loadBlob(r: *Runtime, a: A, out: *std.ArrayList(m.context.ResolvedBlob), seen: *std.AutoHashMap([32]u8, void), ref: []const u8, image: ?m.Image) !void {
+            // Leave damaged refs unresolved. The codec rejects them when it builds the request.
+            const h = m.BlobHash.parse(ref) catch return;
+            if ((try seen.getOrPut(h.digest)).found_existing) return;
+            const bytes = (if (image) |v| r.session.getImage(a, v) else r.session.getBlob(a, h)) catch |err| switch (err) {
+                error.FileNotFound, error.BlobMismatch, error.FileChanged, error.NotRegular => return,
+                error.OutOfMemory, error.Canceled => return err,
+                else => return if (image == null) err else {},
+            };
+            try out.append(a, .{ .hash = h, .bytes = bytes });
+        }
+
+        /// Refuse images that the API or a full replay could not carry, then store them.
+        fn attach(r: *Runtime, a: A, files: []const []const u8) ![]const m.Image {
+            if (r.link.opts.api != .responses) return error.ImagesUnsupported;
+            const images = try a.alloc(m.Image, files.len);
+            for (files, images) |bytes, *image| image.* = try .init(a, bytes);
+            _ = try m.Image.fit(try m.Image.fit(m.Image.max_replay, (try r.session.snapshot(a)).images), images);
+            for (files) |bytes| _ = try r.session.putBlob(bytes);
+            return images;
         }
 
         pub fn retryStatus(r: *Runtime, attempt: u8, max: u8, ms: u32, f: provider.segment.Failure) !void {
@@ -392,7 +412,7 @@ pub fn Turn(comptime Runtime: type) type {
             return .{ .status = .interrupted, .assistant_text = turn.assistant_text, .model = turn.model, .provider = turn.provider, .effort = turn.effort };
         }
 
-        fn loop(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8) !void {
+        fn loop(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8, files: []const []const u8) !void {
             var ended = false;
             defer endTurn(r, &ended); // also covers returns before a batch exists
             if (!r.session.usable) return error.ReopenRequired;
@@ -410,6 +430,7 @@ pub fn Turn(comptime Runtime: type) type {
                 return error.MissingCredential;
             }
             if (r.held and original != null) {
+                if (files.len != 0) return error.SteeringTextOnly;
                 try r.post(.{ .steer = original.? });
                 original = null;
             }
@@ -451,6 +472,7 @@ pub fn Turn(comptime Runtime: type) type {
                     if (new_outputs == 0 and !r.canAutoWake()) return;
                 }
                 try Accounting.beforeSend(r);
+                const images = if (original != null and files.len != 0) try attach(r, a, files) else &.{};
                 var g = try r.session.begin(a, current);
                 r.pending_wake = null; // This snapshot includes all settled results, regardless of origin.
                 defer r.session.releaseGuard(g);
@@ -474,28 +496,28 @@ pub fn Turn(comptime Runtime: type) type {
                 var next = false; // only falling off this body continues the turn
                 defer if (!next) endTurn(r, &ended);
                 var nodes: std.ArrayList(m.NodeKind) = .empty;
-                var msgs: std.ArrayList([]const u8) = .empty;
+                var msgs: std.ArrayList(provider.Message) = .empty;
                 // Only a human message carries them. A background wake-up leaves them waiting.
                 if (original != null or r.steered != 0) for (r.unsent.results.items) |tool| {
-                    try msgs.append(a, try m.context.userCommand(a, tool));
+                    try msgs.append(a, .{ .text = try m.context.userCommand(a, tool) });
                     try nodes.append(a, .{ .user_message = .{ .text = "", .shell = tool } });
                 };
                 const carried = nodes.items.len;
                 if (original) |v| {
-                    try msgs.append(a, v);
-                    try nodes.append(a, .{ .user_message = .{ .text = v } });
+                    try msgs.append(a, .{ .text = v, .images = images });
+                    try nodes.append(a, .{ .user_message = .{ .text = v, .images = images } });
                     original = null;
                 }
                 for (r.steering[0..r.steered]) |v| {
                     const msg = try a.dupe(u8, v.text);
-                    try msgs.append(a, msg);
+                    try msgs.append(a, .{ .text = msg });
                     try nodes.append(a, .{ .user_message = .{ .text = msg, .source = .steer } });
                 }
                 if (msgs.items.len != 0) nodes.items[0].user_message.environment_notice = r.session.meta.environment_notice;
                 Controls.dropSteering(r);
                 Controls.publishSteering(r, false);
                 try r.report(.{ .steering_count = 0 });
-                for (msgs.items[carried..]) |msg| try r.report(.{ .user = msg });
+                for (msgs.items[carried..]) |msg| try r.report(.{ .user = msg.text });
                 var budget = try r.link.budget(msgs.items.len != 0, r.opts.wireModel());
                 const live = try Tasks.archiveNotices(r, a);
                 const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else Tasks.backgroundFacts(r);
@@ -658,13 +680,18 @@ pub fn Turn(comptime Runtime: type) type {
         }
 
         pub fn run(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8) !void {
+            return runWithImages(r, origin, prompt, &.{});
+        }
+
+        /// `files` holds the bytes of the images that belong to `prompt`.
+        pub fn runWithImages(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8, files: []const []const u8) !void {
             std.debug.assert(origin == .human or prompt == null);
             if (!r.capture.active) try Files.retireFiles(r);
             defer if (r.opts.interactive) r.closeFiles();
             r.provider_error = null;
             r.stop.store(false, .release);
             defer if (r.session.unknown() or !r.session.usable or r.exiting.load(.acquire)) r.clearInputs();
-            loop(r, origin, prompt) catch |err| {
+            loop(r, origin, prompt, files) catch |err| {
                 Tasks.disarm(r);
                 if (err == error.LimitReached) {
                     r.clearInputs();
@@ -692,7 +719,13 @@ pub fn Turn(comptime Runtime: type) type {
                 r.link.reset();
                 if (!r.session.usable) return err;
                 if (!r.session.active) _ = try r.drainBackground();
-                if (err == error.PrivateHistoryMismatch) r.provider_error = "PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh";
+                r.provider_error = switch (err) {
+                    error.PrivateHistoryMismatch => "PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh",
+                    error.ImageUnavailable => "ImageUnavailable: an image in this session is missing or damaged; rewind before it or start fresh",
+                    error.ImagesUnsupported => "ImagesUnsupported: only the Responses API can send images; use such a model or rewind before the image",
+                    error.TooManyImageBytes => "TooManyImageBytes: the images in this session would pass 16 MiB; rewind or drop an earlier image",
+                    else => r.provider_error,
+                };
                 try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
                 return err;
             };

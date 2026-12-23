@@ -7,7 +7,7 @@ const A = std.mem.Allocator;
 const R = @import("engine.zig");
 const m = @import("hanu_model");
 
-const Trace = struct {
+pub const Trace = struct {
     a: A,
     runtime: *R = undefined,
     stop_at: ?std.meta.Tag(R.Report) = null,
@@ -32,7 +32,7 @@ const Trace = struct {
         self.file_reports.append(self.a, std.json.parseFromSliceLeaky(m.TurnFiles, self.a, bytes, .{}) catch unreachable) catch unreachable;
     }
 
-    fn observe(ptr: *anyopaque, e: R.Report) !void {
+    pub fn observe(ptr: *anyopaque, e: R.Report) !void {
         const self: *Trace = @ptrCast(@alignCast(ptr));
         if (self.watch_files and e == .connecting) {
             // Simulate model latency without relying on relative subprocess speed.
@@ -142,7 +142,7 @@ fn complete(comptime items: []const u8) []const u8 {
     return comptime "data: " ++ completedPacket(items) ++ "\n\n";
 }
 
-const sealed =
+pub const sealed =
     \\data: {"type":"response.output_text.delta","delta":"draft"}
     \\
     \\data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}

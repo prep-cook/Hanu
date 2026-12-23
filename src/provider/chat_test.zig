@@ -48,7 +48,7 @@ test "Chat sends a system message only for non-empty instructions" {
         \\{"role":"system","content":"system prompt"}
     ;
     for (std.enums.values(c.Profile)) |profile| {
-        var input: c.Input = .{ .model = "m", .messages = &.{"Reply OK."} };
+        var input: c.Input = .{ .model = "m", .messages = &.{.{ .text = "Reply OK." }} };
         const empty = try json(a, (try chat.encode(a, profile, endpoint, input)).body);
         try expectJson(a, "[" ++ user ++ "]", empty.get("messages").?);
 
@@ -101,7 +101,7 @@ test "Chat replays interleaved calls as one assistant, then exact receipts and s
     const input: c.Input = .{
         .model = "m",
         .instructions = "system prompt",
-        .messages = &.{ "next", "steer" },
+        .messages = &.{ .{ .text = "next" }, .{ .text = "steer" } },
         .effort = "max",
         .history = &.{
             .{ .kind = .user, .text = "go" },
