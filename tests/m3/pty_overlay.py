@@ -788,7 +788,9 @@ esac
             baseline(1)
             return [complete('1', tool('one', 'echo ONE'), tool('two', 'echo TWO'))], False
         if i == 2: return [complete('2', answer('DIFF-DONE'))], False
-        baseline(2)
+        if i == 3:
+            baseline(2)
+            return [complete('3', tool('three', 'echo THREE'))], False
         return [{'type': 'response.output_text.delta', 'delta': 'HALF-ANSWER'}], True
     def sessions(): return set(pathlib.Path('/tmp/data/hanu/sessions').glob('*/*/meta.json'))
     prior, row = sessions(), 'Diff unavailable (timeout)'
@@ -818,7 +820,7 @@ esac
                 term.until(term.raw.index(row.encode(), at), [tick])
                 h = term.screen.history()
                 half = [i for i, r in enumerate(h) if 'HALF-ANSWER' in r]
-                marker = [i for i, r in enumerate(h) if 'incomplete' in r and 'not in model context' in r]
+                marker = [i for i, r in enumerate(h) if 'incomplete' in r and 'stream cut off after tool work ran' in r]
                 diff = [i for i, r in enumerate(h) if r.strip() == row]
                 assert len(half) == 1 and len(marker) == 1 and len(diff) == 2, h
                 assert half[0] < marker[0] < diff[1] and sum(' · done ' in r for r in h) == 1, h

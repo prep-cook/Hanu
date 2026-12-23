@@ -75,6 +75,7 @@ pub const Transfer = struct {
 pub const Options = struct {
     transfer: ?*Transfer = null,
     background: ?*Background = null,
+    activity: ?*TurnDiff.Activity = null,
     /// Set once a child exists. An error while this is false proves that nothing ran.
     spawned: ?*bool = null,
     private_env: []const []const u8 = &.{},
@@ -383,10 +384,14 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     if (builtin.is_test) if (opts.transfer) |move| {
         if (move.spawning) |probe| try probe(move.ptr);
     };
-    var child = session.spawn(tmp, io) catch |err| return switch (err) {
-        error.SystemResources => if (tooLong(session.argv, &env)) error.CommandTooLong else err,
-        error.NameTooLong => error.CwdTooLong, // bash was already found at its own path
-        else => err,
+    if (opts.activity) |v| try v.enter(io);
+    var child = session.spawn(tmp, io) catch |err| {
+        if (opts.activity) |v| v.leave(io, false);
+        return switch (err) {
+            error.SystemResources => if (tooLong(session.argv, &env)) error.CommandTooLong else err,
+            error.NameTooLong => error.CwdTooLong, // bash was already found at its own path
+            else => err,
+        };
     };
     if (opts.spawned) |flag| flag.* = true;
     Io.Threaded.closeFd(pipe[1]);
@@ -402,6 +407,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     const protection = io.swapCancelProtection(.blocked);
     const term = child.wait(io);
     _ = io.swapCancelProtection(protection);
+    if (opts.activity) |v| v.leave(io, true);
     const task = opts.task();
     if (task) |bg| {
         bg.archive.stop.store(true, .release);

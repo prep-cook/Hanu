@@ -185,7 +185,9 @@ test "turn_diff and store TurnFiles agree on truncated across the 64 KiB Record 
     try t.expect(wrapped_all.len > 65536);
 
     // Case 1: all 100 files -> both turn_diff and Store must agree on truncated=true (99 files).
-    var d1 = try bash.TurnDiff.start(a, t.io, &base, repo_cwd, .{ .scan_timeout = .fromSeconds(60) });
+    var activity: bash.TurnDiff.Activity = .{ .a = a };
+    try activity.enter(t.io);
+    var d1 = try bash.TurnDiff.start(a, t.io, &base, repo_cwd, .{ .activity = &activity, .scan_timeout = .fromSeconds(60) });
     defer d1.deinit();
     for (names) |name| try repo.writeFile(t.io, .{ .sub_path = name, .data = "" });
     var diff1 = try d1.finish();
@@ -202,7 +204,7 @@ test "turn_diff and store TurnFiles agree on truncated across the 64 KiB Record 
 
     // Case 2: 99 files -> fits with Record envelope; both agree on truncated=false (99 files).
     for (names) |name| try repo.deleteFile(t.io, name);
-    var d2 = try bash.TurnDiff.start(a, t.io, &base, repo_cwd, .{ .scan_timeout = .fromSeconds(60) });
+    var d2 = try bash.TurnDiff.start(a, t.io, &base, repo_cwd, .{ .activity = &activity, .scan_timeout = .fromSeconds(60) });
     defer d2.deinit();
     for (names[0..99]) |name| try repo.writeFile(t.io, .{ .sub_path = name, .data = "" });
     var diff2 = try d2.finish();

@@ -166,6 +166,7 @@ pub fn Tasks(comptime Runtime: type) type {
                     .changed = &r.archive_version,
                     .startup = &r.startup,
                     .queue = &r.queue,
+                    .activity = &r.activity,
                     .base = r.base,
                     .private_env = r.opts.private_env,
                     .worker_env = r.opts.worker_env,

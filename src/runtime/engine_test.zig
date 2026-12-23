@@ -2780,6 +2780,157 @@ test "turn files keep each head across back-to-back turns" {
     }
 }
 
+/// A repository beside its session, with other programs writing into it between commands.
+const OwnFiles = struct {
+    const t = std.testing;
+    tmp: t.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    env: std.process.Environ.Map,
+    r: Runtime,
+    guard: Store.Guard = undefined,
+    /// Another program writes this file once the named call has finished.
+    between: ?struct { call: []const u8, path: []const u8 } = null,
+    move: bool = false,
+
+    fn init(f: *OwnFiles) !void {
+        f.* = .{ .tmp = t.tmpDir(.{}), .arena = .init(t.allocator), .env = undefined, .r = undefined };
+        const a = f.arena.allocator();
+        // This git logs each status scan. It fails or hangs the scan on request.
+        const setup = try std.process.run(a, t.io, .{ .cwd = .{ .dir = f.tmp.dir }, .argv = &.{
+            "bash", "-ec",
+            \\git init -q repo; mkdir bin
+            \\printf '#!/bin/sh\ncase "$*" in *status*) echo >> "%s/scans"; if test -f "%s/fail"; then exit 1; fi; if test -f "%s/slow"; then exec sleep 10; fi;; esac\nexec "%s" "$@"\n' "$PWD" "$PWD" "$PWD" "$(command -v git)" > bin/git
+            \\chmod +x bin/git
+        } });
+        try t.expect(setup.term.success());
+        const root = try f.tmp.dir.realPathFileAlloc(t.io, ".", a);
+        f.env = .init(a);
+        try f.env.put("PATH", try a.print("{s}/bin:{s}", .{ root, t.environ.getPosix("PATH").? }));
+        var opts = test_advisor;
+        opts.record_files = true;
+        f.r = try Runtime.init(t.allocator, t.io, f.tmp.dir, &f.env, try a.print("{s}/repo", .{root}), opts, false, .{ .ptr = f, .receive = receive, .movable = movable });
+    }
+
+    fn deinit(f: *OwnFiles) void {
+        f.r.deinit();
+        f.arena.deinit();
+        f.tmp.cleanup();
+    }
+
+    fn receive(ptr: *anyopaque, e: Runtime.Report) !void {
+        const f: *OwnFiles = @ptrCast(@alignCast(ptr));
+        const next = f.between orelse return;
+        if (e == .tool_finished and std.mem.eql(u8, e.tool_finished, next.call)) try f.foreign(next.path);
+    }
+
+    fn movable(ptr: *anyopaque, info: Runtime.Movable) !void {
+        const f: *OwnFiles = @ptrCast(@alignCast(ptr));
+        if (f.move) try f.r.moveToBackground(info.token);
+    }
+
+    fn write(f: *OwnFiles, path: []const u8) !void {
+        try f.tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "x\n" });
+    }
+
+    /// The pauses keep the write clear of the periods around it, however slow the host is.
+    fn foreign(f: *OwnFiles, path: []const u8) !void {
+        try Io.sleep(t.io, .fromMilliseconds(100), .awake);
+        try f.write(path);
+        try Io.sleep(t.io, .fromMilliseconds(100), .awake);
+    }
+
+    fn begin(f: *OwnFiles) !void {
+        f.guard = try f.r.session.begin(f.arena.allocator(), .human);
+        try Files.startFiles(&f.r);
+    }
+
+    fn ready(f: *OwnFiles) !void {
+        try f.r.capture.ready.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(30) } });
+    }
+
+    fn end(f: *OwnFiles, calls: []const m.Call) !m.TurnFiles {
+        const a = f.arena.allocator();
+        const r = &f.r;
+        var batch: Batch = .{ .guard = f.guard, .shell = f.guard.snapshot.shell, .planned = calls };
+        try Turn.dispatch(r, a, &batch, .{ .epoch = r.epoch, .attempt = 1 }, .{});
+        var nodes: std.ArrayList(m.NodeKind) = .empty;
+        try nodes.append(a, .{ .model_turn = .{ .tool_calls = calls } });
+        for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
+        const committed = try r.session.commit(batch.guard, nodes.items, if (calls.len == 0) 1 else 0);
+        try Turn.reportCommit(r, committed);
+        // The model is thinking. A background task may still be writing.
+        try f.write("go");
+        for (r.slots.order.items) |i| r.slots.get(i).?.awaitWorker();
+        try f.foreign("repo/after");
+        r.closeFiles();
+        r.shutdownFiles();
+        r.session.releaseGuard(f.guard);
+        const files = (try r.journalFiles(a, committed.head)).?;
+        try t.expectEqual(.ok, files.state);
+        try t.expectEqual(null, files.reason);
+        return files;
+    }
+
+    fn expect(files: m.TurnFiles, paths: []const []const u8) !void {
+        for (files.files[0..@min(files.files.len, paths.len)], paths[0..@min(files.files.len, paths.len)]) |file, path| try t.expectEqualStrings(path, file.path);
+        try t.expectEqual(paths.len, files.files.len);
+    }
+};
+
+test "turn files leave out changes made before, between and after the turn's commands" {
+    var f: OwnFiles = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.begin();
+    try f.ready();
+    try f.foreign("repo/before");
+    f.between = .{ .call = "one", .path = "repo/between" };
+    try OwnFiles.expect(try f.end(&.{
+        .{ .call_id = "one", .args = .{ .command = "sleep .1; echo x > one" } },
+        .{ .call_id = "two", .args = .{ .command = "sleep .1; echo x > two; touch -t 200001010000 two" } },
+    }), &.{ "one", "two" });
+}
+
+test "turn files list what a background task or a moved call writes while the model is thinking" {
+    const wait = "while [[ ! -e ../go ]]; do sleep .01; done; echo x > ";
+    for ([_]bool{ false, true }) |move| {
+        var f: OwnFiles = undefined;
+        try f.init();
+        defer f.deinit();
+        f.move = move;
+        if (!move) try testWatches(&f.r, &.{wait ++ "task"}); // from an earlier turn
+        try f.begin();
+        try f.ready();
+        const calls: []const m.Call = if (move) &.{.{ .call_id = "call", .args = .{ .command = wait ++ "task", .timeout_s = 60 } }} else &.{};
+        try OwnFiles.expect(try f.end(calls), &.{"task"});
+        try std.testing.expectEqual(1, f.r.slots.order.items.len);
+    }
+}
+
+test "turn files are empty without an end scan when no command ran" {
+    const t = std.testing;
+    for ([_]enum { idle, launch, next, fail, late }{ .idle, .launch, .next, .fail, .late }) |case| {
+        var f: OwnFiles = undefined;
+        try f.init();
+        defer f.deinit();
+        if (case == .next) {
+            try f.begin();
+            try f.ready();
+            try OwnFiles.expect(try f.end(&.{.{ .call_id = "one", .args = .{ .command = "sleep .1; echo x > one" } }}), &.{"one"});
+            try f.tmp.dir.deleteFile(t.io, "scans");
+        }
+        if (case == .fail) try f.write("fail");
+        if (case == .late) try f.write("slow");
+        try f.begin();
+        if (case != .late) try f.ready();
+        try f.foreign("repo/before");
+        const missing = [_]m.Call{.{ .call_id = "missing", .args = .{ .command = "true", .cwd = "missing" } }};
+        try OwnFiles.expect(try f.end(if (case == .launch) &missing else &.{}), &.{});
+        const scans = try f.tmp.dir.readFileAlloc(t.io, "scans", f.arena.allocator(), .unlimited);
+        try t.expectEqual(1, std.mem.count(u8, scans, "\n"));
+    }
+}
+
 test "turn files reject a late baseline and retire unfinished work on its original head" {
     const t = std.testing;
     const Trace = struct {
@@ -2844,6 +2995,8 @@ test "turn files reject a late baseline and retire unfinished work on its origin
         if (case == .late) try tmp.dir.writeFile(t.io, .{ .sub_path = "slow", .data = "" });
         try Files.startFiles(&r);
         if (case != .late) {
+            try r.activity.enter(t.io);
+            r.activity.leave(t.io, true);
             try r.capture.ready.waitTimeout(t.io, limit);
             if (case != .idle) try tmp.dir.writeFile(t.io, .{ .sub_path = "slow", .data = "" });
         }

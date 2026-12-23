@@ -50,7 +50,7 @@ pub fn Files(comptime Runtime: type) type {
 
             fn endpoints(r: *Runtime, a: A) !m.TurnFiles {
                 if (try Runtime.worktreeRoot(r.io, r.launch_path) == null) return error.NotWorktree;
-                var d = try exec.TurnDiff.start(a, r.io, r.base, r.launch_path, .{ .stop = &r.capture.stop });
+                var d = try exec.TurnDiff.start(a, r.io, r.base, r.launch_path, .{ .activity = &r.activity, .stop = &r.capture.stop });
                 defer d.deinit();
                 r.capture.ready.set(r.io);
                 try r.capture.close.wait(r.io);
@@ -87,6 +87,7 @@ pub fn Files(comptime Runtime: type) type {
                 r.drainFiles();
             }
             c.active = true;
+            r.activity.restart(r.io);
             if (c.worker != null) {
                 c.rejected = true;
                 return;
@@ -114,7 +115,8 @@ pub fn Files(comptime Runtime: type) type {
             while (walk.next() catch return) |node| {
                 if (node.id == head) break;
             } else return;
-            var files = value;
+            // Without a command the turn changed nothing, whatever became of its scans.
+            var files: m.TurnFiles = if (r.activity.ran(r.io)) value else .{};
             files.head = head;
             if (r.opts.record_files) r.session.appendTurnFiles(files) catch |err| std.log.warn("turn files: {t}", .{err});
             if (r.observer.files) |notify| notify(r.observer.ptr.?, files);
@@ -126,7 +128,7 @@ pub fn Files(comptime Runtime: type) type {
             if (!c.active) return;
             if (!c.rejected and !c.ready.isSet()) c.rejected = true;
             c.active = false;
-            if (c.rejected or c.head == null) c.stop.set(r.io);
+            if (c.rejected or c.head == null or !r.activity.ran(r.io)) c.stop.set(r.io);
             c.close.set(r.io);
             if (c.rejected) deliverFiles(r, exec.TurnDiff.failure(error.Canceled));
         }

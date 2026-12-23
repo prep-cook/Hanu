@@ -52,6 +52,6 @@
 
 会话存放在 `${XDG_DATA_HOME:-~/.local/share}/hanu/sessions/`。
 
-JSON 导出还按轮次列出 `changed_files`：工作树净变更的路径和行数，包含同时发生的其他编辑（[格式](../design/5.1-config.md#sessions)）。
+JSON 导出还按轮次列出 `changed_files`：命令运行期间工作树净变更的路径和行数（[格式](../design/5.1-config.md#sessions)）。判断依据是文件时间，因此并不精确（[限制](../design/4-runtime.md)）。其他程序在命令运行期间所做的变更也会列出。命令结束后又被其他程序修改的文件不会列出。
 
 如果打开 TUI 后未开始任何轮次就离开，新会话在退出时删除；命名过、指定了 ID 或执行过 `/clear`、`/rewind`、`/branch`、`/segment` 的除外。

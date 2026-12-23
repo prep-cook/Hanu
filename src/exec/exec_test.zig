@@ -929,15 +929,17 @@ const Repo = struct {
     arena: std.heap.ArenaAllocator,
     env: std.process.Environ.Map,
     cwd: []const u8,
+    activity: Diff.Activity,
     scan_options: Diff.Options,
 
     fn init(r: *Repo) !void {
         // Exercise file and byte limits without racing the production deadline on slow runners.
-        r.scan_options = .{ .scan_timeout = .fromSeconds(60) };
+        r.scan_options = .{ .activity = &r.activity, .scan_timeout = .fromSeconds(60) };
         r.tmp = t.tmpDir(.{});
         r.arena = .init(t.allocator);
         errdefer r.deinit();
         const a = r.arena.allocator();
+        r.activity = .{ .a = a };
         r.cwd = try r.tmp.dir.realPathFileAlloc(t.io, ".", a);
         r.env = try baseEnv(a);
         try r.run("git init -q -b main; git config user.name Test; git config user.email test@example.org");
@@ -964,10 +966,20 @@ const Repo = struct {
     }
 
     fn change(r: *Repo, script: []const u8) !m.TurnFiles {
+        try r.activity.enter(t.io);
+        defer r.activity.leave(t.io, true);
         var d = try r.start();
         defer d.deinit();
         try r.run(script);
         return d.finish();
+    }
+
+    /// Run a script as Hanu would. `run` stands for any other program.
+    fn command(r: *Repo, script: []const u8) !void {
+        try r.activity.enter(t.io);
+        defer r.activity.leave(t.io, true);
+        try r.run("sleep .1");
+        try r.run(script);
     }
 
     fn expectFailure(r: *Repo, reason: []const u8) !void {
@@ -1061,6 +1073,108 @@ test "turn diff omits preexisting oversized files unless their metadata changes"
         try t.expectEqualStrings("file too large", f.reason.?);
     }
     try t.expectEqual(0, (try r.change("git add .; git commit -qm unchanged")).files.len);
+}
+
+fn expectPaths(files: []const m.TurnFiles.File, paths: []const []const u8) !void {
+    for (files[0..@min(files.len, paths.len)], paths[0..@min(files.len, paths.len)]) |file, path| try t.expectEqualStrings(path, file.path);
+    try t.expectEqual(paths.len, files.len);
+}
+
+test "turn diff lists only paths that last changed while a command ran" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run(
+        \\mkdir -p ours theirs gone from tree/cleared
+        \\for f in edited foreign shared stamped source ours/x theirs/x gone/x from/x tree/cleared/x; do echo old > "$f"; done
+        \\touch -t 200001010000 stamped source; git add .; git commit -qm initial
+        \\echo dirty > dirty; echo dirty > removed; head -c 1048577 /dev/zero > big
+    );
+    var d = try r.start();
+    defer d.deinit();
+    // The pauses keep each change clear of the periods around it, however slow the host is.
+    try r.run("echo new > foreign; echo new > before; echo new > dirty; echo 1 > shared; echo new > pulled; git add pulled; git commit -qm pulled; rm \"$PWD/theirs/x\"; sleep .1");
+    try r.command("echo new > edited; echo 2 > shared; cp -p source copied; echo newer > stamped; touch -t 200001010000 stamped; rm \"$PWD/ours/x\"");
+    try r.run("sleep .1; echo new > between; echo new >> big; head -c 1048577 /dev/zero > large; mv from to; rm -r \"$PWD/gone\"; sleep .1");
+    try r.command("echo new > second; git add second; git commit -qm second; mv tree/cleared tree/renamed");
+    try r.run("sleep .1; echo new > after; rm \"$PWD/removed\"");
+    const files = (try d.finish()).files;
+    try expectPaths(files, &.{ "copied", "edited", "ours/x", "second", "shared", "stamped", "tree/cleared/x", "tree/renamed/x" });
+}
+
+test "turn diff dates moved and deleted paths by the directories above them" {
+    const Case = struct { foreign: []const u8, ours: []const u8, paths: []const []const u8 };
+    for ([_]Case{
+        .{ .foreign = "rm -r \"$PWD/a\"", .ours = "true", .paths = &.{} },
+        // A directory has one ctime, so our change to it also claims an earlier deletion.
+        .{ .foreign = "rm \"$PWD/a/file\"", .ours = "touch a/build", .paths = &.{ "a/build", "a/file" } },
+        .{ .foreign = "rm \"$PWD/a/sub/file\"", .ours = "touch a/build", .paths = &.{"a/build"} },
+        .{ .foreign = "echo new > a/sub/log", .ours = "mv a b", .paths = &.{ "a/file", "a/sub/file", "b/file", "b/sub/file" } },
+        .{ .foreign = "rm -r \"$PWD/a/sub\"; echo new > a/sub", .ours = "echo ours > a/sub", .paths = &.{"a/sub"} },
+        .{ .foreign = "rm \"$PWD/a/file\"; mkdir a/file", .ours = "touch a/file/new", .paths = &.{"a/file/new"} },
+        .{ .foreign = "mv a b", .ours = "touch c", .paths = &.{ "a/file", "a/sub/file", "c" } },
+    }) |case| {
+        var r: Repo = undefined;
+        try r.init();
+        defer r.deinit();
+        try r.run("mkdir -p a/sub; echo old > a/file; echo old > a/sub/file; git add .; git commit -qm initial");
+        var d = try r.start();
+        defer d.deinit();
+        try r.run(try r.arena.allocator().print("{s}; sleep .1", .{case.foreign}));
+        try r.command(case.ours);
+        try expectPaths((try d.finish()).files, case.paths);
+    }
+}
+
+test "turn diff keeps a command's change after the clock steps back" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    var d = try r.start();
+    defer d.deinit();
+    d.began = d.began.addDuration(.fromSeconds(5));
+    try r.command("echo new > ours");
+    try expectPaths((try d.finish()).files, &.{"ours"});
+}
+
+test "turn diff spends its limits on the command's own files" {
+    var r: Repo = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.run("mkdir d; touch d/{1..1000}");
+    var d = try r.start();
+    defer d.deinit();
+    try r.run("for i in {1..17}; do head -c 1048576 /dev/zero > $i; done; sleep .1");
+    try r.command("echo new > ours");
+    const result = try d.finish();
+    try expectPaths(result.files, &.{"ours"});
+    try t.expect(!result.truncated);
+}
+
+test "turn activity merges overlapping commands, forgets failed launches and allows one clock tick at the start" {
+    var v: Diff.Activity = .{ .a = t.allocator };
+    defer v.periods.deinit(t.allocator);
+    try v.enter(t.io);
+    v.leave(t.io, false);
+    try t.expect(!v.ran(t.io));
+    // A failed launch overlaps a background task that outlives it.
+    try v.enter(t.io);
+    try v.enter(t.io);
+    v.leave(t.io, false);
+    try t.expect(v.periods.items.len == 1 and v.periods.items[0].to == null);
+    v.restart(t.io);
+    try t.expect(v.ran(t.io));
+    v.leave(t.io, true);
+    try t.expect(v.periods.items.len == 1 and v.periods.items[0].to != null);
+    v.restart(t.io);
+    try t.expect(!v.ran(t.io));
+
+    const ms = std.time.ns_per_ms;
+    try v.periods.append(t.allocator, .{ .from = .fromNanoseconds(100 * ms), .to = .fromNanoseconds(200 * ms) });
+    try v.periods.append(t.allocator, .{ .from = .fromNanoseconds(300 * ms) });
+    for ([_]i96{ 89, 90, 200, 201, 289, 290, 9000 }, [_]bool{ false, true, true, false, false, true, true }) |at, inside| {
+        try t.expectEqual(inside, v.covers(t.io, .fromNanoseconds(at * ms)));
+    }
 }
 
 test "gitState uses direct status and preserves staged rename detection" {
@@ -1484,7 +1598,7 @@ test "turn diff rejects a non-worktree and times out even when git closes stdout
     r.cwd = cwd;
     try r.run("printf '#!/bin/sh\ntrap \"\" TERM\nexec >&-\nexec sleep 5\n' > git; chmod +x git");
     try r.env.put("PATH", try r.arena.allocator().print("{s}:{s}", .{ cwd, r.env.get("PATH").? }));
-    r.scan_options = .{}; // Exercise the production Git deadline.
+    r.scan_options.scan_timeout = null; // Exercise the production Git deadline.
     const start = Io.Clock.awake.now(t.io);
     try r.expectFailure("timeout");
     try t.expect(start.durationTo(Io.Clock.awake.now(t.io)).toMilliseconds() < 3000);

@@ -75,6 +75,7 @@ pub fn Job(comptime Runtime: type) type {
                     .spill_path = try a.dupe(u8, dest),
                     .call_id = id,
                     .cancel = &r.stop,
+                    .activity = &r.activity,
                 },
             };
             if (private) |files| {
