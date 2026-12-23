@@ -142,10 +142,35 @@ fn fileName(s: []const u8) ?[]const u8 {
     return null;
 }
 
+const Flank = enum {
+    space,
+    punct,
+    word,
+
+    fn at(s: []const u8, last: bool) Flank {
+        if (s.len == 0) return .space;
+        var i = if (last) s.len - 1 else 0;
+        while (s[i] & 0xc0 == 0x80) i -= 1;
+        const unicode = @import("uucode");
+        const cp = unicode.utf8.Iterator.init(s[i..]).peek().?;
+        return switch (unicode.get(.general_category, cp)) {
+            .separator_space => .space,
+            .punctuation_connector, .punctuation_dash, .punctuation_open, .punctuation_close, .punctuation_initial_quote, .punctuation_final_quote, .punctuation_other => .punct,
+            .symbol_math, .symbol_currency, .symbol_modifier, .symbol_other => .punct,
+            else => .word,
+        };
+    }
+
+    fn allows(inner: Flank, outer: Flank) bool {
+        return inner == .word or (inner == .punct and outer != .word);
+    }
+};
+
 const Inline = struct {
     rest: []const u8,
     base: Style,
     literal: bool = false,
+    images_as_text: bool = false,
     prose: ?Span = null,
 
     fn match(it: *Inline, s: []const u8) ?struct { Span, usize } {
@@ -162,6 +187,21 @@ const Inline = struct {
             } else style.bold = true;
             return .{ .{ .text = body, .style = style }, s.len - tail.len };
         }
+        if (s[0] == '*') {
+            const left = it.rest[0 .. it.rest.len - s.len];
+            if (left.len != 0 and mem.findScalar(u8, "*\\", left[left.len - 1]) != null) return null;
+            const n = mem.findAny(u8, s[1..], "*`\\") orelse return null;
+            const body, const right = .{ s[1..][0..n], s[n + 2 ..] };
+            if (n == 0 or s[n + 1] != '*' or mem.startsWith(u8, right, "*")) return null;
+            // A file pattern or a product can also flank both stars.
+            if (body[0] == '/' or body[n - 1] == '/' or mem.eql(u8, body, ".")) return null;
+            if (mem.endsWith(u8, left, "/") or (n > 1 and body[0] == '.' and std.ascii.isAlphanumeric(body[1]))) return null;
+            if (right.len > 1 and right[0] == '.' and std.ascii.isAlphanumeric(right[1])) return null;
+            if (left.len > 0 and std.ascii.isDigit(left[left.len - 1]) and std.ascii.isDigit(body[0])) return null;
+            if (!Flank.at(body, false).allows(Flank.at(left, true)) or !Flank.at(body, true).allows(Flank.at(right, false))) return null;
+            style.italic = true;
+            return .{ .{ .text = body, .style = style }, n + 2 };
+        }
         const image = s[0] == '!';
         if (s[0] == '[' or (image and s.len > 1 and s[1] == '[')) {
             // Stop at the next bracket: a run of '[' in a stream must not
@@ -176,7 +216,7 @@ const Inline = struct {
                 if (ch == ')') depth -= 1;
                 if (depth != 0) continue;
                 return .{ .{
-                    .text = label,
+                    .text = if (image and it.images_as_text) s[0 .. s.len - target.len + i + 1] else label,
                     .style = style,
                     .image = if (image) target[0..i] else null,
                     .link = if (image) null else target[0..i],
@@ -347,7 +387,7 @@ const Line = struct {
 
 fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !void {
     const hang = @min(l.width - 1, line.hang);
-    var flow: Flow = .{ .tokens = .{ .rest = text, .base = line.style, .literal = line.code } };
+    var flow: Flow = .{ .tokens = .{ .rest = text, .base = line.style, .literal = line.code, .images_as_text = l.media_cache.as_text } };
     var off = start;
     while (true) {
         try l.begin(off, end);
@@ -365,7 +405,7 @@ fn wrap(l: *Layout, start: usize, end: usize, text: []const u8, line: Line) !voi
 fn paragraph(l: *Layout, start: usize, end: usize, s: []const u8, line: Line) !void {
     var text = s;
     var off = start;
-    if (mem.find(u8, s, "![") != null) {
+    if (!l.media_cache.as_text and mem.find(u8, s, "![") != null) {
         var it: Inline = .{ .rest = s, .base = line.style };
         while (it.next()) |span| {
             if (span.image) |path| {
@@ -572,10 +612,10 @@ const Pipes = struct {
     }
 };
 
-fn measure(cols: []Column, line: []const u8) void {
+fn measure(cols: []Column, line: []const u8, images_as_text: bool) void {
     var p = Pipes.init(line);
     for (cols) |*c| {
-        var it: Inline = .{ .base = .{}, .rest = p.next() orelse break };
+        var it: Inline = .{ .base = .{}, .rest = p.next() orelse break, .images_as_text = images_as_text };
         var n: u16 = 0;
         var word: u16 = 0;
         var prev: []const u8 = " ";
@@ -651,7 +691,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
     var cells: [max_columns]Flow = undefined;
     var p = Pipes.init(line);
     const base: Style = if (header) .{ .bold = true, .fg = .accent, .bg = .tool_bg } else .{};
-    for (cells[0..cols.len]) |*cell| cell.* = .{ .tokens = .{ .rest = p.next() orelse "", .base = base } };
+    for (cells[0..cols.len]) |*cell| cell.* = .{ .tokens = .{ .rest = p.next() orelse "", .base = base, .images_as_text = l.media_cache.as_text } };
     var more = true;
     while (more) {
         more = false;
@@ -698,13 +738,13 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
     // When even an unpadded grid cannot hold one CJK glyph per column, keep the text.
     if (heads.next() != null or count == 0 or l.width < count * 3 + 1) return false;
     const cols = storage[0..count];
-    measure(cols, header);
+    measure(cols, header, l.media_cache.as_text);
     const body = pos.* + sep.len + 1;
     var end = body;
     while (end < s.len) {
         const line = mem.sliceTo(s[end..], '\n');
         if (!mem.startsWith(u8, mem.trimStart(u8, line, " "), "|")) break;
-        measure(cols, line);
+        measure(cols, line, l.media_cache.as_text);
         end += line.len + 1;
     }
     const pad: u16 = @intFromBool(l.width >= count * 5 + 1);

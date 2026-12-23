@@ -672,7 +672,7 @@ pub fn placeOf(b: *const Block, text: []const u8) Place {
     return .{};
 }
 
-fn offset(whole: []const u8, text: []const u8) ?usize {
+pub fn offset(whole: []const u8, text: []const u8) ?usize {
     const at = @intFromPtr(text.ptr) -% @intFromPtr(whole.ptr);
     return if (at < whole.len) at else null;
 }

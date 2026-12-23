@@ -18,10 +18,15 @@ def main():
     source.write_text('const red = 1;\n')
 
     (project / 'src/dark.zig').write_text('const night = 4;\n' * 60)
+    guide = 'src/read.Md'
+    (project / guide).write_text('# Guide\n')
+    (project / 'README.MARKDOWN').write_text(
+        '| Name | Count |\n| --- | --- |\n| first | 1 |\n' + 'early\n' * 35 +
+        '- **bold** `code`茶needle!\n# Place\nsecond needle\n' + 'late\n' * 36)
     finish = threading.Event()
 
     def stream():
-        text = 'See `src/dark.zig` for night mode.'
+        text = 'See `src/dark.zig` for night mode and `src/read.Md` for setup.'
         yield {'type': 'response.output_text.delta', 'delta': text}
         finish.wait(12)
         yield complete('3', answer(text))
@@ -29,7 +34,7 @@ def main():
     def reply(body, i, conn):
         if i == 3:
             return stream(), False
-        item = (tool('edit', f'echo "const blue = 2;" >> {name}') if i == 1 else
+        item = (tool('edit', f'echo "const blue = 2;" >> {name}; echo "**Setup**" >> {guide}') if i == 1 else
                 answer(f'Added blue in `{name}:2`.'))
         return [complete(str(i), item)], False
 
@@ -52,6 +57,12 @@ def main():
             t.submit('Add blue')
             before = see(settled)
             if listed:
+                hit(guide, guide + '  +')
+                assert '2 + **Setup**' in see('m preview')[3]
+                hit('m preview', 'm preview')
+                assert see('m source')[3] == '  Setup'
+                os.write(t.fd, b'q')
+                closed()
                 hit(name, 'click to open')
                 assert '1/2' in see('2 + const blue')[0]
                 hit('back', '← back')
@@ -95,8 +106,12 @@ def main():
                 at = t.submit('Check night mode', end=None)
                 see('for night mode')
                 assert '← back' in t.screen.lines()[0]
+                hit(guide, 'for setup.')
+                assert 'Guide' in see('m source')[2] and not t.screen.cursor_visible
+                t.key(b'\t', 'Tab reader')
+                t.key(b'\t', 'Tab chat')
                 hit('src/dark.zig', 'for night mode')
-                assert '1/60' in see('Tab chat')[0] and not t.screen.cursor_visible
+                assert 'Tab chat' in see('1/60')[-1] and not t.screen.cursor_visible
                 t.key(b'\x1b[<65;112;8M', '4/60')
             finally:
                 finish.set()
@@ -108,6 +123,29 @@ def main():
             assert '2/2' in see('2   const blue')[0]
             os.write(t.fd, b'q')
             see(settled)
+            t.key(b'/open src/read.Md:2\r', 'm preview')
+            assert '2   **Setup**' in t.screen.lines()[3]
+            t.key(b'q', settled)
+            t.key(b'/open README.MARKDOWN\r', 'm source')
+            assert '╭' in t.screen.lines()[2]
+            at = len(t.raw)
+            t.key(b'/needle\r', '39/77')
+            assert b'\x1b[48;2;246;193;119m\x1b[1mneedle' in t.raw[at:]
+            assert t.screen.lines()[2] == '  • bold code茶needle!'
+            hit('m source', 'm source')
+            assert '39   - **bold** `code`茶needle!' in see('m preview')[2]
+            t.key(b'n', '41/77')
+            for cols in (136, 80):
+                _, rows = t.repaint(32, cols, lambda rows: '41/77' in rows[0])
+                assert ('Tab chat' in rows[-1]) == (cols >= 121)
+                assert 'second needle' in rows[2]
+                t.key(b'm', 'm source' if cols == 136 else 'm preview')
+                assert '41/77' in t.screen.lines()[0]
+            t.key(b'N', '39/77')
+            t.key(b'\x1b[B', '40/77')
+            t.key(b'm', 'm source')
+            assert t.screen.lines()[2] == '  Place'
+            t.key(b'\x1b', settled)
             os.write(t.fd, b'/open missing\r')
             see('File not found')
             t.repaint(32, 140, lambda rows: 'Message Hanu' in '\n'.join(rows))
@@ -119,7 +157,7 @@ def main():
             source.write_text('const red = 1;\nconst cyan = 3;\n')
             replay(t.sid, name)
         assert len(lab.wires) == 3
-    print('PASS reader: pane, resize, focus, panels, streaming, replacement,', 'list, answer, find, back, /open and stale marks' if listed else 'answer, find, back and /open; no Git, so no list')
+    print('PASS reader: Markdown, source, pane, resize, focus, panels, streaming, replacement,', 'list, answer, find, back, /open and stale marks' if listed else 'answer, find, back and /open; no Git, so no list')
 
 
 def replay(sid, name):

@@ -57,6 +57,10 @@ In inline mode, finished output stays in the terminal scrollback.
 
 In fullscreen chat or the expanded transcript, click an underlined path in an answer or the changed-file list. `+` marks lines that turn added. `/open` and restored sessions show no change marks.
 
+`/open README.md` shows the formatted document. Press `m` to see the source or switch back without losing your place or search result. This works for `.md` and `.markdown` in any letter case. `/open README.md:23` and clicks in the changed-file list show the source first.
+
+Search includes Markdown syntax. If a match is hidden, press `m` to see it. Drag to copy the displayed text or press `y` without a selection to copy the source. Pictures appear as text.
+
 `/open` tries the launch directory first, then the Git worktree root. It also accepts absolute paths, `~/`, spaces and symbolic links. Text files must use UTF-8, contain no NUL bytes and fit in 1 MiB before and after tab expansion.
 
 To see a picture on its own page, click its preview or filename in fullscreen chat or the expanded transcript. In inline or fullscreen mode, you can also type `/open chart.png`. Hanu opens PNG, JPEG, BMP, GIF and QOI files up to 8 MiB and 4096 pixels per side. It shows a half-block preview first. On terminals that support Kitty graphics and Unicode placeholders, a sharper picture replaces it. Press `y` to copy the path. Press `Esc` or `q` to return to the previous view.

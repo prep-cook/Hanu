@@ -130,6 +130,10 @@ pub fn load(a: A, tmp: A, io: Io, launch: []const u8, home: []const u8, req: Req
         if (it.peek() != null) try text.body.append(a, "\n");
     }
     text.body.runs.clearRetainingCapacity();
+    if (std.ascii.endsWithIgnoreCase(name, ".md") or std.ascii.endsWithIgnoreCase(name, ".markdown")) {
+        text.markdown = req.line == 0 and !req.root;
+        text.body.media_cache.as_text = true;
+    }
     const buf = try tmp.alloc(u8, Io.Dir.max_path_bytes);
     const absolute = if (file.realPath(io, buf)) |n| buf[0..n] else |_| try Io.Dir.path.resolve(tmp, &.{path});
     const rel = if (req.root) name else mem.cutPrefix(u8, absolute, try Io.Dir.path.join(tmp, &.{ root, "/" }));
@@ -169,6 +173,7 @@ pub fn mark(r: *Reader, raw: []const u8, patch: []const u8) void {
 }
 
 pub fn gutter(r: *const Reader) u16 {
+    if (r.text.body.mode == .markdown) return 0;
     return 4 + @as(u16, std.math.log10_int(@max(1, r.lines.len)));
 }
 
@@ -189,7 +194,11 @@ pub fn header(r: *Reader, ui: *View, a: A, w: v.Window, first: bool) !void {
     const target = if (r.jump != 0) Viewer.rowAt(&r.text.body, r.lines[r.jump - 1].start) -| r.text.page / 3 else 0;
     if (first) r.text.top = @min(target, r.text.last());
     const at_jump = r.jump != 0 and r.text.top == @min(target, r.text.last());
-    const n = if (r.text.find.hit) |at| r.lineAt(at) else if (at_jump) r.jump else r.lineAt(r.text.firstByte());
+    const n = if (r.text.body.mode == .markdown)
+        r.lineAt(r.text.firstByte())
+    else if (r.text.find.hit) |at|
+        r.lineAt(at)
+    else if (at_jump) r.jump else r.lineAt(r.text.firstByte());
     const count = if (r.picture) |*p| try a.print("{d} × {d}", .{ p.card.width, p.card.height }) else try a.print("{d}/{d}", .{ n, r.lines.len });
     const right = w.width -| margin -| theme.width(count);
     if (right > x) _ = kit.dim(pal, w, 0, right, count);
@@ -198,6 +207,7 @@ pub fn header(r: *Reader, ui: *View, a: A, w: v.Window, first: bool) !void {
 }
 
 pub fn row(r: *const Reader, a: A, pal: *const theme.Palette, w: v.Window, y: u16, pos: usize, width: u16) !v.Color {
+    if (r.text.body.mode == .markdown) return .default;
     const n = r.lineAt(pos);
     if (n == 0) return .default;
     const line = r.lines[n - 1];

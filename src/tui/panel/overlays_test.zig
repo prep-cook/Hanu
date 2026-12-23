@@ -97,20 +97,25 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     var panels: [std.enums.values(Kind).len]O = undefined;
     for (std.enums.values(Kind), &panels) |kind, *panel| {
         panel.* = try fixture(a, kind);
+        if (kind == .reader) {
+            panel.reader.text.markdown = true;
+            panel.reader.text.body.media_cache.as_text = true;
+        }
         switch (kind) {
             .tree => for (0..smith.valueRangeAtMost(u8, 0, 16)) |i| try panel.tree.entries.append(a, .{ .id = @fromBackingInt(i), .label = "entry" }),
             .context, .pager, .help, .command, .reader => try viewer(panel).body.replace(a, bytes[0..cap]),
             else => {},
         }
     }
-    const keys = [_]u21{ v.Key.home, v.Key.end, v.Key.page_up, v.Key.page_down, v.Key.up, v.Key.down, v.Key.enter, v.Key.backspace, v.Key.escape, 'b', 'q', '/', 'n', 'N' };
+    const keys = [_]u21{ v.Key.home, v.Key.end, v.Key.page_up, v.Key.page_down, v.Key.up, v.Key.down, v.Key.enter, v.Key.backspace, v.Key.escape, 'b', 'q', '/', 'n', 'N', 'm' };
     for (0..20) |_| {
         const panel = &panels[@backingInt(smith.value(Kind))];
         const page = smith.valueRangeAtMost(u8, 1, 22);
         switch (panel.*) {
             inline .tree, .logs => |*p| p.picker.list.page = page,
             inline .pager, .context, .command, .help, .reader => |*p| {
-                try p.text.body.layout(a, smith.valueRangeAtMost(u8, 1, 40));
+                const width = smith.valueRangeAtMost(u8, 1, 40);
+                if (panel.* == .reader) try panel.render(&ui, a, try testScreen(a, width, page + 3), ui.palette()) else try p.text.body.layout(a, width);
                 p.text.page = page;
             },
             else => {},
