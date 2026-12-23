@@ -4,7 +4,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, project, setup, tool, users, wait
 
-NOTICE = 'Launch environment differs from the previous run.'
+NOTICE = 'Launch environment changed since the previous run'
 
 
 def changes():

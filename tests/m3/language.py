@@ -39,7 +39,7 @@ def main():
             assert not any(line.startswith('Session') for line in term.screen.lines())
             os.write(term.fd, b'\x15')
             settings(term, '狀態 · 設定 · 用量 · 統計', '金鑰', '寫入：使用者', '尚無回應',
-                     '這個工作階段沒有執行過子代理程式', '使用天數')
+                     '此工作階段未執行過子代理程式', '使用天數')
             term.submit('hello')  # the exit line names a session with a turn
             print('HANU_LANGUAGE=zh-TW:', row.strip(), flush=True)
         del os.environ['HANU_LANGUAGE']

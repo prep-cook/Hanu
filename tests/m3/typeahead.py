@@ -132,7 +132,7 @@ def interruption():
             os.write(t.fd, b'\x1b')
             t.until(at, [t.osc('idle')])
             shows(t, 'interrupted')
-            assert not any('NOT reverted' in line for line in t.screen.lines()), t.screen.lines()
+            assert not any('not reverted' in line for line in t.screen.lines()), t.screen.lines()
             t.submit('continue')
             first, second = lab.wires
             assert second[0] != first[0]

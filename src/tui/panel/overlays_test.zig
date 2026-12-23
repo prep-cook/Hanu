@@ -957,7 +957,7 @@ test "/help: headings, keys and one description column inside the margins at 120
     const w = try testScreen(a, 60, 60);
     try o.render(&ui, a, w, ui.palette());
     const text = try screenText(a, w);
-    try t.expect(std.mem.find(u8, text, "  Esc / Ctrl+C             cancel when busy, pausing\n" ++ @as([27]u8, @splat(' ')) ++ "unsent inputs\n") != null);
+    try t.expect(std.mem.find(u8, text, "  Esc / Ctrl+C             cancel when busy, pause unsent\n" ++ @as([27]u8, @splat(' ')) ++ "inputs\n") != null);
     // Too narrow for the column: each description goes under its key.
     const thin = try testScreen(a, 36, 80);
     try o.render(&ui, a, thin, ui.palette());
@@ -1559,7 +1559,7 @@ test "a background pager reads a sparse archive past 4 GiB by positional windows
     try t.expect(viewer(&o).body.text.capacity <= Archive.limit);
     // A saved prefix is never copied as the whole log; a selection still copies.
     _ = try o.key(&ui, .{ .codepoint = 'y' }, false);
-    try t.expect(std.mem.startsWith(u8, ui.feedback.items, "Cannot copy an incomplete background log"));
+    try t.expect(std.mem.startsWith(u8, ui.feedback.items, "Incomplete background log"));
     // The file shrinks under the window: a short read, not bytes from elsewhere.
     const f = try tmp.dir.openFile(t.io, path, .{ .mode = .read_write });
     defer f.close(t.io);

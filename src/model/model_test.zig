@@ -365,7 +365,7 @@ test "one execution vocabulary for terminal lines, interruptions and done" {
         .state = .not_started,
         .command = "echo deferred",
     } } });
-    for ([_][]const u8{ "Result available", "partial side effects possible", "never started; no side effects", "Workspace files and Git are NOT reverted" }) |msg| try t.expect(std.mem.find(u8, report, msg) != null);
+    for ([_][]const u8{ "Result available", "partial side effects possible", "never started; no side effects", "Workspace files and Git are not reverted" }) |msg| try t.expect(std.mem.find(u8, report, msg) != null);
     try t.expectEqualStrings("incomplete · not in model context", m.feedback.incomplete(.@"error"));
     try t.expectEqualStrings("incomplete · stream cut off after tool work ran", m.feedback.incomplete(.stream_dropped_after_tool));
 }
@@ -478,18 +478,18 @@ test "a refusal prints its English text with the path in place" {
     const file = place ++ "/config.json";
     inline for (comptime std.enums.values(m.Refusal.Cause), .{
         .{ place, place ++ " is a symbolic link; use a real directory" },
-        .{ place, place ++ " is not a directory; use a real directory" },
-        .{ place, place ++ " is not yours; use a directory you own" },
-        .{ place, place ++ " is writable by its group; run chmod g-w " ++ place },
+        .{ place, place ++ " is not a directory" },
+        .{ place, place ++ " is not owned by you" },
+        .{ place, "Group can write " ++ place ++ "; run chmod g-w " ++ place },
         .{ place, place ++ " is writable by others; run chmod o-w " ++ place },
         .{ place, place ++ " is writable by everyone; run chmod go-w " ++ place },
-        .{ place, place ++ ": permission denied; check ownership and access permissions" },
-        .{ file, "config.json: Hanu does not write through a symbolic link; edit its target directly" },
-        .{ file, file ++ " is not yours; use a file you own" },
+        .{ place, place ++ ": permission denied" },
+        .{ file, "config.json: symbolic link; edit its target directly" },
+        .{ file, file ++ " is not owned by you" },
         .{ file, "config.json is writable by others; run chmod go-w " ++ file },
-        .{ file, "config.json: Hanu does not replace a file with several hard links; edit it directly" },
+        .{ file, "config.json: multiple hard links; edit the file directly" },
         .{ file, file ++ " is a symbolic link; use a regular file" },
-        .{ "\"$HOME/x\"", "readable credentials; run chmod 600 \"$HOME/x\"" },
+        .{ "\"$HOME/x\"", "Credentials are readable by others; run chmod 600 \"$HOME/x\"" },
     }) |cause, case| try t.expectFmt(case[1], "{f}", .{m.Refusal{ .cause = cause, .path = case[0] }});
 }
 

@@ -90,12 +90,12 @@ def paste(data):
 
 
 def opened(name, *args, **kw):
-    return Terminal('setup-' + name, args or ('setup',), ready=b'Pick what is easy to read.', **kw)
+    return Terminal('setup-' + name, args or ('setup',), ready=b'Choose a readable theme', **kw)
 
 
 def to_key(t, url):
     """The key screen of an OpenAI compatible gateway, filled in."""
-    send(t, ENTER, 'Pick your provider.', DOWN * 5, 'any URL', ENTER, 'Tab other field')
+    send(t, ENTER, 'Choose provider', DOWN * 5, 'any URL', ENTER, 'Tab other field')
     send(t, paste(url.encode()), url, b'\t', 'Saved in', paste(KEY), DOTS)
 
 
@@ -110,7 +110,7 @@ def signals():
         for sig, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)):
             with home() as root, opened(f'{place}-{sig.name}') as t:
                 if place == 'provider':
-                    send(t, ENTER, 'Pick your provider.')
+                    send(t, ENTER, 'Choose provider')
                 elif place != 'look':
                     to_key(t, (slow if place == 'request' else fast).url)
                 if place == 'request':
@@ -211,9 +211,9 @@ def first_run():
 
         # The next plain start opens the chat; `hanu setup` starts from what is saved.
         with Terminal('setup-second') as t:
-            assert b'Pick what' not in t.raw
+            assert b'Choose a readable theme' not in t.raw
         with opened('again') as t:
-            send(t, b'\x1b[C', 'Nerd Font', ENTER, 'OpenAI compatible', ENTER, 'Uses the saved key', ENTER, 'Connected to')
+            send(t, b'\x1b[C', 'Nerd Font', ENTER, 'OpenAI compatible', ENTER, 'Uses saved key', ENTER, 'Connected to')
             send(t, b'', '\U000f0142 atlas-2')
             os.write(t.fd, ENTER)
             assert reaped(t.pid) == 0
@@ -225,10 +225,10 @@ def first_run():
 
         # A file that changes meanwhile is left as it is.
         with opened('changed') as t:
-            send(t, ENTER, 'Pick your provider.', ENTER, 'Uses the saved key')
+            send(t, ENTER, 'Choose provider', ENTER, 'Uses saved key')
             path = root / '.config/hanu/config.json'
             path.write_text('{"model": "elsewhere"}')
-            send(t, ENTER, 'Nothing was written')
+            send(t, ENTER, 'nothing written')
             os.write(t.fd, ENTER)
             assert reaped(t.pid) == 1
             t.exited = True
@@ -289,7 +289,7 @@ def overrides():
              (dict(HANU_API_KEY_ENV='OTHER'), (), 'HANU_API_KEY_ENV overrides')]
     for env, flags, text in cases:
         with home(**env) as root, opened('overrides', *(flags or ('--effort', 'low'))) as t:
-            send(t, ENTER, 'Pick your provider.', DOWN * 5, 'any URL', ENTER, 'Tab other field')
+            send(t, ENTER, 'Choose provider', DOWN * 5, 'any URL', ENTER, 'Tab other field')
             if b'127.0.0.1:1/v1' in t.raw:
                 os.write(t.fd, b'\t')
             send(t, b'\x15' + paste(server.url.encode()), server.url, b'\t' + paste(KEY), DOTS, ENTER, text)
@@ -301,7 +301,7 @@ def overrides():
 def plain_http():
     with home() as root, opened('http') as t:
         to_key(t, 'http://relay.invalid/v1')
-        send(t, ENTER, 'not encrypted', ESC, 'Tab other field', ENTER, 'not encrypted', ENTER, 'Connecting')
+        send(t, ENTER, 'Unencrypted URL', ESC, 'Tab other field', ENTER, 'Unencrypted URL', ENTER, 'Connecting')
         quit(t)
         assert written(root) == []
     print('PASS setup: plain HTTP asks first', flush=True)
@@ -318,7 +318,7 @@ def repair():
         # A typed model announces what the save removes, like the list does.
         server.reply = (404, {}, {})
         with opened('typed-model') as t:
-            send(t, ENTER, 'Pick your provider.', UP * 5 + DOWN * 3, 'Zhipu AI', ENTER, 'Tab other field', b'\t\x15' + paste(server.url.encode()), server.url)
+            send(t, ENTER, 'Choose provider', UP * 5 + DOWN * 3, 'Zhipu AI', ENTER, 'Tab other field', b'\t\x15' + paste(server.url.encode()), server.url)
             send(t, b'\t' + paste(KEY), DOTS, ENTER, 'No model list at this URL', b'\x13', 'Model ID', b'glm-x', 'Saving removes', b'', 'transport, store')
             quit(t)
         server.reply = (200, MODELS, {})
@@ -328,7 +328,7 @@ def repair():
             assert r.returncode and str(user / 'config.json') in r.stderr and 'run hanu setup' in r.stderr, r
         assert 'config.json' in r.stdout, r
         with opened('repair') as t:
-            see(t, 'starts from the defaults')
+            see(t, 'setup uses defaults')
             to_key(t, server.url)
             send(t, ENTER, 'Connected to')
             os.write(t.fd, ENTER)
@@ -338,7 +338,7 @@ def repair():
         assert r.returncode == 0 and 'Model: borealis' in r.stdout, r
         (user / 'config.json').write_text('{')
         with opened('unusable') as t:
-            see(t, 'A settings file cannot be read')
+            see(t, 'Cannot read settings file')
             os.write(t.fd, ENTER)
             assert reaped(t.pid) == 1
             t.exited = True
@@ -372,9 +372,9 @@ def stays_closed():
         (root / '.config/hanu').mkdir(parents=True)
         (root / '.config/hanu/config.json').write_text('{}')
         with Terminal('setup-config') as t:
-            assert b'Pick what' not in t.raw
+            assert b'Choose a readable theme' not in t.raw
     with home(HANU_BASE_URL=server.url, HANU_API_KEY='fixture-only'), Terminal('setup-env') as t:
-        assert b'Pick what' not in t.raw
+        assert b'Choose a readable theme' not in t.raw
     with home() as root:
         def run(*args):
             return subprocess.run([exe, *args], cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12)

@@ -11,7 +11,7 @@ CATALOG = USER.with_name('models.json')
 UP, DOWN, HOME, END = b'\x1b[A', b'\x1b[B', b'\x1b[H', b'\x1b[F'
 SESSION = 'Applied to this session only.'
 SAVED = 'Saved as default and applied now.'
-MASKED = 'Saved. Project overrides it here. Session unchanged.'
+MASKED = 'Saved; project setting takes precedence; session unchanged'
 MODEL = 'Switch model'
 EFFORT = 'Reasoning effort'
 
@@ -60,7 +60,7 @@ def idle():
             journal = locate('idle') / 'session.jsonl'
             files = [journal, USER, PROJECT, CATALOG]
             before = [p.read_bytes() for p in files]
-            press(t, b'/effort high\r', 'without arguments')
+            press(t, b'/effort high\r', '[PROVIDER/]ID or /effort')
             press(t, b'/model a b\r', '[PROVIDER/]ID')
             press(t, b'\x15/model test-1\r', '❯ test-1')
             press(t, b'\x1b', 'Message Hanu')
@@ -77,7 +77,7 @@ def idle():
             assert lines[-4].strip() == 'Switching models re-reads the context once.', lines
             lines = press(t, b'\x1b[5~', '❯ fixture')
             assert not lines[-4], lines
-            press(t, END, 'Connection settings differ')
+            press(t, END, 'Restart Hanu to use this model')
             press(t, b'\rs', '❯ z-chat')
             press(t, HOME + DOWN, 'Choose an effort')
             press(t, b']', '[high]')
@@ -198,7 +198,7 @@ def nondefault(name, default, running, layer, env):
             if name == 'temporary':
                 pick(t, DOWN * 2 + b's', SESSION)
             press(t, b'/effort\r', EFFORT)
-            warning = running + ' is not your default. s to apply, or save it with /model.'
+            warning = running + ' is not your default; s to apply, /model to save'
             if env:
                 warning = next(iter(env)) + ' sets it. Not saved. s to apply.'
             lines = press(t, b']\r', warning)
@@ -228,7 +228,7 @@ def precedence():
         ('project-effort', dict(reasoning_effort='low'), b'/effort', b']',
          dict(reasoning_effort='high'), MASKED),
         ('unsupported', dict(reasoning_effort='low'), b'/model', DOWN + b']',
-         dict(model='only-high', reasoning_effort='high'), 'Saved. Session unchanged. Effort blocks startup here.'),
+         dict(model='only-high', reasoning_effort='high'), 'Saved; session unchanged; effort unsupported here'),
     ]:
         with Lab(name, reply) as lab:
             user = prepare(**layer)
@@ -282,7 +282,7 @@ def relaunch():
         user = prepare()
         target = lab.cli('-n', 'destination', '-p', 'original', '--json-events')[0]['start']['session_id']
         with Terminal('relaunch', ['--model', 'fixture', '--effort', 'high']) as t:
-            lines = pick(t, DOWN * 2 + b'\r', 'Saved and applied. CLI flag overrides on next launch.')
+            lines = pick(t, DOWN * 2 + b'\r', 'Saved; applied; CLI flag takes precedence on next launch')
             assert 'second · low' in lines[-1] and json.loads(USER.read_bytes()) == dict(user, model='second')
             press(t, b'/resume\r', 'Resume session')
             press(t, b'dest', '❯ destination')

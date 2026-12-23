@@ -208,7 +208,7 @@ test "submit keeps draft bytes and cursor on rejection, clears only after accept
         try t.expectEqual(pos, s.editor.cursor);
     }
     try s.decoder.feed(&s, "\x03/rewind 999\r");
-    try t.expectEqualStrings("That ID is not a rewind point. Run /rewind to pick one.", s.view.hint.items);
+    try t.expectEqualStrings("Not a rewind point; use /rewind", s.view.hint.items);
     try t.expectEqual(0, s.editor.history.items.len);
     try s.editor.set(s.a, "/skill sam");
     s.editor.cursor = 8;
@@ -3204,11 +3204,11 @@ test "/rename names this session under the rule hanu -n applies; alone it shows 
     try t.expectEqualStrings("name: billing split", s.view.hint.items);
     // A name never starts or ends with a space, as `hanu -n` requires.
     try Commands.submit(&s, "/rename \u{a0}padded");
-    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Name must"));
     try Commands.submit(&s, "/rename tab\there");
-    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Name must"));
     try Commands.submit(&s, "/rename " ++ @as([65]u8, @splat('x')));
-    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Invalid name"));
+    try t.expect(std.mem.startsWith(u8, s.view.hint.items, "Name must"));
     try t.expectEqualStrings("billing split", try tmp.dir.readFile(t.io, rt.inventory.name_file, &buf));
 }
 
@@ -4520,7 +4520,7 @@ test "/config words a refused file in the interface language" {
     const win = try Frame.sheet(frame.allocator(), 120, 24);
     try s.overlay.?.render(&s.view, frame.allocator(), win, s.view.palette());
     for (0..24) |y| {
-        if (std.mem.find(u8, try screenRow(frame.allocator(), win, @intCast(y)), "config.json 有多個硬連結，Hanu 不會取代它，請直接編輯") != null) break;
+        if (std.mem.find(u8, try screenRow(frame.allocator(), win, @intCast(y)), "config.json 有多個硬連結 · 直接編輯此檔案") != null) break;
     } else return error.TestUnexpectedResult;
 }
 
@@ -4786,7 +4786,7 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     s.view.lang = .@"zh-TW";
     try s.decoder.feed(&s, "\x15/model refused\r");
     try t.expect(s.overlay == null);
-    try t.expectEqualStrings("所屬群組可以寫入 ~/.config，請執行 chmod g-w ~/.config", s.view.hint.items);
+    try t.expectEqualStrings("群組可寫入 ~/.config · 執行 chmod g-w ~/.config", s.view.hint.items);
     s.view.lang = .en;
     try s.decoder.feed(&s, "\x15/model B\r");
     try t.expectEqualStrings("B", s.overlay.?.model.form.row().model);
@@ -4909,7 +4909,7 @@ test "a model on another gateway reopens this session with the pick; a refusal k
     try t.expectEqualStrings("  No models listed for gw. Type /model gw/ID.", try screenRow(a, win, 8));
     try s.decoder.feed(&s, "\x1b[A");
     try s.overlay.?.render(&s.view, a, win, s.view.palette());
-    try t.expectEqualStrings("  Choosing it restarts Hanu. The conversation goes on.", try screenRow(a, win, 8));
+    try t.expectEqualStrings("  Conversation preserved; restart required", try screenRow(a, win, 8));
 
     const refuse = struct {
         fn check(app: *App, arena: A, w: v.Window, why: []const u8) !void {
@@ -4927,12 +4927,12 @@ test "a model on another gateway reopens this session with the pick; a refusal k
     try refuse(&s, a, win, words.tui.queued);
     r.clearInputs();
     try refuse(&s, a, win, "gw has no key. Set GW_KEY and restart Hanu.");
-    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey, error.UnsafeFile }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key, "~/.config is not yours; use a directory you own" }) |err, why| {
+    for ([_]anyerror{ error.ProviderBaseConflict, error.InvalidConfig, error.WorkerKey, error.UnsafeFile }, [_][]const u8{ words.picker.base_url, words.picker.budget, words.picker.worker_key, "~/.config is not owned by you" }) |err, why| {
         gateways.fail = err;
         try refuse(&s, a, win, why);
     }
     s.view.lang = .@"zh-TW";
-    try refuse(&s, a, win, "~/.config 不屬於目前的使用者，請改用自己的目錄");
+    try refuse(&s, a, win, "~/.config 不屬於目前使用者 · 改用自己的目錄");
     s.view.lang = .en;
     gateways.fail = null;
     try t.expectEqual(0, gateways.saves);

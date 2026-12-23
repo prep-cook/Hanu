@@ -439,13 +439,13 @@ test "exact price, sanitized notes and required effort; confirmations require vi
 test "picker launch failures distinguish a live change from a project mask" {
     const words = &i18n.of(.en).picker;
     const installed: Model.Result = .{ .install = .{ .model = "atlas", .effort = .high, .context_window = 128000, .context_budget = 0 }, .launch_error = error.InvalidConfig };
-    try std.testing.expectEqualStrings("Saved and applied. Can't start here with these settings.", outcome(words, true, installed));
+    try std.testing.expectEqualStrings("Saved; applied; cannot start with these settings", outcome(words, true, installed));
 }
 
 test "picker masked launch failures do not assume the project supplied the effort" {
     const words = &i18n.of(.en).picker;
     var masked: Model.Result = .{ .install = null, .project = true, .launch_error = error.InvalidConfig };
-    try std.testing.expectEqualStrings("Saved. Session unchanged. Hanu cannot start here.", outcome(words, true, masked));
+    try std.testing.expectEqualStrings("Saved; session unchanged; cannot start here", outcome(words, true, masked));
     masked.launch_error = error.UnsupportedEffort;
-    try std.testing.expectEqualStrings("Saved. Session unchanged. Effort blocks startup here.", outcome(words, true, masked));
+    try std.testing.expectEqualStrings("Saved; session unchanged; effort unsupported here", outcome(words, true, masked));
 }

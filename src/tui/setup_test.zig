@@ -130,7 +130,7 @@ test "four screens in order; Esc goes back and leaves from the first; only the l
     try f.see("● Provider");
     try f.send("\r");
     try f.see("● Key");
-    try f.see("Sent only to https://one.example/v1");
+    try f.see("sent only to https://one.example/v1");
     try f.send("\r");
     try f.see("Paste a key");
     try f.paste(Fake.secret);
@@ -162,7 +162,7 @@ test "four screens in order; Esc goes back and leaves from the first; only the l
 }
 
 test "an existing variable and a matching saved key need no typing; an unchanged look is not saved" {
-    inline for (.{ .{ .anthropic, .environment, "Uses the key in ANTHROPIC_API_KEY" }, .{ .deepseek, .saved, "Uses the saved key" } }) |c| {
+    inline for (.{ .{ .anthropic, .environment, "Uses key from ANTHROPIC_API_KEY" }, .{ .deepseek, .saved, "Uses saved key" } }) |c| {
         var f: Fake = undefined;
         try f.init(c[0]);
         defer f.deinit();
@@ -191,7 +191,7 @@ test "plain HTTP and a replaced key each need a second Enter after their questio
     // Both Enters were typed before any warning.
     try f.send("\r\r");
     try t.expectEqual(0, f.requests);
-    try f.see("not encrypted");
+    try f.see("Unencrypted URL");
     try f.send("\r");
     try t.expectEqual(1, f.requests);
     try t.expect(f.confirmed);
@@ -205,7 +205,7 @@ test "plain HTTP and a replaced key each need a second Enter after their questio
     try f.paste(Fake.secret);
     try f.send("\r");
     try t.expectEqual(1, f.requests);
-    try f.see("not encrypted");
+    try f.see("Unencrypted URL");
 
     var g: Fake = undefined;
     try g.init(.deepseek);
@@ -215,7 +215,7 @@ test "plain HTTP and a replaced key each need a second Enter after their questio
     try g.paste(Fake.secret);
     try g.send("\r");
     try t.expectEqual(0, g.requests);
-    try g.see("replaces the key saved for https://three.example");
+    try g.see("Replaces saved key for https://three.example");
     try g.send("\r");
     try t.expectEqual(1, g.requests);
 }
@@ -303,7 +303,7 @@ test "a changed paste is refused whole" {
     try f.send("\r");
     try f.paste(Fake.secret ++ "\n");
     try t.expectEqual(0, f.s.key.line.len);
-    try f.see("Paste the key again");
+    try f.see("paste again");
     try f.paste(&@as([8193]u8, @splat('x')));
     try t.expectEqual(0, f.s.key.line.len);
     try f.see("too long");
@@ -318,7 +318,7 @@ test "setup words a refused file in the interface language" {
         f.s.opts.language = .@"zh-TW";
         f.s.words = &@import("i18n.zig").of(.@"zh-TW").setup;
         f.s.trouble = trouble;
-        try f.see(try f.ar.allocator().print("{s}所屬群組可以寫入 ~/.config/hanu，請執行 chmod g-w ~/.config/hanu", .{before}));
+        try f.see(try f.ar.allocator().print("{s}群組可寫入 ~/.config/hanu · 執行 chmod g-w ~/.config/hanu", .{before}));
     }
 }
 

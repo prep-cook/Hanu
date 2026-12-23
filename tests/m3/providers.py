@@ -83,7 +83,7 @@ with Lab('red', reply) as red, Lab('blue', reply) as blue:
         os.write(t.fd, b'/model\r')
         see(t, 'Switch model')
         os.write(t.fd, b'\x1b[B')
-        see(t, 'Choosing it restarts Hanu')
+        see(t, 'Conversation preserved; restart required')
         os.write(t.fd, b'q')
         see(t, 'Message Hanu')
     red.model = 'vendor/x'
@@ -313,7 +313,7 @@ touch $1.ok
     red.wires.clear(), blue.wires.clear()
     with Terminal('gateways', ['--model', 'x', '--effort', 'low']) as t:
         t.submit('one')
-        keys(t, b'/model local/x\r', 'Choosing it restarts Hanu')
+        keys(t, b'/model local/x\r', 'Conversation preserved; restart required')
         restarts(t, b']s')
         see(t, 'one')  # the conversation is back
         assert json.loads(config.read_text())['model'] == 'local/x'
@@ -325,11 +325,11 @@ touch $1.ok
         assert any('cost $0.000026 ' in row for row in rows), rows
         close(t)
         # Enter also makes it the default, and the launch's own --model no longer decides.
-        keys(t, b'/model other/x\r', 'Choosing it restarts Hanu')
+        keys(t, b'/model other/x\r', 'Conversation preserved; restart required')
         restarts(t, b'\r')
         assert json.loads(config.read_text())['model'] == 'other/x'
         t.submit('three')
-        keys(t, b'/model x\r', 'Choosing it restarts Hanu')
+        keys(t, b'/model x\r', 'Conversation preserved; restart required')
         restarts(t, b's')
         t.submit('four')
         # The same gateway stays in this process.
@@ -360,11 +360,11 @@ touch $1.ok
     os.environ['BLUE_KEY'] = ''
     with Terminal('refused', []) as t:
         keys(t, b'/model\r', 'Switch model')
-        keys(t, b'q/model local/x\r', 'Choosing it restarts Hanu')
+        keys(t, b'q/model local/x\r', 'Conversation preserved; restart required')
         keys(t, b'\r', 'local has no key. Set BLUE_KEY')
         keys(t, b'\x1b', 'Message Hanu')
         t.submit('busy', 'working')
-        keys(t, b'/model other/x\r', 'Choosing it restarts Hanu')
+        keys(t, b'/model other/x\r', 'Conversation preserved; restart required')
         keys(t, b'\r', 'Cannot switch until the turn ends')
         at = len(t.raw)
         hold.touch()
@@ -391,7 +391,7 @@ touch $1.ok
         with Terminal('add', []) as t:
             keys(t, b'/config\r' + ADD, 'Add provider')
             keys(t, b'\r\r', 'Fill in the name')
-            keys(t, b'Third\x1b[B' + green.base_url.encode() + DOWN + b'GREEN_KEY\r', 'Start with a letter')
+            keys(t, b'Third\x1b[B' + green.base_url.encode() + DOWN + b'GREEN_KEY\r', 'start with a letter')
             fields = b'\x7f' * 5
             keys(t, UP * 2 + fields + b'third' + DOWN * 3 + b']]' + DOWN * 2 + paste(b'green-token') + b'\r', 'Pending: 1')
             keys(t, REVIEW, 'third (Responses)')
@@ -400,7 +400,7 @@ touch $1.ok
             keys(t, b'\r', 'Restart now')
             close(t)
             keys(t, b'/model\r', 'No models listed for third. Type /model third/ID.')
-            keys(t, b'q/model third/x\r', 'Choosing it restarts Hanu')
+            keys(t, b'q/model third/x\r', 'Conversation preserved; restart required')
             restarts(t, b's')
             t.submit('hello')
             assert sent(green) == ['hello']
@@ -414,9 +414,9 @@ touch $1.ok
             keys(t, b'\r', 'Restart now')
             close(t)
             assert credentials.read_bytes() == kept
-            keys(t, b'/model x\r', 'Choosing it restarts Hanu')
+            keys(t, b'/model x\r', 'Conversation preserved; restart required')
             restarts(t, b's')
-            keys(t, b'/model third/x\r', 'Choosing it restarts Hanu')
+            keys(t, b'/model third/x\r', 'Conversation preserved; restart required')
             keys(t, b's', 'third has no key. Set GREEN_KEY')
             keys(t, b'\x1b', 'Message Hanu')
             assert sent(green) == ['hello']

@@ -12,7 +12,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, project, setup, tool, wait
 
 
-WORKSPACE = 'Workspace files and Git are NOT reverted.'
+WORKSPACE = 'Workspace files and Git are not reverted.'
 PARTIAL = 'incomplete · not in model context'
 SUMMARY = 'Bash: 1 call · 1 failed · 0 timed out · 0 cancelled'
 
@@ -88,7 +88,7 @@ def crash(lab):
     for sid in ('plain-ack', 'json-ack'):
         shutil.copytree(sd, sd.with_name(sid), symlinks=True)
     rows = lab.cli(*args, '--json-events')
-    notice = 'Launch environment differs from the previous run.'
+    notice = 'Launch environment changed since the previous run'
     assert {'diagnostic': notice} in rows
     assert rows[0]['start']['unknown_effects'] == [dict(call_id='uncertain', command=cmd, cwd=str(project))], rows[0]
     assert rows[0]['start']['auto_rerun'] is False and rows[-1] == {'status': {'idle': {}}}

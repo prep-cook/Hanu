@@ -101,10 +101,10 @@ class Credentials(unittest.TestCase):
         changes = [  # mode, group, owner, words for a directory, whether a file is refused
             (None, None, None, None, False),
             (0o775, private, None, None, False),
-            (0o775, shared, None, 'is writable by its group; run chmod g-w ', True),
-            (0o777, private, None, f'is writable by {everyone} ', True),
-            (0o777, shared, None, 'is writable by everyone; run chmod go-w ', True),
-            (0o755, None, 65534, 'is not yours; use a directory you own', True),
+            (0o775, shared, None, 'Group can write {p}; run chmod g-w {p}', True),
+            (0o777, private, None, f'{{p}} is writable by {everyone} {{p}}', True),
+            (0o777, shared, None, '{p} is writable by everyone; run chmod go-w {p}', True),
+            (0o755, None, 65534, '{p} is not owned by you', True),
         ]
         case = 0
         for explicit in (False, True):
@@ -139,10 +139,10 @@ class Credentials(unittest.TestCase):
                             want = None
                             if refused and level == 'file':
                                 path = f'{label}/{names[-1]}'
-                                want = f'{path} is not yours' if owner else f'{names[-1]} is writable by others; run chmod go-w {path}'
+                                want = f'{path} is not owned by you' if owner else f'{names[-1]} is writable by others; run chmod go-w {path}'
                             elif refused:
                                 place = '~/.config' if level == '.config' else label
-                                want = f'{place} {words}' + ('' if owner else place)
+                                want = words.format(p=place)
                             with self.subTest(explicit=explicit, level=level, link=link, mode=mode and oct(mode),
                                               group=group, owner=owner, names=names):
                                 start = self.invoke('--json-events', HOME=str(home), HANU_API_KEY=live,
@@ -191,7 +191,7 @@ class Credentials(unittest.TestCase):
                         continue
                     os.chown(directory, -1, private)
                     directory.chmod(0o775)
-                    hint = f'{name} is writable by its group; run chmod g-w {name}'
+                    hint = f'Group can write {name}; run chmod g-w {name}'
                 catalog = self.path.with_name('models.json')
                 for present in [False, True]:
                     with self.subTest(path=name, link=link, catalog=present):
@@ -226,7 +226,7 @@ class Credentials(unittest.TestCase):
         result = self.invoke('config', 'set', 'model', 'new')
         self.assertEqual(result.returncode, 1)
         self.assertIn(b'config.json', result.stderr)
-        self.assertIn(b'does not write through a symbolic link', result.stderr)
+        self.assertIn(b'config.json: symbolic link; edit its target directly', result.stderr)
         self.assertEqual((self.root / 'config.json').read_text(), '{}')
 
     def test_group_writable_config(self):
@@ -245,7 +245,7 @@ class Credentials(unittest.TestCase):
         os.link(config, self.root / 'second')
         result = self.invoke('config', 'set', 'model', 'new')
         self.assertEqual(result.returncode, 1)
-        self.assertIn(b'config.json: Hanu does not replace a file with several hard links; edit it directly', result.stderr)
+        self.assertIn(b'config.json: multiple hard links; edit the file directly', result.stderr)
         self.assertEqual(config.read_text(), '{}')
 
     def test_bad_skills(self):
