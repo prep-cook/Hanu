@@ -758,6 +758,7 @@ pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
 
 test {
     _ = Handoff;
+    _ = @import("handoff_test.zig");
     _ = @import("inventory_test.zig");
     _ = @import("store_test.zig");
     _ = @import("stats_test.zig");

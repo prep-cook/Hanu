@@ -153,6 +153,127 @@ test "domain prompt and meter have bounded, shared facts" {
     try t.expectEqualStrings("last_in=8(pre-edit)/123(cfg) last_cached=? last_out=1 · total_in=14 cached=2 (14%) total_out=4 cost=? turn=2 elapsed=3s · file=47/8388608 bytes rows=0 notes=0 users=0 lineage_users=0", try m.feedback.budgetSummary(a, mixed));
 }
 
+test "response charges round half up once before accumulation" {
+    const price: m.Price = .{ .input = 150_000_000, .output = 50_000_000 };
+    var usage: m.MeterSnapshot = .{ .input = 3, .output = 1 };
+    var below = usage;
+    (m.Price{ .input = price.input, .output = price.output - 1 }).charge(&below, true, 0);
+    try t.expectEqual(@as(?u64, 0), below.cost_microusd);
+
+    price.charge(&usage, true, 0);
+    try t.expectEqual(@as(?u64, 1), usage.cost_microusd);
+    var total: m.MeterSnapshot = .{};
+    total.include(usage);
+    total.include(usage);
+    try t.expectEqual(@as(?u64, 2), total.cost_microusd);
+}
+
+test "cached tokens use the cache rate or fall back to the input rate" {
+    var usage: m.MeterSnapshot = .{ .input = 5, .cached = 2, .output = 4 };
+    const price: m.Price = .{ .input = 2 * m.Price.scale, .output = 3 * m.Price.scale };
+    var discounted = price;
+    discounted.cached_input = m.Price.scale;
+    discounted.charge(&usage, true, 0);
+    try t.expectEqual(@as(?u64, 20), usage.cost_microusd);
+
+    price.charge(&usage, true, 0);
+    try t.expectEqual(@as(?u64, 22), usage.cost_microusd);
+}
+
+test "write pricing partitions input and skips the write rate only at zero" {
+    var p: m.Price = .{ .input = 4 * m.Price.scale, .cached_input = m.Price.scale, .output = 8 * m.Price.scale };
+    var u: m.MeterSnapshot = .{ .input = 10, .cached = 3, .output = 7 };
+    p.charge(&u, true, 0);
+    try t.expectEqual(@as(?u64, 87), u.cost_microusd);
+    p.charge(&u, true, 2);
+    try t.expectEqual(@as(?u64, null), u.cost_microusd);
+    p.cache_write = 5 * m.Price.scale;
+    p.charge(&u, true, 2);
+    try t.expectEqual(@as(?u64, 89), u.cost_microusd);
+    p.charge(&u, true, null);
+    try t.expectEqual(@as(?u64, null), u.cost_microusd);
+    p.cached_input = null;
+    p.charge(&u, true, 2);
+    try t.expectEqual(@as(?u64, 98), u.cost_microusd);
+    p.cache_write = 0;
+    u.cached = 0;
+    p.charge(&u, false, 2);
+    try t.expectEqual(@as(?u64, 88), u.cost_microusd);
+    try t.expect(u.cost_estimated);
+}
+
+test "write pricing rounds all four terms together half up" {
+    var p: m.Price = .{ .input = 100_000_000, .cached_input = 100_000_000, .cache_write = 200_000_000, .output = 100_000_000 };
+    var u: m.MeterSnapshot = .{ .input = 3, .cached = 1, .output = 1 };
+    p.charge(&u, true, 1);
+    try t.expectEqual(@as(?u64, 1), u.cost_microusd);
+    p.cache_write = 199_999_999;
+    p.charge(&u, true, 1);
+    try t.expectEqual(@as(?u64, 0), u.cost_microusd);
+}
+
+test "write pricing rejects overflow rather than wrapping at u64 limits" {
+    const max = std.math.maxInt(u64);
+    var p: m.Price = .{ .input = max, .cache_write = m.Price.scale, .output = max };
+    var u: m.MeterSnapshot = .{ .input = max };
+    p.charge(&u, true, max);
+    try t.expectEqual(@as(?u64, max), u.cost_microusd);
+    p.cache_write = max;
+    p.charge(&u, true, max);
+    try t.expectEqual(@as(?u64, null), u.cost_microusd);
+    u.input = m.Price.scale;
+    p.charge(&u, true, m.Price.scale);
+    try t.expectEqual(@as(?u64, max), u.cost_microusd);
+    u.cached = 1;
+    p.charge(&u, true, max);
+    try t.expectEqual(@as(?u64, null), u.cost_microusd);
+}
+
+test "write pricing rejects overflowing token totals even at zero rates" {
+    var u: m.MeterSnapshot = .{ .input = std.math.maxInt(u64), .output = 1 };
+    (m.Price{ .input = 0, .output = 0 }).charge(&u, true, 0);
+    try t.expectEqual(@as(?u64, null), u.cost_microusd);
+}
+
+test "an explicit zero price is known and displays as $0" {
+    var usage: m.MeterSnapshot = .{ .input = 5, .cached = 2, .output = 4 };
+    (m.Price{ .input = 0, .output = 0 }).charge(&usage, true, 0);
+    var total: m.MeterSnapshot = .{};
+    total.include(usage);
+    try t.expectEqual(@as(?u64, 0), total.cost_microusd);
+    var buf: [24]u8 = undefined;
+    try t.expectEqualStrings("$0", m.feedback.cost(&buf, total));
+}
+
+test "missing cache reporting marks the charge and later totals as estimates" {
+    const price: m.Price = .{ .input = 2 * m.Price.scale, .cached_input = m.Price.scale, .output = 0 };
+    var exact: m.MeterSnapshot = .{ .input = 3 };
+    var estimated = exact;
+    price.charge(&exact, true, 0);
+    price.charge(&estimated, false, 0);
+    try t.expect(!exact.cost_estimated);
+    try t.expect(estimated.cost_estimated);
+    try t.expectEqual(@as(?u64, 6), estimated.cost_microusd);
+
+    var total: m.MeterSnapshot = .{};
+    total.include(exact);
+    total.include(estimated);
+    total.include(exact);
+    var buf: [24]u8 = undefined;
+    try t.expectEqualStrings("~$0.000018", m.feedback.cost(&buf, total));
+}
+
+test "an unknown charge makes the cumulative cost stay unknown" {
+    const estimated: m.MeterSnapshot = .{ .cost_microusd = 7, .cost_estimated = true };
+    var buf: [24]u8 = undefined;
+    for ([_][2]m.MeterSnapshot{ .{ .{}, estimated }, .{ estimated, .{} } }) |turns| {
+        var total: m.MeterSnapshot = .{};
+        for (turns) |turn_usage| total.include(turn_usage);
+        try t.expectEqual(@as(?u64, null), total.cost_microusd);
+        try t.expectEqualStrings("?", m.feedback.cost(&buf, total));
+    }
+}
+
 test "soft budget truncates only the latest input, without a 100 percent ceiling" {
     const root: m.Budget = .{ .capacity = 922000, .soft_budget = 461000 };
     try t.expect(root.softPercent() == null and !root.softExceeded());
@@ -422,6 +543,28 @@ test "edit comparison matches repeated users by decoded text and compares every 
     }
 }
 
+test "project prompt renders the relative path and truncation marker before skills" {
+    const base = try m.prompt.build(t.allocator, "/repo/sub/deep", "Linux", "bash", &.{}, .{});
+    defer t.allocator.free(base);
+    const prompt = try m.prompt.build(t.allocator, "/repo/sub/deep", "Linux", "bash", &.{"demo"}, .{
+        .project = .{ .parent_levels = 2, .text = "Run tests.", .truncated = true },
+    });
+    defer t.allocator.free(prompt);
+    try t.expectStringStartsWith(prompt, base);
+    try t.expectEqualStrings("\nProject instructions (AGENTS.md at ../../AGENTS.md):\nRun tests.\n[AGENTS.md truncated at 32 KiB]\n- demo\n", prompt[base.len..]);
+}
+
+test "S1 advisor can retrieve omitted notices" {
+    const a = t.allocator;
+    const text = try m.prompt.build(a, "/", "linux", "bash", &.{}, .{ .role = .advisor, .can_task = true });
+    defer a.free(text);
+    for ([_][]const u8{ "--cursor", "next_cursor", "running", "occupied" }) |term| try t.expect(std.mem.find(u8, text, term) != null);
+    try t.expect(std.mem.find(u8, text, "Limit:") == null);
+    const limited = try m.prompt.build(a, "/", "linux", "bash", &.{}, .{ .role = .advisor, .can_task = true, .auto_limit = 12800 });
+    defer a.free(limited);
+    try t.expect(std.mem.find(u8, limited, "Limit: 12800 automatic requests including tool follow-ups per human turn. ") != null);
+}
+
 test "Advisor core is fifteen lines; replacing it does not replace host facts" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -603,4 +746,95 @@ test "edits keep, move or drop the parent's images and never add one" {
     const spelled = try std.json.Stringify.valueAlloc(a, .{ "one", &[_]m.Image{x} }, .{});
     const plain = try a.print("{{\"kind\":\"user\",\"text\":{f}}}\n{{\"kind\":\"assistant\",\"text\":\"\"}}\n", .{std.json.fmt(spelled, .{})});
     try t.expectEqual(1, (try c.editSummary(a, try row(a, "one", &.{x}), plain)).users_removed);
+}
+
+test "human input rejects only Unicode White_Space" {
+    try t.expect(m.isBlank("\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"));
+    for ([_][]const u8{ " \xff", "hi\u{3000}there", "\u{200b}", "\u{feff}" }) |s| try t.expect(!m.isBlank(s));
+}
+
+test "UTF-8 sanitization and bounding match full U+FFFD replacement at every boundary" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    try t.expectEqualStrings("plain", try m.sanitizeUtf8(a, "plain"));
+    try t.expectEqualStrings("a\u{fffd}b", try m.sanitizeUtf8(a, "a\xffb"));
+
+    var small: [10]u8 = undefined;
+    try t.expectEqualStrings("a\u{fffd}b", m.utf8Bound(&small, "a\xffb"));
+    try t.expectEqualStrings("aaaaaaa…", m.utf8Bound(&small, "aaaaaaaaa\xff"));
+    try t.expectEqualStrings("🌐…", m.utf8Bound(&small, "🌐🌐🌐"));
+    try t.expectEqualStrings("…", m.utf8Bound(small[0..3], "abcd"));
+    try t.expectEqualStrings("a\u{fffd}\u{fffd}…", m.utf8Bound(&small, "a\x80\x80\x80\x80"));
+
+    const cases = [_][]const u8{
+        "",
+        "abc",
+        "\xff",
+        "\x80\x80\x80\x80\x80",
+        "a\xf0\x9f\x8c\x90b",
+        "aa\xf0\x9f\x8c\x90\xff",
+        "abc\xe2\x80",
+        "界界界界",
+        "🌐🌐\xff",
+        "\xed\xa0\x80\xc0\xaf\xf4\x90\x80\x80",
+    };
+    for (cases) |input| {
+        const full = try a.print("{f}", .{std.unicode.fmtUtf8(input)});
+        for (3..14) |cap| {
+            var buf: [14]u8 = undefined;
+            const got = m.utf8Bound(buf[0..cap], input);
+            try t.expect(got.len <= cap);
+            try t.expect(std.unicode.utf8ValidateSlice(got));
+            const expected = if (full.len <= cap)
+                full
+            else
+                try a.print("{s}…", .{full[0..m.utf8PrefixEnd(full, cap - "…".len)]});
+            try t.expectEqualStrings(expected, got);
+        }
+    }
+}
+
+test "bounded reads discard only an unfinished final codepoint on truncation" {
+    const text = "ab¢界🌐";
+    for ([_]usize{ 0, 1, 2, 2, 4, 4, 4, 7, 7, 7, 7, 11 }, 0..) |end, n| {
+        try t.expectEqual(end, m.utf8PrefixEnd(text, n));
+        try t.expectEqualStrings(text[0..end], try m.utf8ReadPrefix(text[0..n], true));
+        if (n != end) try t.expectError(error.InvalidUtf8, m.utf8ReadPrefix(text[0..n], false));
+    }
+    try t.expectError(error.InvalidUtf8, m.utf8ReadPrefix("\xffa\xe2", true));
+    try t.expectError(error.Utf8InvalidStartByte, m.utf8ReadPrefix("a\x80\x80\x80\x80", true));
+}
+
+test "handover receipt requires the exact final marker even when tool output has later diagnostics" {
+    const id = "bg-18446744073709551615-1024-17";
+    const line = "moved to background by the user, task ID " ++ id;
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings(line, try m.BashHandover.marker(&buf, id));
+    try t.expectError(error.NoSpaceLeft, m.BashHandover.marker(&buf, &@as([256]u8, @splat('x'))));
+    var move: m.BashHandover = .{
+        .call_id = "run",
+        .task_id = id,
+        .slot = 0,
+        .branch = "main",
+        .command_hash = m.BlobHash.of("pwd"),
+        .timeout_s = 1,
+        .total_bytes = 0,
+        .receipt = line,
+        .outcome = .handed_to_background,
+    };
+    try move.validate();
+    const later = line ++ "\n[limit]";
+    try t.expect(move.matches(.{ .call_id = "run", .command = "pwd", .task_id = id, .head_tail_output = later }));
+    move.receipt = later;
+    try t.expectError(error.InvalidBackground, move.validate());
+    move.receipt = "moved to background by the user, task ID bg-1-1-17";
+    try t.expectError(error.InvalidBackground, move.validate());
+    move.receipt = "x\n" ++ line;
+    try t.expectError(error.InvalidBackground, move.validate());
+    move.total_bytes = 1;
+    try move.validate();
+    move.receipt = "x" ++ line;
+    try t.expectError(error.InvalidBackground, move.validate());
 }

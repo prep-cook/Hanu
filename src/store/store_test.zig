@@ -34,6 +34,23 @@ test "regular store reads reject a writerless FIFO and final symlink, but distin
     try t.expectEqualStrings("ab", r.bytes);
 }
 
+test "note refuses links and stale files and truncates a MiB at a UTF-8 boundary" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = try a.alloc(u8, 1024 * 1024);
+    @memset(data, 'a');
+    @memcpy(data[32767..][0..3], "界");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "note", .data = data });
+    try tmp.dir.symLink(t.io, "note", "link", .{});
+    try t.expect(try fs.readNote(a, t.io, tmp.dir, "link", 0) == null);
+    try t.expect(try fs.readNote(a, t.io, tmp.dir, "note", std.math.maxInt(i96)) == null);
+    const truncated = (try fs.readNote(a, t.io, tmp.dir, "note", 0)).?;
+    try t.expect(std.unicode.utf8ValidateSlice(truncated) and truncated.len < 32800 and std.mem.endsWith(u8, truncated, "[truncated]"));
+}
+
 test "valid edit before new nodes, stable branch head, torn tail repaired after validation" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

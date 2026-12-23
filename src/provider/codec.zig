@@ -61,7 +61,7 @@ fn value(a: A, v: anytype) !Entry {
 }
 
 fn userEntry(a: A, text: []const u8, images: []const m.Image, blobs: []const m.context.ResolvedBlob) !Entry {
-    const wire = try common.wireText(a, text);
+    const wire = try m.sanitizeUtf8(a, text);
     if (images.len == 0) return value(a, .{ .role = "user", .content = wire });
     const pictures = try common.Picture.resolve(a, images, blobs);
     return .{ .user = .{ .content = .{ .text = wire, .images = pictures } } };
@@ -130,7 +130,7 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
                 if (try hydrate(a, ref, in)) |item| try items.append(a, .{ .json = item });
             }
             if (row.text) |text| if (text.len > 0) {
-                try items.append(a, try value(a, .{ .role = "assistant", .content = try common.wireText(a, text) }));
+                try items.append(a, try value(a, .{ .role = "assistant", .content = try m.sanitizeUtf8(a, text) }));
             };
             for (row.tool_calls orelse &.{}) |call| try items.append(a, try value(a, .{
                 .type = "function_call",
@@ -144,7 +144,7 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
             try items.append(a, try value(a, .{
                 .type = "function_call_output",
                 .call_id = row.call_id orelse return error.InvalidRow,
-                .output = try common.wireText(a, output),
+                .output = try m.sanitizeUtf8(a, output),
             }));
         },
     };
@@ -294,14 +294,6 @@ fn faultStatus(top: std.json.Value, fault: std.json.Value) u16 {
         return parseStatus(fault.object.get("code") orelse .null, 400);
     }
     return 0;
-}
-
-fn faultExcerpt(fault: std.json.Value, secrets: common.Secrets) common.Excerpt {
-    return switch (fault) {
-        .object => |obj| .fromMessage(obj.get("message") orelse .null, secrets),
-        .string => |text| .fromText(text, secrets),
-        else => .{},
-    };
 }
 
 fn retryAfterHeader(headers: std.json.Value) ?[]const u8 {
@@ -473,7 +465,7 @@ pub const Stream = struct {
                 .status = faultStatus(p.status, fault),
                 .incomplete = incomplete,
                 .retry_after = retryAfterHeader(p.headers),
-                .excerpt = faultExcerpt(fault, s.secrets),
+                .excerpt = .fromFault(fault, s.secrets),
             } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");

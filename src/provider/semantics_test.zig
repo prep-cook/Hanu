@@ -107,6 +107,21 @@ test "Responses server_error cannot override HTTP 402 or 409" {
     try t.expect(b.failed(.{}, .{ .kind = .remote, .code = code, .partial = true }, false, 0) == .incomplete);
 }
 
+test "HTTP 400 naming an expired WS segment retries WS before generic upgrade fallback" {
+    for ([_]common.FailureCode{ .websocket_connection_limit_reached, .previous_response_not_found }) |code| {
+        var b = seg.Budget.init(.auto);
+        try b.issue(.{});
+        try t.expect(b.failed(.{}, .{
+            .kind = .http,
+            .handshake = true,
+            .status = 400,
+            .code = code,
+        }, false, 0) == .retry);
+        try t.expectEqual(seg.Wire.ws, b.wire);
+        try t.expectEqual(@as(u8, 1), b.used);
+    }
+}
+
 test "default retry budget allows ten capped waits after the first attempt" {
     const policy: seg.Policy = .{};
     try t.expectEqual(11, policy.max_attempts);
@@ -623,4 +638,153 @@ test "interrupted history sends exact next request messages on all three APIs" {
         const expected = try std.mem.replaceOwned(u8, a, empty, try a.print("{s}[]", .{key}), try a.print("{s}{s}", .{ key, if (i == 2) blocks else plain }));
         try t.expectEqualStrings(expected, body);
     }
+}
+
+test "served model IDs reject every bidi control and keep their neighbours" {
+    for ([_]u21{ 0x061c, 0x200e, 0x200f, 0x202a, 0x202e, 0x2066, 0x2069 }) |cp| {
+        var buf: [16]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, buf[4..]);
+        @memcpy(buf[0..4], "gpt-");
+        try t.expect(!common.validModelId(buf[0 .. 4 + n], .served));
+    }
+    for ([_]u21{ 0x061b, 0x061d, 0x200d, 0x2010, 0x2029, 0x202f, 0x2065, 0x206a }) |cp| {
+        var buf: [16]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, buf[4..]);
+        @memcpy(buf[0..4], "gpt-");
+        try t.expectEqual(common.validModelId(buf[0 .. 4 + n], .catalog), common.validModelId(buf[0 .. 4 + n], .served));
+    }
+}
+
+test "served model rejects invalid IDs and reflected credentials" {
+    const secrets: common.Secrets = .{ .key = "secret", .headers = &.{.{ .name = "x-test", .value = "token" }} };
+    var model: common.ServedModel = .{};
+    for ([_][]const u8{ "", "x\n[done]", &@as([257]u8, @splat('a')), "my-secret", "token-x" }) |name| {
+        model.observe(.{ .string = name }, secrets);
+        try t.expect(model.name() == null);
+    }
+}
+
+test "Bash description collapses controls and treats blank text as absent" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const call = try common.asCall(a, "id", "bash",
+        \\{"command":"printf '\\n'","description":" \tList\r\n \u0000files\u001b\u007f\u0085in\u2028this\u2029目录  "}
+    );
+    try t.expectEqualStrings("List files in this 目录", call.args.description.?);
+    try t.expectEqualStrings("printf '\\n'", call.args.command);
+    for ([_][]const u8{
+        \\{"command":"pwd"}
+        ,
+        \\{"command":"pwd","description":""}
+        ,
+        \\{"command":"pwd","description":" \t\r\n\u0000 "}
+    }) |args| try t.expect((try common.asCall(a, "id", "bash", args)).args.description == null);
+}
+
+test "Bash description caps ASCII at 160 bytes" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const text: [160]u8 = @splat('x');
+    const call = try common.asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ text ++ "more\"}");
+    try t.expectEqualStrings(&text, call.args.description.?);
+}
+
+test "Bash description cuts only at UTF-8 boundaries" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const prefix: [157]u8 = @splat('x');
+    const fits = try common.asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ prefix ++ "界!\"}");
+    try t.expectEqualStrings(prefix ++ "界", fits.args.description.?);
+    const cut = try common.asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":\"" ++ prefix ++ "x界\"}");
+    try t.expectEqualStrings(prefix ++ "x", cut.args.description.?);
+}
+
+test "Bash description rejects non-strings including null and byte arrays" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    inline for (.{ "null", "false", "12", "{}", "[65]" }) |value| {
+        try t.expectError(error.InvalidArguments, common.asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":" ++ value ++ "}"));
+    }
+}
+
+test "private replay omits foreign items and treats legacy items as Responses" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const responses = try common.Producer.init(a, "responses", "https://example.org", "m");
+    const other = try common.Producer.init(a, "other", "https://example.org", "m");
+    const item = .{ .text = "private" };
+    const bound = try responses.bind(a, item);
+    try t.expect(!bound.hash.eql((try other.bind(a, item)).hash));
+    const foreign = try other.resolve(a, &bound.hash.hex(), &.{bound});
+    try t.expect(foreign == null);
+
+    const raw = try std.json.Stringify.valueAlloc(a, item, .{});
+    const legacy: m.context.ResolvedBlob = .{ .hash = m.BlobHash.of(raw), .bytes = raw };
+    const own = try responses.resolve(a, &legacy.hash.hex(), &.{legacy});
+    try t.expectEqualStrings("private", own.?.object.get("text").?.string);
+    const omitted = try other.resolve(a, &legacy.hash.hex(), &.{legacy});
+    try t.expect(omitted == null);
+}
+
+test "private replay rejects malformed refs and bindings even on another API" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const other = try common.Producer.init(a, "other", "https://example.org", "m");
+    try t.expectError(error.PrivateHistoryMismatch, other.resolve(a, "bad", &.{}));
+    const raw =
+        \\{"version":1,"producer":"not a fingerprint","item":{}}
+    ;
+    const damaged: m.context.ResolvedBlob = .{ .hash = m.BlobHash.of(raw), .bytes = raw };
+    try t.expectError(error.PrivateHistoryMismatch, other.resolve(a, &damaged.hash.hex(), &.{damaged}));
+}
+
+test "HTTP redaction matches full decoded headers before escaping or cutting at 200 bytes" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const secrets: common.Secrets = .{ .key = "fixture", .headers = &.{
+        .{ .name = "X-Empty", .value = "" },
+        .{ .name = "X-Short", .value = "fix" },
+        .{ .name = "X-Long", .value = "fixture-proxy" },
+    } };
+    const decoded = common.Excerpt.fromBody(arena.allocator(),
+        \\{"error":{"message":"fixture\nfixture\u002dproxy"}}
+    , secrets);
+    try t.expect(std.mem.eql(u8, decoded.bytes[0..decoded.len], "[redacted]\\n[redacted]"));
+    const truncated = common.Excerpt.fromBody(arena.allocator(), &@as([195]u8, @splat('a')) ++ "fixture-proxy", secrets);
+    try t.expectEqual(195, truncated.len);
+}
+
+test "fault redaction matches beyond the remaining excerpt budget" {
+    // No shorter secret shares this prefix: only matching the full value can hide it.
+    const prefix = @as([190]u8, @splat('a'));
+    const value = "fixture-credential";
+    const excerpt = common.Excerpt.fromFault(.{ .string = prefix ++ value }, .{ .key = value });
+    try t.expectEqualStrings(prefix ++ "[redacted]", excerpt.bytes[0..excerpt.len]);
+}
+
+test "stream faults accept bare strings but HTTP JSON requires error.message" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const secrets: common.Secrets = .{ .key = "fixture" };
+    for ([_][]const u8{
+        \\"busy fixture\nretry"
+        ,
+        \\{"message":"busy fixture\nretry","extra":"ignored"}
+        ,
+    }) |raw| {
+        const fault = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const excerpt = common.Excerpt.fromFault(fault, secrets);
+        try t.expectEqualStrings("busy [redacted]\\nretry", excerpt.bytes[0..excerpt.len]);
+    }
+    for ([_][]const u8{ "null", "42", "{}", "{\"message\":[1]}", "{\"message\":{\"message\":\"nested\"}}" }) |raw| {
+        const fault = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        try t.expectEqual(0, common.Excerpt.fromFault(fault, secrets).len);
+    }
+    try t.expectEqual(0, common.Excerpt.fromBody(a, "{\"error\":\"ignored\"}", secrets).len);
+    const plain = common.Excerpt.fromBody(a, "busy fixture\r\nignored", secrets);
+    try t.expectEqualStrings("busy [redacted]", plain.bytes[0..plain.len]);
 }

@@ -855,6 +855,40 @@ test "foreground archive_max keeps the prefix, drains to exit and reports only d
     }
 }
 
+test "handover prefix cut charges saved bytes once; write failure refunds the rest" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "spill", .{});
+    defer file.close(t.io);
+    const Archive = bash.Archive;
+    var total = Archive.Budget.init(1);
+    var sink: Sink = .{};
+    var failed: Io.Writer = .failing;
+    @memcpy(sink.writable()[0..5], "hello");
+    sink.advance(&failed, 5);
+    var bad: Archive = .{ .shared = &total };
+    bad.seed(t.io, &sink, file, &failed);
+    try t.expectEqual(.write, bad.progress.archive_error.?);
+    try t.expectEqual(5, bad.progress.observed_bytes);
+    try t.expectEqual(1, total.load(.acquire));
+    for ([_]bool{ false, true }) |spilled| {
+        var ok: Archive = .{ .shared = &total, .policy = .{ .archive_max = 3, .archive_total = 10 } };
+        sink.spilled = spilled;
+        if (spilled) {
+            try file.writePositionalAll(t.io, "hello", 0);
+            sink.saved = 5;
+        }
+        var writer = file.writerStreaming(t.io, &.{});
+        ok.seed(t.io, &sink, file, &writer.interface);
+        try t.expectEqual(.archive_max, ok.progress.cut.?);
+        try t.expectEqual(3, ok.progress.cut_offset.?);
+        try t.expectEqual(3, try file.length(t.io));
+        try t.expectEqual(4, total.load(.acquire));
+        ok.retire();
+        try t.expectEqual(1, total.load(.acquire));
+    }
+}
+
 test "real stdout and stderr continue draining after archive write failure" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

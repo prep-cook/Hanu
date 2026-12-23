@@ -95,7 +95,7 @@ const History = struct {
             // Foreign refs are intentional switches. A removed call ref loses
             // the original inputs and block order and cannot be reconstructed.
             if (calls.len != 0 and refs.len == 0) return error.PrivateHistoryMismatch;
-            if (text.len != 0) try h.append(.assistant, .{ .text = try common.wireText(a, text) });
+            if (text.len != 0) try h.append(.assistant, .{ .text = try m.sanitizeUtf8(a, text) });
             for (calls) |call| try h.append(.assistant, .{ .call = call });
         }
         h.pending = calls;
@@ -108,7 +108,7 @@ const History = struct {
             .background_result => return error.BackgroundReplayUnsupported,
             .user => {
                 if (row.environment_notice orelse false) try h.append(.user, .{ .text = "Host: " ++ m.feedback.environment_notice });
-                const text = try common.wireText(a, row.text orelse return error.InvalidRow);
+                const text = try m.sanitizeUtf8(a, row.text orelse return error.InvalidRow);
                 const images = try common.Picture.resolve(a, row.images orelse &.{}, blobs);
                 // Some providers refuse an empty text block beside images.
                 if (text.len != 0 or images.len == 0) try h.append(.user, .{ .text = text });
@@ -120,7 +120,7 @@ const History = struct {
                 const id = row.call_id orelse return error.InvalidRow;
                 if (h.pending.len == 0 or !eq(u8, id, h.pending[0].call_id)) return error.UnmatchedOutput;
                 h.pending = h.pending[1..];
-                try h.append(.user, .{ .result = .{ .id = id, .output = try common.wireText(a, row.output orelse return error.InvalidRow) } });
+                try h.append(.user, .{ .result = .{ .id = id, .output = try m.sanitizeUtf8(a, row.output orelse return error.InvalidRow) } });
             },
         }
     }
@@ -139,7 +139,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     if (in.environment_notice) try history.append(.user, .{ .text = "Host: " ++ m.feedback.environment_notice });
     for (in.messages) |msg| try history.add(.{ .kind = .user, .text = msg.text, .images = msg.images }, in.blobs);
     const cache = .{ .type = "ephemeral" };
-    const system = .{ .type = "text", .text = try common.wireText(a, in.instructions), .cache_control = cache };
+    const system = .{ .type = "text", .text = try m.sanitizeUtf8(a, in.instructions), .cache_control = cache };
     const tool = .{ .name = "bash", .description = common.bash_description, .input_schema = common.ArgSchema };
     const body = try stringify(a, .{
         .model = in.model,
@@ -430,17 +430,12 @@ pub const Stream = struct {
                     const raw = (if (detail == .object) detail.object.get("code") else null) orelse (p.get("status") orelse .null);
                     if (raw == .integer and raw.integer >= 400 and raw.integer <= 599) fault.status = @intCast(raw.integer);
                 }
-                const excerpt: common.Excerpt = switch (detail) {
-                    .object => |obj| .fromMessage(obj.get("message") orelse .null, s.secrets),
-                    .string => |text| .fromText(text, s.secrets),
-                    else => .{},
-                };
                 common.markFinished(s);
                 return .{ .failed = .{
                     .code = fault.code,
                     .status = fault.status,
                     .incomplete = false,
-                    .excerpt = excerpt,
+                    .excerpt = .fromFault(detail, s.secrets),
                 } };
             },
             .message_start => {

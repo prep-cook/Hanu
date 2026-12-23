@@ -79,6 +79,20 @@ pub fn utf8PrefixEnd(text: []const u8, max_len: usize) usize {
     return end;
 }
 
+/// A bounded read may split the final codepoint. Only discard an incomplete
+/// tail when more bytes exist; malformed text in the retained prefix is an error.
+pub fn utf8ReadPrefix(bytes: []const u8, truncated: bool) ![]const u8 {
+    var end = bytes.len;
+    if (truncated and end != 0) {
+        // A final sequence can start at most four bytes back.
+        const start = end -| 4;
+        const last = start + utf8PrefixEnd(bytes[start..], end - start - 1);
+        if (last + try std.unicode.utf8ByteSequenceLength(bytes[last]) > end) end = last;
+    }
+    if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return error.InvalidUtf8;
+    return bytes[0..end];
+}
+
 /// Return `text` unchanged when already valid UTF-8 and within `buf.len`.
 /// Otherwise replace ill-formed sequences with U+FFFD into `buf`, truncating
 /// at a UTF-8 boundary with `"…"` if the sanitized bytes exceed `buf.len`.
@@ -289,128 +303,6 @@ pub const MeterSnapshot = struct {
         m.elapsed_s = turn_usage.elapsed_s;
     }
 };
-
-test "response charges round half up once before accumulation" {
-    const price: Price = .{ .input = 150_000_000, .output = 50_000_000 };
-    var usage: MeterSnapshot = .{ .input = 3, .output = 1 };
-    var below = usage;
-    (Price{ .input = price.input, .output = price.output - 1 }).charge(&below, true, 0);
-    try std.testing.expectEqual(@as(?u64, 0), below.cost_microusd);
-
-    price.charge(&usage, true, 0);
-    try std.testing.expectEqual(@as(?u64, 1), usage.cost_microusd);
-    var total: MeterSnapshot = .{};
-    total.include(usage);
-    total.include(usage);
-    try std.testing.expectEqual(@as(?u64, 2), total.cost_microusd);
-}
-
-test "cached tokens use the cache rate or fall back to the input rate" {
-    var usage: MeterSnapshot = .{ .input = 5, .cached = 2, .output = 4 };
-    const price: Price = .{ .input = 2 * Price.scale, .output = 3 * Price.scale };
-    var discounted = price;
-    discounted.cached_input = Price.scale;
-    discounted.charge(&usage, true, 0);
-    try std.testing.expectEqual(@as(?u64, 20), usage.cost_microusd);
-
-    price.charge(&usage, true, 0);
-    try std.testing.expectEqual(@as(?u64, 22), usage.cost_microusd);
-}
-
-test "write pricing partitions input and skips the write rate only at zero" {
-    const t = std.testing;
-    var p: Price = .{ .input = 4 * Price.scale, .cached_input = Price.scale, .output = 8 * Price.scale };
-    var u: MeterSnapshot = .{ .input = 10, .cached = 3, .output = 7 };
-    p.charge(&u, true, 0);
-    try t.expectEqual(@as(?u64, 87), u.cost_microusd);
-    p.charge(&u, true, 2);
-    try t.expectEqual(@as(?u64, null), u.cost_microusd);
-    p.cache_write = 5 * Price.scale;
-    p.charge(&u, true, 2);
-    try t.expectEqual(@as(?u64, 89), u.cost_microusd);
-    p.charge(&u, true, null);
-    try t.expectEqual(@as(?u64, null), u.cost_microusd);
-    p.cached_input = null;
-    p.charge(&u, true, 2);
-    try t.expectEqual(@as(?u64, 98), u.cost_microusd);
-    p.cache_write = 0;
-    u.cached = 0;
-    p.charge(&u, false, 2);
-    try t.expectEqual(@as(?u64, 88), u.cost_microusd);
-    try t.expect(u.cost_estimated);
-}
-
-test "write pricing rounds all four terms together half up" {
-    var p: Price = .{ .input = 100_000_000, .cached_input = 100_000_000, .cache_write = 200_000_000, .output = 100_000_000 };
-    var u: MeterSnapshot = .{ .input = 3, .cached = 1, .output = 1 };
-    p.charge(&u, true, 1);
-    try std.testing.expectEqual(@as(?u64, 1), u.cost_microusd);
-    p.cache_write = 199_999_999;
-    p.charge(&u, true, 1);
-    try std.testing.expectEqual(@as(?u64, 0), u.cost_microusd);
-}
-
-test "write pricing rejects overflow rather than wrapping at u64 limits" {
-    const max = std.math.maxInt(u64);
-    var p: Price = .{ .input = max, .cache_write = Price.scale, .output = max };
-    var u: MeterSnapshot = .{ .input = max };
-    p.charge(&u, true, max);
-    try std.testing.expectEqual(@as(?u64, max), u.cost_microusd);
-    p.cache_write = max;
-    p.charge(&u, true, max);
-    try std.testing.expectEqual(@as(?u64, null), u.cost_microusd);
-    u.input = Price.scale;
-    p.charge(&u, true, Price.scale);
-    try std.testing.expectEqual(@as(?u64, max), u.cost_microusd);
-    u.cached = 1;
-    p.charge(&u, true, max);
-    try std.testing.expectEqual(@as(?u64, null), u.cost_microusd);
-}
-
-test "write pricing rejects overflowing token totals even at zero rates" {
-    var u: MeterSnapshot = .{ .input = std.math.maxInt(u64), .output = 1 };
-    (Price{ .input = 0, .output = 0 }).charge(&u, true, 0);
-    try std.testing.expectEqual(@as(?u64, null), u.cost_microusd);
-}
-
-test "an explicit zero price is known and displays as $0" {
-    var usage: MeterSnapshot = .{ .input = 5, .cached = 2, .output = 4 };
-    (Price{ .input = 0, .output = 0 }).charge(&usage, true, 0);
-    var total: MeterSnapshot = .{};
-    total.include(usage);
-    try std.testing.expectEqual(@as(?u64, 0), total.cost_microusd);
-    var buf: [24]u8 = undefined;
-    try std.testing.expectEqualStrings("$0", feedback.cost(&buf, total));
-}
-
-test "missing cache reporting marks the charge and later totals as estimates" {
-    const price: Price = .{ .input = 2 * Price.scale, .cached_input = Price.scale, .output = 0 };
-    var exact: MeterSnapshot = .{ .input = 3 };
-    var estimated = exact;
-    price.charge(&exact, true, 0);
-    price.charge(&estimated, false, 0);
-    try std.testing.expect(!exact.cost_estimated);
-    try std.testing.expect(estimated.cost_estimated);
-    try std.testing.expectEqual(@as(?u64, 6), estimated.cost_microusd);
-
-    var total: MeterSnapshot = .{};
-    total.include(exact);
-    total.include(estimated);
-    total.include(exact);
-    var buf: [24]u8 = undefined;
-    try std.testing.expectEqualStrings("~$0.000018", feedback.cost(&buf, total));
-}
-
-test "an unknown charge makes the cumulative cost stay unknown" {
-    const estimated: MeterSnapshot = .{ .cost_microusd = 7, .cost_estimated = true };
-    var buf: [24]u8 = undefined;
-    for ([_][2]MeterSnapshot{ .{ .{}, estimated }, .{ estimated, .{} } }) |turns| {
-        var total: MeterSnapshot = .{};
-        for (turns) |turn_usage| total.include(turn_usage);
-        try std.testing.expectEqual(@as(?u64, null), total.cost_microusd);
-        try std.testing.expectEqualStrings("?", feedback.cost(&buf, total));
-    }
-}
 
 /// A projection, never part of a journal node. Preserve usage verbatim for
 /// meta; neither its historical context nor its capacity drives this view.
@@ -720,12 +612,16 @@ pub const BashHandover = struct {
     receipt: []const u8,
     outcome: enum { handed_to_background },
 
+    /// The last line of the journal receipt, before any later tool diagnostics.
+    pub fn marker(buf: *[128]u8, id: []const u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, "moved to background by the user, task ID {s}", .{id});
+    }
+
     pub fn validate(h: BashHandover) !void {
         const id = try task.Id.parse(h.task_id);
         if (id.op != task.handover_op or !id.validSlot(h.slot) or !task.validBranch(h.branch) or h.call_id.len == 0 or h.timeout_s == 0 or h.timeout_s > 86400 or h.receipt.len > 50 * 1024) return error.InvalidBackground;
         var buf: [128]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&buf, "moved to background by the user, task ID {s}", .{h.task_id});
-        const text = std.mem.cutSuffix(u8, h.receipt, marker) orelse return error.InvalidBackground;
+        const text = std.mem.cutSuffix(u8, h.receipt, try marker(&buf, h.task_id)) orelse return error.InvalidBackground;
         if ((h.total_bytes == 0) != (text.len == 0) or (text.len != 0 and text[text.len - 1] != '\n')) return error.InvalidBackground;
     }
 
@@ -871,55 +767,6 @@ pub const EventTree = struct {
 test {
     _ = context;
     _ = task;
-    _ = prompt;
     _ = @import("model_test.zig");
-}
-
-test "human input rejects only Unicode White_Space" {
-    try std.testing.expect(isBlank("\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"));
-    for ([_][]const u8{ " \xff", "hi\u{3000}there", "\u{200b}", "\u{feff}" }) |s| try std.testing.expect(!isBlank(s));
-}
-
-test "UTF-8 sanitization and bounding match full U+FFFD replacement at every boundary" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    try t.expectEqualStrings("plain", try sanitizeUtf8(a, "plain"));
-    try t.expectEqualStrings("a\u{fffd}b", try sanitizeUtf8(a, "a\xffb"));
-
-    var small: [10]u8 = undefined;
-    try t.expectEqualStrings("a\u{fffd}b", utf8Bound(&small, "a\xffb"));
-    try t.expectEqualStrings("aaaaaaa…", utf8Bound(&small, "aaaaaaaaa\xff"));
-    try t.expectEqualStrings("🌐…", utf8Bound(&small, "🌐🌐🌐"));
-    try t.expectEqualStrings("…", utf8Bound(small[0..3], "abcd"));
-    try t.expectEqualStrings("a\u{fffd}\u{fffd}…", utf8Bound(&small, "a\x80\x80\x80\x80"));
-
-    const cases = [_][]const u8{
-        "",
-        "abc",
-        "\xff",
-        "\x80\x80\x80\x80\x80",
-        "a\xf0\x9f\x8c\x90b",
-        "aa\xf0\x9f\x8c\x90\xff",
-        "abc\xe2\x80",
-        "界界界界",
-        "🌐🌐\xff",
-        "\xed\xa0\x80\xc0\xaf\xf4\x90\x80\x80",
-    };
-    for (cases) |input| {
-        const full = try a.print("{f}", .{std.unicode.fmtUtf8(input)});
-        for (3..14) |cap| {
-            var buf: [14]u8 = undefined;
-            const got = utf8Bound(buf[0..cap], input);
-            try t.expect(got.len <= cap);
-            try t.expect(std.unicode.utf8ValidateSlice(got));
-            const expected = if (full.len <= cap)
-                full
-            else
-                try a.print("{s}…", .{full[0..utf8PrefixEnd(full, cap - "…".len)]});
-            try t.expectEqualStrings(expected, got);
-        }
-    }
+    _ = @import("task_test.zig");
 }

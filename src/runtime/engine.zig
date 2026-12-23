@@ -587,7 +587,7 @@ pub fn hasNextSteering(r: *Runtime) bool {
 pub const testWatches = if (builtin.is_test) @import("engine_test.zig").testWatches else @compileError("tests only");
 
 test {
-    _ = project_instructions;
+    _ = @import("project_instructions_test.zig");
     _ = @import("engine_test.zig");
     _ = @import("handover_test.zig");
     _ = @import("image_test.zig");

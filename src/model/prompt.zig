@@ -1,4 +1,5 @@
 const std = @import("std");
+const m = @import("types.zig");
 
 const instruction =
     \\You are an autonomous coding assistant. Work toward the user's requested result in the current project. Inspect the actual files before making changes. Prefer the smallest verifiable change, respect local instructions, and leave unrelated work alone. Report what you tested and distinguish observed results from assumptions.
@@ -41,7 +42,7 @@ pub const ProjectInstructions = struct {
 
 pub const Options = struct {
     mode: enum { interactive, unattended, steerable } = .interactive,
-    role: @import("types.zig").Role = .agent,
+    role: m.Role = .agent,
     extra: []const u8 = "",
     replace: bool = false,
     can_task: bool = false,
@@ -88,32 +89,9 @@ pub fn build(a: std.mem.Allocator, start_dir: []const u8, os: []const u8, shell:
         for (0..160) |_| {
             const bytes = it.nextCodepointSlice() orelse break;
             const cp = try std.unicode.utf8Decode(bytes);
-            if (cp < 32 or (cp >= 127 and cp <= 159) or cp == 0x2028 or cp == 0x2029) try out.append(a, ' ') else try out.appendSlice(a, bytes);
+            if (m.isControlOrLineBreak(cp)) try out.append(a, ' ') else try out.appendSlice(a, bytes);
         }
         try out.append(a, '\n');
     }
     return out.toOwnedSlice(a);
-}
-
-test "project prompt renders the relative path and truncation marker before skills" {
-    const t = std.testing;
-    const base = try build(t.allocator, "/repo/sub/deep", "Linux", "bash", &.{}, .{});
-    defer t.allocator.free(base);
-    const prompt = try build(t.allocator, "/repo/sub/deep", "Linux", "bash", &.{"demo"}, .{
-        .project = .{ .parent_levels = 2, .text = "Run tests.", .truncated = true },
-    });
-    defer t.allocator.free(prompt);
-    try t.expectStringStartsWith(prompt, base);
-    try t.expectEqualStrings("\nProject instructions (AGENTS.md at ../../AGENTS.md):\nRun tests.\n[AGENTS.md truncated at 32 KiB]\n- demo\n", prompt[base.len..]);
-}
-
-test "S1 advisor can retrieve omitted notices" {
-    const a = std.testing.allocator;
-    const text = try build(a, "/", "linux", "bash", &.{}, .{ .role = .advisor, .can_task = true });
-    defer a.free(text);
-    for ([_][]const u8{ "--cursor", "next_cursor", "running", "occupied" }) |term| try std.testing.expect(std.mem.find(u8, text, term) != null);
-    try std.testing.expect(std.mem.find(u8, text, "Limit:") == null);
-    const limited = try build(a, "/", "linux", "bash", &.{}, .{ .role = .advisor, .can_task = true, .auto_limit = 12800 });
-    defer a.free(limited);
-    try std.testing.expect(std.mem.find(u8, limited, "Limit: 12800 automatic requests including tool follow-ups per human turn. ") != null);
 }

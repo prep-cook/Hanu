@@ -186,8 +186,7 @@ const Fragment = struct {
         var text = f.text;
         var buf: [limit + "…".len]u8 = undefined;
         if (text.len > limit) {
-            var end: usize = limit;
-            while (text[end] & 0xc0 == 0x80) end -= 1;
+            const end = @import("hanu_model").utf8PrefixEnd(text, limit);
             @memcpy(buf[0..end], text[0..end]);
             @memcpy(buf[end..][0.."…".len], "…");
             text = buf[0 .. end + "…".len];

@@ -1,4 +1,5 @@
 const std = @import("std");
+const m = @import("hanu_model");
 const Store = @import("hanu_store");
 const Io = std.Io;
 const Text = []const u8;
@@ -37,8 +38,7 @@ pub fn write(io: Io, path: Text, entry: Entry) !void {
             // Only shorten the path, and only if the escaped JSON would overflow.
             const launch = report.launch_path;
             if (launch.len == 0) return err;
-            var end = @min(launch.len, max_bytes) / 2;
-            while (end > 0 and launch[end] & 0xc0 == 0x80) end -= 1;
+            const end = m.utf8PrefixEnd(launch, @min(launch.len, max_bytes) / 2);
             report.launch_path = launch[0..end];
             continue;
         };
@@ -137,44 +137,4 @@ fn scanRun(a: std.mem.Allocator, io: Io, dir: Io.Dir, parent: ?Text, result: *Su
         result.own = add(result.own, e.cost_microusd);
         result.descendants = add(result.descendants, e.children_cost_microusd);
     }
-}
-
-fn scanInvalid(io: Io, agents: Io.Dir) !bool {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    return (try scanSession(ar.allocator(), io, agents)).invalid;
-}
-
-test "a cancel during a scan ends it with error.Canceled, never an invalid report" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const parents = [_]Text{ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccc" };
-    for (parents) |parent| {
-        const sub = try a.print("agents/{s}", .{parent});
-        (try tmp.dir.createDirPathOpen(t.io, sub, .{})).close(t.io);
-        const path = try tmp.dir.realPathFileAlloc(t.io, sub, a);
-        for (0..256) |i| {
-            var id: [32]u8 = undefined;
-            _ = try std.fmt.bufPrint(&id, "{x:0>32}", .{i});
-            try write(t.io, path, .{ .schema = 1, .parent_run = parent, .child_run = &id, .session_id = "child", .launch_path = "/", .model = "fixture", .effort = "high", .started_ms = 1, .updated_ms = 2, .state = .exited, .turns = 1, .input = 1, .cached = 0, .output = 0, .cost_microusd = 1, .estimated = false, .children_cost_microusd = 0 });
-        }
-    }
-    const agents = try tmp.dir.openDir(t.io, "agents", .{ .iterate = true });
-    defer agents.close(t.io);
-    try t.expect(!try scanInvalid(t.io, agents));
-    // Cancel at points spread over the scan; most land inside a report read.
-    var canceled: usize = 0;
-    for (0..40) |i| {
-        var scan_ = try t.io.concurrent(scanInvalid, .{ t.io, agents });
-        try t.io.sleep(.fromNanoseconds(@intCast(i * 100_000)), .awake);
-        if (scan_.cancel(t.io)) |invalid| try t.expect(!invalid) else |err| {
-            try t.expectEqual(error.Canceled, err);
-            canceled += 1;
-        }
-    }
-    try t.expect(canceled != 0);
 }

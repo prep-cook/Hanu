@@ -44,12 +44,12 @@ const Message = struct {
     tool_call_id: ?[]const u8 = null,
 
     fn text(a: A, role: []const u8, bytes: []const u8) !Message {
-        return .{ .role = role, .content = .{ .string = try common.wireText(a, bytes) } };
+        return .{ .role = role, .content = .{ .string = try m.sanitizeUtf8(a, bytes) } };
     }
 
     fn user(a: A, bytes: []const u8, images: []const m.Image, blobs: []const m.context.ResolvedBlob) !Message {
         if (images.len == 0) return text(a, "user", bytes);
-        return .{ .role = "user", .content = .{ .pictured = .{ .text = try common.wireText(a, bytes), .images = try common.Picture.resolve(a, images, blobs) } } };
+        return .{ .role = "user", .content = .{ .pictured = .{ .text = try m.sanitizeUtf8(a, bytes), .images = try common.Picture.resolve(a, images, blobs) } } };
     }
 };
 
@@ -192,29 +192,23 @@ fn usage(profile: common.Profile, value: Value) !common.Usage {
 }
 
 const Fault = struct {
-    message: Value = .null,
     type: ?[]const u8 = null,
     code: ?Value = null,
     status: ?u16 = null,
 
     fn fromValue(v: Value) Fault {
-        return switch (v) {
-            .string => .{ .message = v },
-            .object => |obj| blk: {
-                const code = obj.get("code");
-                const status: ?u16 = st: {
-                    if (obj.get("status")) |v_st| if (v_st == .integer and v_st.integer >= 100 and v_st.integer <= 599) break :st @intCast(v_st.integer);
-                    if (code) |c| if (c == .integer and c.integer >= 400 and c.integer <= 599) break :st @intCast(c.integer);
-                    break :st null;
-                };
-                break :blk .{
-                    .message = obj.get("message") orelse .null,
-                    .type = if (obj.get("type")) |t| (if (t == .string) t.string else null) else null,
-                    .code = code,
-                    .status = status,
-                };
-            },
-            else => .{},
+        if (v != .object) return .{};
+        const obj = v.object;
+        const code = obj.get("code");
+        const status: ?u16 = st: {
+            if (obj.get("status")) |v_st| if (v_st == .integer and v_st.integer >= 100 and v_st.integer <= 599) break :st @intCast(v_st.integer);
+            if (code) |c| if (c == .integer and c.integer >= 400 and c.integer <= 599) break :st @intCast(c.integer);
+            break :st null;
+        };
+        return .{
+            .type = if (obj.get("type")) |t| (if (t == .string) t.string else null) else null,
+            .code = code,
+            .status = status,
         };
     }
 
@@ -435,7 +429,7 @@ pub const Stream = struct {
                 .incomplete = s.refused,
                 .code = fault.classify(),
                 .status = fault.status orelse std.math.cast(u16, status) orelse 0,
-                .excerpt = .fromMessage(fault.message, s.secrets),
+                .excerpt = .fromFault(problem, s.secrets),
             } };
         }
         if (choice == null) return if (report != .null) .none else .ignored;

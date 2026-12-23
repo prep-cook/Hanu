@@ -94,33 +94,8 @@ pub fn bounded(a: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, max:
 pub fn readNote(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, start_ns: i96) !?[]const u8 {
     const note = bounded(a, io, dir, name, 32 * 1024) catch return null;
     if (note.mtime_ns < start_ns) return null;
-    var text = note.bytes;
-    if (note.oversize and text.len != 0) {
-        var i = text.len - 1;
-        while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
-        const width = std.unicode.utf8ByteSequenceLength(text[i]) catch return null;
-        if (i + width > text.len) text = text[0..i];
-    }
-    if (!std.unicode.utf8ValidateSlice(text)) return null;
+    const text = m.utf8ReadPrefix(note.bytes, note.oversize) catch return null;
     return if (note.oversize) try a.print("{s}\n[truncated]", .{text}) else text;
-}
-
-test "note refuses links and stale files and truncates a MiB at a UTF-8 boundary" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const data = try a.alloc(u8, 1024 * 1024);
-    @memset(data, 'a');
-    @memcpy(data[32767..][0..3], "界");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "note", .data = data });
-    try tmp.dir.symLink(t.io, "note", "link", .{});
-    try t.expect(try readNote(a, t.io, tmp.dir, "link", 0) == null);
-    try t.expect(try readNote(a, t.io, tmp.dir, "note", std.math.maxInt(i96)) == null);
-    const note = (try readNote(a, t.io, tmp.dir, "note", 0)).?;
-    try t.expect(std.unicode.utf8ValidateSlice(note) and note.len < 32800 and std.mem.endsWith(u8, note, "[truncated]"));
 }
 
 pub fn readBlob(a: std.mem.Allocator, io: Io, dir: Io.Dir, h: m.BlobHash, max: usize) ![]const u8 {
