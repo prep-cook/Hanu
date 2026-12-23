@@ -66,24 +66,32 @@ pub fn Commands(comptime App: type) type {
             if (!tab and !k.matches(v.Key.enter, .{})) return false;
             const c = p.selection(draft) orelse return false;
             if (!tab and slash.find(draft) != null) return false;
+            const loose = p.found(draft).loose;
             var buf: [64]u8 = undefined;
             try s.editor.set(s.a, slash.completion(c, draft, &buf));
-            return tab or c.args == .required;
+            return tab or loose or c.args == .required;
         }
 
         pub fn complete(s: *App) !void {
-            const prefix = s.editor.bytes.items;
-            if (!std.mem.startsWith(u8, prefix, "/")) return;
+            if (!std.mem.startsWith(u8, s.editor.bytes.items, "/")) return;
+            var arena = std.heap.ArenaAllocator.init(s.a);
+            defer arena.deinit();
+            // Argument completion reads the command's own name.
+            const typed = s.editor.bytes.items;
+            const prefix = if (std.mem.findScalar(u8, typed, ' ') == null) typed else try slash.canonical(arena.allocator(), typed);
             var out: [64]u8 = undefined;
             if (std.mem.findScalar(u8, prefix, ' ')) |space| {
                 const rest = prefix[space + 1 ..];
                 if (slash.find(prefix[0..space])) |c| for (c.subs) |sub| if (std.mem.startsWith(u8, sub, rest) and sub.len > rest.len) {
                     return s.editor.set(s.a, try std.fmt.bufPrint(&out, "{s} {s}", .{ c.name, sub }));
                 };
-            } else for (&slash.registry) |*c| if (std.mem.startsWith(u8, c.name, prefix)) {
-                const text = slash.completion(c, prefix, &out);
-                if (text.len > prefix.len) return s.editor.set(s.a, text);
-            };
+            } else {
+                const f = s.view.ui.slash.found(prefix);
+                if (!f.loose) for (0..f.len) |i| {
+                    const text = slash.completion(f.at(i), prefix, &out);
+                    if (!std.mem.eql(u8, text, prefix)) return s.editor.set(s.a, text);
+                };
+            }
             if (std.mem.cutPrefix(u8, prefix, "/theme ")) |partial| {
                 const names = theme.listNames(s.io, s.config_dir) catch return s.note(s.view.words().list_themes);
                 for (names.items[0..names.len]) |*name| {
@@ -162,7 +170,9 @@ pub fn Commands(comptime App: type) type {
 
         pub fn submit(s: *App, raw: []const u8) !void {
             if (m.isBlank(raw)) return;
-            const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
+            var arena = std.heap.ArenaAllocator.init(s.a);
+            defer arena.deinit();
+            const line = try slash.canonical(arena.allocator(), std.mem.trim(u8, raw, &std.ascii.whitespace));
             for ([_][]const u8{ "/model", "/effort" }) |verb| {
                 if (localArg(line, verb)) |arg| {
                     const mode: @import("panel/model.zig").Mode = if (std.mem.eql(u8, verb, "/model")) .model else .effort;

@@ -20,50 +20,75 @@ pub const Command = struct {
     usage: []const u8 = "",
     /// Tab completes these after `name `.
     subs: []const []const u8 = &.{},
+    /// Other names, without `/`. They find and run the command.
+    aliases: []const []const u8 = &.{},
 };
 
 /// Registry order is completion order: Tab and Enter pick the first match.
 pub const registry = [_]Command{
-    .{ .name = "/clear", .group = .session },
-    .{ .name = "/rewind", .group = .session, .args = .optional, .usage = "[ID]" },
+    .{ .name = "/clear", .group = .session, .aliases = &.{ "new", "reset" } },
+    .{ .name = "/rewind", .group = .session, .args = .optional, .usage = "[ID]", .aliases = &.{ "undo", "checkpoint" } },
     .{ .name = "/branch", .group = .session, .args = .required, .usage = "NAME [ID]" },
-    .{ .name = "/resume", .group = .session },
+    .{ .name = "/resume", .group = .session, .aliases = &.{ "sessions", "continue" } },
     .{ .name = "/rename", .group = .session, .args = .optional, .usage = "[NAME]" },
     .{ .name = "/segment", .group = .session },
-    .{ .name = "/cancel", .group = .session },
+    .{ .name = "/cancel", .group = .session, .aliases = &.{"stop"} },
     .{ .name = "/ack-effects", .group = .session },
-    .{ .name = "/model", .group = .settings, .args = .optional, .usage = "[ID]" },
-    .{ .name = "/effort", .group = .settings },
-    .{ .name = "/theme", .group = .settings, .args = .optional, .usage = "[NAME]" },
+    .{ .name = "/model", .group = .settings, .args = .optional, .usage = "[ID]", .aliases = &.{ "models", "provider" } },
+    .{ .name = "/effort", .group = .settings, .aliases = &.{ "reasoning", "thinking" } },
+    .{ .name = "/theme", .group = .settings, .args = .optional, .usage = "[NAME]", .aliases = &.{"colors"} },
     .{ .name = "/retry", .group = .settings, .args = .optional, .usage = "[on|off|status]", .subs = &.{ "status", "on", "off" } },
-    .{ .name = "/tui", .group = .settings, .args = .optional, .usage = "[fullscreen|default]", .subs = &.{ "fullscreen", "default" } },
-    .{ .name = "/context", .group = .view },
+    .{ .name = "/tui", .group = .settings, .args = .optional, .usage = "[fullscreen|default]", .subs = &.{ "fullscreen", "default" }, .aliases = &.{"fullscreen"} },
+    .{ .name = "/context", .group = .view, .aliases = &.{"ctx"} },
     // After /context: `/co` Enter must open the free view, not send a model turn.
-    .{ .name = "/compact", .group = .view, .args = .optional, .usage = "[FOCUS]" },
-    .{ .name = "/usage", .group = .view },
+    .{ .name = "/compact", .group = .view, .args = .optional, .usage = "[FOCUS]", .aliases = &.{"summarize"} },
+    .{ .name = "/usage", .group = .view, .aliases = &.{"stats"} },
     // After /context and /compact: `/co` and `/com` keep their first match.
     .{ .name = "/cost", .group = .view },
     .{ .name = "/logs", .group = .view },
-    .{ .name = "/copy", .group = .view, .args = .optional, .usage = "[code|bash]", .subs = &.{ "code", "bash" } },
+    .{ .name = "/copy", .group = .view, .args = .optional, .usage = "[code|bash]", .subs = &.{ "code", "bash" }, .aliases = &.{"clipboard"} },
     .{ .name = "/status", .group = .view },
-    .{ .name = "/config", .group = .view },
+    .{ .name = "/config", .group = .view, .aliases = &.{ "settings", "preferences" } },
     .{ .name = "/pager", .group = .view, .args = .optional, .usage = "[bg-ID]" },
     .{ .name = "/image", .group = .view, .args = .required, .usage = "PATH" },
-    .{ .name = "/bg", .group = .view, .args = .optional, .usage = "[ls|cancel ID|cancel all]", .subs = &.{ "ls", "cancel ", "cancel all" } },
-    .{ .name = "/help", .group = .help },
-    .{ .name = "/skill", .group = .help, .args = .required, .usage = "NAME" },
-    .{ .name = "/exit", .group = .help },
+    .{ .name = "/bg", .group = .view, .args = .optional, .usage = "[ls|cancel ID|cancel all]", .subs = &.{ "ls", "cancel ", "cancel all" }, .aliases = &.{ "tasks", "jobs" } },
+    .{ .name = "/help", .group = .help, .aliases = &.{ "commands", "keys" } },
+    .{ .name = "/skill", .group = .help, .args = .required, .usage = "NAME", .aliases = &.{"skills"} },
+    .{ .name = "/exit", .group = .help, .aliases = &.{"quit"} },
 };
 
+comptime {
+    @setEvalBranchQuota(20000);
+    var seen: []const []const u8 = &.{};
+    for (registry) |c| seen = seen ++ .{c.name[1..]};
+    for (registry) |c| for (c.aliases) |alias| {
+        for (seen) |taken| if (mem.eql(u8, alias, taken)) @compileError("command name used twice: " ++ alias);
+        seen = seen ++ .{alias};
+    };
+}
+
+/// The command a complete name or alias stands for.
 pub fn find(name: []const u8) ?*const Command {
-    for (&registry) |*c| if (mem.eql(u8, c.name, name)) return c;
+    const text = mem.cutPrefix(u8, name, "/") orelse return null;
+    for (&registry) |*c| {
+        if (mem.eql(u8, c.name[1..], text)) return c;
+        for (c.aliases) |alias| if (mem.eql(u8, alias, text)) return c;
+    }
     return null;
+}
+
+/// `line` with a leading alias replaced by its command's name.
+pub fn canonical(a: mem.Allocator, line: []const u8) ![]const u8 {
+    const head = line[0 .. mem.findAny(u8, line, &std.ascii.whitespace) orelse line.len];
+    const c = find(head) orelse return line;
+    if (mem.eql(u8, c.name, head)) return line;
+    return mem.concat(a, u8, &.{ c.name, line[head.len..] });
 }
 
 /// The text Tab puts in the draft: the name, plus a space when an argument
 /// must follow, or may follow a name that is already complete.
 pub fn completion(c: *const Command, draft: []const u8, buf: []u8) []const u8 {
-    const space = c.args == .required or (c.args == .optional and mem.eql(u8, draft, c.name));
+    const space = c.args == .required or (c.args == .optional and find(draft) == c);
     @memcpy(buf[0..c.name.len], c.name);
     if (space) buf[c.name.len] = ' ';
     return buf[0 .. c.name.len + @intFromBool(space)];
@@ -86,6 +111,52 @@ const descriptions = blk: {
     break :blk out;
 };
 
+const Match = struct {
+    /// 0 and 1 are close: a name or an alias starts with the text. The rest are guesses.
+    rank: u3,
+    /// The alias that matched, if the name did not.
+    alias: []const u8 = "",
+};
+
+/// How `registry[n]` matches the text after `/`, ignoring ASCII case.
+fn match(n: usize, text: []const u8, lang: i18n.Language) ?Match {
+    const c = &registry[n];
+    const name = c.name[1..];
+    if (std.ascii.startsWithIgnoreCase(name, text)) return .{ .rank = 0 };
+    for (c.aliases) |alias| if (std.ascii.startsWithIgnoreCase(alias, text)) return .{ .rank = 1, .alias = alias };
+    // Two bytes: two letters, or one Chinese character.
+    if (text.len < 2) return null;
+    if (std.ascii.findIgnoreCase(name, text) != null) return .{ .rank = 2 };
+    for (c.aliases) |alias| if (std.ascii.findIgnoreCase(alias, text) != null) return .{ .rank = 2, .alias = alias };
+    var at: usize = 0;
+    for (name) |letter| {
+        if (at < text.len and letter == std.ascii.toLower(text[at])) at += 1;
+    }
+    if (at == text.len) return .{ .rank = 3 };
+    const about = descriptions[@backingInt(lang)][n][if (c.usage.len == 0) 0 else c.usage.len + kit.glyph.sep.len..];
+    return if (std.ascii.findIgnoreCase(about, text) != null) .{ .rank = 4 } else null;
+}
+
+/// The commands a draft finds, best first.
+pub const Found = struct {
+    items: [registry.len]u8 = undefined,
+    len: usize = 0,
+    /// Guesses only: Enter completes one and runs nothing.
+    loose: bool = false,
+    /// `/` alone lists by group.
+    grouped: bool = false,
+
+    pub fn at(f: *const Found, i: usize) *const Command {
+        return &registry[f.items[i]];
+    }
+
+    /// Whether a row precedes entry `i`: a group header, or above a flat
+    /// list the one row that keeps the key hints in view.
+    pub fn headed(f: *const Found, i: usize) bool {
+        return i == 0 or (f.grouped and f.at(i - 1).group != f.at(i).group);
+    }
+};
+
 pub const Popup = struct {
     /// Index of the selected match.
     selected: usize = 0,
@@ -98,21 +169,38 @@ pub const Popup = struct {
     /// This session's role can never run background tasks.
     no_bg: bool = false,
 
-    pub fn matches(p: *const Popup, draft: []const u8, c: *const Command) bool {
-        return mem.startsWith(u8, c.name, draft) and !(p.no_bg and mem.eql(u8, c.name, "/bg"));
+    /// The interface language, whose descriptions are searched.
+    lang: i18n.Language = .en,
+
+    pub fn found(p: *const Popup, draft: []const u8) Found {
+        var f: Found = .{ .grouped = draft.len == 1 };
+        const text = mem.cutPrefix(u8, draft, "/") orelse return f;
+        for (0..5) |rank| {
+            // Guesses only when nothing is close.
+            if (rank == 2) {
+                if (f.len != 0) break;
+                f.loose = true;
+            }
+            for (&registry, 0..) |*c, n| {
+                if (p.no_bg and mem.eql(u8, c.name, "/bg")) continue;
+                const m = match(n, text, p.lang) orelse continue;
+                if (m.rank != rank) continue;
+                f.items[f.len] = @intCast(n);
+                f.len += 1;
+            }
+        }
+        return f;
     }
 
     pub fn count(p: *const Popup, draft: []const u8) usize {
-        var n: usize = 0;
-        for (&registry) |*c| n += @intFromBool(p.matches(draft, c));
-        return n;
+        return p.found(draft).len;
     }
 
     /// Whether the popup shows for this draft. A changed draft resets the
     /// selection and forgets an earlier Esc.
     pub fn active(p: *Popup, draft: []const u8, searching: bool) bool {
         const id = std.hash.Wyhash.hash(0, draft);
-        if (id != p.filter) p.* = .{ .filter = id, .dismissed = if (p.dismissed == id) id else null, .no_bg = p.no_bg };
+        if (id != p.filter) p.* = .{ .filter = id, .dismissed = if (p.dismissed == id) id else null, .no_bg = p.no_bg, .lang = p.lang };
         if (searching or p.dismissed == id) return false;
         if (!mem.startsWith(u8, draft, "/") or mem.findAny(u8, draft, " \n") != null) return false;
         return p.count(draft) != 0;
@@ -130,82 +218,76 @@ pub const Popup = struct {
     }
 
     pub fn selection(p: *const Popup, draft: []const u8) ?*const Command {
-        var i: usize = 0;
-        for (&registry) |*c| if (p.matches(draft, c)) {
-            if (i == p.selected) return c;
-            i += 1;
-        };
-        return null;
+        const f = p.found(draft);
+        return if (p.selected < f.len) f.at(p.selected) else null;
     }
 
-    /// List rows: one header per group with matches, then its commands.
+    /// List rows: the matches and the rows that head them.
     pub fn rows(p: *const Popup, draft: []const u8) u16 {
-        var n: u16 = 0;
-        var last: ?Group = null;
-        for (&registry) |*c| if (p.matches(draft, c)) {
-            if (last != c.group) n += 1;
-            last = c.group;
-            n += 1;
-        };
-        return n;
+        const f = p.found(draft);
+        var n: usize = f.len;
+        for (0..f.len) |i| n += @intFromBool(f.headed(i));
+        return @intCast(n);
     }
 
     /// Paint `height` rows from `y`, scrolled so the selection and its header show.
     pub fn paint(p: *Popup, pal: *const theme.Palette, lang: i18n.Language, w: v.Window, y: u16, height: u16, draft: []const u8) void {
         const words = i18n.of(lang);
         if (height == 0) return;
+        const f = p.found(draft);
         // The selection's list row, and its header's when it opens a group.
         var at: usize = 0;
         var sel: usize = 0;
         var head: usize = 0;
-        var i: usize = 0;
-        var last: ?Group = null;
-        for (&registry) |*c| if (p.matches(draft, c)) {
-            if (last != c.group) {
-                if (i == p.selected) head = at;
-                at += 1;
-            } else if (i == p.selected) head = at;
-            last = c.group;
+        for (0..f.len) |i| {
+            if (i == p.selected) head = at;
+            at += @intFromBool(f.headed(i));
             if (i == p.selected) sel = at;
             at += 1;
-            i += 1;
-        };
+        }
         p.list.page = height;
         // In a one-row popup the command takes precedence over its header.
         p.list.fit(std.math.maxInt(usize), if (height == 1) sel else head, sel + 1);
         at = 0;
-        i = 0;
-        last = null;
         // The first row's end and background, for the key hint.
         var first: struct { end: u16 = 0, bg: v.Color = .default } = .{};
-        for (&registry, 0..) |*c, n| if (p.matches(draft, c)) {
-            if (last != c.group) {
+        for (f.items[0..f.len], 0..) |n, i| {
+            const c = &registry[n];
+            if (f.headed(i)) {
                 if (p.list.at(at, y)) |row| {
-                    const end = kit.dim(pal, w, row, 0, switch (c.group) {
+                    const end = if (!f.grouped) 0 else kit.dim(pal, w, row, 0, switch (c.group) {
                         inline else => |g| @field(words.group, @tagName(g)),
                     });
                     if (at == p.list.top) first = .{ .end = end };
                 }
                 at += 1;
             }
-            last = c.group;
             if (p.list.at(at, y)) |row| {
                 const chosen = i == p.selected;
                 const bg = kit.listRow(pal, w, row, chosen, .default);
-                const end = kit.columns(pal, w, row, &.{
+                const alias = match(n, draft[1..], lang).?.alias;
+                const about = descriptions[@backingInt(lang)][n];
+                const style: v.Style = .{ .fg = pal.subtle, .bg = bg };
+                var end = kit.columns(pal, w, row, &.{
                     .{ .x = kit.item_x, .text = c.name, .style = .{ .fg = pal.text, .bg = bg, .bold = chosen } },
-                    .{ .x = about_x, .text = descriptions[@backingInt(lang)][n], .style = .{ .fg = pal.subtle, .bg = bg } },
+                    .{ .x = about_x, .text = if (alias.len == 0) about else alias, .style = if (alias.len == 0) style else .{ .fg = pal.muted, .bg = bg } },
                 });
+                if (alias.len != 0) end = pal.write(w, row, pal.write(w, row, end, kit.glyph.sep, style), about, style);
                 if (at == p.list.top) first = .{ .end = end, .bg = bg };
             }
             at += 1;
-            i += 1;
-        };
+        }
         const selected = p.selection(draft) orelse return;
         const exact = find(draft) != null;
         var hints = words.popup_keys;
-        if (selected.args == .required and !exact) hints[2] = words.chat.complete;
-        const start: usize = if (p.count(draft) > 1) 0 else if (exact and selected.args == .none) 2 else 1;
+        if (f.loose or (selected.args == .required and !exact)) hints[2] = words.chat.complete;
+        const start: usize = if (f.len > 1) 0 else if (exact and selected.args == .none) 2 else 1;
+        // Tab and Enter do the same to a guess, so name Enter only.
+        if (f.loose) {
+            const keys = [_][]const u8{ hints[0], hints[2], hints[3] };
+            _ = kit.hintsRight(pal, w, y, keys[@intFromBool(f.len == 1)..], first.end + 2, first.bg);
+            return;
+        }
         // Enter submits an exact name; without a required argument this
         // only yields a usage error. Tab still supplies the space.
         if (exact and selected.args == .required) {
@@ -231,15 +313,15 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     p.move("/", true);
     try t.expect(p.active("/co", false));
     try t.expectEqualStrings("/context", p.selection("/co").?.name);
-    try t.expectEqual(5, (Popup{}).count("/co"));
-    try t.expectEqual(6, (Popup{}).rows("/co"));
+    try t.expectEqual(8, (Popup{}).count("/co"));
+    try t.expectEqual(9, (Popup{}).rows("/co"));
     for ([_][]const u8{ "", "x", "/theme ", "/a\nb", "/nothing" }) |draft| try t.expect(!p.active(draft, false));
     // The session commands: /re still completes to /rewind first.
     try t.expectEqual(Group.session, find("/resume").?.group);
     try t.expectEqual(Args.optional, find("/rename").?.args);
     try t.expect(p.active("/re", false));
     try t.expectEqualStrings("/rewind", p.selection("/re").?.name);
-    try t.expectEqual(4, (Popup{}).count("/re"));
+    try t.expectEqual(6, (Popup{}).count("/re"));
     try t.expect(!p.active("/", true)); // Ctrl+R search owns the keys
     // Esc keeps it closed until the draft changes.
     try t.expect(p.active("/he", false));
@@ -256,7 +338,7 @@ test "/co selects the free /context view first; /com selects /compact" {
     try t.expectEqualStrings("/context", p.selection("/co").?.name);
     try t.expect(p.active("/com", false));
     try t.expectEqualStrings("/compact", p.selection("/com").?.name);
-    try t.expectEqual(1, (Popup{}).count("/com"));
+    try t.expectEqual(2, (Popup{}).count("/com")); // and /help, as `commands`
     try t.expectEqual(Args.optional, find("/compact").?.args);
 }
 
@@ -373,7 +455,7 @@ test "settings entries leave command prefixes unambiguous" {
     const t = std.testing;
     const p: Popup = .{};
     try t.expect(find("/status") != null and find("/config") != null);
-    try t.expect(find("/stats") == null);
+    try t.expectEqualStrings("/usage", find("/stats").?.name);
     try t.expectEqualStrings("/model", p.selection("/m").?.name);
     try t.expectEqualStrings("/effort", p.selection("/e").?.name);
     try t.expectEqualStrings("/effort", p.selection("/ef").?.name);
@@ -388,4 +470,76 @@ test "a role that cannot run background tasks is not offered /bg" {
     try t.expect(p.active("/b", false));
     try t.expectEqual(1, p.count("/b"));
     try t.expect(p.no_bg);
+}
+
+/// The names a draft lists, in order, without the slash.
+fn listed(a: mem.Allocator, p: *const Popup, draft: []const u8) ![]const u8 {
+    const f = p.found(draft);
+    var out: std.ArrayList(u8) = .empty;
+    for (0..f.len) |i| try out.print(a, "{s} ", .{f.at(i).name[1..]});
+    return mem.trimEnd(u8, out.items, " ");
+}
+
+test "names, then other names, then guesses only when nothing is close" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var p: Popup = .{};
+    for ([_][2][]const u8{
+        .{ "/settings", "config" },
+        .{ "/SetT", "config" },
+        .{ "/set", "config" },
+        .{ "/r", "rewind resume rename retry clear effort" },
+        .{ "/co", "context compact cost copy config resume theme help" },
+        .{ "/m", "model" },
+        .{ "/quit", "exit" },
+        .{ "/cfg", "config" },
+        // Contains ("fig") before letters in order; one letter guesses nothing.
+        .{ "/fig", "config" },
+        // Inside another name, not letters in order in the name.
+        .{ "/ference", "config" },
+        .{ "/q", "exit" },
+        .{ "/z", "" },
+    }) |case| try t.expectEqualStrings(case[1], try listed(a, &p, case[0]));
+    for ([_][]const u8{ "/settings", "/REW", "/set", "/r", "/co", "/m", "/quit" }) |draft| try t.expect(!p.found(draft).loose);
+    try t.expect(p.found("/cfg").loose);
+    // A name or alias holding the text outranks letters in order.
+    try t.expect(mem.startsWith(u8, try listed(a, &p, "/et"), "clear retry config "));
+    p.lang = .@"zh-TW";
+    try t.expectEqualStrings("config", try listed(a, &p, "/設定"));
+    try t.expect(p.found("/設定").loose);
+    p.lang = .@"zh-CN";
+    try t.expectEqualStrings("config", try listed(a, &p, "/设置"));
+    p.no_bg = true;
+    for ([_][]const u8{ "/tasks", "/jobs", "/bg" }) |draft| try t.expect(mem.find(u8, try listed(a, &p, draft), "bg") == null);
+    try t.expectEqualStrings("/model local/x", try canonical(a, "/models local/x"));
+    try t.expectEqualStrings("/modelsx", try canonical(a, "/modelsx"));
+}
+
+test "typed text gives one flat list; a matched alias leads the description, also at 60 columns" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    var screen = try v.Screen.init(a, .{ .cols = 60, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 60, .height = 4, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    var p: Popup = .{};
+    try t.expect(p.active("/settings", false));
+    try t.expectEqual(2, p.rows("/settings"));
+    p.paint(pal, .en, w, 0, 1, "/settings");
+    const row = try rowText(a, w, 0);
+    try t.expect(mem.startsWith(u8, row, kit.glyph.select ++ " /config         settings · edit"));
+    try t.expectEqual(pal.muted, w.readCell(about_x, 0).?.style.fg);
+    try t.expectEqual(pal.subtle, w.readCell(about_x + "settings".len + 1, 0).?.style.fg);
+    // A guess names Enter as completion, not as a run.
+    screen.clear();
+    try t.expect(p.active("/cfg", false));
+    p.paint(pal, .en, w, 0, 1, "/cfg");
+    const guess = try rowText(a, w, 0);
+    try t.expect(mem.find(u8, guess, "Enter run") == null and mem.find(u8, guess, "Tab") == null);
+    // Eight matches across groups: no group headers, one row for the keys.
+    try t.expect(p.active("/co", false));
+    try t.expectEqual(9, p.rows("/co"));
 }

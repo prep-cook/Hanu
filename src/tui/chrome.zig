@@ -475,6 +475,7 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
     // The popup sits on the composer's top rule, capped at rows - 6.
     const draft = editor.bytes.items;
     s.ui.slash.no_bg = s.role != .advisor;
+    s.ui.slash.lang = s.lang;
     const active = s.ui.slash.active(draft, editor.search != null);
     const popup: u16 = if (active) @min(s.ui.slash.rows(draft), height -| 6, rule -| 1) else 0;
     const edge = rule - popup;
@@ -501,16 +502,13 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
 /// row starts out selected.
 fn popupHits(s: *const View, w: v.Window, y: u16, draft: []const u8) void {
     const hits = s.ui.hits orelse return;
+    const f = s.ui.slash.found(draft);
     var row: usize = 0;
-    var n: usize = 0;
-    var last: ?slash.Group = null;
-    for (&slash.registry) |*c| if (s.ui.slash.matches(draft, c)) {
-        if (last != c.group) row += 1;
-        last = c.group;
+    for (0..f.len) |n| {
+        row += @intFromBool(f.headed(n));
         if (s.ui.slash.list.at(row, y)) |at| hits.add(w, at, 0, w.width, .{ .codepoint = v.Key.tab }, .{ .control = .slash, .arg = @intCast(n) });
         row += 1;
-        n += 1;
-    };
+    }
 }
 
 /// Refresh chat geometry before scrolling, without painting a second frame.

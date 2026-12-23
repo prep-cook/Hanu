@@ -3275,7 +3275,28 @@ test "slash popup: arrows select without history, Tab completes, Enter runs or a
     try s.decoder.feed(&s, "\x1b[A");
     try t.expect(!std.mem.eql(u8, "/pager", s.editor.bytes.items)); // ↑ kept browsing history
     s.editor.clear(s.a);
-    try s.decoder.feed(&s, "/exit\r");
+    // Enter on a guess only completes it; the next Enter runs the command.
+    s.closeOverlay();
+    try s.decoder.feed(&s, "/hlp\r");
+    try t.expectEqualStrings("/help", s.editor.bytes.items);
+    try t.expect(s.overlay == null);
+    try s.decoder.feed(&s, "\r");
+    try t.expect(s.overlay.? == .help);
+    s.closeOverlay();
+    // Another name runs its command, typed whole or as a prefix.
+    for ([_][]const u8{ "/keys\r", "/comm\r", "/KEYS\r" }) |typed| {
+        try s.decoder.feed(&s, typed);
+        try t.expect(s.overlay.? == .help and s.editor.bytes.items.len == 0);
+        s.closeOverlay();
+    }
+    // With an argument too.
+    try s.decoder.feed(&s, "/reasoning x\r");
+    try t.expectEqualStrings(i18n.of(.en).picker.args, s.view.hint.items);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/fullscreen f\t");
+    try t.expectEqualStrings("/tui fullscreen", s.editor.bytes.items);
+    s.editor.clear(s.a);
+    try s.decoder.feed(&s, "/quit\r");
     try t.expect(s.quitting);
 }
 
@@ -3308,13 +3329,16 @@ test "the slash popup opens upward on the composer rule, capped at rows - 6; the
     // A narrower filter shrinks it to its rows.
     try s.editor.set(s.a, "/co");
     try chrome.render(&s.view, a, win, &s.editor);
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "View "));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "❯ /context"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "  /compact"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /cost"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /copy"));
-    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /config"));
-    try t.expectEqual(6, s.view.ui.live_top);
+    try t.expect(std.mem.endsWith(u8, try screenRow(a, win, 3), "Esc close"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 4), "❯ /context"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 5), "  /compact"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 6), "  /cost"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 7), "  /copy"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 8), "  /config"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 9), "  /resume"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 10), "  /theme"));
+    try t.expect(std.mem.startsWith(u8, try screenRow(a, win, 11), "  /help"));
+    try t.expectEqual(3, s.view.ui.live_top);
 }
 
 test "/resume: Ctrl+B takes the branch the launch directory is on now, not the one it was launched on" {

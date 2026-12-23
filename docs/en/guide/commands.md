@@ -1,6 +1,6 @@
 # Commands and keys
 
-In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs or completes a command that needs an argument, `Esc` closes) or `/help` to see the keys.
+In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs or completes a command that needs an argument, `Esc` closes) or `/help` to see the keys. Other names work too, such as `/settings` for `/config` and `/quit` for `/exit`; when no name starts with what you typed, `Enter` only completes the closest guess.
 
 [Ask and interrupt](#ask-and-interrupt) · [Run a command yourself](#run-a-command-yourself) · [Look at output](#look-at-output) · [Switch model or provider](#switch-model-or-provider) · [Sessions](#sessions) · [Background tasks](#background-tasks) · [Fullscreen and mouse](#fullscreen-and-mouse) · [Settings and usage](#settings-and-usage) · [From the shell](#from-the-shell)
 
