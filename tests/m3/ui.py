@@ -10,7 +10,8 @@ def main():
         cp=subprocess.run(['/tmp/bin/hc',*args],stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=30)
         trace.write(json.dumps({'args':args,'stdout':cp.stdout,'stderr':cp.stderr,'rc':cp.returncode},ensure_ascii=False)+'\n');assert cp.returncode==0,(args,cp.stdout[-900:],cp.stderr);return json.loads(cp.stdout) if cp.stdout.lstrip().startswith(('{','[')) else cp.stdout
     def screen():return hc('read','--json','--lines','0',ui)['text']
-    def find(s):return wait(lambda:(lambda text:text if s in text else None)(screen()),s)
+    # A frame may be read while it is still being drawn, so wait for all of its parts at once.
+    def find(s,*also,gone=()):return wait(lambda:(lambda text:text if all(x in text for x in (s,*also)) and not any(x in text for x in gone) else None)(screen()),(s,*also))
     def status(s):return wait(lambda:(lambda o:o if (o.get('status') or {}).get('state')==s else None)(hc('get','--json',ui)),s)
     def send(s):hc('send',ui,s)
     def keys(*k):hc('keys',ui,*k)
@@ -104,7 +105,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert P('/tmp/run/herdr-core/default.sock').is_socket() and not hc('ls','--all')['terminals'];print('exclusive disposable hc',start,flush=True)
             if full: return fullscreen()
             launch();sd=locate();meta=lambda:json.loads((sd/'meta.json').read_text())
-            assert '◆ Hanu' in find('Message Hanu…');check_idle()
+            find('Message Hanu…','◆ Hanu');check_idle()
             keys('ctrl+o');find('Transcript');keys('ctrl+o')
             assert 'Transcript' not in find('Message Hanu…');status('idle')
             journal=sd/'session.jsonl';before=journal.read_bytes()
@@ -114,11 +115,11 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             send('/help');helptext=find('Large paste');assert 'Send & queue' in helptext and 'Ctrl+O' in helptext and '/logs' in helptext and 'do not revert workspace files' in helptext
             assert all(key in helptext for key in ['Ctrl+R','search history','Ctrl+A / Ctrl+E','Ctrl+U / Ctrl+K','Ctrl+W','Alt+B / Alt+F'])
             keys('q');find('Message Hanu…')
-            keys('/');txt=find('Session');assert '❯ /clear' in txt and txt.index('Session')<txt.rindex('❯ /')
-            keys('up');assert 'Help' in find('❯ /exit');keys('esc');keys('ctrl+u');find('Message Hanu…')
+            keys('/');txt=find('Session','❯ /clear');assert txt.index('Session')<txt.rindex('❯ /')
+            keys('up');find('❯ /exit','Help');keys('esc');keys('ctrl+u');find('Message Hanu…')
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
-            keys('ctrl+p');assert 'artifacts/' in find('PAGER-BEGIN');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
+            keys('ctrl+p');find('PAGER-BEGIN','artifacts/');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
             keys(*(['pagedown']*12));mid=screen();assert 'PAGER-BEGIN' not in mid and 'PAGER-END' not in mid and 'row-' in mid;keys('pageup');keys('q');txt=find('Message Hanu…')
             assert 'Bash log pager' not in txt and not any(hint in txt for hint in ('^O', '^P', '● idle', '● done'))
             assert '● Bash(cd known' in txt and 'lines' in txt and '(Ctrl+O to expand)' in txt and '╭─ Bash' not in txt and 'PAGER-END' not in txt
@@ -128,10 +129,10 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert set(rows[c-1])==set(rows[c+1])=={'─'} and rows[c].startswith('❯ Message Hanu')
             assert rows[c+2].startswith('◆ Hanu') and 'ctx 10/?' in rows[c+2] and 'turn ' not in rows[c+2]
             # Ctrl+O: the transcript viewer, every cell expanded; Ctrl+O again closes it.
-            keys('ctrl+o');assert 'Transcript' in find('PAGER-END');keys('ctrl+o');assert 'PAGER-END' not in find('Message Hanu…')
-            send('/context');txt=find('r file order');assert 'Context' in txt and 'turn 2' in txt and 'edits 1' in txt and '1 blob' in txt and 'summary before card' in txt and 'file ' in txt
-            keys('i');txt=find('Context · working/context.jsonl (read only)');assert '8 MiB' in txt and '1 blob' in txt and 'edits 1' in txt and 'env ' in txt and 'turn 2' in txt and 'summary before card' in txt;keys('end');keys('home');keys('esc');find('r file order');keys('esc');find('BASE-ANSWER')
-            size=journal.stat().st_size;send('/image pair.png');assert '▀▀' in find('pair.png · 2×2')
+            keys('ctrl+o');find('PAGER-END','Transcript');keys('ctrl+o');assert 'PAGER-END' not in find('Message Hanu…')
+            send('/context');find('r file order','Context','turn 2','edits 1','1 blob','summary before card','file ')
+            keys('i');find('Context · working/context.jsonl (read only)','8 MiB','1 blob','edits 1','env ','turn 2','summary before card');keys('end');keys('home');keys('esc');find('r file order');keys('esc');find('BASE-ANSWER')
+            size=journal.stat().st_size;send('/image pair.png');find('pair.png · 2×2','▀▀')
             assert len(lab.wires)==2 and journal.stat().st_size==size
             send('/branch feature');find('(feature)');assert journal.stat().st_size==size;send('OTHER');status('done');m2,_,_=lab.snapshot(sd,'feature');assert m1['head']!=m2['head']
             find('pair · 2×2');txt=hc('read','--json','--lines','60',ui)['text']
@@ -139,15 +140,15 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert all(part in txt for part in ['FORK-ANSWER','Summary','│ Name','├','┼','│ 界','7 │','pair · 2×2','▀▀']),txt
             assert txt.count('FORK-ANSWER')==1,txt
             assert all(part not in txt for part in ['## Summary','**界**','`7`','![pair]','\x1b']),txt
-            send('/context');find('r file order');keys('i');assert '![pair](pair.png)' in find('**界**');keys('esc');find('r file order');keys('esc');find('Message Hanu…')
+            send('/context');find('r file order');keys('i');find('**界**','![pair](pair.png)');keys('esc');find('r file order');keys('esc');find('Message Hanu…')
             send('/branch stash');find('(stash)');size=journal.stat().st_size
             send('/rewind');txt=find('committed boundary tree');compact=' '.join(txt.split());assert all(s in compact for s in ['Rewinds the conversation only','Workspace files and Git are not reverted','[feature]','[*stash]']),compact
-            keys('pageup','pagedown','up','enter');txt=find('(stash)');assert 'FORK-ANSWER' not in txt and '10/?' in txt and 'turn 2' not in txt and 'BASE-ANSWER' in txt;mr,cr,_=lab.snapshot(sd,'selected');assert mr['head']==m1['head'] and cr==c1 and mr['usage']==m1['usage'] and journal.stat().st_size==size
+            keys('pageup','pagedown','up','enter');find('(stash)','10/?','BASE-ANSWER',gone=('FORK-ANSWER','turn 2'));mr,cr,_=lab.snapshot(sd,'selected');assert mr['head']==m1['head'] and cr==c1 and mr['usage']==m1['usage'] and journal.stat().st_size==size
             expected={'main':m1['head'],'feature':m2['head'],'stash':m1['head']};assert {x['name']:x['head'] for x in mr['branches']}==expected
             wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');print('picker selected committed ancestor; restored viewport + telemetry; branch table:',expected,flush=True)
             # Esc in a modal during a real partial stream must NOT cancel that stream.
             send('HOLD');assert started.wait(4);status('working');send('/context');find('r file order');keys('i');find('8 MiB');keys('esc');find('r file order');keys('esc');find('stream in flight');status('working');send('/rewind');find('committed boundary tree');keys('q');status('working');send('/segment');status('idle');release.set();assert meta()['head']==m1['head'] and 'LATE-UNWANTED' not in screen()
-            exit_ui();ui='m3-restored';launch('--resume',sd.name);txt=find('(stash)');assert 'BASE-ANSWER' in txt and 'FORK-ANSWER' not in txt and '10/?' in txt and 'turn 2' not in txt
+            exit_ui();ui='m3-restored';launch('--resume',sd.name);find('(stash)','10/?','BASE-ANSWER',gone=('FORK-ANSWER','turn 2'))
             keys('up');find('❯ BASECARD');keys('down');find('❯ Message Hanu')
             wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');send('/pager');find('PAGER-BEGIN');keys('esc');send('/branch feature');find('FORK-ANSWER')
             keys('up');find('❯ /branch feature');keys('up');find('❯ /pager');keys('up');find('❯ BASECARD');keys('down','down','down');find('❯ Message Hanu')
@@ -155,12 +156,12 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             replay=lab.wires[-2][1];assert users(replay)==['BASECARD','OTHER','CHECK'] and 'previous_response_id' not in replay
             assert replay['input'][0]=={'role':'assistant','content':'[context note]\nsummary before card'}
             # An earlier, restored exit=0 call must still open its full archive, not its preview or the latest inline result.
-            keys('ctrl+p');txt=find('Bash calls · logs');assert '2/2' in txt and '#1 OK $cd known' in txt and '#2 OK $printf' in txt and '[log]' in txt
+            keys('ctrl+p');find('Bash calls · logs','2/2','#1 OK $cd known','#2 OK $printf','[log]')
             # hc can sample a partial repaint. Wait for the new footer, then check the archive in the same frame.
-            keys('up','enter');txt=find('b calls');assert 'artifacts/' in txt and 'PAGER-BEGIN' in txt
+            keys('up','enter');find('b calls','artifacts/','PAGER-BEGIN')
             keys(*(['pagedown']*12));mid=screen();assert 'row-' in mid and 'PAGER-BEGIN' not in mid and 'bytes omitted' not in mid
-            keys('b');assert '1/2' in find('Bash calls · logs');keys('esc');find('CHECKED')
-            send('/logs');assert '2/2' in find('Bash calls · logs');keys('enter');find('inline output');keys('q');find('CHECKED')
+            keys('b');find('Bash calls · logs','1/2');keys('esc');find('CHECKED')
+            send('/logs');find('Bash calls · logs','2/2');keys('enter');find('inline output');keys('q');find('CHECKED')
             send('/clear');status('idle');find('Message Hanu…');mc,cc,hcrows=lab.snapshot(sd,'cleared');assert mc['head']=='root' and cc=='' and len(hcrows)==1 and mc['cwd']==str(project) and mc['usage']['turn']==0;exit_ui()
             print(f'hc: zero idle ticks, local previews, Markdown, tables, raw context, 60-line read, help, spill {log.stat().st_size} bytes, page/home/end, multi-call log picker, context, modal Esc/q while working, branch/segment/clear and TUI restart passed',flush=True)
         finally:
