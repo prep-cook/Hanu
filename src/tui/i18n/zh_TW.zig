@@ -269,6 +269,7 @@ pub const strings: Strings = .{
     },
     .group = .{ .session = "工作階段", .settings = "模型與設定", .view = "檢視", .help = "說明" },
     .popup_keys = .{ "↑/↓ 選擇", "Tab 補齊", "Enter 執行", "Esc 關閉" },
+    .path_keys = .{ "↑/↓ 選擇", "Tab 或 Enter 插入", "Esc 關閉" },
     .about = .{
         .clear = "回到空白對話",
         .rewind = "回到較早的回合",
@@ -566,6 +567,7 @@ pub const strings: Strings = .{
                 .{ .key = "Ctrl+R", .about = "搜尋輸入紀錄" },
             } },
             .{ .title = "編輯", .rows = &.{
+                .{ .key = "@", .about = "插入檔案路徑" },
                 .{ .key = "Ctrl+A / Ctrl+E", .about = "行首 / 行尾" },
                 .{ .key = "Ctrl+U / Ctrl+K", .about = "刪除至行首 / 行尾" },
                 .{ .key = "Alt+B / Alt+F", .about = "依字詞移動（Ctrl/Alt+←/→）" },

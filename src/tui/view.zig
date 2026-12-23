@@ -163,6 +163,8 @@ ui: struct {
     live_rows: u16 = 0, // transcript rows at the top of the sheet
     /// The `/` popup above the composer.
     slash: Popup = .{},
+    /// The `@` list, in the same place.
+    files: @import("file_picker.zig").Picker = .{},
     popup_rows: u16 = 0, // rows of the popup in the last live frame
     /// Archive tails for the dock and the Progress follow view.
     tails: [4]struct { id: ?m.task.Id = null, line: [160]u8 = @splat(0), at: i64 = 0 } = @splat(.{}),

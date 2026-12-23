@@ -687,7 +687,7 @@ fn paintEntry(s: *const Sessions, a: A, w: v.Window, pal: *const theme.Palette, 
         .{ e.size, dim },
         .{ bg, .{ .fg = pal.subtle } },
         .{ state, .{ .fg = if (e.state == .current) pal.accent else pal.muted } },
-        .{ if (cut[1] == 0) "" else try tail(a, place, cut[1]), dim },
+        .{ if (cut[1] == 0) "" else try kit.tail(a, place, cut[1]), dim },
     };
     var at: u16 = x;
     var first = true;
@@ -712,22 +712,6 @@ fn share(room: u16, branch: u16, place: u16) [2]u16 {
     if (branch + place <= room) return .{ branch, place };
     const b = @min(branch, room, @max(@min(branch, min_cut), room -| place));
     return .{ b, @min(place, room - b) };
-}
-
-/// The end of `text` that fits `cols` columns, an ellipsis first when cut.
-fn tail(a: A, text: []const u8, cols: u16) ![]const u8 {
-    var total = theme.width(text);
-    if (total <= cols) return text;
-    var it = v.unicode.graphemeIterator(text);
-    var from: usize = text.len;
-    while (it.next()) |g| {
-        if (total + 1 <= cols) {
-            from = g.start;
-            break;
-        }
-        total -|= v.gwidth.gwidth(g.bytes(text), .unicode);
-    }
-    return a.print("{s}{s}", .{ kit.glyph.ellipsis, text[from..] });
 }
 
 /// The preview: the selected session's transcript in the cells of the main

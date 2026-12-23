@@ -269,6 +269,7 @@ pub const strings: Strings = .{
     },
     .group = .{ .session = "Session", .settings = "Model & settings", .view = "View", .help = "Help" },
     .popup_keys = .{ "↑/↓ select", "Tab complete", "Enter run", "Esc close" },
+    .path_keys = .{ "↑/↓ select", "Tab or Enter insert", "Esc close" },
     .about = .{
         .clear = "rewind to an empty history",
         .rewind = "return to an earlier turn",
@@ -552,6 +553,7 @@ pub const strings: Strings = .{
                 .{ .key = "Ctrl+R", .about = "search history" },
             } },
             .{ .title = "Editing", .rows = &.{
+                .{ .key = "@", .about = "insert a file path" },
                 .{ .key = "Ctrl+A / Ctrl+E", .about = "line start / end" },
                 .{ .key = "Ctrl+U / Ctrl+K", .about = "erase to start / end" },
                 .{ .key = "Alt+B / Alt+F", .about = "move by word with Ctrl/Alt+←/→" },

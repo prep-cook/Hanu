@@ -204,6 +204,22 @@ pub fn cut(a: std.mem.Allocator, text: []const u8, cols: u16) ![]const u8 {
     return std.mem.concat(a, u8, &.{ text[0..end], glyph.ellipsis });
 }
 
+/// The end of `text` that fits `cols` columns, an ellipsis first when cut.
+pub fn tail(a: std.mem.Allocator, text: []const u8, cols: u16) ![]const u8 {
+    var total = theme.width(text);
+    if (total <= cols) return text;
+    var it = v.unicode.graphemeIterator(text);
+    var from: usize = text.len;
+    while (it.next()) |g| {
+        if (total + 1 <= cols) {
+            from = g.start;
+            break;
+        }
+        total -|= v.gwidth.gwidth(g.bytes(text), .unicode);
+    }
+    return a.print("{s}{s}", .{ glyph.ellipsis, text[from..] });
+}
+
 /// The one header bar: an overlay_bg bar, the title in accent bold from
 /// column 1, and an optional key hint flush right. The Ctrl+O viewer and the
 /// Ctrl+R panel; full-window panels use `panelHeader`.

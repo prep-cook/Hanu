@@ -64,6 +64,9 @@ pub const Options = struct {
     stop: ?*const Io.Event = null,
     truncated: ?*bool = null,
     deadline: ?Io.Clock.Timestamp = null,
+    limit: usize = 65536,
+    /// Leave invalid UTF-8 to the caller.
+    any_bytes: bool = false,
 };
 
 pub fn deadlineFromNow(io: Io, timeout: ?Io.Duration) Io.Clock.Timestamp {
@@ -96,11 +99,11 @@ pub fn run(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: Optio
             else => return err,
         };
         const bytes = reader.reader(0).buffered();
-        if (bytes.len <= 65536) continue;
+        if (bytes.len <= opts.limit) continue;
         const flag = opts.truncated orelse return error.GitOutputTooLong;
-        const end = std.mem.findScalarLast(u8, bytes[0..65536], 0) orelse return error.InvalidGitOutput;
+        const end = std.mem.findScalarLast(u8, bytes[0..opts.limit], 0) orelse return error.InvalidGitOutput;
         flag.* = true;
-        if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return error.InvalidGitOutput;
+        if (!opts.any_bytes and !std.unicode.utf8ValidateSlice(bytes[0..end])) return error.InvalidGitOutput;
         return a.dupe(u8, bytes[0..end]);
     }
     try reader.checkAnyError();
@@ -112,7 +115,7 @@ pub fn run(a: A, io: Io, base: *const Map, argv: []const []const u8, opts: Optio
     }
     if (!(try child.wait(io)).success()) return error.GitProbeFailed;
     const bytes = try reader.toOwnedSlice(0);
-    if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidGitOutput;
+    if (!opts.any_bytes and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidGitOutput;
     return bytes;
 }
 

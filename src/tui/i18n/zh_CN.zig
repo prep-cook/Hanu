@@ -269,6 +269,7 @@ pub const strings: Strings = .{
     },
     .group = .{ .session = "会话", .settings = "模型与设置", .view = "视图", .help = "帮助" },
     .popup_keys = .{ "↑/↓ 选择", "Tab 补全", "Enter 执行", "Esc 关闭" },
+    .path_keys = .{ "↑/↓ 选择", "Tab 或 Enter 插入", "Esc 关闭" },
     .about = .{
         .clear = "回到空白对话",
         .rewind = "回到较早的轮次",
@@ -566,6 +567,7 @@ pub const strings: Strings = .{
                 .{ .key = "Ctrl+R", .about = "搜索输入历史" },
             } },
             .{ .title = "编辑", .rows = &.{
+                .{ .key = "@", .about = "插入文件路径" },
                 .{ .key = "Ctrl+A / Ctrl+E", .about = "行首 / 行尾" },
                 .{ .key = "Ctrl+U / Ctrl+K", .about = "删除至行首 / 行尾" },
                 .{ .key = "Alt+B / Alt+F", .about = "按词移动（Ctrl/Alt+←/→）" },

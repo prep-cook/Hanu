@@ -10,6 +10,7 @@ In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs o
 |---|---|
 | `Enter` | Send. During a turn, queue the message to steer it |
 | `Alt+Enter`, `Shift+Enter` | New line |
+| `@` | List files and folders here. Type to narrow, `Tab` or `Enter` inserts the path, `Esc` closes. The model reads the file itself |
 | `! COMMAND` | [Run a command yourself](#run-a-command-yourself) |
 | `Alt+↑` on an empty draft | Take back the newest queued message |
 | `Esc`, `Ctrl+C`, `/cancel` | Stop the turn and pause the queue. Hanu keeps any answer text so you can ask it to continue. Queued messages go first when you send again |

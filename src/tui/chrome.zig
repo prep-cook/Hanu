@@ -79,7 +79,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8, edi
         x = pal.write(w, y, x, part, .{ .fg = if (warm) pal.warning else pal.subtle });
     }
     // Only spare footer columns belong to actions. Never squeeze a metric for a hint.
-    if (editor.search != null) return;
+    if (editor.search != null or s.ui.files.active(editor) != null) return;
     const words = &i18n.of(s.lang).chat;
     const busy = s.status == .working;
     var storage: [3]kit.Hint = undefined;
@@ -479,8 +479,9 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
     const draft = editor.bytes.items;
     s.ui.slash.no_bg = s.role != .advisor;
     s.ui.slash.lang = s.lang;
-    const active = s.ui.slash.active(draft, editor.search != null);
-    const popup: u16 = if (active) @min(s.ui.slash.rows(draft), height -| 6, rule -| 1) else 0;
+    const files = s.ui.files.active(editor) != null;
+    const active = files or s.ui.slash.active(draft, editor.search != null);
+    const popup: u16 = if (active) @min(if (files) s.ui.files.rows() else s.ui.slash.rows(draft), height -| 6, rule -| 1) else 0;
     const edge = rule - popup;
     const bare = Dock.layout(edge, s, s.steering.len, 1);
     const with_status = Dock.layout(edge, s, s.steering.len, 2);
@@ -548,8 +549,12 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
         // Only inline reserves a row for committed history.
         s.ui.live_rows = try transcript.liveCells(s, a, win.child(.{ .height = limit - 1 }), tick);
     }
-    s.ui.slash.paint(pal, s.lang, win, edge, popup, draft);
-    if (popup != 0) popupHits(s, win, edge, draft);
+    if (s.ui.files.active(editor) != null) {
+        try s.ui.files.paint(a, pal, s.lang, win, edge, popup, s.ui.hits);
+    } else {
+        s.ui.slash.paint(pal, s.lang, win, edge, popup, draft);
+        if (popup != 0) popupHits(s, win, edge, draft);
+    }
     if (dock.rows != 0) {
         tasks.refreshTails(s, a, tick);
         try tasks.taskRows(s, a, win, dock, tick);
@@ -562,7 +567,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
         const unseen = p.total -| p.top -| p.height;
         var storage: [3]kit.Hint = undefined;
         var keys: std.ArrayList(kit.Hint) = .initBuffer(&storage);
-        if (s.ui.pane != null and s.ui.pane.?.chat_focused and !editor.tabCompletes())
+        if (s.ui.pane != null and s.ui.pane.?.chat_focused and !editor.tabCompletes() and s.ui.files.active(editor) == null)
             keys.appendAssumeCapacity(.{ .text = i18n.of(s.lang).viewer.to_reader, .key = .{ .codepoint = v.Key.tab } });
         if (s.ui.fullscreen and p.height != 0 and s.ui.chat.anchor != null and unseen != 0 and draft.len == 0 and editor.search == null) {
             keys.appendAssumeCapacity(.{ .text = try a.print("↑ {d}L", .{unseen}), .key = .{ .codepoint = v.Key.end } });

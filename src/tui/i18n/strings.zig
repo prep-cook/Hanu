@@ -3,6 +3,8 @@
 group: struct { session: []const u8, settings: []const u8, view: []const u8, help: []const u8 },
 /// The popup's key hints, flush right on its first row.
 popup_keys: [4][]const u8,
+/// The same for the `@` list.
+path_keys: [3][]const u8,
 /// Each command's one-line description, after its argument syntax.
 about: About,
 help_title: []const u8,

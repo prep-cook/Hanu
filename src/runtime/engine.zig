@@ -38,6 +38,16 @@ pub const gitLaunch = exec.gitLaunch;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
 pub const threadMask = exec.threadMask;
 
+/// Files and folders under `cwd`, relative to it. A folder ends in `/`.
+pub fn listPaths(a: A, tmp: A, io: Io, base: *const std.process.Environ.Map, cwd: []const u8, stop: *const Io.Event) ![]const []const u8 {
+    // Unlike `worktreeRoot`, Git follows a `.git` that is a link.
+    var at: ?[]const u8 = cwd;
+    const in_git = while (at) |dir| : (at = Io.Dir.path.dirname(dir)) {
+        if (Io.Dir.cwd().access(io, try Io.Dir.path.join(tmp, &.{ dir, ".git" }), .{})) |_| break true else |err| if (err != error.FileNotFound) return err;
+    } else false;
+    return exec.listPaths(a, tmp, io, base, cwd, in_git, stop);
+}
+
 pub const Selection = struct {
     model: []const u8,
     effort: m.Effort,

@@ -274,6 +274,7 @@ pub fn Worker(comptime App: type) type {
         pub fn stop(s: *App) void {
             s.openers.cancel(s.io);
             image_input.Input(App).stop(s);
+            @import("file_picker.zig").Input(App).stop(s);
             s.previews.cancel(s.io);
             s.git_probe.cancel(s.io);
             PanelIO.stopReaders(s);
