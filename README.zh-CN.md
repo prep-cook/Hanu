@@ -13,7 +13,7 @@ Hanu 是面向 Linux 与 macOS 的终端编程助手，模型只用一个工具 
 需要 Linux 或 macOS，`PATH` 上要有 `bash` 和支持 `-0` 的 `env`。
 
 ```sh
-v=0.1.0-alpha target=x86_64-linux       # 或 aarch64-linux、aarch64-macos
+v=0.1.0-alpha.2 target=x86_64-linux       # 或 aarch64-linux、aarch64-macos
 curl -fLO https://github.com/prep-cook/Hanu/releases/download/v$v/hanu-$v-$target.tar.gz
 tar -xzf hanu-$v-$target.tar.gz hanu
 mkdir -p ~/.local/bin && install -m 755 hanu ~/.local/bin/   # 或 PATH 上的其他目录
