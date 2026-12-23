@@ -3,6 +3,8 @@
 const std = @import("std");
 const v = @import("vaxis");
 const t = @import("theme.zig");
+const kitty = @import("picture.zig");
+const Previews = @import("previews.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;
@@ -253,7 +255,8 @@ pub const Card = struct {
         return @min(w.width, @max(card.cols + 4, card.label_width +| 7));
     }
 
-    pub fn paint(card: *Card, pal: *const t.Palette, w: v.Window, y: u16, line: u16) void {
+    /// Half blocks, or the picture itself once `sharp` has it in the terminal.
+    pub fn paint(card: *const Card, pal: *const t.Palette, w: v.Window, y: u16, line: u16, sharp: ?Previews.Painter) !void {
         const border: v.Style = .{ .fg = pal.border };
         const edge = card.edgeAt(w);
         if (line == 0 or line > card.rows) {
@@ -277,12 +280,11 @@ pub const Card = struct {
         _ = pal.write(w, y, 0, "│", border);
         _ = pal.write(w, y, edge -| 1, "│", border);
         if (edge < card.cols + 4) return;
-        card.blocks(pal, w, y, card.inset(w), line - 1);
-    }
-
-    /// The first column of the picture inside its border.
-    pub fn inset(card: *const Card, w: v.Window) u16 {
-        return (card.edgeAt(w) - card.cols) / 2;
+        const left = (edge - card.cols) / 2;
+        if (sharp) |s| if (try s.previews.image(s.gpa, card)) |id| {
+            return kitty.placeholders(s.frame, w, y, left, line - 1, card.cols, id, .{ .rgb = backdrop(pal) });
+        };
+        card.blocks(pal, w, y, left, line - 1);
     }
 
     pub fn blocks(card: *const Card, pal: *const t.Palette, w: v.Window, y: u16, left: u16, row: usize) void {
@@ -328,7 +330,7 @@ test "local PNG, transparent pixels, cached half-block lifetime across palette c
     try test_.expectEqual(raster, card.raster.ptr);
     try test_.expectEqual(@as(u16, 1), card.rows);
     const pal = t.palette(.main);
-    card.paint(pal, vx.window(), 1, 1);
+    try card.paint(pal, vx.window(), 1, 1, null);
     const x = (t.width(card.label) + 7 - card.cols) / 2;
     const cell = vx.window().readCell(x, 1).?;
     try test_.expectEqualStrings("▀", cell.char.grapheme);
@@ -337,16 +339,16 @@ test "local PNG, transparent pixels, cached half-block lifetime across palette c
     var transparent = try t.parseJson(a,
         \\{"base":"mist","colors":{"tool_bg":""}}
     );
-    card.paint(&transparent, vx.window(), 1, 1);
+    try card.paint(&transparent, vx.window(), 1, 1, null);
     try test_.expectEqual(transparent.overlay_bg, vx.window().readCell(x, 1).?.style.bg);
     transparent.overlay_bg = .default;
-    card.paint(&transparent, vx.window(), 1, 1);
+    try card.paint(&transparent, vx.window(), 1, 1, null);
     try test_.expectEqual(RGB{ 0x1f, 0x1d, 0x2e }, vx.window().readCell(x, 1).?.style.bg.rgb);
     const sent = tty.written().len;
     for ([_]t.Builtin{ .dawn, .mist }, [_]RGB{ .{ 0xff, 0xfa, 0xf3 }, .{ 0xe5, 0xef, 0xf6 } }) |name, surface| {
         const light = t.palette(name);
         for (0..2) |_| {
-            card.paint(light, vx.window(), 1, 1);
+            try card.paint(light, vx.window(), 1, 1, null);
             const half = vx.window().readCell(x, 1).?;
             try test_.expectEqualStrings("▀", half.char.grapheme);
             try test_.expectEqual(RGB{ 241, 37, 59 }, half.style.fg.rgb);

@@ -50,7 +50,6 @@ pub const Part = struct {
 
     pub fn paint(p: Part, pal: *const t.Palette, w: v.Window, y: u16, links: anytype) void {
         if (p.kind == .gap) return;
-        if (p.card) |card| return card.paint(pal, w, y, p.x);
         var style = p.style.resolve(pal);
         if (p.repeat != 0) return pal.fill(w, y, p.x, p.x + p.repeat, p.text, style);
         const link: v.Cell.Hyperlink = if (links != null and p.link != null) links.?.get(p.link.?) else .{};

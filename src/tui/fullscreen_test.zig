@@ -1384,13 +1384,13 @@ test "picture query accepts just a timely matching OK and wraps all Kitty comman
     try p.prepare(t.allocator, w, size, true);
     const prefix = "\x1bPtmux;\x1b\x1b_G";
     const end = "\x1b\x1b\\\x1b\\";
-    const ok = "\x1b_Gi=66051;OK\x1b\\";
-    var nonce: u24 = 66050;
+    const ok = "\x1b_Gi=33554464;OK\x1b\\";
+    var nonce: u32 = 0x01000020;
     const start = Chat.ms;
     try t.expect(!try p.step(w, &nonce, start));
-    try t.expectEqualStrings(prefix ++ "a=q,i=66051,s=1,v=1,t=d,f=24;AAAA" ++ end, w.buffered());
+    try t.expectEqualStrings(prefix ++ "a=q,i=33554464,s=1,v=1,t=d,f=24;AAAA" ++ end, w.buffered());
     w.end = 0;
-    for ([_][]const u8{ "", "\x1b_Gi=66052;OK\x1b\\", "\x1b_Gi=66051;OK\x07", "\x1b_Gi=66051x;OK\x1b\\", "\x1b_Gi=66051;OKx\x1b\\", "\x1b_Gi=66051;EINVAL:unsupported\x1b\\" }) |bad| {
+    for ([_][]const u8{ "", "\x1b_Gi=50331680;OK\x1b\\", "\x1b_Gi=33554464;OK\x07", "\x1b_Gi=33554464x;OK\x1b\\", "\x1b_Gi=33554464;OKx\x1b\\", "\x1b_Gi=33554464;EINVAL:unsupported\x1b\\" }) |bad| {
         p.phase = .waiting;
         try c.app.decoder.feed(&c.app, bad);
         try t.expect(!try p.step(w, &nonce, start));
@@ -1407,15 +1407,15 @@ test "picture query accepts just a timely matching OK and wraps all Kitty comman
     try t.expect(try p.step(w, &nonce, start));
     try t.expect(try p.step(w, &nonce, start));
     try t.expect(!try p.step(w, &nonce, start));
-    try t.expect(std.mem.startsWith(u8, w.buffered(), prefix ++ "a=t,i=66051,f=32,s=40,v=32,q=2,m=1;CQcF/wkHBf8"));
+    try t.expect(std.mem.startsWith(u8, w.buffered(), prefix ++ "a=t,i=33554464,f=32,s=40,v=32,q=2,m=1;CQcF/wkHBf8"));
     try t.expect(std.mem.find(u8, w.buffered(), end ++ prefix ++ "q=2,m=0;") != null);
-    try t.expect(std.mem.endsWith(u8, w.buffered(), end ++ prefix ++ "a=p,U=1,i=66051,c=4,r=2,q=2" ++ end));
+    try t.expect(std.mem.endsWith(u8, w.buffered(), end ++ prefix ++ "a=p,U=1,i=33554464,c=4,r=2,q=2" ++ end));
     try c.paint();
     const win = c.vx.window();
     const first = win.readCell(38, 11).?;
-    try t.expectEqualStrings("\u{10eeee}\u{305}\u{305}", first.char.grapheme);
-    try t.expectEqual([3]u8{ 1, 2, 3 }, first.style.fg.rgb);
-    try t.expectEqualStrings("\u{10eeee}\u{30d}\u{310}", win.readCell(41, 12).?.char.grapheme);
+    try t.expectEqualStrings("\u{10eeee}\u{305}\u{305}\u{30e}", first.char.grapheme);
+    try t.expectEqual(32, first.style.fg.index);
+    try t.expectEqualStrings("\u{10eeee}\u{30d}\u{310}\u{30e}", win.readCell(41, 12).?.char.grapheme);
     try t.expectEqual(8, std.mem.count(u8, w.buffered(), "\u{10eeee}"));
     // /tui closes the overlay before terminal handback, without another draw.
     c.app.view.tmux = true;
@@ -1423,7 +1423,7 @@ test "picture query accepts just a timely matching OK and wraps all Kitty comman
     c.app.reopen(.{ .id = "same" });
     w.end = 0;
     @import("term.zig").Terminal(App).release(&c.app);
-    try t.expect(std.mem.startsWith(u8, w.buffered(), prefix ++ "a=d,d=I,i=66051,q=2" ++ end));
+    try t.expect(std.mem.startsWith(u8, w.buffered(), prefix ++ "a=d,d=I,i=33554464,q=2" ++ end));
 }
 
 test "picture final chunk can fill exactly 4096 base64 bytes" {
@@ -1431,7 +1431,7 @@ test "picture final chunk can fill exactly 4096 base64 bytes" {
     const bytes: [6145]u8 = @splat(0);
     for ([_]usize{ 3070, 3071, 3072, 3073, 6144, 6145 }) |len| {
         var p: Picture = .{ .card = .{ .next = null, .path = "", .width = 4, .height = 4 }, .png = bytes[0..len], .phase = .sending, .id = 1, .size = .{ .cols = 4, .rows = 4, .x_pixel = 0, .y_pixel = 0 } };
-        var nonce: u24 = 1;
+        var nonce: u32 = 1;
         var buf: [4352]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         var n: usize = 0;
@@ -1456,11 +1456,11 @@ test "picture smaller than a cell keeps its pixels centered on transparent paddi
     const png = try img.writeToMemory(t.allocator, &buf, .{ .png = .{} });
     var p = try @import("picture.zig").load(t.allocator, "small", png);
     defer p.deinit(t.allocator);
-    var nonce: u24 = 123456;
+    var nonce: u32 = 0x01000020;
     var w: std.Io.Writer = .fixed(&buf);
     try p.prepare(t.allocator, &w, .{ .cols = 10, .rows = 10, .x_pixel = 40, .y_pixel = 40 }, false);
     _ = try p.step(&w, &nonce, 0);
-    p.reply("Gi=123457;OK", 1);
+    p.reply("Gi=33554464;OK", 1);
     try t.expect(try p.step(&w, &nonce, 1));
     var padded: [64]u8 = @splat(0);
     for ([_]usize{ 20, 24, 36, 40 }) |i| @memcpy(padded[i..][0..4], "\x01\x02\x03\xff");
@@ -1489,7 +1489,7 @@ const Shots = struct {
         const view = &s.c.app.view;
         view.ui.fullscreen = fullscreen;
         s.c.app.held = true;
-        s.c.app.picture_id = 0x20000;
+        s.c.app.picture_id = 0x01000020;
         try view.cwd.appendSlice(t.allocator, s.c.app.launch_dir);
         try s.c.update(.{ .text = "![shot](shot.png)\n" });
         try s.c.paint();
@@ -1513,11 +1513,11 @@ const Shots = struct {
     }
 
     fn sharpen(s: *Shots) !void {
-        try t.expectEqualStrings("\x1b_Ga=q,i=131073,s=1,v=1,t=d,f=24;AAAA\x1b\\", try s.turn());
-        try s.feed("\x1b_Gi=131073;OK\x1b\\");
-        try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=131074,"));
+        try t.expectEqualStrings("\x1b_Ga=q,i=33554464,s=1,v=1,t=d,f=24;AAAA\x1b\\", try s.turn());
+        try s.feed("\x1b_Gi=33554464;OK\x1b\\");
+        try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=50331680,"));
         s.c.app.repaint = false;
-        try t.expect(std.mem.endsWith(u8, try s.turn(), "\x1b_Ga=p,U=1,i=131074,c=40,r=16,q=2\x1b\\"));
+        try t.expect(std.mem.endsWith(u8, try s.turn(), "\x1b_Ga=p,U=1,i=50331680,c=40,r=16,q=2\x1b\\"));
         try t.expect(s.c.app.repaint);
         try s.c.paint();
         try t.expectEqual(40 * 16, s.marks());
@@ -1533,7 +1533,7 @@ const Shots = struct {
     }
 };
 
-const first_gone = "\x1b_Ga=d,d=I,i=131074,q=2\x1b\\";
+const first_gone = "\x1b_Ga=d,d=I,i=50331680,q=2\x1b\\";
 
 test "a sharp card stays sharp beside a file and under /model; Ctrl+O shows half blocks" {
     var s: Shots = undefined;
@@ -1559,7 +1559,7 @@ test "a sharp card stays sharp beside a file and under /model; Ctrl+O shows half
     try t.expect(s.marks() > 0);
     try t.expectEqualStrings("", try s.turn());
     // Its rows are on screen, but the chat is covered: only the deletion goes out.
-    try s.feed("\x1b[I");
+    s.c.app.view.previews.reset();
     try s.c.paint();
     try t.expect(s.c.find("▀▀▀▀") != null);
     try t.expectEqualStrings(first_gone, try s.turn());
@@ -1571,23 +1571,23 @@ test "a transfer stops under an overlay and before the picture page's query" {
     try s.init(true);
     defer s.deinit();
     _ = try s.turn();
-    try s.feed("\x1b_Gi=131073;OK\x1b\\");
-    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=131074,"));
+    try s.feed("\x1b_Gi=33554464;OK\x1b\\");
+    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=50331680,"));
     try s.c.send("\x14");
     try t.expect(s.c.app.overlay.? == .progress);
     try t.expectEqualStrings(first_gone, try s.turn());
     try t.expectEqualStrings("", try s.turn());
     try s.c.send("q");
-    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=131075,"));
+    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=67108896,"));
     try s.c.send("/open shot.png\r");
     try s.c.app.picture().?.prepare(t.allocator, s.c.tty.writer(), .{ .cols = cols, .rows = rows, .x_pixel = 640, .y_pixel = 384 }, false);
-    try t.expectEqualStrings("\x1b_Ga=d,d=I,i=131075,q=2\x1b\\", try s.turn());
-    try t.expectEqualStrings("\x1b_Ga=q,i=131076,s=1,v=1,t=d,f=24;AAAA\x1b\\", try s.turn());
+    try t.expectEqualStrings("\x1b_Ga=d,d=I,i=67108896,q=2\x1b\\", try s.turn());
+    try t.expectEqualStrings("\x1b_Ga=q,i=83886112,s=1,v=1,t=d,f=24;AAAA\x1b\\", try s.turn());
     // The page's transfer goes on although the chat has an image to delete.
-    try s.feed("\x1b_Gi=131076;OK\x1b\\");
+    try s.feed("\x1b_Gi=83886112;OK\x1b\\");
     try s.c.app.view.previews.items.append(t.allocator, .{ .card = null, .cols = 1, .rows = 1, .bytes = 4, .id = 9 });
-    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=131076,f=100,"));
-    try t.expect(std.mem.endsWith(u8, try s.turn(), "\x1b_Ga=p,U=1,i=131076,c=5,r=2,q=2\x1b\\"));
+    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=83886112,f=100,"));
+    try t.expect(std.mem.endsWith(u8, try s.turn(), "\x1b_Ga=p,U=1,i=83886112,c=5,r=2,q=2\x1b\\"));
     try t.expectEqualStrings("\x1b_Ga=d,d=I,i=9,q=2\x1b\\", try s.turn());
 }
 
@@ -1598,7 +1598,16 @@ test "focus, a cleared history and a withdrawn answer replace the picture; relea
         defer s.deinit();
         try s.sharpen();
         switch (case) {
-            0 => try s.feed("\x1b[I"),
+            0 => {
+                try s.feed("\x1b[I");
+                try s.c.paint();
+                try t.expectEqual(40 * 16, s.marks());
+                try t.expectEqualStrings("", try s.turn());
+                // Only in tmux can that be another terminal.
+                s.c.app.view.tmux = true;
+                try s.feed("\x1b[I");
+                s.c.app.view.tmux = false;
+            },
             1 => s.c.app.view.clearHistory(),
             2 => try s.c.update(.rollback),
             else => {
@@ -1617,7 +1626,7 @@ test "focus, a cleared history and a withdrawn answer replace the picture; relea
         try s.c.paint();
         try t.expectEqual(0, s.marks());
         try t.expectEqualStrings(first_gone, try s.turn());
-        try t.expectEqualStrings(if (case == 0) "\x1b_Ga=q,i=131075,s=1,v=1,t=d,f=24;AAAA\x1b\\" else "", try s.turn());
+        try t.expectEqualStrings(if (case == 0) "\x1b_Ga=q,i=67108896,s=1,v=1,t=d,f=24;AAAA\x1b\\" else "", try s.turn());
     }
 }
 
@@ -1640,14 +1649,68 @@ test "tmux passes every graphics command of the chat through" {
     defer s.deinit();
     s.c.app.view.tmux = true;
     const wrapped = "\x1bPtmux;\x1b\x1b_G";
-    for ([_][]const u8{ "a=q,i=131073,", "a=t,i=131074,", "q=2,m=0;" }) |head| {
+    for ([_][]const u8{ "a=q,i=33554464,", "a=t,i=50331680,", "q=2,m=0;" }) |head| {
         const out = try s.turn();
         try t.expect(std.mem.startsWith(u8, out, wrapped));
         try t.expect(std.mem.startsWith(u8, out[wrapped.len..], head));
         try t.expectEqual(std.mem.count(u8, out, "\x1b_G"), std.mem.count(u8, out, wrapped));
-        try s.feed("\x1b_Gi=131073;OK\x1b\\");
+        try s.feed("\x1b_Gi=33554464;OK\x1b\\");
     }
     s.c.tty.writer().end = 0;
     @import("term.zig").Terminal(App).release(&s.c.app);
-    try t.expect(std.mem.find(u8, s.c.tty.writer().buffered(), wrapped ++ "a=d,d=I,i=131074,q=2") != null);
+    try t.expect(std.mem.find(u8, s.c.tty.writer().buffered(), wrapped ++ "a=d,d=I,i=50331680,q=2") != null);
+}
+
+test "history that goes during a transfer takes the image with it, before any repaint" {
+    for ([_]bool{ false, true }) |rollback| {
+        var s: Shots = undefined;
+        try s.init(true);
+        defer s.deinit();
+        _ = try s.turn();
+        try s.feed("\x1b_Gi=33554464;OK\x1b\\");
+        try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=50331680,"));
+        if (rollback) try s.c.update(.rollback) else s.c.app.view.clearHistory();
+        try t.expectEqualStrings(first_gone, try s.turn());
+        try t.expectEqualStrings("", try s.turn());
+    }
+}
+
+test "a chat too narrow for a card shows no picture; one that fits keeps its borders" {
+    var s: Shots = undefined;
+    try s.init(true);
+    defer s.deinit();
+    try s.sharpen();
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 20 }) |width| {
+        s.c.width = width;
+        try s.c.paint();
+        const card = s.c.app.view.blocks.items[0].doc.media_cache.head.?;
+        while ((try s.turn()).len != 0) {}
+        try s.c.paint();
+        try t.expectEqual(if (width < 7) 0 else @as(usize, card.cols) * card.rows, s.marks());
+        if (width < 7) continue;
+        const w = s.c.vx.window();
+        for (0..rows) |y| for (0..w.width) |x| {
+            if (!std.mem.startsWith(u8, w.readCell(@intCast(x), @intCast(y)).?.char.grapheme, "\u{10eeee}")) continue;
+            try t.expectEqualStrings("│", w.readCell(2, @intCast(y)).?.char.grapheme);
+            const edge: u16 = @intCast(2 + card.edgeAt(w.child(.{ .x_off = 2 })) - 1);
+            try t.expectEqualStrings("│", w.readCell(edge, @intCast(y)).?.char.grapheme);
+        };
+    }
+}
+
+test "every symbol set sends the ID of a picture as a palette index" {
+    var s: Shots = undefined;
+    try s.init(true);
+    defer s.deinit();
+    s.c.vx.sgr = .legacy;
+    try s.sharpen();
+    for ([_]@FieldType(@TypeOf(s.c.app.region), "symbols"){ .unicode, .nerd, .ascii }) |set| {
+        s.c.app.region.symbols = set;
+        s.c.vx.queueRefresh();
+        try s.c.paint();
+        const out = s.c.tty.writer().buffered();
+        const at = std.mem.find(u8, out, "\u{10eeee}\u{305}\u{305}\u{310}").?;
+        try t.expect(std.mem.findLast(u8, out[0..at], "\x1b[38;").? == std.mem.findLast(u8, out[0..at], "\x1b[38;5;32m").?);
+        try t.expectEqual(40 * 16, std.mem.count(u8, out, "\u{10eeee}"));
+    }
 }

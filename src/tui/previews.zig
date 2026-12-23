@@ -18,19 +18,22 @@ const Item = struct {
     rows: u16,
     bytes: usize,
     /// 0 until the transfer starts.
-    id: u24 = 0,
-    /// The compressed pixels, until the terminal has all of them.
+    id: u32 = 0,
+    /// The pixels, compressed if that is smaller, until the terminal has all of them.
     data: []const u8 = "",
     offset: usize = 0,
     /// The last frame that painted a row of the picture.
     seen: u64 = 0,
 };
 
+/// What a card of fullscreen chat needs to be sharp. `frame` lives until the frame is rendered.
+pub const Painter = struct { previews: *Previews, gpa: A, frame: A };
+
 items: std.ArrayList(Item) = .empty,
 frame: u64 = 0,
 size: ?v.Winsize = null,
 phase: enum { unknown, waiting, no, yes } = .unknown,
-query: u24 = 0,
+query: u32 = 0,
 deadline: i64 = 0,
 
 pub fn deinit(s: *Previews, a: A) void {
@@ -57,8 +60,9 @@ pub fn retire(s: *Previews, cache: *const media.Cache) void {
     };
 }
 
-/// Before the terminal is handed back.
+/// Before the terminal is handed back. Any deletion ends a transfer, so that image goes first.
 pub fn clear(s: *Previews, a: A, w: *Writer, tmux: bool) void {
+    for (s.items.items) |*u| if (u.data.len != 0) std.mem.swap(Item, u, &s.items.items[0]);
     while (s.items.items.len != 0) s.drop(a, w, tmux, 0);
     s.phase = .unknown;
 }
@@ -73,13 +77,11 @@ pub fn begin(s: *Previews) void {
     }
 }
 
-/// Paint over the half blocks of one card row if the terminal has the picture.
-pub fn paint(s: *Previews, a: A, frame: A, pal: *const @import("theme.zig").Palette, w: v.Window, y: u16, card: *const media.Card, line: u16) !void {
-    if (line == 0 or line > card.rows) return;
+/// Note that a row of the card's picture is on screen. The ID of its image if the terminal has all of it.
+pub fn image(s: *Previews, a: A, card: *const media.Card) !?u32 {
     const u = try s.item(a, card);
     u.seen = s.frame;
-    if (u.id == 0 or u.data.len != 0) return;
-    try kitty.placeholders(frame, w, y, card.inset(w), line - 1, card.cols, u.id, .{ .rgb = media.backdrop(pal) });
+    return if (u.id == 0 or u.data.len != 0) null else u.id;
 }
 
 fn item(s: *Previews, a: A, card: *const media.Card) !*Item {
@@ -97,7 +99,7 @@ pub fn reply(s: *Previews, bytes: []const u8, now: i64) void {
 }
 
 /// One command per loop turn. Under an overlay only deletions go out.
-pub fn step(s: *Previews, a: A, w: *Writer, tmux: bool, nonce: *u24, now: i64, covered: bool) !enum { idle, sent, placed } {
+pub fn step(s: *Previews, a: A, w: *Writer, tmux: bool, nonce: *u32, now: i64, covered: bool) !enum { idle, sent, placed } {
     // No other graphics command may come between two chunks, so finish or delete that image first.
     for (s.items.items, 0..) |*u, i| if (u.data.len != 0) {
         if (!covered and u.card != null and u.seen == s.frame) return if (try send(a, w, tmux, u)) .placed else .sent;
@@ -141,7 +143,8 @@ pub fn step(s: *Previews, a: A, w: *Writer, tmux: bool, nonce: *u24, now: i64, c
 
 fn send(a: A, w: *Writer, tmux: bool, u: *Item) !bool {
     const source = u.card.?.source;
-    if (!try kitty.chunk(w, tmux, u.id, &u.offset, u.data, .{ .name = "32,o=z", .width = source.w, .height = source.h }, u.cols, u.rows)) return false;
+    const format = if (u.data.len < u.bytes) "32,o=z" else "32";
+    if (!try kitty.chunk(w, tmux, u.id, &u.offset, u.data, .{ .name = format, .width = source.w, .height = source.h }, u.cols, u.rows)) return false;
     a.free(u.data);
     u.data = "";
     return true;
@@ -153,7 +156,7 @@ fn drop(s: *Previews, a: A, w: *Writer, tmux: bool, i: usize) void {
     if (u.id != 0) kitty.delete(w, tmux, u.id);
 }
 
-/// A chart shrinks to about 3 %, which a slow SSH link needs.
+/// A chart shrinks to about 3 %, which a slow SSH link needs. Kitty refuses noise that grows, so that stays as it is.
 fn compress(a: A, pixels: []const u8) ![]const u8 {
     const flate = std.compress.flate;
     const window = try a.alloc(u8, flate.max_window_len);
@@ -163,7 +166,7 @@ fn compress(a: A, pixels: []const u8) ![]const u8 {
     var c = try flate.Compress.init(&out.writer, window, .zlib, .default);
     try c.writer.writeAll(pixels);
     try c.finish();
-    return out.toOwnedSlice();
+    return if (out.written().len < pixels.len) out.toOwnedSlice() else a.dupe(u8, pixels);
 }
 
 const t = std.testing;
@@ -174,7 +177,7 @@ const Lab = struct {
     s: Previews = .{},
     arena: std.heap.ArenaAllocator,
     screen: v.Screen,
-    nonce: u24 = 0x20000,
+    nonce: u32 = 0x01000020,
     buf: [4352]u8 = undefined,
     sent: []const u8 = "",
 
@@ -204,7 +207,7 @@ const Lab = struct {
     }
 
     fn row(l: *Lab, w: v.Window, y: u16, card: *const media.Card, line: u16) !void {
-        try l.s.paint(t.allocator, l.arena.allocator(), @import("theme.zig").palette(.main), w, y, card, line);
+        try card.paint(@import("theme.zig").palette(.main), w, y, line, .{ .previews = &l.s, .gpa = t.allocator, .frame = l.arena.allocator() });
     }
 
     fn step(l: *Lab, covered: bool) !@typeInfo(@typeInfo(@TypeOf(Previews.step)).@"fn".return_type.?).error_union.payload {
@@ -224,7 +227,7 @@ const Lab = struct {
     }
 
     /// Finish one upload and return its ID.
-    fn upload(l: *Lab) !u24 {
+    fn upload(l: *Lab) !u32 {
         while (true) switch (try l.step(false)) {
             .idle => return error.NothingSent,
             .sent => {},
@@ -241,8 +244,10 @@ const Lab = struct {
     }
 };
 
+const raster: [60 * 32]v.zigimg.color.Rgba32 = @splat(.{ .r = 9, .g = 9, .b = 9, .a = 9 });
+
 fn testCard(pixels: anytype, cols: u16, rows: u16) media.Card {
-    return .{ .next = null, .path = "", .pixels = pixels, .source = .{ .w = pixels.len, .h = 1 }, .cols = cols, .rows = rows };
+    return .{ .next = null, .path = "", .pixels = pixels, .raster = @constCast(&raster), .source = .{ .w = pixels.len, .h = 1 }, .cols = cols, .rows = rows };
 }
 
 const removal = "\x1b_Ga=d,d=I,i={d},q=2\x1b\\";
@@ -256,9 +261,9 @@ test "one query serves every card; no answer, a refusal and a late one keep half
     try l.draw(&.{});
     try l.expect(false, "", .{});
     try l.draw(&.{ &a, &b });
-    try l.expect(false, "\x1b_Ga=q,i={d},s=1,v=1,t=d,f=24;AAAA\x1b\\", .{0x20001});
+    try l.expect(false, "\x1b_Ga=q,i={d},s=1,v=1,t=d,f=24;AAAA\x1b\\", .{0x02000020});
     const Bad = struct { text: []const u8, at: i64, phase: @FieldType(Previews, "phase") };
-    for ([_]Bad{ .{ .text = "Gi=131074;OK", .at = 0, .phase = .waiting }, .{ .text = "Gi=131073;OK", .at = 500, .phase = .waiting }, .{ .text = "Gi=131073;EINVAL:no", .at = 499, .phase = .no } }) |bad| {
+    for ([_]Bad{ .{ .text = "Gi=50331680;OK", .at = 0, .phase = .waiting }, .{ .text = "Gi=33554464;OK", .at = 500, .phase = .waiting }, .{ .text = "Gi=33554464;EINVAL:no", .at = 499, .phase = .no } }) |bad| {
         l.s.phase = .waiting;
         l.s.reply(bad.text, bad.at);
         try t.expectEqual(bad.phase, l.s.phase);
@@ -275,60 +280,71 @@ test "one query serves every card; no answer, a refusal and a late one keep half
     zoomed.x_pixel = 1600;
     l.s.resize(zoomed);
     try l.draw(&.{ &a, &b });
-    try l.expect(false, "\x1b_Ga=q,i={d},s=1,v=1,t=d,f=24;AAAA\x1b\\", .{0x20002});
-    l.s.reply("Gi=131074;OK", 499);
+    try l.expect(false, "\x1b_Ga=q,i={d},s=1,v=1,t=d,f=24;AAAA\x1b\\", .{0x03000020});
+    l.s.reply("Gi=50331680;OK", 499);
     const first = try l.upload();
     const second = try l.upload();
-    try t.expect(first == 0x20003 and second == 0x20004);
+    try t.expect(first == 0x04000020 and second == 0x05000020);
     try l.expect(false, "", .{});
     try l.draw(&.{ &a, &b });
     try t.expectEqual(4 * 2 + 6 * 3, l.marks());
 }
 
-test "a transfer sends one chunk per step, then the rows in view carry their own marks" {
+test "a transfer sends one chunk per step, compressed unless that grows, then the rows in view carry their own marks" {
+    // Noise alone grows; followed by as many zeros it halves.
+    for ([_]usize{ 3000, 6000 }, [_][]const u8{ "32", "32,o=z" }) |len, format| {
+        var prng: std.Random.DefaultPrng = .init(1);
+        var pixels: [6000]v.zigimg.color.Rgba32 = @splat(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+        prng.random().bytes(std.mem.sliceAsBytes(pixels[0..3000]));
+        const card = testCard(pixels[0..len], 60, 16);
+        try transfer(&card, format);
+    }
+}
+
+fn transfer(card: *const media.Card, format: []const u8) !void {
     var l = try Lab.init();
     defer l.deinit();
-    var prng: std.Random.DefaultPrng = .init(1);
-    var pixels: [3000]v.zigimg.color.Rgba32 = undefined;
-    prng.random().bytes(std.mem.sliceAsBytes(&pixels));
-    const card = testCard(&pixels, 60, 16);
-    try l.draw(&.{&card});
+    try l.draw(&.{card});
     try l.accept();
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(t.allocator);
+    const start = try l.arena.allocator().print("\x1b_Ga=t,i=50331680,f={s},s={d},v=1,q=2,m=1;", .{ format, card.pixels.len });
     var chunks: usize = 0;
     while (true) {
         const result = try l.step(false);
         try t.expectEqual(1, std.mem.count(u8, l.sent, "m="));
-        const head = if (chunks == 0) "\x1b_Ga=t,i=131074,f=32,o=z,s=3000,v=1,q=2,m=1;" else if (result == .sent) "\x1b_Gq=2,m=1;" else "\x1b_Gq=2,m=0;";
+        const head = if (chunks == 0) start else if (result == .sent) "\x1b_Gq=2,m=1;" else "\x1b_Gq=2,m=0;";
         const text = std.mem.sliceTo(std.mem.cutPrefix(u8, l.sent, head).?, 27);
         const decoder = std.base64.standard.Decoder;
         try decoder.decode(try data.addManyAsSlice(t.allocator, try decoder.calcSizeForSlice(text)), text);
         chunks += 1;
-        const placement = "\x1b_Ga=p,U=1,i=131074,c=60,r=16,q=2\x1b\\";
+        const placement = "\x1b_Ga=p,U=1,i=50331680,c=60,r=16,q=2\x1b\\";
         try t.expectEqual(result == .placed, std.mem.endsWith(u8, l.sent, placement));
         if (result == .placed) break;
-        try l.draw(&.{&card});
+        try l.draw(&.{card});
         try t.expectEqual(0, l.marks());
     }
     try t.expectEqual(4, chunks);
-    var in: std.Io.Reader = .fixed(data.items);
-    var window: [std.compress.flate.max_window_len]u8 = undefined;
-    var z: std.compress.flate.Decompress = .init(&in, .zlib, &window);
-    const raw = try z.reader.allocRemaining(t.allocator, .unlimited);
-    defer t.allocator.free(raw);
-    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&pixels), raw);
+    const want = std.mem.sliceAsBytes(card.pixels);
+    if (format.len == 2) try t.expectEqualSlices(u8, want, data.items) else {
+        var in: std.Io.Reader = .fixed(data.items);
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        var z: std.compress.flate.Decompress = .init(&in, .zlib, &window);
+        const raw = try z.reader.allocRemaining(t.allocator, .unlimited);
+        defer t.allocator.free(raw);
+        try t.expectEqualSlices(u8, want, raw);
+    }
 
     // Its top rows are scrolled away.
     l.window().clear();
     l.s.begin();
     const pane = l.window().child(.{ .x_off = 10, .width = 70, .height = 3 });
-    for (0..3) |y| try l.row(pane, @intCast(y), &card, @intCast(5 + y));
+    for (0..3) |y| try l.row(pane, @intCast(y), card, @intCast(5 + y));
     try t.expectEqual(3 * 60, l.marks());
     const cell = l.window().readCell(13, 2).?;
     // Line 7 of the card is row 6 of the picture.
-    try t.expectEqualStrings(mark ++ "\u{33e}\u{30d}", cell.char.grapheme);
-    try t.expectEqual([3]u8{ 2, 0, 2 }, cell.style.fg.rgb);
+    try t.expectEqualStrings(mark ++ "\u{33e}\u{30d}\u{310}", cell.char.grapheme);
+    try t.expectEqual(32, cell.style.fg.index);
     try t.expectEqual(media.backdrop(@import("theme.zig").palette(.main)), cell.style.bg.rgb);
 }
 
@@ -342,7 +358,7 @@ test "off-screen cards stay within the budget, oldest out first; visible ones ov
     for (&cards) |*card| card.* = testCard(pixels, 4, 1);
     try l.draw(&.{ &cards[0], &cards[1], &cards[2], &cards[3], &cards[4] });
     try l.accept();
-    var ids: [4]u24 = undefined;
+    var ids: [4]u32 = undefined;
     for (&ids) |*id| id.* = try l.upload();
     // Exactly full: the fifth has no room while all are visible.
     try l.expect(false, "", .{});
@@ -405,6 +421,37 @@ test "a changed size and a freed card delete their own image, after the frame wi
     try l.draw(&.{&a});
     try t.expectEqual(0, l.marks());
     try l.accept();
+}
+
+test "an ID is a palette index and a top byte, none of them special, and returns after all others" {
+    for ([_]u32{ 0, 0x01000020, 0xffffffff, 0x9e3779b9 }) |seed| {
+        var last = seed;
+        const first = kitty.nextId(&last);
+        var n: usize = 0;
+        while (true) {
+            n += 1;
+            try t.expect(last & 0xffff00 == 0 and last & 255 >= 16 and last >> 24 != 0);
+            if (kitty.nextId(&last) == first) break;
+        }
+        try t.expectEqual(240 * 255, n);
+    }
+}
+
+test "handing the terminal back ends the transfer before any other image" {
+    var l = try Lab.init();
+    defer l.deinit();
+    var prng: std.Random.DefaultPrng = .init(1);
+    var pixels: [3000]v.zigimg.color.Rgba32 = undefined;
+    prng.random().bytes(std.mem.sliceAsBytes(&pixels));
+    const a = testCard(pixels[0..4], 4, 2);
+    const b = testCard(&pixels, 4, 2);
+    try l.draw(&.{ &a, &b });
+    try l.accept();
+    const first = try l.upload();
+    try t.expectEqual(.sent, try l.step(false));
+    var w: Writer = .fixed(&l.buf);
+    l.s.clear(t.allocator, &w, false);
+    try t.expectEqualStrings(try l.arena.allocator().print(removal ++ removal, .{ l.nonce, first }), w.buffered());
 }
 
 test "a transfer that is covered or scrolled away is deleted before any other command" {

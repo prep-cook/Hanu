@@ -12,7 +12,7 @@ padding: []u8 = &.{},
 stride: usize = 0,
 size: ?v.Winsize = null,
 tmux: bool = false,
-id: u24 = 0,
+id: u32 = 0,
 deadline: i64 = 0,
 phase: enum { blocks, waiting, sending, sharp } = .blocks,
 offset: usize = 0,
@@ -39,17 +39,21 @@ fn command(tmux: bool, w: *Writer, comptime fmt: []const u8, args: anytype) !voi
     try w.writeAll(if (tmux) "\x1b\x1b\\\x1b\\" else "\x1b\\");
 }
 
-pub fn nextId(nonce: *u24) u24 {
-    nonce.* = @max(0x10000, nonce.* +% 1);
-    return nonce.*;
+/// tmux can turn a true-colour foreground into another colour, so an ID is a palette index from 16 and a top byte from 1.
+pub fn nextId(last: *u32) u32 {
+    const high = (last.* >> 24) % 255 + 1;
+    var index = (last.* & 255) + @intFromBool(high == 1);
+    if (index < 16 or index > 255) index = 16;
+    last.* = high << 24 | index;
+    return last.*;
 }
 
-pub fn query(w: *Writer, tmux: bool, id: u24) !void {
+pub fn query(w: *Writer, tmux: bool, id: u32) !void {
     try command(tmux, w, "a=q,i={d},s=1,v=1,t=d,f=24;AAAA", .{id});
 }
 
 /// Whether the terminal accepted query `id`, or null for a reply to another command.
-pub fn answer(bytes: []const u8, id: u24) ?bool {
+pub fn answer(bytes: []const u8, id: u32) ?bool {
     var buf: [16]u8 = undefined;
     const prefix = std.fmt.bufPrint(&buf, "Gi={d};", .{id}) catch unreachable;
     return std.mem.eql(u8, std.mem.cutPrefix(u8, bytes, prefix) orelse return null, "OK");
@@ -58,7 +62,7 @@ pub fn answer(bytes: []const u8, id: u24) ?bool {
 const Format = struct { name: []const u8, width: usize, height: usize };
 
 /// Send the next chunk, and the placement after the last one. Whether that was it.
-pub fn chunk(w: *Writer, tmux: bool, id: u24, offset: *usize, data: []const u8, format: Format, cols: u16, rows: u16) !bool {
+pub fn chunk(w: *Writer, tmux: bool, id: u32, offset: *usize, data: []const u8, format: Format, cols: u16, rows: u16) !bool {
     const end = @min(data.len, offset.* + 3072);
     var buf: [4096]u8 = undefined;
     const text = std.base64.standard.Encoder.encode(&buf, data[offset.*..end]);
@@ -73,16 +77,14 @@ pub fn chunk(w: *Writer, tmux: bool, id: u24, offset: *usize, data: []const u8, 
 }
 
 /// Transparent pixels show `bg`.
-pub fn placeholders(frame: A, win: v.Window, y: u16, left: u16, row: usize, cols: u16, id: u24, bg: v.Color) !void {
-    var rgb: [3]u8 = undefined;
-    std.mem.writeInt(u24, &rgb, id, .big);
+pub fn placeholders(frame: A, win: v.Window, y: u16, left: u16, row: usize, cols: u16, id: u32, bg: v.Color) !void {
     for (0..cols) |col| {
-        const cell = try frame.print("\u{10eeee}{u}{u}", .{ marks[row], marks[col] });
-        win.writeCell(@intCast(left + col), y, .{ .char = .{ .grapheme = cell, .width = 1 }, .style = .{ .fg = .{ .rgb = rgb }, .bg = bg } });
+        const cell = try frame.print("\u{10eeee}{u}{u}{u}", .{ marks[row], marks[col], marks[id >> 24] });
+        win.writeCell(@intCast(left + col), y, .{ .char = .{ .grapheme = cell, .width = 1 }, .style = .{ .fg = .{ .index = @truncate(id) }, .bg = bg } });
     }
 }
 
-pub fn delete(w: *Writer, tmux: bool, id: u24) void {
+pub fn delete(w: *Writer, tmux: bool, id: u32) void {
     command(tmux, w, "a=d,d=I,i={d},q=2", .{id}) catch {};
 }
 
@@ -128,7 +130,7 @@ pub fn reply(p: *Picture, bytes: []const u8, now: i64) void {
 }
 
 /// The TTY polls for input between chunks, outside View.mutex.
-pub fn step(p: *Picture, w: *Writer, nonce: *u24, now: i64) !bool {
+pub fn step(p: *Picture, w: *Writer, nonce: *u32, now: i64) !bool {
     if (p.size == null or p.size.?.rows < 3 or p.size.?.cols == 0) return false;
     if (p.id == 0) {
         if (p.card.cols > marks.len or p.card.rows > marks.len) return false;

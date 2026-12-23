@@ -129,8 +129,8 @@ next: ?relaunch.Next = null,
 chosen: relaunch.Chosen = .{},
 /// A signal asked Hanu to exit, which also stops a relaunch under way.
 stopped: bool = false,
-picture_id: u24 = 0,
-picture_delete: ?u24 = null,
+picture_id: u32 = 0,
+picture_delete: ?u32 = null,
 
 pub fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -374,7 +374,8 @@ pub fn event(s: *App, e: framing.Event) !void {
         .focus_in, .graphics => {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
-            if (e == .focus_in) s.view.previews.reset() else s.view.previews.reply(e.graphics, s.view.now());
+            // Only tmux can show the same session in another terminal.
+            if (e == .graphics) s.view.previews.reply(e.graphics, s.view.now()) else if (s.view.tmux) s.view.previews.reset();
             if (s.picture()) |p| {
                 if (e == .focus_in) {
                     p.reset(s.tty.writer());
@@ -1051,7 +1052,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     hits.* = .{};
     var app: App = .{
         .hits = hits,
-        .picture_id = @truncate(@as(u64, @bitCast(Io.Clock.awake.now(io).toMilliseconds()))),
+        // Spread, so that two sessions in one terminal start apart.
+        .picture_id = @truncate(@as(u64, @bitCast(Io.Clock.awake.now(io).toMilliseconds())) *% 0x9e3779b97f4a7c15 >> 32),
         .a = gpa,
         .io = io,
         .engine = undefined,

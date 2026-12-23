@@ -10,11 +10,11 @@ BLOCK = '▀'.encode()
 QUERY = rb'\x1b_Ga=q,i=(\d+),s=1,v=1,t=d,f=24;AAAA\x1b\\'
 
 
-def png(width, height, noise=None):
+def png(width, height, noise=None, channels=3):
     def chunk(tag, data):
         return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
-    row = lambda: b'\0' + (noise(3 * width) if noise else b'\xe0\x10\x20' * width)
-    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+    row = lambda: b'\0' + (noise(channels * width) if noise else b'\xe0\x10\x20' * width)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2 if channels == 3 else 6, 0, 0, 0))
             + chunk(b'IDAT', zlib.compress(b''.join(row() for _ in range(height)), 0)) + chunk(b'IEND', b''))
 
 
