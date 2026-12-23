@@ -45,12 +45,12 @@ hanu setup                              # Change the look, provider, key or mode
 
 Type a request and press `Enter`. `Esc` cancels a turn, `/help` shows the keys and `/exit` quits.
 
-`hanu -c` continues the last session. In chat, `/model` switches model or provider and `/tui fullscreen` goes fullscreen. An existing `credentials` file also stops setup from opening by itself.
+`hanu -c` continues the last session. In chat, `/model` switches model, or provider with `Tab`, and `/tui fullscreen` goes fullscreen. An existing `credentials` file also stops setup from opening by itself.
 
 <table>
 <tr>
 <td width="50%" valign="top"><img src="docs/assets/setup.en.png" alt="First screen of hanu setup: choose Auto, Dark or Light, with a preview"></td>
-<td width="50%" valign="top"><img src="docs/assets/model.en.png" alt="The /model picker listing OpenAI and Anthropic models with context size, price and reasoning effort"></td>
+<td width="50%" valign="top"><img src="docs/assets/model.en.png" alt="The /model picker: OpenAI and Anthropic tabs, models with context size and price, and reasoning effort"></td>
 </tr>
 </table>
 
