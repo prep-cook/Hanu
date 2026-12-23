@@ -276,11 +276,14 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     o.selection.paint(pal, win, o);
     if (footer == win.height) return;
     const words = &i18n.of(ui.lang).viewer;
+    const focused = h.reader != null and ui.ui.pane != null and !ui.ui.pane.?.chat_focused;
     if (o.find.prompt.input) |*q| {
         var f = kit.Footer.init(pal, win, footer, ui.ui.hits, v.Key.escape, words.cancel);
+        if (focused) f.key(v.Key.tab, words.to_chat);
         return prompt(frame, &f, words, q.line.text(), words.enter_find);
     }
     var f = kit.Footer.init(pal, win, footer, ui.ui.hits, 'q', if (h.back) words.quit else words.close);
+    if (focused) f.key(v.Key.tab, words.to_chat);
     if (ui.feedback.items.len != 0) return message(frame, &f, ui.feedback.items);
     if (o.find.status.text(words)) |state| {
         f.add(null, state);

@@ -98,7 +98,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         pub fn complete(s: *App) !void {
-            if (!std.mem.startsWith(u8, s.editor.bytes.items, "/")) return;
+            if (!s.editor.tabCompletes()) return;
             var arena = std.heap.ArenaAllocator.init(s.a);
             defer arena.deinit();
             // Argument completion reads the command's own name.

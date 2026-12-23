@@ -107,6 +107,21 @@ pub fn Opener(comptime App: type) type {
                         s.view.clearFeedback();
                         s.repaint = true;
                     }
+                    if (s.overlay == null) if (s.view.ui.pane) |*pane| {
+                        const width = s.view.chatCols(s.terminal.screen.width);
+                        // A drag and its release belong to the side that took the press.
+                        if (mouse.kind == .press) {
+                            if (mouse.col == width or mouse.col == width + 1) return;
+                            pane.chat_focused = mouse.col < width;
+                            s.repaint = true;
+                        }
+                        if (!pane.chat_focused) {
+                            var local = mouse;
+                            local.col -|= width + 2;
+                            if (try pane.file.text.mouse(&s.view, local)) s.repaint = true;
+                            return;
+                        }
+                    };
                     if (s.overlay) |*o| {
                         if (try o.mouse(&s.view, mouse)) {
                             if (o.* == .settings) if (s.hits) |hits| {
@@ -126,8 +141,16 @@ pub fn Opener(comptime App: type) type {
                     s.opening += 1;
                 },
                 .wheel_up, .wheel_down => {
-                    try Frame.ensureTranscript(s);
                     const by: i64 = if (mouse.kind == .wheel_up) -3 else 3;
+                    if (s.overlay == null) if (s.view.ui.pane) |*pane| {
+                        const width = s.view.chatCols(s.terminal.screen.width);
+                        if (mouse.col >= width) {
+                            if (mouse.col >= width + 2) try pane.file.text.scroll(s.a, null, by);
+                            s.repaint = true;
+                            return;
+                        }
+                    };
+                    try Frame.ensureTranscript(s);
                     if (s.overlay) |*o| {
                         o.scroll(&s.view, by) catch |err| {
                             s.closeOverlay();

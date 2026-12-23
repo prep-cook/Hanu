@@ -234,6 +234,22 @@ pub fn busy(s: *const App) bool {
     return s.worker != null and !s.turn_ended.load(.acquire);
 }
 
+/// Move the snapshot, including its byte anchor and search, without reopening it.
+pub fn fitReader(s: *App, cols: u16) void {
+    const ui = &s.view.ui;
+    if (!ui.fullscreen) return;
+    if (s.overlay) |*o| {
+        if (cols >= View.pane_min and o.* == .reader and !o.reader.transcript) {
+            ui.pane = .{ .file = o.reader };
+            s.overlay = null;
+        }
+    } else if (cols < View.pane_min and ui.pane != null) {
+        if (s.busy()) history.pin(&s.view, &ui.chat);
+        s.overlay = .{ .reader = ui.pane.?.file };
+        ui.pane = null;
+    }
+}
+
 pub fn closeOverlay(s: *App) void {
     _ = s.opened.fetchAdd(1, .monotonic);
     if (s.overlay) |*o| {
@@ -303,7 +319,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             defer s.view.mutex.unlock(s.io);
             s.loan = null;
             Worker.receiveEdit(s);
-            s.paste_overlay = if (s.overlay != null) s.opened.load(.monotonic) else null;
+            s.paste_overlay = if (s.overlay != null or (s.view.ui.pane != null and !s.view.ui.pane.?.chat_focused)) s.opened.load(.monotonic) else null;
             if (s.paste_overlay == null) s.editor.startPaste();
         },
         .invalid_text => {
@@ -374,10 +390,13 @@ pub fn event(s: *App, e: framing.Event) !void {
                     if (entry.target.control != .file) if (s.overlay) |*o| if (!try o.resolve(&s.view, entry)) return;
                     hits.last = .{ .entry = entry, .cell = e.mouse, .opening = hits.current().opening, .until = s.view.now() + 500 };
                 }
-                if (s.overlay == null) if (click) |entry| switch (entry.target.control) {
-                    .slash => s.view.ui.slash.selected = entry.target.arg,
-                    .command => command = entry.target,
-                    else => {},
+                if (s.overlay == null) if (click) |entry| {
+                    if (s.view.ui.pane) |*pane| pane.chat_focused = e.mouse.col < s.view.chatCols(s.terminal.screen.width);
+                    switch (entry.target.control) {
+                        .slash => s.view.ui.slash.selected = entry.target.arg,
+                        .command => command = entry.target,
+                        else => {},
+                    }
                 };
                 Worker.receiveEdit(s);
                 if (s.loan != null and !k.pasted and k.k.matchExact(v.Key.up, .{ .alt = true })) return;
@@ -390,6 +409,23 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (click) |entry| if (entry.target.control == .file) break :blk null;
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
+                    if (s.view.ui.pane) |*pane| {
+                        if (!k.pasted and k.k.matchExact(v.Key.tab, .{}) and
+                            (!pane.chat_focused or !s.editor.tabCompletes()))
+                        {
+                            pane.chat_focused = !pane.chat_focused;
+                            return;
+                        }
+                        if (!pane.chat_focused and (k.pasted or !k.k.matchesAny(&.{ 'c', 'o' }, .{ .ctrl = true }))) {
+                            const back = click != null and e.mouse.row == 0 and k.k.codepoint == v.Key.escape;
+                            if (!back and try pane.file.text.key(&s.view, null, true, k.k, k.pasted)) return;
+                            if (k.k.codepoint == v.Key.escape or k.k.matches('q', .{})) {
+                                s.view.closePane();
+                                _ = s.opened.fetchAdd(1, .monotonic);
+                            }
+                            return;
+                        }
+                    }
                     if (command != null) break :blk null;
                     // Not through the editor: a history search keeps its state.
                     if (click != null and click.?.target.control == .group) return toggleGroup(s, click.?.target.id);
@@ -555,7 +591,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                             _ = try s.overlay.?.key(&s.view, k.k, false);
                         },
                         .thinking => s.overlay = overlays.progressView(&s.view),
-                        .card => if (s.view.ui.fullscreen) try toggleGroup(s, null) else {
+                        .card => if (s.view.ui.fullscreen and s.view.ui.pane == null) try toggleGroup(s, null) else {
                             s.overlay = overlays.transcript(&s.view);
                         },
                         else => unreachable,

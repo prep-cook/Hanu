@@ -403,6 +403,8 @@ pub const Row = struct { key: []const u8, about: []const u8 };
 
 pub const Viewer = struct {
     reader_back: []const u8,
+    to_chat: []const u8,
+    to_reader: []const u8,
     changed: []const u8,
     click_open: []const u8,
     open_missing: []const u8,

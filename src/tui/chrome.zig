@@ -560,7 +560,15 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     if (win.height >= 3 and space.squeezed != win.height - 1) {
         const p = s.ui.chat.selection.port;
         const unseen = p.total -| p.top -| p.height;
-        const right = if (s.ui.fullscreen and p.height != 0 and s.ui.chat.anchor != null and unseen != 0 and draft.len == 0 and editor.search == null) kit.keysRight(pal, win, win.height - 1, s.ui.hits, &.{ .{ .text = try a.print("↑ {d}L", .{unseen}), .key = .{ .codepoint = v.Key.end } }, .{ .text = "End ↓", .key = .{ .codepoint = v.Key.end } } }, 2, .default) else null;
+        var storage: [3]kit.Hint = undefined;
+        var keys: std.ArrayList(kit.Hint) = .initBuffer(&storage);
+        if (s.ui.pane != null and s.ui.pane.?.chat_focused and !editor.tabCompletes())
+            keys.appendAssumeCapacity(.{ .text = i18n.of(s.lang).viewer.to_reader, .key = .{ .codepoint = v.Key.tab } });
+        if (s.ui.fullscreen and p.height != 0 and s.ui.chat.anchor != null and unseen != 0 and draft.len == 0 and editor.search == null) {
+            keys.appendAssumeCapacity(.{ .text = try a.print("↑ {d}L", .{unseen}), .key = .{ .codepoint = v.Key.end } });
+            keys.appendAssumeCapacity(.{ .text = "End ↓", .key = .{ .codepoint = v.Key.end } });
+        }
+        const right = kit.keysRight(pal, win, win.height - 1, s.ui.hits, keys.items, 2, .default);
         try identity(s, a, if (right) |x| theme.strip(win, 0, x - 2) else win, cwd, model, editor, dock);
     }
     if (space.squeezed) |y| {

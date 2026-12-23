@@ -344,6 +344,10 @@ pub const Editor = struct {
         return e.search == null and e.extra == 0 and std.mem.startsWith(u8, e.bytes.items, "!");
     }
 
+    pub fn tabCompletes(e: *const Editor) bool {
+        return e.search == null and std.mem.startsWith(u8, e.bytes.items, "/");
+    }
+
     /// The draft as sent, or null when it holds no placeholder.
     pub fn expand(e: *const Editor, a: A) !?[]u8 {
         if (e.extra == 0) return null;
