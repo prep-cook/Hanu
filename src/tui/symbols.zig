@@ -80,7 +80,6 @@ const ascii = Table.initComptime(.{
     .{ "▔", "─" },
     .{ "▕", "│" },
     .{ "▎", "│" },
-    .{ "🖼", "#" },
 });
 
 pub fn glyph(set: Set, g: []const u8) []const u8 {
@@ -159,6 +158,6 @@ test "the console can draw every glyph and every English line, one cell for one 
     }
     try everyString(@import("i18n.zig").of(.en).*);
     // Markdown and images spell their own.
-    try onConsole("•─│├┤┬┴┼╭╮╰╯▀▄▎🖼×…“”‘’–—");
+    try onConsole("•─│├┤┬┴┼╭╮╰╯▀▄▎×…“”‘’–—");
     for (nerd.values()) |icon| try std.testing.expectEqual(1, v.gwidth.gwidth(icon, .unicode));
 }

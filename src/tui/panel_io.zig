@@ -60,7 +60,7 @@ pub fn PanelIO(comptime App: type) type {
                 for (b.files.?.list.items) |f| if (std.mem.eql(u8, rel, f.raw)) snapshot.reader.mark(snapshot.raw, f.patch);
             };
             const transcript = s.overlay != null;
-            ui.closePane();
+            if (snapshot.reader.picture == null) ui.closePane();
             snapshot.reader.transcript = transcript;
             ui.clearFeedback();
             _ = s.opened.fetchAdd(1, .monotonic);

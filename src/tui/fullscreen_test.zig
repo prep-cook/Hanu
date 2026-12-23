@@ -1254,3 +1254,109 @@ test "reader stays a full page in wide inline mode" {
     try t.expectEqualStrings("  1   one", try c.line(2));
     try t.expect(c.find("Tab chat") == null);
 }
+
+test "picture query accepts just a timely matching OK and wraps all Kitty commands for tmux" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var img = try v.zigimg.Image.create(t.allocator, 40, 32, .rgba32);
+    defer img.deinit(t.allocator);
+    @memset(img.pixels.rgba32, .{ .r = 9, .g = 7, .b = 5, .a = 255 });
+    var buf: [8192]u8 = undefined;
+    const data = try img.writeToMemory(t.allocator, &buf, .{ .qoi = .{} });
+    var tmp = try readerFile(&c, "file", data);
+    defer tmp.cleanup();
+    try c.send("/open file\r");
+    const p = c.app.picture().?;
+    const w = c.tty.writer();
+    w.end = 0;
+    const size: v.Winsize = .{ .cols = cols, .rows = rows, .x_pixel = 800, .y_pixel = 384 };
+    try p.prepare(t.allocator, w, size, true);
+    const prefix = "\x1bPtmux;\x1b\x1b_G";
+    const end = "\x1b\x1b\\\x1b\\";
+    const ok = "\x1b_Gi=66051;OK\x1b\\";
+    var nonce: u24 = 66050;
+    const start = Chat.ms;
+    try t.expect(!try p.step(w, &nonce, start));
+    try t.expectEqualStrings(prefix ++ "a=q,i=66051,s=1,v=1,t=d,f=24;AAAA" ++ end, w.buffered());
+    w.end = 0;
+    for ([_][]const u8{ "", "\x1b_Gi=66052;OK\x1b\\", "\x1b_Gi=66051;OK\x07", "\x1b_Gi=66051x;OK\x1b\\", "\x1b_Gi=66051;OKx\x1b\\", "\x1b_Gi=66051;EINVAL:unsupported\x1b\\" }) |bad| {
+        p.phase = .waiting;
+        try c.app.decoder.feed(&c.app, bad);
+        try t.expect(!try p.step(w, &nonce, start));
+        try t.expectEqual(0, w.end);
+    }
+    try c.app.decoder.feed(&c.app, ok);
+    try t.expectEqual(.blocks, p.phase);
+    p.phase = .waiting;
+    Chat.ms = start + 500;
+    try c.app.decoder.feed(&c.app, ok);
+    try t.expectEqual(.waiting, p.phase);
+    Chat.ms = start + 499;
+    for (ok) |b| try c.app.decoder.feed(&c.app, &.{b});
+    try t.expect(try p.step(w, &nonce, start));
+    try t.expect(try p.step(w, &nonce, start));
+    try t.expect(!try p.step(w, &nonce, start));
+    try t.expect(std.mem.startsWith(u8, w.buffered(), prefix ++ "a=t,i=66051,f=32,s=40,v=32,q=2,m=1;CQcF/wkHBf8"));
+    try t.expect(std.mem.find(u8, w.buffered(), end ++ prefix ++ "q=2,m=0;") != null);
+    try t.expect(std.mem.endsWith(u8, w.buffered(), end ++ prefix ++ "a=p,U=1,i=66051,c=4,r=2,q=2" ++ end));
+    try c.paint();
+    const win = c.vx.window();
+    const first = win.readCell(38, 11).?;
+    try t.expectEqualStrings("\u{10eeee}\u{305}\u{305}", first.char.grapheme);
+    try t.expectEqual([3]u8{ 1, 2, 3 }, first.style.fg.rgb);
+    try t.expectEqualStrings("\u{10eeee}\u{30d}\u{310}", win.readCell(41, 12).?.char.grapheme);
+    try t.expectEqual(8, std.mem.count(u8, w.buffered(), "\u{10eeee}"));
+    // /tui closes the overlay before terminal handback, without another draw.
+    c.app.view.tmux = true;
+    c.app.held = true;
+    c.app.reopen(.{ .id = "same" });
+    w.end = 0;
+    @import("term.zig").Terminal(App).release(&c.app);
+    try t.expect(std.mem.startsWith(u8, w.buffered(), prefix ++ "a=d,d=I,i=66051,q=2" ++ end));
+}
+
+test "picture final chunk can fill exactly 4096 base64 bytes" {
+    const Picture = @import("picture.zig");
+    const bytes: [6145]u8 = @splat(0);
+    for ([_]usize{ 3070, 3071, 3072, 3073, 6144, 6145 }) |len| {
+        var p: Picture = .{ .card = .{ .next = null, .path = "", .width = 4, .height = 4 }, .png = bytes[0..len], .phase = .sending, .id = 1, .size = .{ .cols = 4, .rows = 4, .x_pixel = 0, .y_pixel = 0 } };
+        var nonce: u24 = 1;
+        var buf: [4352]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var n: usize = 0;
+        while (try p.step(&w, &nonce, 0)) : (w.end = 0) {
+            const data = w.buffered();
+            const start = std.mem.findScalar(u8, data, ';').?;
+            const chunk = std.mem.sliceTo(data[start + 1 ..], 27);
+            try t.expectEqual(@min(4096, std.base64.standard.Encoder.calcSize(len - n)), chunk.len);
+            n += @min(len - n, 3072);
+            try t.expectEqual(@as(u8, if (n == len) '0' else '1'), data[start - 1]);
+            try t.expectEqual(n == len, std.mem.find(u8, data, "a=p,U=1") != null);
+        }
+        try t.expectEqual(len, n);
+    }
+}
+
+test "picture smaller than a cell keeps its pixels centered on transparent padding" {
+    var img = try v.zigimg.Image.create(t.allocator, 2, 2, .rgba32);
+    defer img.deinit(t.allocator);
+    @memset(img.pixels.rgba32, .{ .r = 1, .g = 2, .b = 3, .a = 255 });
+    var buf: [8192]u8 = undefined;
+    const png = try img.writeToMemory(t.allocator, &buf, .{ .png = .{} });
+    var p = try @import("picture.zig").load(t.allocator, "small", png);
+    defer p.deinit(t.allocator);
+    var nonce: u24 = 123456;
+    var w: std.Io.Writer = .fixed(&buf);
+    try p.prepare(t.allocator, &w, .{ .cols = 10, .rows = 10, .x_pixel = 40, .y_pixel = 40 }, false);
+    _ = try p.step(&w, &nonce, 0);
+    p.reply("Gi=123457;OK", 1);
+    try t.expect(try p.step(&w, &nonce, 1));
+    var padded: [64]u8 = @splat(0);
+    for ([_]usize{ 20, 24, 36, 40 }) |i| @memcpy(padded[i..][0..4], "\x01\x02\x03\xff");
+    var encoded: [88]u8 = undefined;
+    try t.expect(std.mem.find(u8, w.buffered(), "f=32,s=4,v=4,") != null);
+    try t.expect(std.mem.find(u8, w.buffered(), std.base64.standard.Encoder.encode(&encoded, &padded)) != null);
+    try p.prepare(t.allocator, &w, .{ .cols = 10, .rows = 10, .x_pixel = 20, .y_pixel = 20 }, false);
+    try t.expectEqual(0, p.padding.len);
+}

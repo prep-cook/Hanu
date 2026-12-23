@@ -402,6 +402,7 @@ pub const Group = struct { title: []const u8, rows: []const Row };
 pub const Row = struct { key: []const u8, about: []const u8 };
 
 pub const Viewer = struct {
+    copy_path: []const u8,
     reader_back: []const u8,
     to_chat: []const u8,
     to_reader: []const u8,

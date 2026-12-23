@@ -560,10 +560,20 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
                 _ = pal.write(out, y, 0, mem.sliceTo(b.doc.text.items[0..row.end], ' '), .{ .fg = pal.user_border, .bg = bg, .bold = true });
             }
         },
-        .assistant => {
-            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.assistant, .{ .fg = pal.accent });
+        .assistant, .image => {
+            if (b.kind == .assistant and k == 0) _ = pal.write(w, y, 0, kit.glyph.assistant, .{ .fg = pal.accent });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
             if (c.paths) |map| for (b.doc.parts.items[row.first..][0..row.count]) |part| {
+                if (part.card) |card| {
+                    if (card.rows == 0 or map.len >= map.entries.len - 32) continue;
+                    const edge = card.edgeAt(out);
+                    map.add(out, y, 0, edge, .{ .codepoint = 0 }, .{ .control = .file, .id = b.serial, .arg = @intCast(row.start), .op = 1 });
+                    const hint = i18n.of(c.lang).viewer.click_open;
+                    // On the title row, between the name and the corner.
+                    if (part.x == 0 and edge -| card.label_width >= theme.width(hint) + 9)
+                        _ = kit.dim(pal, out, y, 3 + card.label_width, try c.a.print(" ({s}) ", .{hint}));
+                    continue;
+                }
                 const path = part.file orelse continue;
                 const at = offset(b.doc.text.items, path) orelse continue;
                 _ = map.file(out, y, part.x, part.text, .{ .control = .file, .id = b.serial, .arg = @intCast(at), .call = @intCast(path.len) });

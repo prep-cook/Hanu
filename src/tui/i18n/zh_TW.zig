@@ -591,6 +591,7 @@ pub const strings: Strings = .{
     .viewer = .{
         .to_chat = "Tab 對話",
         .to_reader = "Tab 閱讀器",
+        .copy_path = "y 複製路徑",
         .reader_back = "返回",
         .changed = "本輪結束後檔案有變更",
         .click_open = "點擊開啟",
