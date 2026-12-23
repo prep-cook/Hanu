@@ -42,6 +42,7 @@ test {
     _ = @import("ui.zig");
     _ = @import("render_text.zig");
     _ = @import("todo.zig");
+    _ = @import("previews.zig");
     _ = @import("panel/progress_test.zig");
     _ = @import("panel/context.zig");
     _ = @import("panel/sessions_test.zig");

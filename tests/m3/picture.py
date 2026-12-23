@@ -10,12 +10,12 @@ BLOCK = '▀'.encode()
 QUERY = rb'\x1b_Ga=q,i=(\d+),s=1,v=1,t=d,f=24;AAAA\x1b\\'
 
 
-def png(width, height):
+def png(width, height, noise=None, channels=3):
     def chunk(tag, data):
         return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
-    row = b'\0' + b'\xe0\x10\x20' * width
-    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
-            + chunk(b'IDAT', zlib.compress(row * height, 0)) + chunk(b'IEND', b''))
+    row = lambda: b'\0' + (noise(channels * width) if noise else b'\xe0\x10\x20' * width)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2 if channels == 3 else 6, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(b''.join(row() for _ in range(height)), 0)) + chunk(b'IEND', b''))
 
 
 def probe(t, at):
@@ -52,8 +52,12 @@ def responding(data):
     with Full('picture') as t:
         t.submit('Show the sample')
         t.see('sample · 640×320 (click to open) ─')
-        assert b'\x1b_G' not in t.raw and '\U0001f5bc'.encode() not in t.raw
+        # This terminal answers the page's queries only: the chat keeps half blocks.
+        probe(t, 0)
+        assert t.raw.count(b'\x1b_G') == 1 and '\U0001f5bc'.encode() not in t.raw
+        at = len(t.raw)
         t.repaint(32, 140, lambda lines: 'sample ·' in '\n'.join(lines))
+        probe(t, at)
         t.key(b'/open note.txt\r', 'Tab chat')
         before = t.screen.lines()
         at = len(t.raw)
@@ -83,6 +87,7 @@ def responding(data):
         os.write(t.fd, b'\x1b')
         deleted(t, at, third)
         t.see('Tab chat')
+        probe(t, t.raw.index(b'a=d,d=I,i=' + third, at))  # the chat asks again after the resize
         assert 'note body' in ''.join(t.screen.lines()) and PLACE.decode() not in ''.join(t.screen.lines())
         t.key(b'q', 'Message Hanu')
         wait(lambda: t.pump(.03) or 'note body' not in ''.join(t.screen.lines()), 'pane closed')

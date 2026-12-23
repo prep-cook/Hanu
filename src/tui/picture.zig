@@ -1,4 +1,4 @@
-//! A reader snapshot and its single alternate-screen Kitty placement.
+//! The Kitty graphics commands, and the picture page: a reader snapshot with one placement.
 const std = @import("std");
 const v = @import("vaxis");
 const media = @import("media.zig");
@@ -12,7 +12,7 @@ padding: []u8 = &.{},
 stride: usize = 0,
 size: ?v.Winsize = null,
 tmux: bool = false,
-id: u24 = 0,
+id: u32 = 0,
 deadline: i64 = 0,
 phase: enum { blocks, waiting, sending, sharp } = .blocks,
 offset: usize = 0,
@@ -39,7 +39,52 @@ fn command(tmux: bool, w: *Writer, comptime fmt: []const u8, args: anytype) !voi
     try w.writeAll(if (tmux) "\x1b\x1b\\\x1b\\" else "\x1b\\");
 }
 
-pub fn delete(w: *Writer, tmux: bool, id: u24) void {
+/// tmux can turn a true-colour foreground into another colour, so an ID is a palette index from 16 and a top byte from 1.
+pub fn nextId(last: *u32) u32 {
+    const high = (last.* >> 24) % 255 + 1;
+    var index = (last.* & 255) + @intFromBool(high == 1);
+    if (index < 16 or index > 255) index = 16;
+    last.* = high << 24 | index;
+    return last.*;
+}
+
+pub fn query(w: *Writer, tmux: bool, id: u32) !void {
+    try command(tmux, w, "a=q,i={d},s=1,v=1,t=d,f=24;AAAA", .{id});
+}
+
+/// Whether the terminal accepted query `id`, or null for a reply to another command.
+pub fn answer(bytes: []const u8, id: u32) ?bool {
+    var buf: [16]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&buf, "Gi={d};", .{id}) catch unreachable;
+    return std.mem.eql(u8, std.mem.cutPrefix(u8, bytes, prefix) orelse return null, "OK");
+}
+
+const Format = struct { name: []const u8, width: usize, height: usize };
+
+/// Send the next chunk, and the placement after the last one. Whether that was it.
+pub fn chunk(w: *Writer, tmux: bool, id: u32, offset: *usize, data: []const u8, format: Format, cols: u16, rows: u16) !bool {
+    const end = @min(data.len, offset.* + 3072);
+    var buf: [4096]u8 = undefined;
+    const text = std.base64.standard.Encoder.encode(&buf, data[offset.*..end]);
+    const more = @intFromBool(end < data.len);
+    if (offset.* == 0) {
+        try command(tmux, w, "a=t,i={d},f={s},s={d},v={d},q=2,m={d};{s}", .{ id, format.name, format.width, format.height, more, text });
+    } else try command(tmux, w, "q=2,m={d};{s}", .{ more, text });
+    offset.* = end;
+    if (end < data.len) return false;
+    try command(tmux, w, "a=p,U=1,i={d},c={d},r={d},q=2", .{ id, cols, rows });
+    return true;
+}
+
+/// Transparent pixels show `bg`.
+pub fn placeholders(frame: A, win: v.Window, y: u16, left: u16, row: usize, cols: u16, id: u32, bg: v.Color) !void {
+    for (0..cols) |col| {
+        const cell = try frame.print("\u{10eeee}{u}{u}{u}", .{ marks[row], marks[col], marks[id >> 24] });
+        win.writeCell(@intCast(left + col), y, .{ .char = .{ .grapheme = cell, .width = 1 }, .style = .{ .fg = .{ .index = @truncate(id) }, .bg = bg } });
+    }
+}
+
+pub fn delete(w: *Writer, tmux: bool, id: u32) void {
     command(tmux, w, "a=d,d=I,i={d},q=2", .{id}) catch {};
 }
 
@@ -81,20 +126,16 @@ pub fn prepare(p: *Picture, a: A, w: *Writer, size: v.Winsize, tmux: bool) !void
 
 pub fn reply(p: *Picture, bytes: []const u8, now: i64) void {
     if (p.phase != .waiting or now >= p.deadline) return;
-    var buf: [16]u8 = undefined;
-    const prefix = std.fmt.bufPrint(&buf, "Gi={d};", .{p.id}) catch unreachable;
-    const status = std.mem.cutPrefix(u8, bytes, prefix) orelse return;
-    p.phase = if (std.mem.eql(u8, status, "OK")) .sending else .blocks;
+    p.phase = if (answer(bytes, p.id) orelse return) .sending else .blocks;
 }
 
 /// The TTY polls for input between chunks, outside View.mutex.
-pub fn step(p: *Picture, w: *Writer, nonce: *u24, now: i64) !bool {
+pub fn step(p: *Picture, w: *Writer, nonce: *u32, now: i64) !bool {
     if (p.size == null or p.size.?.rows < 3 or p.size.?.cols == 0) return false;
     if (p.id == 0) {
         if (p.card.cols > marks.len or p.card.rows > marks.len) return false;
-        nonce.* = @max(0x10000, nonce.* +% 1);
-        p.id = nonce.*;
-        try command(p.tmux, w, "a=q,i={d},s=1,v=1,t=d,f=24;AAAA", .{p.id});
+        p.id = nextId(nonce);
+        try query(w, p.tmux, p.id);
         p.phase = .waiting;
         p.deadline = now + 500;
     }
@@ -102,21 +143,10 @@ pub fn step(p: *Picture, w: *Writer, nonce: *u24, now: i64) !bool {
     const c = &p.card;
     const padded = p.padding.len != 0;
     const data = if (padded) p.padding else if (p.png.len != 0) p.png else std.mem.sliceAsBytes(c.pixels);
-    const end = @min(data.len, p.offset + 3072);
-    var buf: [4096]u8 = undefined;
-    const chunk = std.base64.standard.Encoder.encode(&buf, data[p.offset..end]);
-    const more = @intFromBool(end < data.len);
-    if (p.offset == 0) {
-        const format: u8 = if (!padded and p.png.len != 0) 100 else 32;
-        const width = if (padded) p.stride else c.width;
-        const height = if (padded) p.padding.len / 4 / width else c.height;
-        try command(p.tmux, w, "a=t,i={d},f={d},s={d},v={d},q=2,m={d};{s}", .{ p.id, format, width, height, more, chunk });
-    } else try command(p.tmux, w, "q=2,m={d};{s}", .{ more, chunk });
-    p.offset = end;
-    if (end == data.len) {
-        try command(p.tmux, w, "a=p,U=1,i={d},c={d},r={d},q=2", .{ p.id, c.cols, c.rows });
-        p.phase = .sharp;
-    }
+    const width = if (padded) p.stride else c.width;
+    const height = if (padded) p.padding.len / 4 / width else c.height;
+    const format = if (!padded and p.png.len != 0) "100" else "32";
+    if (try chunk(w, p.tmux, p.id, &p.offset, data, .{ .name = format, .width = width, .height = height }, c.cols, c.rows)) p.phase = .sharp;
     return true;
 }
 
@@ -124,18 +154,9 @@ pub fn paint(p: *Picture, frame: A, pal: *const @import("theme.zig").Palette, wi
     const c = &p.card;
     if (win.height < c.rows + 2 or win.width < c.cols) return;
     const left = (win.width - c.cols) / 2;
-    var rgb: [3]u8 = undefined;
-    std.mem.writeInt(u24, &rgb, p.id, .big);
     for (0..c.rows) |row| {
         const y: u16 = @intCast((win.height - c.rows) / 2 + row);
-        if (p.phase != .sharp) {
-            c.blocks(pal, win, y, left, row);
-            continue;
-        }
-        for (0..c.cols) |col| {
-            const cell = try frame.print("\u{10eeee}{u}{u}", .{ marks[row], marks[col] });
-            win.writeCell(@intCast(left + col), y, .{ .char = .{ .grapheme = cell, .width = 1 }, .style = .{ .fg = .{ .rgb = rgb } } });
-        }
+        if (p.phase == .sharp) try placeholders(frame, win, y, left, row, c.cols, p.id, .default) else c.blocks(pal, win, y, left, row);
     }
 }
 

@@ -129,8 +129,8 @@ next: ?relaunch.Next = null,
 chosen: relaunch.Chosen = .{},
 /// A signal asked Hanu to exit, which also stops a relaunch under way.
 stopped: bool = false,
-picture_id: u24 = 0,
-picture_delete: ?u24 = null,
+picture_id: u32 = 0,
+picture_delete: ?u32 = null,
 
 pub fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -374,6 +374,8 @@ pub fn event(s: *App, e: framing.Event) !void {
         .focus_in, .graphics => {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
+            // Only tmux can show the same session in another terminal.
+            if (e == .graphics) s.view.previews.reply(e.graphics, s.view.now()) else if (s.view.tmux) s.view.previews.reset();
             if (s.picture()) |p| {
                 if (e == .focus_in) {
                     p.reset(s.tty.writer());
@@ -676,6 +678,7 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         s.view.pending.clearRetainingCapacity();
     }
     if (s.picture()) |p| try p.prepare(s.a, w, size, s.view.tmux);
+    s.view.previews.resize(size);
     try Frame.paint(s, frame.allocator(), w, size.rows, size.cols, caret);
     if (!s.view.ready) {
         s.view.ready = true;
@@ -833,15 +836,26 @@ fn submitInitial(s: *App) !void {
     if (std.mem.startsWith(u8, msg, "/")) try Commands.submit(s, msg) else try Commands.message(s, msg);
 }
 
-fn sendPicture(s: *App) !bool {
+/// One graphics command or chunk of the picture page or the chat.
+pub fn sendPicture(s: *App) !bool {
     var buf: [4352]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     const sent = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        const p = s.picture() orelse return false;
-        const sent = try p.step(&w, &s.picture_id, s.view.now());
-        if (sent and p.phase == .sharp) s.repaint = true;
+        const p = s.picture();
+        // The page's own transfer must not be interrupted.
+        if (p == null or p.?.phase != .sending) switch (try s.view.previews.step(s.a, &w, s.view.tmux, &s.picture_id, s.view.now(), s.overlay != null)) {
+            .idle => {},
+            .sent => break :blk true,
+            .placed => {
+                s.repaint = true;
+                break :blk true;
+            },
+        };
+        const page = p orelse break :blk false;
+        const sent = try page.step(&w, &s.picture_id, s.view.now());
+        if (sent and page.phase == .sharp) s.repaint = true;
         break :blk sent;
     };
     if (w.end != 0) {
@@ -855,6 +869,7 @@ pub fn loop(s: *App) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
     var interval: i32 = -1;
+    var painted: i64 = 0;
     while (!s.quitting) {
         // A signal that arrived while the job was stopped, or between waits.
         if (Terminal.signaled(s)) break;
@@ -867,6 +882,7 @@ pub fn loop(s: *App) !void {
         const hold = if (s.drawn) 0 else s.unanswered(hold_ms);
         if (s.repaint and s.held and hold == 0) {
             interval = try s.draw(&frame);
+            painted = s.view.now();
             s.drawn = true;
         }
         try PanelIO.refreshPreview(s);
@@ -893,7 +909,11 @@ pub fn loop(s: *App) !void {
         // In the background, check for `fg` on each wake and every second.
         if (!s.held) timeout = 1000;
         const sent = s.held and s.escapeWait() == null and try s.sendPicture();
-        if (sent) timeout = 0;
+        if (sent) {
+            // The spinner and streamed text keep moving during a transfer.
+            if (timeout >= 0 and s.view.now() - painted >= timeout) s.repaint = true;
+            timeout = 0;
+        }
         var ready = try term.waitReady(s.io, Terminal.ttyFd(s), s.wake_fds[0], timeout);
         if (ready.count == 0 and !sent) s.repaint = true;
         if (ready.count == 0 and s.escapeWait() == 0) try s.decoder.expire(s);
@@ -1032,7 +1052,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     hits.* = .{};
     var app: App = .{
         .hits = hits,
-        .picture_id = @truncate(@as(u64, @bitCast(Io.Clock.awake.now(io).toMilliseconds()))),
+        // Spread, so that two sessions in one terminal start apart.
+        .picture_id = @truncate(@as(u64, @bitCast(Io.Clock.awake.now(io).toMilliseconds())) *% 0x9e3779b97f4a7c15 >> 32),
         .a = gpa,
         .io = io,
         .engine = undefined,

@@ -231,6 +231,8 @@ pub const Ctx = struct {
     full: bool = false,
     /// Where it records its controls, each with the serial of the cell being painted.
     hits: ?*Hit.Map = null,
+    /// Fullscreen chat, the only place whose cards can be sharp.
+    sharp: ?@import("previews.zig").Painter = null,
     paths: ?*Hit.Map = null,
     serial: usize = 0,
     surface: @import("viewport.zig").Surface = .chat,
@@ -562,8 +564,11 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
         },
         .assistant, .image => {
             if (b.kind == .assistant and k == 0) _ = pal.write(w, y, 0, kit.glyph.assistant, .{ .fg = pal.accent });
-            b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
-            if (c.paths) |map| for (b.doc.parts.items[row.first..][0..row.count]) |part| {
+            const parts = b.doc.parts.items[row.first..][0..row.count];
+            // A card is the only part of its rows.
+            const shown = if (parts.len != 0) parts[0].card else null;
+            if (shown) |card| try card.paint(pal, out, y, parts[0].x, c.sharp) else b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
+            if (c.paths) |map| for (parts) |part| {
                 if (part.card) |card| {
                     if (card.rows == 0 or map.len >= map.entries.len - 32) continue;
                     const edge = card.edgeAt(out);
