@@ -17,6 +17,7 @@ pub const WorkingSnapshot = struct {
     closed: bool,
     allowed: []const m.BlobHash,
     background: []const m.BackgroundResult = &.{},
+    images: []const m.Image = &.{},
     budget: m.Budget,
     last_edit_turn: ?u64,
 };
@@ -35,6 +36,7 @@ pub const Row = struct {
     tokens_est: ?u64 = null,
     text: ?[]const u8 = null,
     environment_notice: ?bool = null,
+    images: ?[]const m.Image = null,
     tool_calls: ?[]const m.Call = null,
     opaque_ref: ?[]const u8 = null,
     opaque_refs: ?[]const []const u8 = null,
@@ -50,7 +52,7 @@ pub const Row = struct {
     }
 
     pub fn checkSpelling(row: Row, raw: []const u8) !void {
-        if (row.environment_notice != null and row.kind != .user) return error.InvalidRow;
+        if ((row.environment_notice != null or row.images != null) and row.kind != .user) return error.InvalidRow;
         if (row.kind != .background_result) return;
         var buf: [126]u8 = undefined;
         const canonical = try std.fmt.bufPrint(&buf, "{{\"kind\":\"background_result\",\"id\":\"{s}\"}}", .{try row.backgroundId()});
@@ -61,6 +63,11 @@ pub const Row = struct {
     fn callGroupKey(row: *const Row, a: A) !?[]const u8 {
         const calls = row.tool_calls orelse return null;
         return if (calls.len == 0) null else try std.json.Stringify.valueAlloc(a, calls, .{});
+    }
+
+    fn userKey(row: *const Row, a: A) ![]const u8 {
+        const text = row.text orelse return error.InvalidRow;
+        return std.json.Stringify.valueAlloc(a, .{ text, row.images orelse &.{} }, .{});
     }
 
     pub fn refs(row: *const Row) []const []const u8 {
@@ -126,7 +133,7 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
     var new = try Rows.init(after);
     while (try old.next(a)) |row| switch (row.kind) {
         .user => {
-            const n = try users.getOrPutValue(row.text orelse return error.InvalidRow, 0);
+            const n = try users.getOrPutValue(try row.userKey(a), 0);
             n.value_ptr.* += 1;
         },
         .assistant => if (try row.callGroupKey(a)) |key| try groups.put(key, {}),
@@ -138,7 +145,7 @@ pub fn editSummary(gpa: A, before: []const u8, after: []const u8) !m.EditSummary
     var matched: usize = 0;
     var altered: usize = 0;
     while (try new.next(a)) |row| switch (row.kind) {
-        .user => if (users.getPtr(row.text orelse return error.InvalidRow)) |n| {
+        .user => if (users.getPtr(try row.userKey(a))) |n| {
             if (n.* != 0) {
                 n.* -= 1;
                 matched += 1;
@@ -175,11 +182,15 @@ fn authorize(ref: []const u8, allowed: []const m.BlobHash) !void {
 
 /// An edited past must not introduce a call ID that is already in the in-flight batch.
 pub fn validateForTurn(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position) !FileStats {
-    return validateEdit(gpa, bytes, allowed, reserved, pos, &.{}, null);
+    return validateEdit(gpa, bytes, allowed, reserved, pos, &.{}, &.{}, null);
 }
 
+/// What a valid edit keeps from its immediate parent.
+pub const Kept = struct { background: std.ArrayList(m.BackgroundResult) = .empty, images: std.ArrayList(m.Image) = .empty };
+
 /// Results surviving an edit form an ordered subsequence of its immediate parent.
-pub fn validateEdit(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position, background: []const m.BackgroundResult, retained: ?*std.ArrayList(m.BackgroundResult)) !FileStats {
+/// Images may move between user rows, each at most as often as the parent holds it.
+pub fn validateEdit(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, reserved: []const []const u8, pos: ?*Position, background: []const m.BackgroundResult, images: []const m.Image, retained: ?*Kept) !FileStats {
     var cursor: usize = 0;
     if (pos) |p| p.* = .draft;
     var rows = try Rows.init(bytes);
@@ -188,6 +199,8 @@ pub fn validateEdit(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, rese
     const a = scratch.allocator();
     var seen = std.StringHashMap(void).init(a);
     for (reserved) |id| try seen.put(id, {});
+    var unused: std.ArrayList(m.Image) = .empty;
+    try unused.appendSlice(a, images);
     var pending: []const m.Call = &.{};
     var user: ?usize = null;
     var assistant: ?usize = null;
@@ -201,10 +214,17 @@ pub fn validateEdit(gpa: A, bytes: []const u8, allowed: []const m.BlobHash, rese
             .background_result => {
                 if (user != null) return error.OpenTurn;
                 const index = try matchBackground(background, &cursor, row.id.?);
-                if (retained) |out| try out.append(gpa, background[index]);
+                if (retained) |out| try out.background.append(gpa, background[index]);
             },
             .user, .note => {
                 if (row.text == null) return error.InvalidRow;
+                for (row.images orelse &.{}) |image| {
+                    const i = for (unused.items, 0..) |prior, i| {
+                        if (prior.eql(image)) break i;
+                    } else return error.UnauthorizedImage;
+                    const prior = unused.swapRemove(i);
+                    if (retained) |out| try out.images.append(gpa, prior);
+                }
                 user = if (row.kind == .user) rows.stats.rows else null;
             },
             .assistant => {
@@ -287,6 +307,7 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
     defer scratch.deinit();
     const tmp = scratch.allocator();
     var background: std.ArrayList(m.BackgroundResult) = .empty;
+    var images: std.ArrayList(m.Image) = .empty;
     var seen = std.StringHashMap(void).init(tmp);
     const path = try tree.lineage(tmp, head);
     var allowed: std.ArrayList(m.BlobHash) = .empty;
@@ -302,6 +323,7 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
     var staged_usage: ?m.MeterSnapshot = null;
     var last_edit: ?u64 = null;
     var committed: usize = 0;
+    var committed_images: usize = 0;
     var staged_shell = shell;
     var pending: []const m.Call = &.{};
     var closed = true;
@@ -314,11 +336,12 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
                 if (!closed) return error.InvalidEditBase;
                 budget.context_edits += 1;
                 last_edit = budget.usage.turn;
-                if (i == start or (!checked_edits and seen.count() != 0)) {
+                if (i == start or (!checked_edits and (seen.count() != 0 or images.items.len != 0))) {
                     const baseline = try lookup(resolved, edit.snapshot_blob);
-                    var kept: std.ArrayList(m.BackgroundResult) = .empty;
-                    _ = try validateEdit(tmp, baseline, allowed.items, &.{}, null, background.items, &kept);
-                    background = kept;
+                    var kept: Kept = .{};
+                    _ = try validateEdit(tmp, baseline, allowed.items, &.{}, null, background.items, images.items, &kept);
+                    background = kept.background;
+                    images = kept.images;
                     if (i == start) try out.appendSlice(a, baseline);
                 }
             },
@@ -336,13 +359,20 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
             .user_message => |msg| {
                 if (pending.len != 0) return error.UnclosedCalls;
                 staged_users += 1;
-                if (i > start) try appendRow(a, &out, .{ .kind = .user, .text = if (msg.shell) |tool| try userCommand(tmp, tool) else msg.text, .environment_notice = if (msg.environment_notice) true else null });
+                try images.appendSlice(tmp, msg.images);
+                if (i > start) try appendRow(a, &out, .{
+                    .kind = .user,
+                    .text = if (msg.shell) |tool| try userCommand(tmp, tool) else msg.text,
+                    .environment_notice = if (msg.environment_notice) true else null,
+                    .images = if (msg.images.len == 0) null else msg.images,
+                });
                 closed = false;
             },
             .model_turn => |turn| {
                 if (pending.len != 0) return error.UnclosedCalls;
                 if (turn.status == .incomplete) {
                     staged_users = 0;
+                    images.shrinkRetainingCapacity(committed_images);
                     out.shrinkRetainingCapacity(committed);
                     closed = true;
                     continue;
@@ -380,6 +410,7 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
         }
         if (closed) {
             committed = out.items.len;
+            committed_images = images.items.len;
             if (staged_usage) |usage| budget = budget.measured(usage);
             budget.lineage_users += staged_users;
             staged_users = 0;
@@ -387,17 +418,21 @@ fn project(a: A, tree: m.EventTree, head: m.NodeId, resolved: []const ResolvedBl
         }
     }
     out.shrinkRetainingCapacity(committed);
-    const file = try validateEdit(tmp, out.items, allowed.items, &.{}, null, background.items, null);
+    images.shrinkRetainingCapacity(committed_images);
+    const file = try validateEdit(tmp, out.items, allowed.items, &.{}, null, background.items, images.items, null);
     const bg = try a.dupe(m.BackgroundResult, background.items);
     errdefer a.free(bg);
     const refs = try a.dupe(m.BlobHash, allowed.items);
     errdefer a.free(refs);
+    const pictures = try a.dupe(m.Image, images.items);
+    errdefer a.free(pictures);
     return .{
         .bytes = try out.toOwnedSlice(a),
         .shell = shell,
         .closed = closed,
         .allowed = refs,
         .background = bg,
+        .images = pictures,
         .budget = budget.projected(file, last_edit),
         .last_edit_turn = last_edit,
     };

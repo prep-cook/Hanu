@@ -737,6 +737,51 @@ pub const BashHandover = struct {
     }
 };
 
+/// An image in a user message. The journal and projection hold this descriptor; the bytes stay in blobs/.
+pub const Image = struct {
+    /// SHA-256 of the bytes, in hex.
+    blob: []const u8,
+    type: Type,
+    bytes: u32,
+
+    pub const Type = enum { png, jpeg };
+    pub const max_bytes = 10 * 1024 * 1024;
+    /// A full replay sends every image in the selected history in one request.
+    pub const max_replay = 16 * 1024 * 1024;
+
+    pub fn init(a: std.mem.Allocator, data: []const u8) !Image {
+        if (data.len > max_bytes) return error.ImageTooLarge;
+        return .{
+            .type = typeOf(data) orelse return error.UnsupportedImage,
+            .blob = try a.dupe(u8, &BlobHash.of(data).hex()),
+            .bytes = @intCast(data.len),
+        };
+    }
+
+    /// The type by signature.
+    pub fn typeOf(data: []const u8) ?Type {
+        if (std.mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return .png;
+        return if (std.mem.startsWith(u8, data, "\xff\xd8\xff")) .jpeg else null;
+    }
+
+    /// `session log` clears `blob` to show the type and size alone.
+    pub fn jsonStringify(image: Image, j: *std.json.Stringify) !void {
+        if (image.blob.len == 0) return j.write(.{ .type = image.type, .bytes = image.bytes });
+        try j.write(.{ .blob = image.blob, .type = image.type, .bytes = image.bytes });
+    }
+
+    pub fn eql(x: Image, y: Image) bool {
+        return std.mem.eql(u8, x.blob, y.blob) and x.type == y.type and x.bytes == y.bytes;
+    }
+
+    /// The part of `room` that `images` leave free.
+    pub fn fit(room: usize, images: []const Image) !usize {
+        var left = room;
+        for (images) |image| left = std.math.sub(usize, left, image.bytes) catch return error.TooManyImageBytes;
+        return left;
+    }
+};
+
 pub const NodeKind = union(enum) {
     bash_handover: BashHandover,
     session_init: SessionInit,
@@ -746,6 +791,7 @@ pub const NodeKind = union(enum) {
         environment_notice: bool = false,
         /// A command the user ran with `!`. Its message has no text of its own.
         shell: ?ToolExec = null,
+        images: []const Image = &.{},
 
         // Keep the exact checksum input for messages written before these fields.
         pub fn jsonStringify(msg: @This(), j: *std.json.Stringify) !void {
@@ -761,6 +807,10 @@ pub const NodeKind = union(enum) {
             if (msg.shell) |tool| {
                 try j.objectField("shell");
                 try j.write(tool);
+            }
+            if (msg.images.len != 0) {
+                try j.objectField("images");
+                try j.write(msg.images);
             }
             try j.endObject();
         }

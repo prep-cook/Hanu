@@ -7,7 +7,7 @@
 | `NodeKind` | Persisted Contents |
 |---|---|
 | `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, excluded key variable names (new sessions only), model name, and system prompt hash |
-| `user_message` | Text plus source `prompt` or `steer`. For a [command the user ran](4-runtime.md#user-commands), no text and the result as `shell` |
+| `user_message` | Text plus source `prompt` or `steer`, and `images` when present: SHA-256, type (`png` or `jpeg`) and byte count of each. For a [command the user ran](4-runtime.md#user-commands), no text and the result as `shell` |
 | `model_turn` | `model` (the full reference used for pricing), `provider` when named, `effort`, assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` / `interrupted` |
 | `bash_handover` | Closed, non-projecting receipt: call ID, task ID (epoch and ordinal), slot, branch, command hash, timeout, byte count, frozen output and `handed_to_background` |
 | `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status or `task_id` on handover, head/tail text, byte count, archive path/completeness, `saved_bytes` for an incomplete archive, duration, optional next shell snapshot |
@@ -28,6 +28,7 @@ Each line holds one JSON object:
 - Follow `assistant.tool_calls` immediately with one `tool_output` row per call, in order and with matching IDs. Notes cannot replace or separate outputs.
 - Responses, Chat and Messages replay `note` as an assistant message prefixed with `[context note]`, never as user input. Chat sends `reasoning_content` only if available. Missing reasoning does not block notes or edited rows.
 - At closed boundaries, read-only references such as `{"kind":"background_result","id":"bg-41-2-1"}` may appear. Edits may keep only an ordered subsequence from the immediately preceding projection. Never add or duplicate references, borrow across branches, add fields, insert into an open turn or restore deleted references. Deletion leaves the event and archive intact.
+- A `user` row can hold `images` with the same descriptors as its message. An edit may keep them, move them to another `user` row or delete them, each at most as often as the immediately preceding projection holds it. Reject any other descriptor with `UnauthorizedImage`.
 - During recovery, each edit is validated against its parent projection, never authorizing the past with future nodes. Before accepting an edit or registration, reserve `82 B` per pending ID in the `8 MiB` closed projection (`5.125 MiB` for 65,536 IDs). The longest canonical result row takes 69 bytes plus at most two line feeds.
 
 An `incomplete` response drops its staged user messages and answer from model context. An `interrupted` response closes those messages with the text the user stopped. Append `\n\n[The user interrupted this response here.]` only to the projected answer. Count the users and update file sizes without changing the last measurement, its freshness or cumulative usage.
@@ -42,12 +43,13 @@ An `incomplete` response drops its staged user messages and answer from model co
 
 ### Private replay data
 
-Edit snapshots and provider `opaque_blobs` share the content-addressed store `blobs/<sha256>`. New private blobs include a fingerprint of the API, normalized endpoint and requested model.
+Edit snapshots, images and provider `opaque_blobs` share the content-addressed store `blobs/<sha256>`. New private blobs include a fingerprint of the API, normalized endpoint and requested model.
 
 - Responses stores ciphertext. Chat reasoning and Messages thinking text are stored **in plaintext on disk**. Chat preserves original argument strings and distinguishes `null` from empty content. Before restoring those fields it checks the profile, projected text and calls, and preceding assistant hash.
 - Kimi replays the whole assistant message, including `null` content even without calls. Other Chat profiles send `""` for missing content unless the message has tool calls.
 - Full replay sends every row but omits private reasoning from a different API, endpoint or model. Switching back restores the original producer's reasoning on the next full replay. Unbound legacy blobs go only to Responses. A WS continuation skips prior blobs.
 - In selected history, a malformed reference or a missing or corrupt blob stops replay locally before any request, retry or commit: `PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh`.
+- Reading a journal fails with `InvalidBatch` if a `steer` message has images, or if images exceed the [size limits](6-invariants.md#61-resource-limits).
 
 ### Draft diagnostics
 

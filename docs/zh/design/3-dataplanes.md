@@ -20,7 +20,7 @@
 ├── handoff/<nonce>-note.md            # 每次运行的可选模型说明
 ├── agents/<parent_run>/<child_run>.json  # 每个 worker 进程的最新用量
 ├── artifacts/bg/<epoch>-<sha256(id)>.log
-├── blobs/<sha256>                 # 由编辑基线和私有重放 blob 共用
+├── blobs/<sha256>                 # 由编辑基线、图片和私有重放 blob 共用
 └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
 
@@ -75,7 +75,7 @@
 将运行中的 Bash 转入后台时，单独写入带校验和的 `bash_handover` 批次。日志同步后，原子替换一次元数据，同时推进 `head`、分支头和 `record_tip`，仅将本次调用的 intent 换成以交接节点为来源的 `pending_bg` 项。Guard 的基准 head 随之推进，epoch、草稿和投影不变。`bg-<epoch>-<ordinal>-17` 必须与交接节点完全匹配。操作 1–16 仍须来自成功登记的 watch。交接期间保留前台和后台两条可能的归档路径。
 
 - `meta.json` 记录 `status`、`turn_count`、`usage`（含 `cost_microusd`）、`context_edits` 和 `cwd`。`session_init` 保存初始模型名。恢复流程先校验日志和已发布边界，再截断半行，并为所选谱系重建投影和遥测。
-- 提交时检查新的私有 blob，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复时不读取 blob，因此即使 blob 损坏或缺失，也能回退到引用它之前。
+- 提交时检查新的私有 blob 和图片，全量重放时检查选中的 blob（[§2.2](2-model.md#private-replay-data)）。恢复时不读取 blob，因此即使 blob 损坏或缺失，也能回退到引用它之前。
 - 修改日志前，按 §6.1 检查编码后的字节数。创建、读写和恢复都采用相同的结构上限。修复日志尾部前，先为 ID、分支祖先、来源批次和已结算结果建立索引，校验角色、epoch、超时、命令哈希、槽号唯一性及对应的祖先节点。保留校验和、`record_tip` 和未发布记录的排除规则。规范编码省略缺失的可选字段，旧记录通过校验即可直接读取。如果 `model_turn` 记录缺少 `model` 字段，日志就无法通过哈希校验。遇到 `RecordHashMismatch` 时，`--resume` 提示日志可能已损坏或由旧版 Hanu 写入，建议新建会话。
 - `interrupted` 批次只包含待提交的用户消息（如有）和一条非空白回答。日志保存回答原文，不保存该回答的调用、推理或私有 blob。导出和交接报告的 `last_answer` 使用投影文本。`complete` 仍表示日志是否完整。旧版无法读取新状态。
 - 只有独占恢复通过校验后才清理孤立归档。先标记所有分支已发布的引用，保留待结算 ID 和未决 intent 可能产生的文件。通过已固定且不跟随符号链接的目录句柄，只删除可识别且无引用的普通文件。无法确定时跳过，执行 `/ack-effects` 后再试。检查或复制会话时不清理原会话。
