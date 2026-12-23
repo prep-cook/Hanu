@@ -17,6 +17,7 @@ pub const threadMask = child_process.threadMask;
 pub const gitLaunch = git.launch;
 pub const GitState = git.State;
 pub const gitState = git.state;
+pub const listPaths = @import("paths.zig").list;
 pub const TurnDiff = @import("turn_diff.zig");
 pub const Archive = @import("archive.zig");
 pub const Sink = @import("sink.zig");

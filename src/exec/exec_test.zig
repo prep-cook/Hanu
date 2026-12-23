@@ -1986,3 +1986,132 @@ fn wrapperStatuses(path: ?[]const u8) !void {
         try t.expect(!mem.eql(u8, entry.key, "r") and !mem.eql(u8, entry.key, "c"));
     }
 }
+
+fn pathsOf(a: mem.Allocator, env: *const std.process.Environ.Map, cwd: []const u8, in_git: bool) ![]const u8 {
+    var go: Io.Event = .unset;
+    const paths = try bash.listPaths(a, a, t.io, env, cwd, in_git, &go);
+    mem.sort([]const u8, @constCast(paths), {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    return mem.join(a, "|", paths);
+}
+
+test "listPaths drops only the bad names, and never walks a repository Git cannot read" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const git = struct {
+        fn run(gpa: mem.Allocator, map: *const std.process.Environ.Map, dir: []const u8, args: []const []const u8) !void {
+            const argv = try mem.concat(gpa, []const u8, &.{ &.{ "git", "-C", dir }, args });
+            const out = try std.process.run(gpa, t.io, .{ .argv = argv, .environ_map = map });
+            try t.expect(out.term.success());
+        }
+    }.run;
+    try git(a, &env, cwd, &.{ "init", "-q" });
+    for ([_][]const u8{ "src/deep", ".github", "out" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_][]const u8{ "src/deep/a b.zig", "src/one.zig", ".github/ci.yml", "out/built", "bad\nname", "税率.csv" }) |name|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".gitignore", .data = "/out\n" });
+    try git(a, &env, cwd, &.{ "add", "src/one.zig" });
+    // Some file systems refuse this name; the index does not.
+    try git(a, &env, cwd, &.{ "update-index", "--add", "--cacheinfo", "100644,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,bad\xff" });
+    // Both sides of a conflict are one file.
+    const sides = try a.print("for i in 2 3; do printf '100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 %s\\tsrc/two.zig\\n' $i; done | git -C '{s}' update-index --index-info", .{cwd});
+    const conflict = try std.process.run(a, t.io, .{ .argv = &.{ "/bin/sh", "-c", sides }, .environ_map = &env });
+    try t.expect(conflict.term.success());
+    try t.expectEqualStrings(".github/|.github/ci.yml|.gitignore|src/|src/deep/|src/deep/a b.zig|src/one.zig|src/two.zig|税率.csv", try pathsOf(a, &env, cwd, true));
+    // Relative to the directory asked for, not the repository.
+    try t.expectEqualStrings("deep/|deep/a b.zig|one.zig|two.zig", try pathsOf(a, &env, try a.print("{s}/src", .{cwd}), true));
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".git/config", .data = "[broken" });
+    try t.expectError(error.GitProbeFailed, pathsOf(a, &env, cwd, true));
+}
+
+test "listPaths outside Git skips links and dot folders and stops at 20,000 entries" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_][]const u8{ "src/deep", ".cache", "empty" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_][]const u8{ "src/deep/a", ".cache/x", ".env", "bad\nname" }) |name|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    try tmp.dir.symLink(t.io, "src", "link", .{});
+    try t.expectEqualStrings(".env|empty/|src/|src/deep/|src/deep/a", try pathsOf(a, &env, cwd, false));
+
+    var stopped: Io.Event = .is_set;
+    try t.expectError(error.Canceled, bash.listPaths(a, a, t.io, &env, cwd, false, &stopped));
+
+    var buf: [16]u8 = undefined;
+    for (0..20_010) |i| (try tmp.dir.createFile(t.io, try std.fmt.bufPrint(&buf, "f{d}", .{i}), .{})).close(t.io);
+    var go: Io.Event = .unset;
+    const many = try bash.listPaths(a, a, t.io, &env, cwd, false, &go);
+    try t.expect(many.len > 19_000 and many.len <= 20_000);
+}
+
+test "listPaths in the home directory reads its first level only" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var env = try baseEnv(a);
+    try tmp.dir.createDirPath(t.io, "Documents/taxes");
+    try tmp.dir.symLink(t.io, ".", "link", .{});
+    for ([_][]const u8{ "notes.md", "Documents/a", "Documents/taxes/b" }) |name|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    for ([_][]const u8{ "", "/", "/link" }) |end| {
+        try env.put("HOME", try a.print("{s}{s}", .{ home, end }));
+        try t.expectEqualStrings("Documents/|notes.md", try pathsOf(a, &env, home, false));
+    }
+    // A folder inside it is walked as usual.
+    try t.expectEqualStrings("a|taxes/|taxes/b", try pathsOf(a, &env, try a.print("{s}/Documents", .{home}), false));
+}
+
+test "listPaths counts folders in both row limits" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "git", .data = try a.print("#!/bin/sh\nexec /bin/cat '{s}/names'\n", .{cwd}), .flags = .{ .permissions = .executable_file } });
+    var env = try baseEnv(a);
+    try env.put("PATH", cwd);
+    var go: Io.Event = .unset;
+    var names: std.Io.Writer.Allocating = .init(a);
+    for (0..199_999) |i| try names.writer.print("{d}\x00", .{i});
+    try names.writer.writeAll("z/x\x00");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "names", .data = names.written() });
+    try t.expectEqual(200_000, (try bash.listPaths(a, a, t.io, &env, cwd, true, &go)).len);
+    // Few files, each with a long chain of folders.
+    names.clearRetainingCapacity();
+    for (0..100) |i| {
+        try names.writer.print("{d}/", .{i});
+        for (0..1998) |_| try names.writer.writeAll("a/");
+        try names.writer.writeAll("x\x00");
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "names", .data = names.written() });
+    var bytes: usize = 0;
+    for (try bash.listPaths(a, a, t.io, &env, cwd, true, &go)) |path| bytes += path.len;
+    try t.expect(bytes > 8_000_000 and bytes <= 8 * 1024 * 1024);
+}
+
+test "listPaths cuts a large repository at a whole name" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try baseEnv(a);
+    var truncated = false;
+    const out = try @import("git.zig").run(a, t.io, &env, &.{ "/bin/sh", "-c", "i=0; while [ $i -lt 20000 ]; do printf 'dir/file-%05d\\0' $i; i=$((i+1)); done" }, .{ .limit = 100_000, .truncated = &truncated, .any_bytes = true });
+    try t.expect(truncated and out.len < 100_000 and out.len > 99_900 and mem.endsWith(u8, out, try a.print("{d:0>5}", .{(out.len + 1) / 15 - 1})));
+}

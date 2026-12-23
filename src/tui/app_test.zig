@@ -3279,6 +3279,47 @@ test "/rename names this session under the rule hanu -n applies; alone it shows 
     try t.expectEqualStrings("billing split", try tmp.dir.readFile(t.io, rt.inventory.name_file, &buf));
 }
 
+test "/export names its file from the launch directory, home or the root, and exit waits for the write" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    var stopped = false;
+    defer if (!stopped) Worker.stop(&s);
+    try tmp.dir.createDirPath(t.io, "home/work/src");
+    const home = try tmp.dir.realPathFileAlloc(t.io, "home", a);
+    s.view.home_dir = home;
+    s.launch_dir = try a.print("{s}/work", .{home});
+    try s.view.cwd.appendSlice(t.allocator, try a.print("{s}/work/src", .{home}));
+    const other = try a.print("{s}/other.md", .{try tmp.dir.realPathFileAlloc(t.io, ".", a)});
+    for ([_][2][]const u8{
+        .{ "/export a.md", "Exported ./src/a.md" },
+        .{ "/export ~/b.md", "Exported ~/b.md" },
+        .{ try a.print("/export {s}", .{other}), try a.print("Exported {s}", .{other}) },
+    }) |case| {
+        try Commands.submit(&s, case[0]);
+        try s.exports.await(t.io);
+        try t.expectEqualStrings(case[1], s.view.blocks.items[s.view.blocks.items.len - 1].doc.text.items);
+    }
+    var written = false;
+    try s.exports.concurrent(t.io, struct {
+        fn slow(done: *bool) void {
+            t.io.sleep(.fromMilliseconds(50), .awake) catch return;
+            done.* = true;
+        }
+    }.slow, .{&written});
+    Worker.stop(&s);
+    stopped = true;
+    try t.expect(written);
+}
+
 test "slash popup: arrows select without history, Tab completes, Enter runs or accepts, Esc and /exit" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -3295,7 +3336,7 @@ test "slash popup: arrows select without history, Tab completes, Enter runs or a
     // ↑ wraps to the last command instead of recalling history; ↓ wraps back.
     try s.decoder.feed(&s, "/\x1b[A");
     try t.expectEqualStrings("/", s.editor.bytes.items);
-    try t.expectEqualStrings("/exit", s.view.ui.slash.selection("/").?.name);
+    try t.expectEqualStrings("/export", s.view.ui.slash.selection("/").?.name);
     try s.decoder.feed(&s, "\x1b[B\x1b[B");
     try t.expectEqualStrings("/rewind", s.view.ui.slash.selection("/").?.name);
     // Tab inserts the selection, and a space where an argument must follow.

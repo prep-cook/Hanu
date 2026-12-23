@@ -13,7 +13,7 @@ pub const Target = struct {
     control: Control = .key,
     arg: u32 = 0,
 
-    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option, group, slash, command, file };
+    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option, group, slash, path, command, file };
     /// The command a `command` target submits, with the task it names.
     pub const Command = enum(u32) { context, bg, pager };
 

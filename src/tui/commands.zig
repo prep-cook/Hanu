@@ -274,6 +274,8 @@ pub fn Commands(comptime App: type) type {
                 s.overlay = .{ .help = .{} };
             } else if (localArg(line, "/open")) |path| {
                 try PanelIO.openFile(s, path, null, s.opened.load(.monotonic));
+            } else if (localArg(line, "/export")) |path| {
+                try exportChat(s, path);
             } else if (localArg(line, "/image")) |path| {
                 if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.notify(.image_usage);
                 try s.view.mutex.lock(s.io);
@@ -338,6 +340,65 @@ pub fn Commands(comptime App: type) type {
             }
             try s.editor.remember(s.a, raw);
             s.editor.clear(s.a);
+        }
+
+        /// Off the TTY: a long journal takes time to read, and a turn can go on.
+        fn exportChat(s: *App, path: []const u8) !void {
+            var ar = std.heap.ArenaAllocator.init(s.a);
+            const a = ar.allocator();
+            {
+                errdefer ar.deinit();
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                const cwd = try a.dupe(u8, s.view.cwd.items);
+                const target = if (path.len == 0) null else if (std.mem.cutPrefix(u8, path, "~/")) |rest|
+                    try std.Io.Dir.path.join(a, &.{ s.view.home_dir, rest })
+                else if (std.Io.Dir.path.isAbsolute(path)) try a.dupe(u8, path) else try std.Io.Dir.path.join(a, &.{ cwd, path });
+                s.view.ui.chat.end();
+                if (s.exports.concurrent(s.io, writeChat, .{ s, ar.state, cwd, target })) |_| return else |_| {}
+                try s.view.note(s.view.words().export_failed);
+            }
+            ar.deinit();
+        }
+
+        fn writeChat(s: *App, state: std.heap.ArenaAllocator.State, cwd: []const u8, target: ?[]const u8) void {
+            var ar = state.promote(s.a);
+            defer ar.deinit();
+            const done = saveChat(s, ar.allocator(), cwd, target);
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            defer s.wake();
+            const words = s.view.words();
+            if (done) |text| _ = s.view.block(.exported, text, false) catch {} else |err| s.view.note(switch (err) {
+                error.PathAlreadyExists => words.export_exists,
+                error.FileNotFound, error.NotDir => words.export_folder,
+                error.UnreadableSession => words.export_read,
+                else => words.export_failed,
+            }) catch {};
+        }
+
+        /// The line for the chat. A click looks for its path in the launch directory.
+        fn saveChat(s: *App, a: A, cwd: []const u8, target: ?[]const u8) ![]const u8 {
+            const seconds = @divFloor(std.Io.Clock.real.now(s.io).toMilliseconds(), 1000);
+            const time: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, @import("turn_status.zig").localTime(s.view.zone, seconds))) };
+            const day = time.getEpochDay().calculateYearDay();
+            const month = day.calculateMonthDay();
+            const clock = time.getDaySeconds();
+            const dir = s.engine.sessionDir();
+            const full = try rt.inventory.saveConversation(a, s.io, dir, .{
+                .id = s.engine.opts.session_id,
+                .name = rt.inventory.readName(a, s.io, dir) catch null,
+                .path = target,
+                .cwd = cwd,
+                .stamp = try a.print("{d:0>4}{d:0>2}{d:0>2}-{d:0>2}{d:0>2}", .{ day.year, month.month.numeric(), month.day_index + 1, clock.getHoursIntoDay(), clock.getMinutesIntoHour() }),
+            });
+            const shown = if (under(full, s.launch_dir)) |rest| try a.print("./{s}", .{rest}) else if (under(full, s.view.home_dir)) |rest| try a.print("~/{s}", .{rest}) else full;
+            return a.print("{s} {s}", .{ s.view.words().exported, try @import("turn_files.zig").escapePath(a, shown) });
+        }
+
+        fn under(path: []const u8, dir: []const u8) ?[]const u8 {
+            const rest = std.mem.cutPrefix(u8, path, dir) orelse return null;
+            return if (dir.len == 0) null else std.mem.cutPrefix(u8, rest, "/");
         }
 
         const Mode = enum { default, fullscreen };

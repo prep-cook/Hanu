@@ -32,6 +32,7 @@ const PanelIO = @import("panel_io.zig").PanelIO(App);
 const Commands = @import("commands.zig").Commands(App);
 const image_input = @import("image_input.zig");
 const Images = image_input.Input(App);
+const Files = @import("file_picker.zig").Input(App);
 const Frame = @import("frame.zig").Frame(App);
 const Terminal = term.Terminal(App);
 const App = @This();
@@ -74,8 +75,12 @@ window_asked: ?u32 = null,
 /// posts it again, and only while Progress still asks for it.
 window_refused: ?u32 = null,
 openers: Io.Group = .init,
+/// /export files being written. Shutdown waits for them.
+exports: Io.Group = .init,
 /// Pasted files or the clipboard, being read.
 reading: ?*Images.Job = null,
+/// The files for the `@` list, being read.
+scan: ?*Files.Job = null,
 /// /resume previews being read and laid out.
 previews: Io.Group = .init,
 /// The Git probe of the launch directory /resume made.
@@ -452,6 +457,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     };
                     switch (entry.target.control) {
                         .slash => s.view.ui.slash.selected = entry.target.arg,
+                        .path => if (!s.view.ui.files.choose(entry.target)) return,
                         .command => command = entry.target,
                         else => {},
                     }
@@ -469,7 +475,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 const o = if (s.overlay) |*o| o else {
                     if (s.view.ui.pane) |*pane| {
                         if (!k.pasted and k.k.matchExact(v.Key.tab, .{}) and
-                            (!pane.chat_focused or !s.editor.tabCompletes()))
+                            (!pane.chat_focused or !(s.editor.tabCompletes() or Files.shown(s) != null)))
                         {
                             pane.chat_focused = !pane.chat_focused;
                             return;
@@ -601,12 +607,13 @@ pub fn event(s: *App, e: framing.Event) !void {
                 return;
             }
             if (clip) return Images.clipboard(s);
-            if (!k.pasted and try Commands.slashKey(s, k.k)) return;
+            if (!k.pasted and (try Commands.slashKey(s, k.k) or try Files.key(s, k.k))) return;
             const now = Io.Clock.awake.now(s.io).toMilliseconds();
             pressed = true;
             s.editor.lang = s.view.lang;
             const browsing = s.editor.search != null or k.k.matches(v.Key.up, .{}) or k.k.matches(v.Key.down, .{});
             const action = try s.editor.press(s.a, k.k, k.pasted, s.busy(), now);
+            try Files.update(s, s.editor.chain == .word);
             // A draft recalled from history or search does not open the popup.
             if (browsing or action == .recall) s.view.ui.slash.dismiss(s.editor.bytes.items);
             switch (action) {
@@ -909,6 +916,7 @@ pub fn loop(s: *App) !void {
         try @import("alert.zig").send(s);
         try Images.deliver(s);
         try External.finish(s);
+        try Files.update(s, false);
         // After Ctrl+Z nothing touches the terminal until this job owns it.
         if (!s.held) try Terminal.reacquire(s);
         if (s.quitting) break;
@@ -1208,5 +1216,6 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
 test {
     _ = @import("app_test.zig");
     _ = @import("image_test.zig");
+    _ = @import("file_picker_test.zig");
     _ = @import("setup_test.zig");
 }

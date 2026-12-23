@@ -33,7 +33,7 @@
 
 - `session.zig` 管理写入方、轮次守卫和提交。`metadata.zig` 校验发布元数据并规划待处理任务。`background_history.zig` 索引任务来源与结算记录。
 - `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注，并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`call_files.zig` 为可转入后台的调用隔离编辑文件。`archives.zig` 打开、创建、复制和回收归档，交接时重命名已固定的溢出文件。
-- `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。`handoff_test.zig` 通过任务 CLI 测试分页和准入限制。
+- `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出、`/export` 文件和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。`handoff_test.zig` 通过任务 CLI 测试分页和准入限制。
 - `stats.zig` 管理每日缓存，按时间范围汇总用量。仅在没有 `meta.json` 时，合法的零字节日志才表示会话尚未开始。发布后日志被清空则计为不可读，分叉会话也一样。`src/runtime/engine.zig` 导出清单和统计接口。L3 提供私有缓存目录和当前时间。
 
 `src/runtime/` 内的职责：
@@ -56,7 +56,7 @@
 
 - `setup.zig` 包含设置向导的界面、事件循环和绘制。
 - `app.zig` 把 TTY 主循环接入运行时。`model_choice.zig` 定义服务商和模型目录字段、公开的模型行数据及选择回调。`worker.zig` 协调轮次、控制命令和观察者回调，在视图锁内复制可转到后台的 Bash 调用令牌和启动时间。`term.zig` 管理信号与终端模式。`external.zig` 启动外部编辑器并读回文件。`alert.zig` 决定是否通知已离开的用户及通知方式。`frame.zig` 统一处理终端尺寸，并绘制主屏区域（`region.zig`）和备用屏幕。全屏聊天和面板共用备用屏幕。`hit.zig` 根据 `ui.zig` 和各列表绘制的点击区域匹配按下和松开事件。`opener.zig` 处理其他鼠标事件并打开链接。`symbols.zig` 在输出每帧时替换终端无法显示的符号。
-- `decoder.zig` 解析输入帧。`editor.zig` 管理草稿、历史、撤销、剪切环与粘贴令牌。`image_input.zig` 读取粘贴的图片文件，并在消息中查找图片标签。`slash.zig` 定义弹窗与命令表，`commands.zig` 负责补全和提交。
+- `decoder.zig` 解析输入帧。`editor.zig` 管理草稿、历史、撤销、剪切环与粘贴令牌。`image_input.zig` 读取粘贴的图片文件，并在消息中查找图片标签。`file_picker.zig` 管理 `@` 列表并启动扫描；扫描通过 `Runtime.listPaths` 由 `exec/paths.zig` 执行。`slash.zig` 定义弹窗与命令表，`commands.zig` 负责补全和提交。
 - `view.zig` 分离共享状态与 TTY 独占的 `View.ui`。`viewport.zig` 保存每个视口的位置和选区。`view.zig` 统一处理各视口的失效通知。`projection.zig` 根据报告和日志回放构建单元。`transcript.zig` 负责提交、布局、选区与滚动。`chrome.zig` 绘制输入框和状态栏。`turn_status.zig` 统计流式输出和思考耗时，设置轮次的时间格式。`tasks_view.zig` 管理任务窗口、停靠栏与归档尾读。
 - `cells.zig` 测量块与滚动锚点。`bash_cell.zig` 对调用分组，`bash_activity.zig` 按类别汇总调用，`turn_files.zig` 将变更文件映射到行。只有绘制阶段写入链接池。`text_units.zig` 为原文和 Markdown 布局定义文本边界。`media.zig` 缓存本地图片的光栅预览。
 - `markdown.zig` 在折行时保留回答中的完整路径。`panel_io.zig` 处理点击路径和 `/open` 请求。`panel/reader.zig` 保存文件快照，核对新增行，在 `panel/text_viewer.zig` 可搜索的正文旁绘制行号和标记。`app.zig` 在全窗口面板与 `View.ui.pane` 之间移动阅读器。`frame.zig` 绘制两个子窗口时共用一张点击映射表。`opener.zig` 把鼠标坐标换算成窗格内的坐标。

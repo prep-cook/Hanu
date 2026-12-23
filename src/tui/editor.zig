@@ -619,6 +619,17 @@ pub const Editor = struct {
         return .none;
     }
 
+    /// Replaces `bytes[start..end]`, which holds no chip, in one undo step.
+    pub fn replace(e: *Editor, a: A, start: usize, end: usize, s: []const u8) !Action {
+        if (!e.fits(s.len, end - start)) return .too_long;
+        try e.record(a, .none, .none);
+        e.detach(a);
+        try e.bytes.replaceRange(a, start, end - start, s);
+        e.cursor = e.own(start, start + s.len);
+        e.snap();
+        return .none;
+    }
+
     fn typed(e: *Editor, a: A, s: []const u8, prev: Chain, next: Chain) !Action {
         if (!e.fits(s.len, 0)) return .too_long;
         try e.record(a, prev, next);

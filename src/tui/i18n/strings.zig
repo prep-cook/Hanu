@@ -3,6 +3,8 @@
 group: struct { session: []const u8, settings: []const u8, view: []const u8, help: []const u8 },
 /// The popup's key hints, flush right on its first row.
 popup_keys: [4][]const u8,
+/// The same for the `@` list.
+path_keys: [3][]const u8,
 /// Each command's one-line description, after its argument syntax.
 about: About,
 help_title: []const u8,
@@ -197,6 +199,12 @@ pub const Chat = struct {
     /// Around an error name, a status error's fixed words, and /logs badges.
     failed_with: []const u8,
     no_request: []const u8,
+    /// `/export`: the word before the path has no space; why nothing was written.
+    exported: []const u8,
+    export_exists: []const u8,
+    export_folder: []const u8,
+    export_read: []const u8,
+    export_failed: []const u8,
     limited: []const u8,
     connect_refused: []const u8,
     connect_timeout: []const u8,
@@ -561,6 +569,7 @@ pub const About = struct {
     help: []const u8,
     skill: []const u8,
     exit: []const u8,
+    @"export": []const u8,
 };
 
 pub const Settings = struct {

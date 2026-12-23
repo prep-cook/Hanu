@@ -103,7 +103,7 @@ fn cjk(cp: u21) bool {
 }
 
 // A non-breaking space is in both sets.
-fn opens(cp: u21) bool {
+pub fn opens(cp: u21) bool {
     return switch (cp) {
         '(', '[', '{', 0xa0, '‘', '“', '〈', '《', '「', '『', '【', '〔', '〖', '〘', '〚', '〝', '（', '［', '｛', '｟' => true,
         else => false,

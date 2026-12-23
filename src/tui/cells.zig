@@ -20,7 +20,7 @@ const changes = @import("turn_files.zig");
 const Diff = changes.Diff(@This());
 pub const Files = changes.Files;
 
-pub const Kind = enum { header, user, assistant, thought, bash, divider, image, effects, interruption, background, summary, stop };
+pub const Kind = enum { header, user, assistant, thought, bash, divider, image, effects, interruption, background, summary, stop, exported };
 
 /// How a `/bg cancel` or an interruption left a background task.
 pub const Stop = enum { stopped, cancel_failed, already_finished };
@@ -441,7 +441,7 @@ fn incomplete(c: Ctx, reason: m.StopReason) []const u8 {
 /// elbow at 2), so text lines up across cells.
 fn indent(b: *const Block) u16 {
     return switch (b.kind) {
-        .user, .assistant, .effects, .background, .divider => 2,
+        .user, .assistant, .effects, .background, .divider, .exported => 2,
         .summary => if (b.files == null) 0 else 2,
         .interruption, .bash, .stop => body_x,
         .thought => 4,
@@ -605,6 +605,17 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
         .summary => {
             b.doc.paint(pal, out, y, row, .{ .fg = pal.muted }, c.links);
             if (k == 0 and mem.startsWith(u8, b.doc.text.items, kit.glyph.served)) _ = pal.write(w, y, 0, kit.glyph.served, .{ .fg = pal.warning });
+        },
+        .exported => {
+            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.call, .{ .fg = pal.success });
+            // The path follows the first space and can wrap.
+            const text = b.doc.text.items;
+            const start = if (mem.findScalar(u8, text, ' ')) |n| n + 1 else 0;
+            const from = std.math.clamp(start, row.start, row.end);
+            const x = pal.write(out, y, 0, text[row.start..from], .{ .fg = pal.text });
+            const path = text[from..row.end];
+            _ = pal.write(out, y, x, path, .{ .fg = pal.code, .bg = pal.overlay_bg });
+            if (c.paths) |map| _ = map.file(out, y, x, path, .{ .control = .file, .id = b.serial, .arg = @intCast(start), .call = @intCast(text.len - start) });
         },
         .thought => {
             _ = pal.write(w, y, 2, kit.glyph.gutter, .{ .fg = pal.border });

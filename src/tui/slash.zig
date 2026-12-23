@@ -56,6 +56,8 @@ pub const registry = [_]Command{
     .{ .name = "/help", .group = .help, .aliases = &.{ "commands", "keys" } },
     .{ .name = "/skill", .group = .help, .args = .required, .usage = "NAME", .aliases = &.{"skills"} },
     .{ .name = "/exit", .group = .help, .aliases = &.{"quit"} },
+    // After /effort and /exit: `/e` and `/ex` keep their first match.
+    .{ .name = "/export", .group = .help, .args = .optional, .usage = "[PATH]" },
 };
 
 comptime {
@@ -140,6 +142,19 @@ const Match = struct {
     alias: []const u8 = "",
 };
 
+/// Whether `text` holds `letters` in order, ignoring ASCII case.
+pub fn inOrder(text: []const u8, letters: []const u8) bool {
+    var rest = text;
+    for (letters) |b| rest = rest[(findLetter(rest, b) orelse return false) + 1 ..];
+    return true;
+}
+
+/// Two vector searches: the `@` list looks through megabytes on each key.
+pub fn findLetter(text: []const u8, letter: u8) ?usize {
+    const lower = std.mem.findScalar(u8, text, std.ascii.toLower(letter));
+    return std.mem.findScalar(u8, text[0 .. lower orelse text.len], std.ascii.toUpper(letter)) orelse lower;
+}
+
 /// How `registry[n]` matches the text after `/`, ignoring ASCII case.
 fn match(n: usize, text: []const u8, lang: i18n.Language) ?Match {
     const c = &registry[n];
@@ -150,11 +165,7 @@ fn match(n: usize, text: []const u8, lang: i18n.Language) ?Match {
     if (text.len < 2) return null;
     if (std.ascii.findIgnoreCase(name, text) != null) return .{ .rank = 2 };
     for (c.aliases) |alias| if (std.ascii.findIgnoreCase(alias, text) != null) return .{ .rank = 2, .alias = alias };
-    var at: usize = 0;
-    for (name) |letter| {
-        if (at < text.len and letter == std.ascii.toLower(text[at])) at += 1;
-    }
-    if (at == text.len) return .{ .rank = 3 };
+    if (inOrder(name, text)) return .{ .rank = 3 };
     const about = descriptions[@backingInt(lang)][n][if (c.usage.len == 0) 0 else c.usage.len + kit.glyph.sep.len..];
     return if (std.ascii.findIgnoreCase(about, text) != null) .{ .rank = 4 } else null;
 }
@@ -346,7 +357,7 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     try t.expectEqual(registry.len + 4, (Popup{}).rows("/"));
     try t.expectEqualStrings("/clear", p.selection("/").?.name);
     p.move("/", false);
-    try t.expectEqualStrings("/exit", p.selection("/").?.name);
+    try t.expectEqualStrings("/export", p.selection("/").?.name);
     p.move("/", true);
     try t.expectEqualStrings("/clear", p.selection("/").?.name);
     // A new filter starts again at its first match.

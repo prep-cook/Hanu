@@ -116,7 +116,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             assert all(key in helptext for key in ['Ctrl+R','search history','Ctrl+A / Ctrl+E','Ctrl+U / Ctrl+K','Ctrl+W','Alt+B / Alt+F'])
             keys('q');find('Message Hanu…')
             keys('/');txt=find('Session','❯ /clear');assert txt.index('Session')<txt.rindex('❯ /')
-            keys('up');find('❯ /exit','Help');keys('esc');keys('ctrl+u');find('Message Hanu…')
+            keys('up');find('❯ /export','Help');keys('esc');keys('ctrl+u');find('Message Hanu…')
             send('BASECARD');status('done');m1,c1,h1=lab.snapshot(sd,'base');assert m1['cwd']==str(project/'known') and m1['context_edits']==1 and m1['usage']['turn']==2
             log=next((sd/'artifacts').glob('*.log'));assert log.stat().st_size>49152
             keys('ctrl+p');find('PAGER-BEGIN','artifacts/');keys('end');find('PAGER-END');keys('home');find('PAGER-BEGIN')
