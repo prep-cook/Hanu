@@ -24,6 +24,8 @@ In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs o
 
 A paste of 20 lines or 2 KiB or more shows as one `[pasted …]` token and is sent in full; over 64 KiB, the paste is refused.
 
+To send an image, drop a PNG or JPEG file on the terminal or paste its path. The draft shows `[Image #1]`. An image can be up to 10 MiB, and the images in a session up to 16 MiB together. A message with an image cannot be queued during a turn. In a draft that starts with `!` or `/`, the path stays text.
+
 ## Run a command yourself
 
 Type `! git status` and press `Enter`. Hanu runs the command at once and shows its last lines while it runs. `Esc` stops it and keeps the output so far.

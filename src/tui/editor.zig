@@ -3,6 +3,7 @@
 const std = @import("std");
 const v = @import("vaxis");
 const m = @import("hanu_model");
+const image_input = @import("image_input.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 
@@ -22,9 +23,15 @@ pub const Editor = struct {
     const token_base: u21 = 0x100000;
     const token_slots = 256;
     const paste_budget = 1024 * 1024;
+    /// Undo can bring back a deleted chip, so its image stays for the draft.
+    const image_budget = 4 * m.Image.max_replay;
+    /// What a chip counts beyond its placeholder: at least its label in any language.
+    const chip_extra = 16;
 
     /// Edit kinds that may coalesce into the previous undo step.
     const Chain = enum { none, word, blank, yank };
+
+    const Paste = struct { bytes: []u8, image: bool = false };
 
     pub const Search = struct {
         buf: [256]u8 = undefined,
@@ -49,10 +56,13 @@ pub const Editor = struct {
     chain: Chain = .none,
     kills: std.ArrayList([]u8) = .empty,
     yank: struct { start: usize = 0, len: usize = 0, index: usize = 0 } = .{},
-    /// Collapsed pastes by slot. Undo steps and the history draft may still
-    /// refer to a deleted placeholder, so slots live until `clear`.
-    pastes: std.ArrayList([]u8) = .empty,
+    /// Collapsed pastes and images by slot. Undo steps and the history draft may
+    /// still refer to a deleted placeholder, so slots live until `clear`.
+    pastes: std.ArrayList(Paste) = .empty,
     pasted_bytes: usize = 0,
+    image_bytes: usize = 0,
+    /// The language of the image labels.
+    lang: m.Language = .en,
     /// Bytes the placeholders in the draft add once expanded.
     extra: usize = 0,
     /// The bracketed paste being read; `endPaste` inserts it whole or not at all.
@@ -96,9 +106,11 @@ pub const Editor = struct {
         e.bytes.clearRetainingCapacity();
         e.cursor = 0;
         e.armed = null;
-        for (e.pastes.items) |text| a.free(text);
+        for (e.kills.items) |*text| dropChips(a, text);
+        for (e.pastes.items) |paste| a.free(paste.bytes);
         e.pastes.clearRetainingCapacity();
         e.pasted_bytes = 0;
+        e.image_bytes = 0;
         e.extra = 0;
         e.search = null;
     }
@@ -257,17 +269,72 @@ pub const Editor = struct {
         return .{ .e = e, .text = text };
     }
 
-    /// `text` with each placeholder replaced by its paste; caller owns the result.
-    fn expanded(e: *const Editor, a: A, text: []const u8) ![]u8 {
+    /// `text`, a part of the draft, with each paste in full and each image as its
+    /// label, or still a chip for the kill ring. The caller owns the result.
+    fn expanded(e: *const Editor, a: A, text: []const u8, images_as: enum { label, chip }) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
         var it = e.parts(text);
-        while (it.next()) |p| try out.appendSlice(a, if (p.slot) |i| e.pastes.items[i] else p.text);
+        while (it.next()) |p| {
+            const paste = e.pastes.items[
+                p.slot orelse {
+                    try out.appendSlice(a, p.text);
+                    continue;
+                }
+            ];
+            var buf: [32]u8 = undefined;
+            try out.appendSlice(a, if (!paste.image) paste.bytes else if (images_as == .chip) p.text else e.label(&buf, p, e.lang));
+        }
         return out.toOwnedSlice(a);
     }
 
+    /// The images of the draft, borrowed, in the order of their chips.
+    pub fn images(e: *const Editor, a: A) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer out.deinit(a);
+        var it = e.parts(e.bytes.items);
+        while (it.next()) |p| if (p.slot) |i| {
+            if (e.pastes.items[i].image) try out.append(a, e.pastes.items[i].bytes);
+        };
+        return out.toOwnedSlice(a);
+    }
+
+    /// The chips in the draft before byte `end`.
+    pub fn chips(e: *const Editor, end: usize) usize {
+        var n: usize = 0;
+        var it = e.parts(e.bytes.items[0..end]);
+        while (it.next()) |p| if (p.slot) |i| {
+            n += @intFromBool(e.pastes.items[i].image);
+        };
+        return n;
+    }
+
+    pub fn hasImage(e: *const Editor) bool {
+        return e.extra != 0 and e.chips(e.bytes.items.len) != 0;
+    }
+
+    /// The kill ring outlives the images of the draft that ends.
+    fn dropChips(a: A, text: *[]u8) void {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (text.*[i] == 0xf4) {
+                i += 4;
+                continue;
+            }
+            text.*[n] = text.*[i];
+            n += 1;
+            i += 1;
+        }
+        if (n == text.len) return;
+        text.* = a.realloc(text.*, n) catch {
+            @memset(text.*[n..], ' ');
+            return;
+        };
+    }
+
     /// Enter runs the draft instead of sending it. A draft with a collapsed paste
-    /// does not count: the reader cannot see what would run.
+    /// or an image does not count: the reader cannot see what would run.
     pub fn isCommand(e: *const Editor) bool {
         return e.search == null and e.extra == 0 and std.mem.startsWith(u8, e.bytes.items, "!");
     }
@@ -275,16 +342,17 @@ pub const Editor = struct {
     /// The draft as sent, or null when it holds no placeholder.
     pub fn expand(e: *const Editor, a: A) !?[]u8 {
         if (e.extra == 0) return null;
-        return try e.expanded(a, e.bytes.items);
+        return try e.expanded(a, e.bytes.items, .label);
     }
 
-    /// Bytes the placeholders in `text` add once expanded; a paste is always
-    /// longer than its placeholder.
+    /// Bytes the placeholders in `text` add once expanded, at most; a paste is
+    /// always longer than its placeholder.
     pub fn extraIn(e: *const Editor, text: []const u8) usize {
         var n: usize = 0;
         var it = e.parts(text);
         while (it.next()) |p| if (p.slot) |i| {
-            n += e.pastes.items[i].len - 4;
+            const paste = e.pastes.items[i];
+            n += if (paste.image) chip_extra else paste.bytes.len - 4;
         };
         return n;
     }
@@ -316,9 +384,12 @@ pub const Editor = struct {
         return mem.count(u8, text, "\n") + @intFromBool(text[text.len - 1] != '\n');
     }
 
-    /// What the composer shows for paste `slot`.
-    pub fn label(e: *const Editor, buf: *[32]u8, slot: usize, lang: m.Language) []const u8 {
-        const text = e.pastes.items[slot];
+    /// What the composer shows for `part`, a placeholder in the draft. Images
+    /// count from 1 in the order they stand in it.
+    pub fn label(e: *const Editor, buf: *[32]u8, part: Part, lang: m.Language) []const u8 {
+        const paste = e.pastes.items[part.slot.?];
+        if (paste.image) return image_input.label(buf, lang, 1 + e.chips(@intFromPtr(part.text.ptr) - @intFromPtr(e.bytes.items.ptr)));
+        const text = paste.bytes;
         const n = lines(text);
         const words = &@import("i18n.zig").of(lang).chat;
         return (if (n > 1)
@@ -327,10 +398,9 @@ pub const Editor = struct {
             std.fmt.bufPrint(buf, "[{s} {d} KiB]", .{ words.pasted, (text.len + 1023) / 1024 })) catch unreachable;
     }
 
-    // Each translation takes the same columns as the ASCII label (input_test).
     fn cells(e: *const Editor, glyph: []const u8) usize {
         var buf: [32]u8 = undefined;
-        if (e.token(glyph, 0)) |slot| return e.label(&buf, slot, .en).len;
+        if (e.token(glyph, 0)) |slot| return @import("theme.zig").width(e.label(&buf, .{ .text = glyph, .slot = slot }, e.lang));
         return if (glyph[0] == '\t') 4 else v.gwidth.gwidth(glyph, .unicode); // as render_text draws it
     }
 
@@ -338,6 +408,41 @@ pub const Editor = struct {
     pub fn startPaste(e: *Editor) void {
         e.interrupt();
         if (e.search == null) e.paste = .empty;
+    }
+
+    pub fn dropPaste(e: *Editor, a: A) void {
+        if (e.paste) |*text| text.deinit(a);
+        e.paste = null;
+    }
+
+    /// Inserts `files` as chips in one step and takes their bytes over. False
+    /// leaves both as they were: the draft cannot hold that many.
+    pub fn attach(e: *Editor, a: A, files: []const []u8) !bool {
+        var size: usize = 0;
+        for (files) |bytes| size += bytes.len;
+        if (e.pastes.items.len + files.len > token_slots or size > image_budget - e.image_bytes) return false;
+        if (!e.fits(files.len * (5 + chip_extra), 0)) return false;
+        try e.record(a, .none, .none);
+        e.detach(a);
+        try e.pastes.ensureUnusedCapacity(a, files.len);
+        try e.bytes.ensureUnusedCapacity(a, files.len * 5);
+        e.armed = null;
+        for (files, 0..) |bytes, i| {
+            if (i != 0) e.place(" ");
+            var b: [4]u8 = undefined;
+            _ = std.unicode.utf8Encode(token_base + @as(u21, @intCast(e.pastes.items.len)), &b) catch unreachable;
+            e.pastes.appendAssumeCapacity(.{ .bytes = bytes, .image = true });
+            e.place(&b);
+        }
+        e.image_bytes += size;
+        e.extra += files.len * chip_extra;
+        e.snap();
+        return true;
+    }
+
+    fn place(e: *Editor, s: []const u8) void {
+        e.bytes.insertSliceAssumeCapacity(e.cursor, s);
+        e.cursor += s.len;
     }
 
     /// Inserts the paste in one step, a large one as a placeholder.
@@ -364,7 +469,7 @@ pub const Editor = struct {
         if (lines(text) < fold_lines and text.len < fold_bytes) return;
         if (e.pastes.items.len == token_slots or e.pasted_bytes + text.len > paste_budget) return;
         try e.pastes.ensureUnusedCapacity(a, 1);
-        e.pastes.appendAssumeCapacity(try a.dupe(u8, text));
+        e.pastes.appendAssumeCapacity(.{ .bytes = try a.dupe(u8, text) });
         e.pasted_bytes += text.len;
         e.extra += text.len - 4;
         var b: [4]u8 = undefined;
@@ -477,7 +582,7 @@ pub const Editor = struct {
             if (e.kills.items.len == ring) a.free(e.kills.orderedRemove(0));
             try e.kills.ensureUnusedCapacity(a, 1);
             // The ring outlives the draft's pastes, so it keeps their text.
-            e.kills.appendAssumeCapacity(try e.expanded(a, e.bytes.items[start..end]));
+            e.kills.appendAssumeCapacity(try e.expanded(a, e.bytes.items[start..end], .chip));
         }
         return e.erase(a, start, end, prev);
     }
@@ -515,15 +620,15 @@ pub const Editor = struct {
         return if (m.isBlank(s)) .blank else .word;
     }
 
-    // Alt+Y swaps the text of the last yank for the next older kill.
-    fn cycle(e: *Editor, a: A) !Action {
-        e.chain = .yank;
+    /// Puts the kill `index` steps back in place of the last yank, chips included.
+    fn pull(e: *Editor, a: A, index: usize) !Action {
         const y = &e.yank;
-        const n = e.kills.items.len;
-        const index = (y.index + 1) % n;
-        const s = e.kills.items[n - 1 - index];
-        if (!e.fits(s.len, y.len)) return .too_long;
+        const s = e.kills.items[e.kills.items.len - 1 - index];
+        const added = e.extraIn(s);
+        const removed = e.extraIn(e.bytes.items[y.start..][0..y.len]);
+        if (!e.fits(s.len + added, y.len + removed)) return .too_long;
         try e.bytes.replaceRange(a, y.start, y.len, s);
+        e.extra = e.extra + added - removed;
         e.cursor = y.start + s.len;
         e.snap();
         y.* = .{ .start = y.start, .len = s.len, .index = index };
@@ -620,12 +725,18 @@ pub const Editor = struct {
             .undo => return e.revert(a),
             .yank => {
                 const s = e.kills.getLastOrNull() orelse return .none;
-                const start = e.cursor;
-                const action = try e.typed(a, s, prev, .yank);
-                if (action == .none) e.yank = .{ .start = start, .len = s.len, .index = 0 };
-                return action;
+                if (!e.fits(s.len + e.extraIn(s), 0)) return .too_long;
+                try e.record(a, prev, .yank);
+                e.detach(a);
+                e.yank = .{ .start = e.cursor };
+                return e.pull(a, 0);
             },
-            .yank_pop => return if (prev == .yank) e.cycle(a) else .none,
+            // Alt+Y swaps the text of the last yank for the next older kill.
+            .yank_pop => {
+                if (prev != .yank) return .none;
+                e.chain = .yank;
+                return e.pull(a, (e.yank.index + 1) % e.kills.items.len);
+            },
             .search => {
                 e.search = .{};
                 e.search.?.at = e.seek(e.history.items.len, true);

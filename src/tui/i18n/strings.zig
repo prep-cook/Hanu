@@ -14,6 +14,7 @@ viewer: Viewer,
 activity: Activity,
 /// Commands the user runs with `!`.
 shell: Shell,
+images: Images,
 settings: Settings,
 turn: Turn,
 config: Config,
@@ -596,6 +597,16 @@ pub const Settings = struct {
     unreadable_many: []const u8,
     months: [12][]const u8,
     days: [3][]const u8,
+};
+
+pub const Images = struct {
+    /// In `[Image #1]` and in the line under a sent message.
+    name: []const u8,
+    busy: []const u8,
+    too_large: []const u8,
+    too_many: []const u8,
+    /// As `too_many`, counting the images already sent.
+    session: []const u8,
 };
 
 pub const Shell = struct {

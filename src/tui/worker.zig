@@ -5,6 +5,7 @@ const View = @import("view.zig");
 const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
 const Editor = @import("editor.zig").Editor;
+const image_input = @import("image_input.zig");
 const Io = std.Io;
 const i18n = @import("i18n.zig");
 const notices = @import("notices.zig");
@@ -196,7 +197,7 @@ pub fn Worker(comptime App: type) type {
                         if (ms < s.next_stream_frame) break :blk false;
                         s.next_stream_frame = ms + 1000;
                     },
-                    .tool_started, .user => s.next_stream_frame = 0,
+                    .tool_started, .user, .user_images => s.next_stream_frame = 0,
                     else => {},
                 }
                 break :blk true;
@@ -214,13 +215,14 @@ pub fn Worker(comptime App: type) type {
         }
 
         /// Without an origin, `msg` is a command the user typed.
-        fn turn(s: *App, origin: ?rt.Origin, msg: ?[]const u8) void {
+        fn turn(s: *App, origin: ?rt.Origin, msg: ?[]const u8, images: []const []const u8) void {
             defer {
                 if (msg) |b| s.a.free(b);
+                image_input.free(s.a, images);
                 s.finished.store(true, .release);
                 s.wake();
             }
-            const ran = if (origin) |from| s.engine.run(from, msg) else s.engine.runShell(msg.?);
+            const ran = if (origin) |from| s.engine.runWithImages(from, msg, images) else s.engine.runShell(msg.?);
             ran catch |err| {
                 if (err != error.Canceled and err != error.ProviderFailed and err != error.MissingCredential) {
                     s.view.mutex.lockUncancelable(s.io);
@@ -230,12 +232,16 @@ pub fn Worker(comptime App: type) type {
             };
         }
 
-        pub fn startTurn(s: *App, origin: ?rt.Origin, msg: ?[]const u8) !void {
+        pub fn startTurn(s: *App, origin: ?rt.Origin, msg: ?[]const u8, images: []const []const u8) !void {
             const owned = if (msg) |b| try s.a.dupe(u8, b) else null;
             errdefer if (owned) |b| s.a.free(b);
+            const copies = try s.a.alloc([]const u8, images.len);
+            @memset(copies, "");
+            errdefer image_input.free(s.a, copies);
+            for (images, copies) |b, *copy| copy.* = try s.a.dupe(u8, b);
             s.finished.store(false, .release);
             s.turn_ended.store(false, .release);
-            s.worker = try s.io.concurrent(turn, .{ s, origin, owned });
+            s.worker = try s.io.concurrent(turn, .{ s, origin, owned, copies });
         }
 
         pub fn joinFinished(s: *App) !bool {
@@ -263,12 +269,13 @@ pub fn Worker(comptime App: type) type {
             const ready = s.engine.readiness();
             if (!ready.usable or ready.unknown) return s.engine.clearInputs();
             if (s.quitting or s.engine.held) return;
-            if (s.engine.steered != 0) return startTurn(s, .human, null);
-            if (s.engine.canAutoWake()) try startTurn(s, .background, null);
+            if (s.engine.steered != 0) return startTurn(s, .human, null, &.{});
+            if (s.engine.canAutoWake()) try startTurn(s, .background, null, &.{});
         }
 
         pub fn stop(s: *App) void {
             s.openers.cancel(s.io);
+            image_input.Input(App).stop(s);
             s.previews.cancel(s.io);
             s.git_probe.cancel(s.io);
             PanelIO.stopReaders(s);

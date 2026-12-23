@@ -366,11 +366,17 @@ pub fn Turn(comptime Runtime: type) type {
             try out.append(a, .{ .hash = h, .bytes = bytes });
         }
 
+        /// How many bytes new images can have. A full replay sends every image in the history.
+        pub fn imageRoom(r: *Runtime, a: A) !usize {
+            return m.Image.fit(m.Image.max_replay, (try r.session.snapshot(a)).images);
+        }
+
         /// Refuse images that a full replay could not carry, then store them.
         fn attach(r: *Runtime, a: A, files: []const []const u8) ![]const m.Image {
+            const room = try imageRoom(r, a);
             const images = try a.alloc(m.Image, files.len);
             for (files, images) |bytes, *image| image.* = try .init(a, bytes);
-            _ = try m.Image.fit(try m.Image.fit(m.Image.max_replay, (try r.session.snapshot(a)).images), images);
+            _ = try m.Image.fit(room, images);
             for (files) |bytes| _ = try r.session.putBlob(bytes);
             return images;
         }
@@ -516,7 +522,7 @@ pub fn Turn(comptime Runtime: type) type {
                 Controls.dropSteering(r);
                 Controls.publishSteering(r, false);
                 try r.report(.{ .steering_count = 0 });
-                for (msgs.items[carried..]) |msg| try r.report(.{ .user = msg.text });
+                for (msgs.items[carried..]) |msg| try r.report(if (msg.images.len == 0) .{ .user = msg.text } else .{ .user_images = .{ .text = msg.text, .images = msg.images } });
                 var budget = try r.link.budget(msgs.items.len != 0, r.opts.wireModel());
                 const live = try Tasks.archiveNotices(r, a);
                 const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else Tasks.backgroundFacts(r);

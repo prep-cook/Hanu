@@ -109,6 +109,8 @@ pub const Report = union(enum) {
     turn_incomplete: struct { text: []const u8, reasoning: []const u8, calls: []const m.Call, reason: []const u8, stop_reason: m.StopReason = .@"error" },
     diagnostic: []const u8,
     user: []const u8,
+    /// A user message with images, in place of `user`.
+    user_images: struct { text: []const u8, images: []const m.Image },
     tool_call: m.Call,
     /// Typed by the user with `!`. The tool reports that follow describe it.
     user_command: m.Call,
@@ -410,6 +412,7 @@ pub const stats = Store.stats;
 const Turn = @import("turn.zig").Turn(Runtime);
 pub const run = Turn.run;
 pub const runWithImages = Turn.runWithImages;
+pub const imageRoom = Turn.imageRoom;
 pub const Batch = Turn.Batch;
 
 const Shell = @import("shell.zig").Shell(Runtime);

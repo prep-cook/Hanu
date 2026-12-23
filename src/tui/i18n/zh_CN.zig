@@ -724,6 +724,13 @@ pub const strings: Strings = .{
         .cancel_failed = "取消失败",
         .already_finished = "已结束",
     },
+    .images = .{
+        .name = "图片",
+        .busy = "图片无法加入队列",
+        .too_large = "图片超过 10 MiB",
+        .too_many = "图片合计超过 16 MiB",
+        .session = "连同已发送的图片，合计超过 16 MiB",
+    },
     .shell = .{
         .hint = "输出会发给模型 · 不支持输入密码",
         .password = "不支持输入密码",

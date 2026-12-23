@@ -710,6 +710,13 @@ pub const strings: Strings = .{
         .cancel_failed = "cancel failed",
         .already_finished = "already finished",
     },
+    .images = .{
+        .name = "Image",
+        .busy = "Images cannot be queued",
+        .too_large = "Image exceeds 10 MiB",
+        .too_many = "Images exceed 16 MiB in total",
+        .session = "Images exceed 16 MiB with those already sent",
+    },
     .shell = .{
         .hint = "Output goes to the model · no password input",
         .password = "Password input is not supported",

@@ -88,7 +88,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8, edi
     const shell = editor.isCommand();
     if (draft.len != 0) {
         if (mem.startsWith(u8, mem.trimStart(u8, draft, &std.ascii.whitespace), "/")) return;
-        if (!m.isBlank(if (shell) draft[1..] else draft) and !(shell and busy) and draft.len + editor.extra <= Editor.limit and s.unknown_effects == 0 and s.unknown_bg == 0 and dock.unknown == 0 and s.queued < s.steering.items.len)
+        if (!m.isBlank(if (shell) draft[1..] else draft) and !(busy and (shell or editor.hasImage())) and draft.len + editor.extra <= Editor.limit and s.unknown_effects == 0 and s.unknown_bg == 0 and dock.unknown == 0 and s.queued < s.steering.items.len)
             hints.appendAssumeCapacity(.{ .text = if (shell) i18n.of(s.lang).shell.run else if (busy) words.enqueue else words.send, .key = .{ .codepoint = v.Key.enter } });
         hints.appendAssumeCapacity(.{ .text = words.newline, .key = .{ .codepoint = v.Key.enter, .mods = .{ .alt = true } } });
     }
@@ -116,8 +116,8 @@ fn draftText(lang: m.Language, pal: *const theme.Palette, a: A, ed: *Doc, editor
             continue;
         };
         var buf: [32]u8 = undefined;
-        ed.decoder.style = .{ .fg = pal.subtle, .bg = pal.overlay_bg };
-        try ed.append(a, editor.label(&buf, slot, lang));
+        ed.decoder.style = if (editor.pastes.items[slot].image) .{ .fg = pal.focus } else .{ .fg = pal.subtle, .bg = pal.overlay_bg };
+        try ed.append(a, editor.label(&buf, part, lang));
         ed.decoder.style = .{};
     }
 }

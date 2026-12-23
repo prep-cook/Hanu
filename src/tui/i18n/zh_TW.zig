@@ -724,6 +724,13 @@ pub const strings: Strings = .{
         .cancel_failed = "取消失敗",
         .already_finished = "已結束",
     },
+    .images = .{
+        .name = "圖片",
+        .busy = "圖片無法加入佇列",
+        .too_large = "圖片超過 10 MiB",
+        .too_many = "圖片合計超過 16 MiB",
+        .session = "連同已傳送的圖片，合計超過 16 MiB",
+    },
     .shell = .{
         .hint = "輸出會傳給模型 · 不支援輸入密碼",
         .password = "不支援輸入密碼",

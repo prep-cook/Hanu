@@ -80,7 +80,7 @@ test "a pasted tab neither completes a command nor moves focus" {
     try t.expectEqual(Settings.Tab.status, s.overlay.?.settings.tab);
 }
 
-fn testApp(engine: *rt) App {
+pub fn testApp(engine: *rt) App {
     const t = std.testing;
     return .{
         .a = t.allocator,
@@ -1997,7 +1997,7 @@ test "unusable worker without a terminal report stops the TUI frame clock on joi
     s.terminal = &vx;
     r.observer = Worker.observer(&s);
     r.observer.receive = Fault.receive;
-    try Worker.startTurn(&s, .human, "fail before transport");
+    try Worker.startTurn(&s, .human, "fail before transport", &.{});
     s.worker.?.await(t.io);
     try t.expect(!r.session.usable and s.view.status == .working);
     try Worker.endTurn(&s);
@@ -2121,7 +2121,7 @@ test "viewer drag copies every output row of a call the main view folds" {
     try t.expectEqualStrings(try proto.clipboard(a, "go\nseq\no1\no2\no3\no4\no5\no6\no7"), s.view.pending.items);
 }
 
-fn screenRow(a: A, w: v.Window, y: u16) ![]const u8 {
+pub fn screenRow(a: A, w: v.Window, y: u16) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var x: u16 = 0;
     while (x < w.width) {

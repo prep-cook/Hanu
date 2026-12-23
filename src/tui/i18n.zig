@@ -204,7 +204,7 @@ test "/help shows the paste label as the composer draws it" {
     _ = try e.endPaste(a);
     for (std.enums.values(Language)) |lang| {
         var buf: [32]u8 = undefined;
-        const label = try std.mem.replaceOwned(u8, a, e.label(&buf, 0, lang), "20", "N");
+        const label = try std.mem.replaceOwned(u8, a, e.label(&buf, .{ .text = "", .slot = 0 }, lang), "20", "N");
         defer a.free(label);
         var found = false;
         for (of(lang).help.groups) |g| for (g.rows) |row| {

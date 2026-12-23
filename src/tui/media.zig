@@ -67,6 +67,22 @@ fn localPath(target: []const u8) ?[]const u8 {
     return path;
 }
 
+/// Pre-screen existing devices; return only a verified regular fd even if the path changes.
+pub fn openRegular(io: Io, path: []const u8) !Io.File {
+    const dir = Io.Dir.cwd();
+    if ((try dir.statFile(io, path, .{})).kind != .file) return error.InvalidSize;
+    const fd = try std.posix.openat(dir.handle, path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+    }, 0);
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.InvalidSize;
+    return file;
+}
+
 // Bound the canvas *before* zigimg allocates pixel storage. Unknown formats do not
 // get a speculative decode. JPEG SOF may follow arbitrary EXIF/ICC segments.
 fn dimensions(b: []const u8) ?[2]u32 {
@@ -165,20 +181,11 @@ pub const Card = struct {
         defer temp.deinit();
         const tmp = temp.allocator();
         const full = if (Io.Dir.path.isAbsolute(path)) path else try Io.Dir.path.join(tmp, &.{ cwd, path });
-        // Pre-screen existing devices; read only a verified regular fd even if the path changes.
-        const dir = Io.Dir.cwd();
-        if ((try dir.statFile(io, full, .{})).kind != .file) return error.InvalidSize;
         const bytes = blk: {
-            const fd = try std.posix.openat(dir.handle, full, .{
-                .ACCMODE = .RDONLY,
-                .CLOEXEC = true,
-                .NONBLOCK = true,
-                .NOCTTY = true,
-            }, 0);
-            const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+            const file = try openRegular(io, full);
             defer file.close(io);
             const stat = try file.stat(io);
-            if (stat.kind != .file or stat.size == 0 or stat.size > max_bytes) return error.InvalidSize;
+            if (stat.size == 0 or stat.size > max_bytes) return error.InvalidSize;
             const data = try tmp.alloc(u8, @intCast(stat.size));
             if (try file.readPositionalAll(io, data, 0) != data.len or try file.length(io) != stat.size) return error.FileChanged;
             break :blk data;
