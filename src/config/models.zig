@@ -6,7 +6,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 
 const Text = []const u8;
-const Providers = @import("settings.zig").Providers;
+const Providers = @import("providers.zig");
 const wireModel = @import("hanu_model").wireModel;
 const eq = std.mem.eql;
 const Value = std.json.Value;
@@ -103,6 +103,15 @@ pub const Entry = struct {
         return std.mem.findScalar(Effort, e.efforts orelse return null, level) != null;
     }
 
+    /// Pickers allow unknown support; explicit API or catalog restrictions still win.
+    pub fn allowedEfforts(e: Entry) std.EnumSet(Effort) {
+        var levels: std.EnumSet(Effort) = .empty;
+        for (std.enums.values(Effort)) |level| if (e.supports(level) orelse true) {
+            levels.insert(level);
+        };
+        return levels;
+    }
+
     pub fn trustedApi(e: Entry) ?transport.Api {
         if ((e.api == .chat_completions) != (e.profile != null)) return null;
         return e.transportApi();
@@ -129,11 +138,6 @@ pub const Entry = struct {
 };
 
 pub const Directory = std.StringHashMapUnmanaged(Entry);
-
-pub fn providerOf(providers: Providers, id: Text) ?Text {
-    const prefix, _ = mem.cutScalar(u8, id, '/') orelse return null;
-    return if (providers.contains(prefix)) prefix else null;
-}
 
 // Inherit capabilities, never billing or annotations from another gateway.
 pub fn capabilities(dir: Directory, id: Text, prefix: ?Text) ?Entry {
@@ -465,7 +469,7 @@ pub const Staged = struct { target: Source, bytes: Text };
 /// user entries may be valid after the merge, but cannot authorize a saved key.
 pub const Selection = struct {
     id: Text,
-    providers: Providers = .empty,
+    providers: Providers = .{},
     selected: ?Text = null,
     flat_fallback: ?Text = null,
     api: ?transport.Api = null,
@@ -475,17 +479,17 @@ pub const Selection = struct {
     project: bool = true,
 
     fn inherit(s: *const Selection, a: A, dir: *Directory) !void {
-        if (s.providers.count() == 0) return;
+        if (s.providers.entries.count() == 0) return;
         const raw = try dir.clone(a);
         var ids = raw.keyIterator();
         while (ids.next()) |key| {
             const id = key.*;
-            const name = providerOf(s.providers, id) orelse continue;
+            const name = s.providers.prefix(id) orelse continue;
             if (!validId(wireModel(id, name))) return error.InvalidModelsCatalog;
             dir.getPtr(id).?.* = capabilities(raw, id, name).?;
         }
         if (s.selected) |id| if (!dir.contains(id)) {
-            if (capabilities(raw, id, providerOf(s.providers, id))) |entry| try dir.put(a, id, entry);
+            if (capabilities(raw, id, s.providers.prefix(id))) |entry| try dir.put(a, id, entry);
         };
     }
 
@@ -494,7 +498,7 @@ pub const Selection = struct {
             s.user = try dir.clone(a);
             try s.inherit(a, &s.user.?);
         }
-        const entry = capabilities(dir, s.id, providerOf(s.providers, s.id)) orelse dir.get(s.flat_fallback orelse "") orelse Entry{};
+        const entry = capabilities(dir, s.id, s.providers.prefix(s.id)) orelse dir.get(s.flat_fallback orelse "") orelse Entry{};
         s.api = entry.trustedApi();
     }
 };

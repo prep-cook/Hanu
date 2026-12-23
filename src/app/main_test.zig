@@ -7,6 +7,7 @@ const objects = @import("objects.zig");
 const output = @import("output.zig");
 
 const agent = @import("launch.zig");
+const launch_model = @import("launch_model.zig");
 const app = @import("main.zig");
 const Held = @import("startup_log.zig").Held;
 
@@ -14,14 +15,14 @@ test "startup rejects incomplete pricing only for a hard cost cap" {
     const t = std.testing;
     const kimi: provider.transport.Api = .{ .chat_completions = .kimi };
     const cap: config.Limits = .{ .hard = true, .max_cost_microusd = 1 };
-    const base: agent.RunPrice = .{ .input = 4, .output = 8 };
-    try t.expectError(error.CostUnenforceable, agent.startupPrice(kimi, base, cap));
-    try t.expectError(error.CostUnenforceable, agent.startupPrice(.responses, null, cap));
-    try t.expectEqual(null, try agent.startupPrice(kimi, base, .{ .max_cost_microusd = 1 }));
-    try t.expectEqual(null, try agent.startupPrice(kimi, base, .{ .hard = true }));
-    try t.expectEqualDeep(base, try agent.startupPrice(.responses, base, cap));
-    const free_writes: agent.RunPrice = .{ .input = 4, .output = 8, .cache_write = 0 };
-    try t.expectEqualDeep(free_writes, try agent.startupPrice(kimi, free_writes, cap));
+    const base: launch_model.RunPrice = .{ .input = 4, .output = 8 };
+    try t.expectError(error.CostUnenforceable, launch_model.startupPrice(kimi, base, cap));
+    try t.expectError(error.CostUnenforceable, launch_model.startupPrice(.responses, null, cap));
+    try t.expectEqual(null, try launch_model.startupPrice(kimi, base, .{ .max_cost_microusd = 1 }));
+    try t.expectEqual(null, try launch_model.startupPrice(kimi, base, .{ .hard = true }));
+    try t.expectEqualDeep(base, try launch_model.startupPrice(.responses, base, cap));
+    const free_writes: launch_model.RunPrice = .{ .input = 4, .output = 8, .cache_write = 0 };
+    try t.expectEqualDeep(free_writes, try launch_model.startupPrice(kimi, free_writes, cap));
 }
 
 test "worker key must be present, nonempty and different from the parent" {

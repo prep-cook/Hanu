@@ -1,7 +1,7 @@
 //! Resolve the launch directory and session, then transfer startup ownership to the frontend.
 const std = @import("std");
 const config = @import("config");
-const provider = @import("hanu_provider");
+const launch_model = @import("launch_model.zig");
 const headless = @import("headless");
 const runtime = @import("hanu_runtime");
 const cli = @import("cli.zig");
@@ -10,29 +10,17 @@ const output = @import("output.zig");
 const startup = @import("startup_log.zig");
 pub const Issue = runtime.inventory.Issue;
 
-pub fn providerName(cfg: config.Config) []const u8 {
-    return cfg.settings.providerName() orelse switch (cfg.api) {
-        .responses => "Responses",
-        .messages => "Messages",
-        .chat_completions => |profile| switch (profile) {
-            .deepseek => "DeepSeek",
-            .glm => "GLM",
-            .kimi => "Kimi",
-        },
-    };
-}
-
 // A child cannot infer this from its environment: the source variable is always filtered.
 const withheld = "HANU_AGENT_WORKER_KEY_WITHHELD";
 
 pub fn missingCredential(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map) ![]const u8 {
-    if (config.auth.nested(env) and env.contains(withheld)) return a.print("{s}: no gateway request sent; {f} is unset or empty; worker keys are for the flat gateway only", .{ providerName(cfg), output.safe(cfg.settings.api_key_env) });
-    return a.print("{s}: no gateway request sent; run hanu setup, or export {f} with your API key and restart Hanu", .{ providerName(cfg), output.safe(cfg.settings.api_key_env) });
+    if (config.auth.nested(env) and env.contains(withheld)) return a.print("{s}: no gateway request sent; {f} is unset or empty; worker keys are for the flat gateway only", .{ launch_model.providerName(cfg), output.safe(cfg.settings.api_key_env) });
+    return a.print("{s}: no gateway request sent; run hanu setup, or export {f} with your API key and restart Hanu", .{ launch_model.providerName(cfg), output.safe(cfg.settings.api_key_env) });
 }
 
 /// Format the resolved selection for display without taking the key value.
 pub fn selection(a: std.mem.Allocator, cfg: config.Config, source: config.auth.Source) !struct { provider: []const u8, key_source: []const u8 } {
-    const name = providerName(cfg);
+    const name = launch_model.providerName(cfg);
     const label: []const u8 = switch (source) {
         .none => "none",
         .env => |variable| try a.print("env {f}", .{output.safe(variable)}),
@@ -184,7 +172,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         return reportFailure(json, out, error.InvalidRunLimit, try sourceMessage(arena, parsed, session, msg));
     } else .{};
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
-    const price = startupPrice(cfg.api, entry.price, limits) catch |err| {
+    const price = launch_model.startupPrice(cfg.api, entry.price, limits) catch |err| {
         const field = if (entry.price == null) "price" else "price.cache_write";
         const msg = try arena.print("{t}: set {s} for this model in models.json", .{ err, field });
         return reportFailure(json, out, err, msg);
@@ -298,14 +286,11 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         defer if (cache_dir) |cache| cache.close(init.io);
         const settings: @import("settings.zig") = .{
             .gpa = init.gpa,
-            .io = init.io,
-            .project = project,
-            .env = init.environ_map,
             // The next start, without what a relaunch chose for this session.
-            .flags = parsed.carry,
+            .source = .{ .io = init.io, .project = project, .env = init.environ_map, .flags = parsed.carry },
             .config_dir = cfg.config_dir,
         };
-        const models: @import("settings.zig").Selection = .{ .settings = &settings, .launch = &cfg, .saved_key = credential.source == .saved };
+        const models: @import("selection.zig") = .{ .settings = &settings, .launch = &cfg, .saved_key = credential.source == .saved };
         const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
             .config = settings.service(),
             .selection = models.service(),
@@ -427,16 +412,6 @@ pub fn startFailure(json: bool, out: *std.Io.Writer, err: anyerror) !u8 {
     if (!json and err != error.BudgetExhausted) return 1;
     if (json) try headless.writeStartError(out, err);
     return headless.startCode(err);
-}
-
-pub const RunPrice = @FieldType(runtime.Options, "price");
-
-pub fn startupPrice(api: provider.transport.Api, price: RunPrice, limits: config.Limits) error{CostUnenforceable}!RunPrice {
-    if (price) |p| {
-        if (!api.billsWrites() or p.cache_write != null) return p;
-    }
-    if (limits.hard and limits.max_cost_microusd != null) return error.CostUnenforceable;
-    return null;
 }
 
 pub fn skipCredential(hint: []const u8, json: bool, w: *std.Io.Writer) !u8 {

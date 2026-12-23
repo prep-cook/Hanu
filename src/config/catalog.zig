@@ -168,7 +168,7 @@ fn listRows(a: A, dir: Directory, res: Result, settings: *const Settings) ![]con
     const index = try indexAA(a, res.aa.variants);
     var rows: std.ArrayList(Row) = .empty;
     for (known.keys(), known.values()) |id, observed| {
-        const prefix = settings.providerOf(id);
+        const prefix = settings.providers.prefix(id);
         const here = eq(u8, prefix orelse "", settings.providerName() orelse "");
         const e = models.capabilities(dir, id, prefix) orelse Entry{};
         var buf: [256]u8 = undefined;
@@ -231,7 +231,7 @@ pub const Input = struct {
             return if (models.validId(id)) id else null;
         }
         // A flat listing must not claim a configured prefix.
-        return if (s.providerOf(model) == null) model else null;
+        return if (s.providers.prefix(model) == null) model else null;
     }
 };
 
@@ -414,7 +414,7 @@ pub const Report = struct {
 };
 
 /// Borrows cfg and q. Release the collected rows with report.arena.deinit().
-pub fn report(gpa: A, io: Io, gateway: @import("config.zig").Gateway, q: Query, user_agent: Text) !Report {
+pub fn report(gpa: A, io: Io, gateway: auth.Gateway, q: Query, user_agent: Text) !Report {
     const cfg = gateway.cfg;
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();

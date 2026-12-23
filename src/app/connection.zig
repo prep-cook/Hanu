@@ -10,12 +10,20 @@ const tui = @import("tui");
 const Panel = tui.Config;
 const Net = Panel.Connection;
 const Choice = tui.ModelChoice;
-const Adapter = @import("settings.zig");
 const provider = @import("hanu_provider");
 const transport = provider.transport;
 const A = std.mem.Allocator;
 const Text = []const u8;
 const eql = std.mem.eql;
+
+pub const Context = struct {
+    io: std.Io,
+    project: std.Io.Dir,
+    /// False: requests see the user files alone.
+    in_project: bool = true,
+    env: *const std.process.Environ.Map,
+    flags: []const Text,
+};
 
 pub fn api(p: Net.Provider) transport.Api {
     return switch (p) {
@@ -74,14 +82,6 @@ fn catalogPatch(a: A, inputs: *const config.Inputs, target: files.Target, p: Net
     return patch.apply(a, inputs.trusted.catalogs.get(target));
 }
 
-fn levelsFor(entry: models.Entry) std.EnumSet(models.Effort) {
-    var levels: std.EnumSet(models.Effort) = .empty;
-    for (std.enums.values(models.Effort)) |level| if (entry.supports(level) orelse true) {
-        levels.insert(level);
-    };
-    return levels;
-}
-
 fn catalog(state: *Net.State, a: A, inputs: *const config.Inputs, s: schema.Settings) !void {
     const dir = inputs.directory;
     const rows = try a.alloc(Choice.Row, dir.count() + @as(usize, @intFromBool(!dir.contains(s.model))));
@@ -95,7 +95,7 @@ fn catalog(state: *Net.State, a: A, inputs: *const config.Inputs, s: schema.Sett
             .provider = kind(e.transportApi()),
             .fields = try fields(a, id, e),
             .notes = if (e.notes) |text| try a.dupe(u8, text) else null,
-            .levels = levelsFor(e),
+            .levels = e.allowedEfforts(),
             .effort = std.meta.stringToEnum(models.Effort, effort),
             .price = e.price,
             .context_window = e.context_window orelse 0,
@@ -106,7 +106,7 @@ fn catalog(state: *Net.State, a: A, inputs: *const config.Inputs, s: schema.Sett
     state.models = rows;
     inline for (std.enums.values(Net.Provider)) |p| {
         const tag = comptime @tagName(api(p));
-        state.allowed.set(p, levelsFor(.{ .api = @field(models.Api, tag) }));
+        state.allowed.set(p, (models.Entry{ .api = @field(models.Api, tag) }).allowedEfforts());
     }
 }
 
@@ -127,7 +127,7 @@ pub fn providers(a: A, raw: Text, root: std.json.Value, e: Net.Edit) !struct { t
     try obj.put(a, "base_url", .{ .string = e.url });
     try obj.put(a, "api_key_env", .{ .string = e.variable });
     if (e.clear_headers) _ = obj.orderedRemove("extra_headers");
-    return .{ .text = try std.json.Stringify.valueAlloc(a, map, .{}), .old_variable = if (user.providers.get(e.name)) |p| p.api_key_env else null };
+    return .{ .text = try std.json.Stringify.valueAlloc(a, map, .{}), .old_variable = if (user.providers.entries.get(e.name)) |p| p.api_key_env else null };
 }
 
 pub const Batch = struct {
@@ -160,7 +160,7 @@ fn gateway(a: A, batch: *const Batch, name: Text, api_: transport.Api) !config.C
 fn apiOf(inputs: *const config.Inputs, store: config.credentials.Store, name: Text) transport.Api {
     var first: ?Text = null;
     var ids = inputs.trusted.user.?.keyIterator();
-    while (ids.next()) |id| if (eql(u8, inputs.settings.providerOf(id.*) orelse "", name)) {
+    while (ids.next()) |id| if (eql(u8, inputs.settings.providers.prefix(id.*) orelse "", name)) {
         if (first == null or std.mem.lessThan(u8, id.*, first.?)) first = id.*;
     };
     if (first) |id| if (inputs.trusted.user.?.get(id).?.trustedApi()) |found| return found;
@@ -170,12 +170,12 @@ fn apiOf(inputs: *const config.Inputs, store: config.credentials.Store, name: Te
 /// Where one gateway's key comes from.
 const Key = struct { live: Text = "", matching: ?Text = null, paste: Text = "" };
 
-fn keyFor(ctx: *const Adapter, cfg: config.Config, store: config.credentials.Store) !Key {
+fn keyFor(ctx: *const Context, cfg: config.Config, store: config.credentials.Store) !Key {
     const found = try config.auth.environment(cfg, ctx.env);
     return .{ .live = if (found) |cred| cred.key else "", .matching = if (found == null) store.matchingKey(cfg) else null };
 }
 
-fn preview(ctx: *const Adapter, a: A, opts: config.ExplainOptions) !config.Inputs {
+fn preview(ctx: *const Context, a: A, opts: config.ExplainOptions) !config.Inputs {
     var staged: schema.Preview = .{ .options = opts };
     return config.inputs(a, ctx.io, ctx.project, ctx.env, ctx.flags, .{ .purpose = .run, .project = ctx.in_project, .hint = opts.hint, .preview = &staged }, true);
 }
@@ -197,7 +197,7 @@ fn editedIds(a: A, original: ?Text, bytes: Text) !Text {
     return std.mem.join(a, ", ", ids.items);
 }
 
-pub fn prepare(ctx: *const Adapter, tmp: A, req: Panel.Request, options: config.ExplainOptions, edit: ?config.Edit) !Batch {
+pub fn prepare(ctx: *const Context, tmp: A, req: Panel.Request, options: config.ExplainOptions, edit: ?config.Edit) !Batch {
     const target = options.target;
     const net = req.connection;
     if (target == .project and (net.binding != null or net.edit != null)) return error.UserOnlyKey;
@@ -293,7 +293,7 @@ fn describe(tmp: A, a: A, cfg: config.Config, store: config.credentials.Store, k
     return state;
 }
 
-pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Batch) !Net.State {
+pub fn project(ctx: *const Context, tmp: A, a: A, req: Panel.Request, batch: *Batch) !Net.State {
     const launch = batch.cfg;
     const net = req.connection;
     const saving = req.action == .save;
@@ -354,7 +354,7 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
         const parent = if (launch_key.live.len != 0) launch_key.live else launch_key.matching orelse "";
         _ = try config.auth.workerKey(ctx.env, &launch.settings, parent);
     }
-    const names = launch.settings.providers.keys();
+    const names = launch.settings.providers.entries.keys();
     const gateways = try a.alloc(Net.State, names.len);
     for (names, gateways, 0..) |id, *out, i| {
         if (eql(u8, id, target)) {
@@ -408,7 +408,7 @@ pub fn project(ctx: *const Adapter, tmp: A, a: A, req: Panel.Request, batch: *Ba
 
 /// Never allocate or re-read a file after publication. Even an allocation
 /// failure at that point must report the complete set of visible renames.
-pub fn publish(ctx: *const Adapter, tmp: A, batch: *const Batch, result: *Panel.Result, hint: files.Hint) !void {
+pub fn publish(ctx: *const Context, tmp: A, batch: *const Batch, result: *Panel.Result, hint: files.Hint) !void {
     var completed: files.Completed = .empty;
     files.publish(tmp, ctx.io, ctx.project, batch.writes, &completed, hint) catch |err| {
         if (completed.count() == 0) return err;

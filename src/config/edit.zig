@@ -26,26 +26,6 @@ pub fn Edit(comptime config: type) type {
         target: Target,
         write: files.Write,
 
-        /// The Config panel checks the complete next launch.
-        pub fn save(edit: Self, a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, additional: files.Writes, completed: *files.Completed) !void {
-            completed.* = .empty;
-            var writes = additional;
-            writes.set(.@"config.json", edit.write);
-            if (edit.target == .project and writes.get(.credentials) != null) return error.UserOnlyKey;
-            const catalog = writes.get(.@"models.json");
-            if (catalog) |c| {
-                if (c.access != edit.write.access or !mem.eql(u8, c.path.root, edit.write.path.root) or
-                    !mem.eql(u8, c.path.relative, edit.write.path.relative)) return error.InvalidConfig;
-            }
-            _ = try config.explain(a, io, project, env, .{
-                .target = edit.target,
-                .flags = flags,
-                .config_json = edit.write.bytes,
-                .models_json = if (catalog) |c| c.bytes else null,
-            });
-            try files.publish(a, io, project, writes, completed, null);
-        }
-
         pub const Saved = struct {
             project: bool,
             flag: bool,

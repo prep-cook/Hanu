@@ -17,7 +17,7 @@ const Fixture = struct {
     env: std.process.Environ.Map,
     adapter: Adapter,
     launch: config.Config = undefined,
-    selection: Adapter.Selection,
+    selection: @import("selection.zig"),
 
     fn init(f: *Fixture) !void {
         f.tmp = t.tmpDir(.{});
@@ -28,7 +28,7 @@ const Fixture = struct {
         try f.env.put("HOME", try f.tmp.dir.realPathFileAlloc(t.io, ".", f.a()));
         try f.tmp.dir.createDirPath(t.io, ".config/hanu");
         try f.tmp.dir.createDirPath(t.io, ".hanu");
-        f.adapter = .{ .gpa = t.allocator, .io = t.io, .project = f.tmp.dir, .env = &f.env, .config_dir = null, .flags = &.{} };
+        f.adapter = .{ .gpa = t.allocator, .source = .{ .io = t.io, .project = f.tmp.dir, .env = &f.env, .flags = &.{} }, .config_dir = null };
         f.selection = .{ .settings = &f.adapter, .launch = &f.launch, .saved_key = false };
     }
     fn a(f: *Fixture) std.mem.Allocator {
@@ -38,7 +38,7 @@ const Fixture = struct {
         try f.tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = data });
     }
     fn start(f: *Fixture) !void {
-        f.launch = try config.resolve(f.a(), t.io, f.tmp.dir, &f.env, f.adapter.flags, .run);
+        f.launch = try config.resolve(f.a(), t.io, f.tmp.dir, &f.env, f.adapter.source.flags, .run);
     }
     fn load(f: *Fixture) !Model.Catalog {
         const svc = f.selection.service();
@@ -70,7 +70,7 @@ test "selection layers: sorted union, bound budgets, explicit effort, zero versu
     );
     try f.write(project, "{\"model\":\"A\"}");
     try f.env.put("HANU_CONTEXT_WINDOW", "990");
-    f.adapter.flags = &.{ "--context-budget", "900", "--effort", "low" };
+    f.adapter.source.flags = &.{ "--context-budget", "900", "--effort", "low" };
     try f.start();
     const rows = (try f.load()).rows;
     try t.expectEqual(4, rows.len);
@@ -219,7 +219,7 @@ test "selection masks: User pair survives Project model, Project effort and flag
     try f.tmp.dir.deleteFile(t.io, project);
     try f.start();
     try t.expectEqualStrings("high", f.launch.settings.reasoning_effort);
-    f.adapter.flags = &.{ "--model", "A", "--effort", "low" };
+    f.adapter.source.flags = &.{ "--model", "A", "--effort", "low" };
     const flag = try f.choose("B", .high, true);
     try t.expect(flag.flag and !flag.project);
     try t.expectEqualStrings("B", flag.install.?.model);
@@ -369,10 +369,10 @@ test "selection unsupported override: save valid User pair without installing" {
     try t.expectEqualStrings(local, try f.bytes(project));
     try t.expectError(error.UnsupportedEffort, f.start());
     try f.tmp.dir.deleteFile(t.io, project);
-    f.adapter.flags = &.{ "--effort", "xhigh" };
+    f.adapter.source.flags = &.{ "--effort", "xhigh" };
     const flag = try f.choose("B", .low, true);
     try t.expect(flag.flag and flag.launch_error.? == error.UnsupportedEffort and flag.install.?.effort == .low);
-    f.adapter.flags = &.{};
+    f.adapter.source.flags = &.{};
     try f.start();
     try t.expectEqualStrings("B", f.launch.settings.model);
     try t.expectEqualStrings("low", f.launch.settings.reasoning_effort);
@@ -428,7 +428,7 @@ fn checkChoice(source: Override, field: Setting) !void {
     );
     const flags = [_]Text{ field.flag, field.value };
     switch (source) {
-        .flag => f.adapter.flags = &flags,
+        .flag => f.adapter.source.flags = &flags,
         .environment => try f.env.put(field.env, field.value),
         .project => try f.write(project, field.json),
         .none => {},
@@ -569,7 +569,7 @@ test "selection environment locks only the affected keys" {
     try t.expectEqualStrings("HANU_REASONING_EFFORT", blocked.env.?);
     try t.expectEqualStrings(original, try f.bytes(user));
     try t.expectEqual(.low, (try f.choose(null, .low, false)).install.?.effort);
-    f.adapter.flags = &.{ "--effort", "high" };
+    f.adapter.source.flags = &.{ "--effort", "high" };
     const flag = try f.choose(null, .low, true);
     try t.expect(flag.env == null and flag.flag and flag.install.?.effort == .low);
 }
@@ -587,7 +587,7 @@ test "a model of another provider asks for a restart, even at identical bases, a
     try f.write(catalog,
         \\{"version":1,"models":{"A":{},"one/A":{},"one/B":{},"two/A":{}}}
     );
-    f.adapter.flags = &.{ "--effort", "low", "--model", "one/A" };
+    f.adapter.source.flags = &.{ "--effort", "low", "--model", "one/A" };
     try f.start();
     const svc = f.selection.service();
     const current: rt.Selection = .{ .model = "one/A", .effort = .low };
@@ -631,7 +631,7 @@ test "each provider starts on its running or default model; one provider has no 
     }) |c| {
         try f.write(user, try f.a().print("{{{s}\"model\":\"{s}\",\"providers\":{{\"one\":{{\"base_url\":\"https://one.invalid\",\"api_key_env\":\"KEY\"}}}}}}", .{ c.flat, c.model }));
         try f.write(catalog, "{\"version\":1,\"models\":{\"one/C\":{},\"one/B\":{},\"one/A\":{}}}");
-        f.adapter.flags = &.{ "--model", c.on };
+        f.adapter.source.flags = &.{ "--model", c.on };
         try f.start();
         const svc = f.selection.service();
         const list = try svc.load(svc.ctx, f.a(), .{ .model = c.on, .effort = .low }, null, null);
@@ -694,9 +694,9 @@ test "another gateway passes the launch rules: base override, project prefix and
         if (!c[1]) try t.expectEqualStrings("BARE", result.no_key.?.variable);
         try f.write(user, two_gateways);
     }
-    f.adapter.flags = &.{ "--base-url", "https://flat.invalid" };
+    f.adapter.source.flags = &.{ "--base-url", "https://flat.invalid" };
     try t.expectError(error.ProviderBaseConflict, pick(svc, f.a(), current, "two/A"));
-    f.adapter.flags = &.{};
+    f.adapter.source.flags = &.{};
     // A project tied to the current gateway keeps its default there.
     try f.write(project, "{\"model\":\"one/B\"}");
     try t.expectError(error.InvalidConfig, pick(svc, f.a(), current, "two/A"));
@@ -724,7 +724,7 @@ test "only the launch it proposes decides about a model on another gateway" {
             \\{"version":1,"models":{"A":{"context_window":16000},"gw/B":{"context_window":8000}}}
         );
         try f.write(project, c.project);
-        f.adapter.flags = c.flags;
+        f.adapter.source.flags = c.flags;
         try f.start();
         try t.expect((try f.load()).rows[1].disabled == null);
         for ([_]bool{ false, true }, [_]bool{ c.session, c.default }) |save, starts| {

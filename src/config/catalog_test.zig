@@ -456,7 +456,7 @@ const Output = struct {
     @"error": ?Text,
 };
 
-fn query(a: std.mem.Allocator, route: config.Gateway, q: config.catalog.Query, code: u8) !Output {
+fn query(a: std.mem.Allocator, route: config.auth.Gateway, q: config.catalog.Query, code: u8) !Output {
     var out: Io.Writer.Allocating = .init(a);
     const r = try config.catalog.report(t.allocator, io, route, q, "hanu/test");
     defer r.arena.deinit();

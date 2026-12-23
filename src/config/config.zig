@@ -255,7 +255,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
         s.worker_base = env.get("HANU_BASE_URL") orelse return error.InvalidConfig;
     if (options.last) |last| {
         const explicit = s.sources[comptime keyIndex("model")] == .flag;
-        const prefix = s.providerOf(last.model);
+        const prefix = s.providers.prefix(last.model);
         if (!mem.eql(u8, prefix orelse "", last.provider orelse "")) {
             if (!explicit) {
                 if (!options.interactive) return error.ProviderRemoved;
@@ -272,10 +272,10 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     cli.id = s.model;
     const staged = if (options.preview) |p| p.options else ExplainOptions{};
     const selected = options.catalog_id orelse s.model;
-    const flat_detail = options.catalog_id != null and s.providerOf(selected) == null and s.providerName() == null;
+    const flat_detail = options.catalog_id != null and s.providers.prefix(selected) == null and s.providerName() == null;
     var trusted: models.Selection = .{
         .id = options.catalog_id orelse trusted_id,
-        .flat_fallback = if (flat_detail and s.providerOf(trusted_id) == null) trusted_id else null,
+        .flat_fallback = if (flat_detail and s.providers.prefix(trusted_id) == null) trusted_id else null,
         .providers = s.providers,
         .selected = selected,
         .user = if (capture_user) .empty else null,
@@ -333,7 +333,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     };
     // Unlisted flat IDs keep the configured flat API. Never borrow it across providers.
     if (options.catalog_id) |id| {
-        if (dir.contains(id) or s.providerName() != null or s.providerOf(id) != null) s.model = id;
+        if (dir.contains(id) or s.providerName() != null or s.providers.prefix(id) != null) s.model = id;
     }
     const entry = dir.get(s.model) orelse models.Entry{};
     const api = entry.transportApi();
@@ -355,15 +355,8 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     };
 }
 
-pub const Gateway = struct {
-    cfg: Config,
-    credential: auth.Credential,
-    aa_key: []const u8 = "",
-    worker: error{ InvalidConfig, SameWorkerKey }!auth.WorkerKey = .none,
-};
-
 /// Resolve a single destination and its secrets from one config/catalog snapshot.
-pub fn gateway(a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions, authenticate: bool) !Gateway {
+pub fn gateway(a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions, authenticate: bool) !auth.Gateway {
     const cfg = try resolve(a, io, project, env, flags, options);
     const credential: auth.Credential = if (authenticate) try auth.load(a, io, cfg, env) else .{};
     const s = cfg.settings;
@@ -432,7 +425,7 @@ fn targetText(a: Allocator, root: std.json.ObjectMap, key: schema.Key) !?[]const
 }
 
 fn valueText(a: Allocator, s: schema.Settings, comptime name: []const u8) ![]const u8 {
-    if (comptime mem.eql(u8, name, "providers")) return std.json.Stringify.valueAlloc(a, s.providers.keys(), .{});
+    if (comptime mem.eql(u8, name, "providers")) return std.json.Stringify.valueAlloc(a, s.providers.entries.keys(), .{});
     if (comptime mem.eql(u8, name, "mcp_servers")) return mcp.summary(a, s.mcp_servers);
     if (comptime mem.eql(u8, name, "extra_headers")) {
         var hidden: std.json.ObjectMap = .empty;
