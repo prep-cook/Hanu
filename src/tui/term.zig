@@ -186,13 +186,6 @@ pub fn dropInput() void {
     posix.tcsetattr(fd, .FLUSH, posix.tcgetattr(fd) catch return) catch {};
 }
 
-pub fn size(tty: *v.Tty) !v.Winsize {
-    var sz = try tty.getWinsize();
-    if (sz.cols == 0) sz.cols = 80;
-    if (sz.rows == 0) sz.rows = 24;
-    return sz;
-}
-
 pub fn init(io: Io, gpa: A, base: *std.process.Environ.Map) !v.Vaxis {
     var vx = try v.init(io, gpa, base, .{ .kitty_keyboard_flags = .{ .report_all_as_ctl_seqs = false, .report_text = false } });
     vx.sgr = .legacy; // Semicolon truecolor works on terminals that ignore vaxis's colon form.
@@ -332,7 +325,7 @@ pub fn Terminal(comptime App: type) type {
         }
 
         fn enter(s: *App, w: *Io.Writer) !void {
-            if (s.view.ui.fullscreen) try Frame.enter(s, w, try size(s.tty));
+            if (s.view.ui.fullscreen) try Frame.enter(s, w, try @import("frame.zig").ttySize(s.tty));
         }
 
         pub fn take(s: *App, comptime first: fn (*App, *Io.Writer) anyerror!void) !void {
@@ -368,7 +361,7 @@ pub fn Terminal(comptime App: type) type {
             const caret = if (s.view.ui.fullscreen) null else try s.awaitCaret(500);
             // A Ctrl+Z or a signal read while waiting wins.
             if (!s.held or s.quitting) return;
-            const sz = if (s.view.ui.fullscreen) null else try size(s.tty);
+            const sz = if (s.view.ui.fullscreen) null else try @import("frame.zig").ttySize(s.tty);
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             if (sz) |grid| try startRegion(s, grid, caret);

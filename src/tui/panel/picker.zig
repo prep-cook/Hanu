@@ -175,6 +175,17 @@ pub fn move(p: *Picker, n: usize, by: i64) void {
     p.sync(n);
 }
 
+pub fn navigate(p: *Picker, n: usize, cp: u21) bool {
+    if (ListCursor.delta(cp, p.list.page)) |by| p.move(n, by) else switch (cp) {
+        v.Key.home, v.Key.end => {
+            p.selected = if (cp == v.Key.home) 0 else n -| 1;
+            p.sync(n);
+        },
+        else => return false,
+    }
+    return true;
+}
+
 pub fn selectionRow(_: *const Picker, _: usize) ?Selection.Row {
     return null;
 }

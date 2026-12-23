@@ -134,48 +134,8 @@ pub fn agentsLines(a: A, width: u16, u: *const Usage, words: *const Words) ![]co
 }
 
 /// One model's responses on the current Session lineage.
-pub const Row = struct {
-    model: []const u8,
-    input: u64 = 0,
-    cached: u64 = 0,
-    output: u64 = 0,
-    /// The sum over the priced responses.
-    cost: u64 = 0,
-    requests: u64 = 0,
-    priced: u64 = 0,
-    estimated: bool = false,
-
-    pub fn get(rows: *std.ArrayList(Row), a: A, model: []const u8) !*Row {
-        for (rows.items) |*r| if (mem.eql(u8, r.model, model)) return r;
-        try rows.ensureUnusedCapacity(a, 1);
-        rows.appendAssumeCapacity(.{ .model = try a.dupe(u8, model) });
-        return &rows.items[rows.items.len - 1];
-    }
-
-    pub fn clear(rows: *std.ArrayList(Row), a: A) void {
-        for (rows.items) |r| a.free(r.model);
-        rows.clearRetainingCapacity();
-    }
-
-    pub fn add(r: *Row, u: m.MeterSnapshot) void {
-        r.input +|= u.input;
-        r.cached +|= u.cached;
-        r.output +|= u.output;
-        r.requests += 1;
-        if (u.cost_microusd) |c| {
-            r.cost +|= c;
-            r.priced += 1;
-            r.estimated = r.estimated or u.cost_estimated;
-        }
-    }
-
-    pub fn unpriced(r: Row) bool {
-        return r.priced < r.requests;
-    }
-};
-
 /// The Session view: `meter` is the view's budget usage, the footer's numbers.
-pub fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, rows: []const Row, words: *const Words) ![]const Line {
+pub fn sessionLines(a: A, width: u16, meter: m.MeterSnapshot, rows: []const report.Row, words: *const Words) ![]const Line {
     var l: Lines = .{ .a = a };
     try l.say(words.session, .muted);
     if (meter.turn == 0) {

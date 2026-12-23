@@ -652,7 +652,7 @@ fn matches(s: *const Setup, a: A) ![]const Model {
 fn paint(s: *Setup, a: A) !void {
     const vx = s.terminal;
     const w = s.tty.writer();
-    const sz = try term.size(s.tty);
+    const sz = try @import("frame.zig").ttySize(s.tty);
     if (sz.cols != vx.screen.width or sz.rows != vx.screen.height) try vx.resize(s.a, w, sz);
     const win = vx.window();
     win.hideCursor();
@@ -696,7 +696,7 @@ const Page = struct {
         const pal = p.pal;
         const line = if (on) pal.accent else pal.muted;
         const last = p.w.width -| 3;
-        pal.fill(p.w, p.y, 2, last, kit.glyph.rule, .{ .fg = line });
+        kit.rule(pal, p.w.child(.{ .x_off = 2, .y_off = p.y, .width = last -| 2, .height = 1 }), 0, line, &.{});
         _ = p.write(2, ends[0], line);
         _ = p.write(last, ends[1], line);
         if (label.len != 0) _ = p.write(p.write(p.write(3, " ", line), label, if (on) pal.text else pal.subtle), " ", line);
@@ -704,11 +704,11 @@ const Page = struct {
     }
 
     fn top(p: *Page, label: Text, on: bool) void {
-        p.border(.{ kit.glyph.rise_end, kit.glyph.fall_start }, label, on);
+        p.border(.{ kit.glyph.top_left, kit.glyph.top_right }, label, on);
     }
 
     fn bottom(p: *Page, on: bool) void {
-        p.border(.{ kit.glyph.fall_end, kit.glyph.rise_start }, "", on);
+        p.border(.{ kit.glyph.bottom_left, kit.glyph.bottom_right }, "", on);
     }
 
     /// The inside of a box row, between its borders.
@@ -806,7 +806,7 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
     var x: u16 = 2;
     for (words.steps, 0..) |name, i| {
         const at = @backingInt(s.step);
-        if (i != 0) x = p.write(x, " ── ", pal.muted);
+        if (i != 0) x = p.write(x, " " ++ kit.glyph.rule ++ kit.glyph.rule ++ " ", pal.muted);
         const icon, const colour = if (i < at) .{ kit.glyph.ok, pal.success } else if (i == at) .{ kit.glyph.call, pal.warning } else .{ kit.glyph.queued, pal.muted };
         x = p.write(p.write(x, icon, colour), " ", pal.muted);
         x = pal.write(w, p.y, x, name, .{ .fg = if (i < at) pal.subtle else if (i == at) pal.text else pal.muted, .bold = i == at });

@@ -60,17 +60,15 @@ pub fn render(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *cons
             hint = if (c.mode == .connect) w.key_hint else if (n.fieldAt(c.focus) == .efforts) w.efforts_hint else "";
         },
         .restart => {
-            if (height >= 4) {
-                _ = pal.write(area, 0, 0, w.restart_hint, .{ .fg = pal.subtle });
-                for (w.restart_choices, 0..) |label, i| {
-                    const active = i == @intFromBool(n.restart);
-                    const y: u16 = @intCast(i + 2);
-                    if (hits) |map| map.add(area, y, 0, area.width, .{ .codepoint = if (i == 0) v.Key.up else v.Key.down }, c.target());
-                    const bg = kit.listRow(pal, kit.panel(win), y + 4, active, .default);
-                    _ = pal.write(area, y, 0, label, .{ .fg = if (active) pal.focus else pal.text, .bold = active, .bg = bg });
-                }
-                n.visible = true;
-            } else hint = words.picker.small;
+            _ = pal.write(area, 0, 0, w.restart_hint, .{ .fg = pal.subtle });
+            for (w.restart_choices, 0..) |label, i| {
+                const active = i == @intFromBool(n.restart);
+                const y: u16 = @intCast(i + 2);
+                if (hits) |map| map.add(area, y, 0, area.width, .{ .codepoint = if (i == 0) v.Key.up else v.Key.down }, c.target());
+                const bg = kit.listRow(pal, kit.panel(win), y + 4, active, .default);
+                _ = pal.write(area, y, 0, label, .{ .fg = if (active) pal.focus else pal.text, .bold = active, .bg = bg });
+            }
+            n.visible = true;
         },
         .partial => {
             _ = pal.write(area, 0, 0, try a.print("{s}: {s}", .{ w.written, c.partial }), .{ .fg = pal.warning });
@@ -242,7 +240,7 @@ fn fields(c: *Config, a: A, win: v.Window, pal: *const Palette, words: *const i1
             if (hits) |map| map.item(value, 0, false, base.pick(.focus, i));
         }
         if (if (model) n.fieldAt(i) == .provider else control == .provider or control == .api) {
-            const providers = std.enums.values(Net.Provider);
+            const providers = std.enums.values(@import("../model_choice.zig").Provider);
             var items: [providers.len]Text = undefined;
             for (providers, &items) |p, *item| item.* = p.label();
             try choices(a, value, pal, active and !n.choosing, &items, @backingInt(if (model) n.api else n.provider), hits, base);

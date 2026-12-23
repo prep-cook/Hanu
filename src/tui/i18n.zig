@@ -87,6 +87,10 @@ fn count(text: []const u8, word: []const u8) usize {
 /// A translation with another number of /help rows fails on its first entry.
 fn mismatch(comptime en: Strings, comptime tr: Strings) ?[]const u8 {
     @setEvalBranchQuota(4000);
+    for (en.help.groups, tr.help.groups) |source, translated| {
+        if (source.rows.len != translated.rows.len) return source.title;
+    }
+    if (en.help.fullscreen.len != tr.help.fullscreen.len) return en.help_title;
     const sources = comptime entries(en);
     const texts = comptime entries(tr);
     if (sources.len != texts.len) return sources[0];
@@ -141,9 +145,14 @@ test "a translation that drops a key, a letter key, a line or a /help row, or re
         key.help.groups[0].rows = &rows;
         var short = tw;
         short.help.groups[1].rows = tw.help.groups[1].rows[1..];
+        // Same flattened length, wrong group boundaries.
+        var regrouped = tw;
+        const first = tw.help.groups[0].rows;
+        regrouped.help.groups[0].rows = first[0 .. first.len - 1];
+        regrouped.help.groups[1].rows = first[first.len - 1 ..] ++ tw.help.groups[1].rows;
         var command = tw;
         command.about.cost = swap(tw.about.cost, "/usage", "/usage-extra");
-        break :blk [_]Strings{ arrows, letter, line, key, short, command };
+        break :blk [_]Strings{ arrows, letter, line, key, short, regrouped, command };
     };
     inline for (wrong, 0..) |tr, i| if (mismatch(comptime of(.en).*, tr) == null) {
         std.debug.print("wrong translation {d} passed\n", .{i});
@@ -211,5 +220,22 @@ test "/help shows the paste label as the composer draws it" {
             found = found or std.mem.startsWith(u8, row.about, label);
         };
         try t.expect(found);
+    }
+}
+
+test "time, display mode and viewer source have independent Chinese meanings" {
+    const t = std.testing;
+    const en = of(.en);
+    try t.expectEqualStrings(en.sessions.now, en.viewer.now);
+    try t.expectEqualStrings(en.tui.modes.default, en.viewer.inline_badge);
+    for ([_]Language{ .@"zh-CN", .@"zh-TW" }, [_][4][]const u8{
+        .{ "刚刚", "当前", "行内", "内嵌" },
+        .{ "剛剛", "目前", "行內", "內嵌" },
+    }) |lang, expected| {
+        const words = of(lang);
+        try t.expectEqualStrings(expected[0], words.sessions.now);
+        try t.expectEqualStrings(expected[1], words.viewer.now);
+        try t.expectEqualStrings(expected[2], words.tui.modes.default);
+        try t.expectEqualStrings(expected[3], words.viewer.inline_badge);
     }
 }

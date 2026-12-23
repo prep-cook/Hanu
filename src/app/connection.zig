@@ -25,25 +25,25 @@ pub const Context = struct {
     flags: []const Text,
 };
 
-pub fn api(p: Net.Provider) transport.Api {
+pub fn api(p: Choice.Provider) transport.Api {
     return switch (p) {
         .responses => .responses,
         .messages => .messages,
         inline else => |v| .{ .chat_completions = @field(transport.Profile, @tagName(v)) },
     };
 }
-pub fn kind(p: transport.Api) Net.Provider {
+pub fn kind(p: transport.Api) Choice.Provider {
     return switch (p) {
         .responses => .responses,
         .messages => .messages,
         .chat_completions => |profile| switch (profile) {
-            inline else => |v| @field(Net.Provider, @tagName(v)),
+            inline else => |v| @field(Choice.Provider, @tagName(v)),
         },
     };
 }
 
-pub fn fields(a: A, id: Text, entry: models.Entry) !Net.Fields {
-    var out = Net.Fields.initFill("");
+pub fn fields(a: A, id: Text, entry: models.Entry) !Choice.Fields {
+    var out = Choice.Fields.initFill("");
     out.set(.id, id);
     if (entry.context_window) |v| out.set(.context_window, try a.print("{d}", .{v}));
     if (entry.max_tokens) |v| out.set(.max_tokens, try a.print("{d}", .{v}));
@@ -72,7 +72,7 @@ fn catalogPatch(a: A, inputs: *const config.Inputs, target: files.Target, p: Net
     var patch: models.Patch = .{ .id = id, .add = p.add };
     if (entry == null or p.provider != kind(old.transportApi()) or (target == .user and source.api == null and old.api != null)) patch.api = api(p.provider);
     inline for (std.enums.values(models.Patch.Field)) |field| {
-        const f = @field(Net.Field, @tagName(field));
+        const f = @field(Choice.Field, @tagName(field));
         const value = p.values.get(f);
         if (!eql(u8, before.get(f), value)) {
             patch.fields.set(field, value);
@@ -104,7 +104,7 @@ fn catalog(state: *Net.State, a: A, inputs: *const config.Inputs, s: schema.Sett
         };
     }
     state.models = rows;
-    inline for (std.enums.values(Net.Provider)) |p| {
+    inline for (std.enums.values(Choice.Provider)) |p| {
         const tag = comptime @tagName(api(p));
         state.allowed.set(p, (models.Entry{ .api = @field(models.Api, tag) }).allowedEfforts());
     }
@@ -266,7 +266,7 @@ fn checkReflection(store: config.credentials.Store, secrets: transport.Secrets, 
 fn describe(tmp: A, a: A, cfg: config.Config, store: config.credentials.Store, key: Key, bound: bool) !Net.State {
     const s = cfg.settings;
     var state: Net.State = .{ .provider = kind(cfg.api), .name = try a.dupe(u8, s.providerName() orelse "") };
-    for (std.enums.values(Net.Provider)) |k| if (store.has(s.providerName(), api(k))) {
+    for (std.enums.values(Choice.Provider)) |k| if (store.has(s.providerName(), api(k))) {
         state.saved.insert(k);
     };
     // Never render a credential as part of the reviewed route. Reject a

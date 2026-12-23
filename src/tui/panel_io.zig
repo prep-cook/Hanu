@@ -89,7 +89,7 @@ pub fn PanelIO(comptime App: type) type {
                 defer s.view.mutex.unlock(s.io);
                 s.closeOverlay();
                 s.overlay = .{ .sessions = list };
-                break :blk s.opened.fetchAdd(1, .monotonic) + 1;
+                break :blk s.opened.load(.monotonic);
             };
             // An earlier probe is not waited for: the 2 s bound ends it, and closing
             // its picker makes it drop what it finds.
@@ -164,7 +164,7 @@ pub fn PanelIO(comptime App: type) type {
                 const o = if (s.overlay) |*o| o else return null;
                 if (o.* != .model or req.model == null or o.model.form.row().gateway == null) return null;
             }
-            return @import("commands.zig").Commands(App).unsettled(s);
+            return s.unsettled();
         }
 
         pub fn modelAction(s: *App, a: A, opening: u64, req: Choice.Choice) void {
@@ -234,8 +234,7 @@ pub fn PanelIO(comptime App: type) type {
             const opening = blk: {
                 s.readers.lockUncancelable(s.io);
                 defer s.readers.unlock(s.io);
-                s.stats_load.cancel(s.io);
-                s.agents_load.cancel(s.io);
+                cancelReaders(s);
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 s.closeOverlay();
@@ -325,8 +324,7 @@ pub fn PanelIO(comptime App: type) type {
                 };
             };
             errdefer next.deinit(s.a);
-            s.stats_load.cancel(s.io);
-            s.agents_load.cancel(s.io);
+            cancelReaders(s);
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             s.loan = null;
@@ -340,13 +338,18 @@ pub fn PanelIO(comptime App: type) type {
             return s.opened.load(.monotonic) == opening and s.overlay != null and s.overlay.? == .settings;
         }
 
+        /// Under readers, outside view.mutex.
+        pub fn cancelReaders(s: *App) void {
+            s.stats_load.cancel(s.io);
+            s.agents_load.cancel(s.io);
+        }
+
         /// Cancel and join the settings readers. Never under view.mutex: a reader
         /// takes it to deliver.
         pub fn stopReaders(s: *App) void {
             s.readers.lockUncancelable(s.io);
             defer s.readers.unlock(s.io);
-            s.stats_load.cancel(s.io);
-            s.agents_load.cancel(s.io);
+            cancelReaders(s);
         }
 
         /// Hand a reader's result, Stats or Agents, to the open settings panel, which
@@ -455,7 +458,7 @@ pub fn PanelIO(comptime App: type) type {
                 .none, .close => {},
                 .open => |p| try choose(s, p),
                 .rename => |r| try renameSession(s, r.pick, r.name),
-                .scope => |f| try rescope(s, f),
+                .scope => |f| try reload(s, f.range != .directory, .{ .scope = f }),
                 .preview => |p| try startPreview(s, p),
             }
         }
@@ -564,21 +567,34 @@ pub fn PanelIO(comptime App: type) type {
             return tv;
         }
 
-        /// Ctrl+A or Ctrl+W in /resume: read the sessions again for `f`, keeping the search.
-        fn rescope(s: *App, f: Index.Filter) !void {
-            var fresh = (try readSessions(s, f.range != .directory)) orelse return;
-            var owned = true;
-            defer if (owned) fresh.deinit();
+        const Refresh = union(enum) {
+            scope: Index.Filter,
+            refused: struct { pick: Sessions.Pick, why: Index.State },
+        };
+
+        /// Read outside the lock; preserve the filter and chosen identity on replacement.
+        fn reload(s: *App, every: bool, change: Refresh) !void {
+            var fresh = (try readSessions(s, every)) orelse return;
+            defer fresh.deinit();
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             const old = sessionList(s) orelse return;
-            fresh.index.filter = f;
+            fresh.index.filter = if (change == .scope) change.scope else old.index.filter;
             try fresh.index.keep(fresh.arena.allocator(), &old.index);
             try fresh.search(old.query.text());
-            if (old.index.chosen()) |e| _ = fresh.index.select(e.project, e.id);
-            old.deinit();
-            old.* = fresh;
-            owned = false;
+            if (change == .refused) {
+                const p = change.refused.pick;
+                const why = change.refused.why;
+                // If the session vanished, leave its disabled row in place.
+                if (fresh.refuse(p.project, p.id, why)) {
+                    std.mem.swap(Sessions, old, &fresh);
+                } else _ = old.refuse(p.project, p.id, why);
+                var buf: [160]u8 = undefined;
+                try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s}{s}", .{ old.words.cannot, why.refusal(old.words) }));
+            } else {
+                if (old.index.chosen()) |e| _ = fresh.index.select(e.project, e.id);
+                std.mem.swap(Sessions, old, &fresh);
+            }
         }
 
         /// Recheck the selected session, lock and project mapping before switching.
@@ -621,25 +637,7 @@ pub fn PanelIO(comptime App: type) type {
                 defer s.view.mutex.unlock(s.io);
                 break :blk (sessionList(s) orelse return).index.every;
             };
-            var fresh = (try readSessions(s, every)) orelse return;
-            var owned = true;
-            defer if (owned) fresh.deinit();
-            try s.view.mutex.lock(s.io);
-            defer s.view.mutex.unlock(s.io);
-            const old = sessionList(s) orelse return;
-            fresh.index.filter = old.index.filter;
-            try fresh.index.keep(fresh.arena.allocator(), &old.index);
-            try fresh.search(old.query.text());
-            if (fresh.refuse(p.project, p.id, why)) {
-                old.deinit();
-                old.* = fresh;
-                owned = false;
-            } else {
-                // Removed or renamed out of the filter: leave its disabled row in place.
-                _ = old.refuse(p.project, p.id, why);
-            }
-            var buf: [160]u8 = undefined;
-            try s.view.showFeedback(try std.fmt.bufPrint(&buf, "{s}{s}", .{ old.words.cannot, why.refusal(old.words) }));
+            try reload(s, every, .{ .refused = .{ .pick = p, .why = why } });
         }
 
         /// Ctrl+R in /resume: name `p` under its journal lock, so a session another

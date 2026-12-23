@@ -27,7 +27,7 @@ fn hinted(hint: config.files.Hint) schema.ResolveOptions {
 }
 
 const default_variable = (schema.Settings{}).api_key_env;
-const services = std.EnumArray(Setup.Service, struct { Net.Provider, Text, Text }).init(.{
+const services = std.EnumArray(Setup.Service, struct { tui.ModelChoice.Provider, Text, Text }).init(.{
     .openai = .{ .responses, "https://api.openai.com/v1", "OPENAI_API_KEY" },
     .anthropic = .{ .messages, "https://api.anthropic.com", "ANTHROPIC_API_KEY" },
     .deepseek = .{ .deepseek, "https://api.deepseek.com", "DEEPSEEK_API_KEY" },

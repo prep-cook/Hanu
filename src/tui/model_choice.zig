@@ -5,11 +5,38 @@ const rt = @import("hanu_runtime");
 const Text = []const u8;
 const A = std.mem.Allocator;
 
-const Connection = @import("panel/connection.zig");
+pub const Provider = enum {
+    responses,
+    deepseek,
+    glm,
+    kimi,
+    messages,
+
+    pub fn label(p: Provider) Text {
+        return switch (p) {
+            .responses => "Responses",
+            .deepseek => "DeepSeek",
+            .glm => "GLM",
+            .kimi => "Kimi",
+            .messages => "Claude Messages",
+        };
+    }
+};
+
+pub const Field = enum { id, provider, efforts, default_effort, context_window, max_tokens, input, output, cached_input, cache_write };
+pub const Fields = std.EnumArray(Field, Text);
+
+/// Characters forbidden in editable destinations and unsafe in model labels.
+pub fn unsafeCodepoint(cp: u21) bool {
+    return m.isControlOrLineBreak(cp) or switch (cp) {
+        0x061c, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x2069, 0x273b => true,
+        else => false,
+    };
+}
 
 pub const Row = struct {
-    provider: Connection.Provider = .responses,
-    fields: Connection.Fields = .initFill(""),
+    provider: Provider = .responses,
+    fields: Fields = .initFill(""),
     model: Text,
     notes: ?Text,
     levels: std.EnumSet(m.Effort),

@@ -433,7 +433,7 @@ pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row:
         if (n == 0) continue;
         if (col >= w.width) break;
         if (n > w.width - col) {
-            w.writeCell(col, y, .{ .char = .{ .grapheme = "…", .width = 1 }, .style = style });
+            w.writeCell(col, y, .{ .char = .{ .grapheme = theme.ellipsis, .width = 1 }, .style = style });
             break;
         }
         const link: Hyperlink = if (links) |ctx| scan.at(ctx, s, row.start + g.start, row.end) else .{};

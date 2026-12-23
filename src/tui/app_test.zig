@@ -37,7 +37,10 @@ const Terminal = @import("term.zig").Terminal(App);
 test {
     _ = @import("panel/overlays_test.zig");
     _ = @import("cells_test.zig");
-    _ = @import("region.zig");
+    _ = @import("region_test.zig");
+    _ = @import("panel/config_test.zig");
+    _ = @import("panel/connection_test.zig");
+    _ = @import("glyph_guard_test.zig");
     _ = @import("slash.zig");
     _ = @import("ui.zig");
     _ = @import("render_text.zig");
@@ -307,6 +310,68 @@ test "Tab completion of recalled input discards the stashed draft" {
     try s.decoder.feed(&s, "draft\x1b[A\t\x1b[B");
     try std.testing.expectEqualStrings("/theme", s.editor.bytes.items);
     try std.testing.expect(s.editor.draft == null);
+}
+
+test "a chat key cannot replace an intervening panel or reopen after a generation change" {
+    const t = std.testing;
+    const Interleave = struct {
+        app: *App,
+        change: enum { reopened, occupied, replaced },
+        called: bool = false,
+
+        fn now(ptr: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            const s = self.app;
+            // The TTY samples the editor clock after releasing the modal dispatch lock.
+            if (self.called or !s.view.mutex.tryLock()) @panic("expected exactly one unlocked editor clock sample");
+            defer s.view.mutex.unlock(t.io);
+            self.called = true;
+            if (self.change != .occupied) s.closeOverlay();
+            if (self.change != .reopened) s.overlay = .{ .help = .{} };
+            return clock.now(t.io);
+        }
+    };
+    var ops = t.io.vtable.*;
+    ops.now = Interleave.now;
+    for ([_]v.Key{ kit.ctrl('o'), kit.ctrl('t'), .{ .codepoint = v.Key.page_up }, .{ .codepoint = v.Key.home } }) |key| {
+        for (std.enums.values(@FieldType(Interleave, "change"))) |change| {
+            var s = testApp(undefined);
+            defer s.view.deinit();
+            defer s.editor.deinit(s.a);
+            defer s.closeOverlay();
+            s.region.rows = 8;
+            s.region.cols = 24;
+            s.view.ui.transcript.anchor = .{ .block = 7 };
+            s.view.ui.progress.anchor = .{ .block = 9 };
+            var gap: Interleave = .{ .app = &s, .change = change };
+            s.io = .{ .vtable = &ops, .userdata = &gap };
+            try s.event(.{ .key = .{ .k = key, .pasted = false } });
+            try t.expect(gap.called);
+            try t.expectEqual(@as(u64, @intFromBool(change != .occupied)), s.opened.load(.monotonic));
+            if (change == .reopened) try t.expect(s.overlay == null) else try t.expect(s.overlay != null and s.overlay.? == .help);
+            try t.expect(s.view.ui.transcript.anchor != null and s.view.ui.transcript.anchor.?.block == 7);
+            try t.expect(s.view.ui.progress.anchor != null and s.view.ui.progress.anchor.?.block == 9);
+        }
+    }
+}
+
+test "only an actual inline panel opening advances the generation" {
+    const t = std.testing;
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    defer s.closeOverlay();
+    s.region.rows = 8;
+    s.region.cols = 24;
+    try s.decoder.feed(&s, "\x1b[F\x1b[6~");
+    try t.expectEqual(0, s.opened.load(.monotonic));
+    for ([_][]const u8{ "\x0f", "\x14", "\x1b[H", "\x1b[5~" }) |bytes| {
+        const before = s.opened.load(.monotonic);
+        try s.decoder.feed(&s, bytes);
+        try t.expect(s.overlay != null);
+        try t.expectEqual(before + 1, s.opened.load(.monotonic));
+        s.closeOverlay();
+    }
 }
 
 test "Home and PgUp with an empty draft open the viewer; with a draft Home and End move in the line" {
@@ -6352,7 +6417,7 @@ test "only Enter in the editor runs `!`; a leading space, a hidden paste, a queu
     // It is out of a later cancel's reach, and /tui must not lose it.
     projection.dropUnpublished(&s.view);
     try t.expectEqual(.bash, s.view.blocks.items[s.view.blocks.items.len - 1].kind);
-    try t.expectEqualStrings(i18n.of(.en).shell.unsent, (try Commands.unsettled(&s)).?);
+    try t.expectEqualStrings(i18n.of(.en).shell.unsent, (try s.unsettled()).?);
     // Nor may a restart from /config.
     s.overlay = .{ .settings = .{ .tab = .config } };
     const config = &s.overlay.?.settings.config;

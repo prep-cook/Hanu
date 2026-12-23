@@ -9,7 +9,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;
 const Agents = Usage.Agents;
-const Row = Usage.Row;
+const Row = @import("report.zig").Row;
 const Settings = @import("settings.zig");
 const Stats = @import("stats.zig");
 const Tab = Settings.Tab;
@@ -673,7 +673,7 @@ test "settings cell goldens at 120x40 and 60x20, all languages, both Usage views
         .{ .lang = .@"zh-CN", .tabs = "  状态 · 配置 · 用量 · 统计", .key = "  密钥        env DEMO_KEY", .servers = "  MCP 服务器  无", .modes = "  会话 · 子智能体", .machine = "  本机 · 全部" },
     }) |gold| for ([_]u16{ 120, 60, 120 }) |cols| {
         const win = try testWindow(a, cols, if (cols == 60) 20 else 40);
-        const input: Settings.Input = .{
+        const input: @import("status.zig").Input = .{
             .lang = gold.lang,
             .version = "1.0",
             .name = "工作",
@@ -762,7 +762,7 @@ test "Usage scrolls past wrapped rows at 60x20 without moving either tab bar" {
     const w = try testWindow(a, 60, 20);
     var rows: [11]Row = @splat(.{ .model = "long-model-name-that-needs-another-line", .requests = 1, .priced = 1 });
     rows[10].model = "last";
-    const input: Settings.Input = .{ .rows = &rows, .meter = .{ .turn = rows.len, .cost_microusd = 0 } };
+    const input: @import("status.zig").Input = .{ .rows = &rows, .meter = .{ .turn = rows.len, .cost_microusd = 0 } };
     try panel.render(a, w, theme.palette(.main), input);
     try testing.expect(!has(try screenText(a, w), "  last "));
     _ = panel.key(.{ .codepoint = v.Key.end }, false);
@@ -780,7 +780,7 @@ test "Status sanitizes and wraps by grapheme, stacks at 20 and keeps the active 
     const a = ar.allocator();
     const pal = theme.palette(.main);
     var panel: Settings = .{};
-    const input: Settings.Input = .{ .model = "\x1b[31m模型測試e\u{301}模型測試\x1b[0m" };
+    const input: @import("status.zig").Input = .{ .model = "\x1b[31m模型測試e\u{301}模型測試\x1b[0m" };
     const w = try testWindow(a, 30, 20);
     try panel.render(a, w, pal, input);
     try testing.expectEqualStrings("  Model            模型測試e\u{301}", try rowText(a, w, 6));

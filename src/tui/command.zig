@@ -5,6 +5,7 @@ const v = @import("vaxis");
 const Doc = @import("render_text.zig");
 const proto = @import("term_proto");
 const theme = @import("theme.zig");
+const kit = @import("ui.zig");
 const mem = std.mem;
 const A = mem.Allocator;
 
@@ -34,7 +35,7 @@ fn shortPath(a: A, path: []const u8, cwd: []const u8, home: []const u8, cols: u1
         if (width < cols) return a.print("…{s}", .{leaf[g.start..]});
         width -|= v.gwidth.gwidth(g.bytes(leaf), .unicode);
     }
-    return "…";
+    return kit.glyph.ellipsis;
 }
 
 fn printRange(word: []const u8) bool {
@@ -128,8 +129,7 @@ fn describe(a: A, line: []const u8, cwd: []const u8, home: []const u8, cols: u16
 }
 
 pub fn literal(a: A, cmd: []const u8) ![]const u8 {
-    var n = @min(cmd.len, 1024);
-    while (n > 0 and n < cmd.len and cmd[n] & 0xc0 == 0x80) n -= 1;
+    const n = @import("hanu_model").utf8PrefixEnd(cmd, 1024);
     var line = mem.sliceTo(cmd[0..n], '\n');
     for ([_][]const u8{ "\u{2028}", "\u{2029}" }) |sep| if (mem.find(u8, line, sep)) |i| {
         line = line[0..i];
@@ -144,14 +144,7 @@ pub fn preview(a: A, cmd: []const u8, cwd: []const u8, home: []const u8, cols: u
     if (cols == 0) return "";
     const raw = try literal(a, cmd);
     const text = if (cmd.len <= 1024 and simple(cmd) and mem.eql(u8, mem.trimStart(u8, cmd, " "), raw)) try describe(a, raw, cwd, home, cols) else raw;
-    if (theme.width(text) <= cols) return text;
-    var x: u16 = 0;
-    var it = v.unicode.graphemeIterator(text);
-    while (it.next()) |g| {
-        x += v.gwidth.gwidth(g.bytes(text), .unicode);
-        if (x >= cols) return a.print("{s}…", .{text[0..g.start]});
-    }
-    return text;
+    return kit.cut(a, text, cols);
 }
 
 pub fn hc(a: A, text: []const u8) !?[]const u8 {

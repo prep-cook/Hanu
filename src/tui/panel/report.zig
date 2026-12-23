@@ -7,9 +7,48 @@ const Words = @import("../i18n.zig").Strings.Settings;
 const v = @import("vaxis");
 const m = @import("hanu_model");
 const Doc = @import("../render_text.zig");
-const Row = @import("usage.zig").Row;
 
 pub const Tone = enum { border, text, subtle, muted, accent, warning };
+
+pub const Row = struct {
+    model: []const u8,
+    input: u64 = 0,
+    cached: u64 = 0,
+    output: u64 = 0,
+    /// The sum over the priced responses.
+    cost: u64 = 0,
+    requests: u64 = 0,
+    priced: u64 = 0,
+    estimated: bool = false,
+
+    pub fn get(rows: *std.ArrayList(Row), a: A, model: []const u8) !*Row {
+        for (rows.items) |*r| if (std.mem.eql(u8, r.model, model)) return r;
+        try rows.ensureUnusedCapacity(a, 1);
+        rows.appendAssumeCapacity(.{ .model = try a.dupe(u8, model) });
+        return &rows.items[rows.items.len - 1];
+    }
+
+    pub fn clear(rows: *std.ArrayList(Row), a: A) void {
+        for (rows.items) |r| a.free(r.model);
+        rows.clearRetainingCapacity();
+    }
+
+    pub fn add(r: *Row, u: m.MeterSnapshot) void {
+        r.input +|= u.input;
+        r.cached +|= u.cached;
+        r.output +|= u.output;
+        r.requests += 1;
+        if (u.cost_microusd) |c| {
+            r.cost +|= c;
+            r.priced += 1;
+            r.estimated = r.estimated or u.cost_estimated;
+        }
+    }
+
+    pub fn unpriced(r: Row) bool {
+        return r.priced < r.requests;
+    }
+};
 
 /// Text at column `x`, cut at column `end`.
 const Part = struct { x: u16, text: []const u8, tone: Tone = .text, end: ?u16 = null };

@@ -13,7 +13,21 @@ pub const Data = struct {
     session_effort: bool = false,
 };
 
-pub fn lines(a: std.mem.Allocator, width: u16, input: @import("settings.zig").Input) ![]const report.Line {
+pub const Input = struct {
+    hits: ?*@import("../hit.zig").Map = null,
+    lang: i18n.Language = .en,
+    version: []const u8 = "",
+    name: []const u8 = "",
+    id: []const u8 = "",
+    cwd: []const u8 = "",
+    model: []const u8 = "",
+    effort: []const u8 = "",
+    status: Data = .{},
+    meter: @import("hanu_model").MeterSnapshot = .{},
+    rows: []const report.Row = &.{},
+};
+
+pub fn lines(a: std.mem.Allocator, width: u16, input: Input) ![]const report.Line {
     const words = &i18n.of(input.lang).settings;
     const picker = &i18n.of(input.lang).picker;
     var out: report.Lines = .{ .a = a };

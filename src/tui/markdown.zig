@@ -6,6 +6,7 @@ const std = @import("std");
 const v = @import("vaxis");
 const units = @import("text_units.zig");
 const t = @import("theme.zig");
+const marks = @import("ui.zig").glyph;
 const media = @import("media.zig");
 const mem = std.mem;
 const A = mem.Allocator;
@@ -357,7 +358,7 @@ const Flow = struct {
                     if (g.start != 0) try l.add(span.part(x, span.text[0..g.start]));
                     var tail = g.start;
                     if (used == 0) {
-                        try l.add(span.part(x, "…"));
+                        try l.add(span.part(x, marks.ellipsis));
                         tail += g.bytes(span.text).len;
                         used = width;
                     }
@@ -439,14 +440,14 @@ fn codeLine(line: []const u8, diff: bool) Line {
             st.bg = .diff_del_bg;
         }
     }
-    return .{ .code = true, .marker = "│", .rail = true, .hang = 2, .accent = .border, .style = st };
+    return .{ .code = true, .marker = marks.gutter, .rail = true, .hang = 2, .accent = .border, .style = st };
 }
 
 fn ordinary(l: *Layout, start: usize, end: usize, s: []const u8) !void {
     const trim = mem.trim(u8, s, " ");
     if (mem.eql(u8, trim, "---") or mem.eql(u8, trim, "***") or mem.eql(u8, trim, "___")) {
         try l.begin(start, end);
-        return l.fill(0, l.width, "─", border_style);
+        return l.fill(0, l.width, marks.rule, border_style);
     }
     const left = mem.trimStart(u8, s, " ");
     const indent: u16 = @intCast(@min(s.len - left.len, l.width - 1));
@@ -527,8 +528,8 @@ pub fn lastCode(text: []const u8) ?[]const u8 {
 
 fn fence(l: *Layout, start: usize, end: usize, lang: ?[]const u8) !void {
     try l.begin(start, end);
-    try l.put(0, if (lang != null) "╭" else "╰", border_style);
-    try l.fill(1, l.width - 1, "─", border_style);
+    try l.put(0, if (lang != null) marks.top_left else marks.bottom_left, border_style);
+    try l.fill(1, l.width - 1, marks.rule, border_style);
     if (lang) |label| {
         if (label.len > 0 and l.width > 5) {
             try l.put(2, " ", border_style);
@@ -679,7 +680,7 @@ fn border(l: *Layout, off: usize, cols: []Column, pad: u16, symbols: [3][]const 
     var x: u16 = 1;
     for (cols, 0..) |c, i| {
         const n = c.width + 2 * pad;
-        try l.fill(x, n, "─", border_style);
+        try l.fill(x, n, marks.rule, border_style);
         x += n;
         try l.put(x, if (i + 1 == cols.len) symbols[2] else symbols[1], border_style);
         x += 1;
@@ -695,7 +696,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
     while (more) {
         more = false;
         try l.begin(off, off + line.len);
-        try l.add(.{ .x = 0, .text = "│", .style = border_style, .kind = .cell });
+        try l.add(.{ .x = 0, .text = marks.gutter, .style = border_style, .kind = .cell });
         var x: u16 = 1;
         for (cols, cells[0..cols.len]) |c, *cell| {
             const n = c.width + pad * 2;
@@ -711,7 +712,7 @@ fn tableRow(l: *Layout, off: usize, line: []const u8, cols: []Column, pad: u16, 
             for (l.parts.items[first..]) |*part| part.x += shift;
             more = more or cell.rest().len != 0;
             x += n;
-            try l.add(.{ .x = x, .text = "│", .style = border_style, .kind = .cell });
+            try l.add(.{ .x = x, .text = marks.gutter, .style = border_style, .kind = .cell });
             x += 1;
         }
     }
@@ -748,16 +749,16 @@ fn table(l: *Layout, start: usize, header: []const u8, pos: *usize) !bool {
     }
     const pad: u16 = @intFromBool(l.width >= count * 5 + 1);
     fit(cols, l.width - 1 - count * (1 + 2 * pad));
-    try l.border(start, cols, pad, .{ "╭", "┬", "╮" });
+    try l.border(start, cols, pad, .{ marks.top_left, "┬", marks.top_right });
     try l.tableRow(start, s[start .. pos.* - 1], cols, pad, true);
-    try l.border(pos.*, cols, pad, .{ "├", "┼", "┤" });
+    try l.border(pos.*, cols, pad, .{ "├", marks.axis, marks.tick });
     pos.* = body;
     while (pos.* < end) {
         const line = mem.sliceTo(s[pos.*..], '\n');
         try l.tableRow(pos.*, line, cols, pad, false);
         pos.* += line.len + 1;
     }
-    try l.border(end - 1, cols, pad, .{ "╰", "┴", "╯" });
+    try l.border(end - 1, cols, pad, .{ marks.bottom_left, "┴", marks.bottom_right });
     return true;
 }
 

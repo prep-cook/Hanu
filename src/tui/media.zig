@@ -5,6 +5,7 @@ const v = @import("vaxis");
 const t = @import("theme.zig");
 const kitty = @import("picture.zig");
 const Previews = @import("previews.zig");
+const marks = @import("ui.zig").glyph;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;
@@ -54,7 +55,7 @@ pub const Cache = struct {
         errdefer a.free(card.full);
         const name = Io.Dir.path.basename(path);
         card.label = if (card.pixels.len == 0)
-            try a.print("{s}{s}{s} (unavailable)", .{ alt, if (alt.len > 0) " · " else "", path })
+            try a.print("{s}{s}{s} (unavailable)", .{ alt, if (alt.len > 0) marks.sep else "", path })
         else
             try a.print("{s} · {d}×{d}", .{ if (alt.len > 0) alt else name, card.width, card.height });
         card.label_width = t.width(card.label);
@@ -261,9 +262,9 @@ pub const Card = struct {
         const edge = card.edgeAt(w);
         if (line == 0 or line > card.rows) {
             const top = line == 0;
-            pal.fill(w, y, 0, edge, "─", border);
-            _ = pal.write(w, y, 0, if (top) "╭" else "╰", border);
-            _ = pal.write(w, y, edge -| 1, if (top) "╮" else "╯", border);
+            pal.fill(w, y, 0, edge, marks.rule, border);
+            _ = pal.write(w, y, 0, if (top) marks.top_left else marks.bottom_left, border);
+            _ = pal.write(w, y, edge -| 1, if (top) marks.top_right else marks.bottom_right, border);
             if (top and edge > 6) {
                 const style: v.Style = .{ .fg = if (card.rows == 0) pal.muted else pal.accent };
                 const suffix = " (unavailable)";
@@ -277,8 +278,8 @@ pub const Card = struct {
             return;
         }
         pal.fill(w, y, 1, edge -| 1, " ", .{ .fg = pal.text, .bg = pal.tool_bg });
-        _ = pal.write(w, y, 0, "│", border);
-        _ = pal.write(w, y, edge -| 1, "│", border);
+        _ = pal.write(w, y, 0, marks.gutter, border);
+        _ = pal.write(w, y, edge -| 1, marks.gutter, border);
         if (edge < card.cols + 4) return;
         const left = (edge - card.cols) / 2;
         if (sharp) |s| if (try s.previews.image(s.gpa, card)) |id| {

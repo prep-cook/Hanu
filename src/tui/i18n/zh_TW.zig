@@ -425,7 +425,6 @@ pub const strings: Strings = .{
         .next = "下次工作階段生效",
         .user_only = "僅限使用者，切換到使用者設定",
         .env = "唯讀，來自環境變數",
-        .read_only = "唯讀，在設定檔編輯",
         .busy = "回合進行中，無法編輯或儲存",
         .invalid = "值無效，檢查此欄位和相關設定",
         .dirty = "先儲存或捨棄待處理的變更",

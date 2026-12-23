@@ -12,7 +12,7 @@ const i18n = @import("i18n.zig");
 const theme = @import("theme.zig");
 const cells = @import("cells.zig");
 const Popup = @import("slash.zig").Popup;
-const UsageRow = @import("panel/usage.zig").Row;
+const UsageRow = @import("panel/report.zig").Row;
 const Block = cells.Block;
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -138,7 +138,7 @@ stopping: std.AutoHashMapUnmanaged(m.task.Id, void) = .empty,
 
 // The owner publishes invalidations under mutex. Only the TTY consumes them;
 // an unpublished /resume preview has its own private View until handoff.
-changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close: ?Viewport.Surface = null } = .{},
+changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close: ?cells.Surface = null } = .{},
 ui: struct {
     /// Borrowed only while painting the real window.
     hits: ?*@import("hit.zig").Map = null,
@@ -442,7 +442,7 @@ pub fn invalidate(s: *View, index: usize) void {
     s.changes.first = @min(s.changes.first, index);
 }
 
-fn surface(s: *View, which: Viewport.Surface) *Viewport {
+fn surface(s: *View, which: cells.Surface) *Viewport {
     return switch (which) {
         .chat => &s.ui.chat,
         .transcript => &s.ui.transcript,

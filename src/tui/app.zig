@@ -232,6 +232,16 @@ pub fn reopen(s: *App, next: relaunch.Next) void {
     s.quitting = true;
 }
 
+/// Why this process cannot be replaced now, or null.
+pub fn unsettled(s: *App) !?[]const u8 {
+    const words = &i18n.of(s.view.lang).tui;
+    if (!try Worker.joinFinished(s) or s.worker != null) return words.turn;
+    if (s.engine.unsent.results.items.len != 0) return i18n.of(s.view.lang).shell.unsent;
+    if (s.engine.steered != 0 or s.engine.mail().tail != 0) return words.queued;
+    if (s.engine.readiness().pending != 0 or s.engine.canAutoWake()) return words.tasks;
+    return null;
+}
+
 pub fn busy(s: *const App) bool {
     return s.worker != null and !s.turn_ended.load(.acquire);
 }
@@ -302,7 +312,7 @@ pub fn event(s: *App, e: framing.Event) !void {
         if (s.hits) |hits| {
             const map = hits.current();
             if (s.held and map.len != 0 and (e.mouse.kind == .press or e.mouse.kind == .release)) {
-                const size = try term.size(s.tty);
+                const size = try @import("frame.zig").ttySize(s.tty);
                 if (map.width != size.cols or map.height != size.rows) hits.invalidate();
             }
             const press = hits.press;
@@ -310,9 +320,14 @@ pub fn event(s: *App, e: framing.Event) !void {
                 .pass => {},
                 .consume => {
                     // A drag that leaves a chat control selects from where it began.
-                    if ((s.overlay == null or s.overlay.? == .transcript) and e.mouse.kind == .drag) if (press) |start| {
-                        try Opener.mouseEvent(s, start);
-                        return Opener.mouseEvent(s, e.mouse);
+                    if (e.mouse.kind == .drag) if (press) |start| {
+                        try s.view.mutex.lock(s.io);
+                        const chat = s.overlay == null or s.overlay.? == .transcript;
+                        s.view.mutex.unlock(s.io);
+                        if (chat) {
+                            try Opener.mouseEvent(s, start);
+                            return Opener.mouseEvent(s, e.mouse);
+                        }
                     };
                     s.pointer = e.mouse;
                     return;
@@ -609,23 +624,24 @@ pub fn event(s: *App, e: framing.Event) !void {
                 .cancel => _ = try Worker.ctl(s, .cancel),
                 .complete => try Commands.complete(s),
                 .too_long => try s.notify(.editor_limit),
-                else => {
+                .page_up, .home, .page_down, .end, .thinking, .card => {
                     try s.view.mutex.lock(s.io);
                     defer s.view.mutex.unlock(s.io);
-                    switch (action) {
-                        .page_up, .home, .page_down, .end => if (s.view.ui.fullscreen) {
-                            try Frame.ensureTranscript(s);
-                            history.navigate(&s.view, &s.view.ui.chat, k.k.codepoint);
-                        } else if (action == .page_up or action == .home) {
-                            s.overlay = overlays.transcript(&s.view);
-                            try Frame.ensureTranscript(s);
-                            _ = try s.overlay.?.key(&s.view, k.k, false);
-                        },
-                        .thinking => s.overlay = overlays.progressView(&s.view),
-                        .card => if (s.view.ui.fullscreen and s.view.ui.pane == null) try toggleGroup(s, null) else {
-                            s.overlay = overlays.transcript(&s.view);
-                        },
-                        else => unreachable,
+                    // An observer may have replaced chat and even closed its panel again.
+                    if (s.opened.load(.monotonic) != opening or s.overlay != null) return;
+                    if (action == .thinking) {
+                        s.closeOverlay();
+                        s.overlay = overlays.progressView(&s.view);
+                    } else if (s.view.ui.fullscreen and (action != .card or s.view.ui.pane == null)) {
+                        if (action == .card) return toggleGroup(s, null);
+                        try Frame.ensureTranscript(s);
+                        history.navigate(&s.view, &s.view.ui.chat, k.k.codepoint);
+                    } else if (action == .card or action == .page_up or action == .home) {
+                        s.closeOverlay();
+                        s.overlay = overlays.transcript(&s.view);
+                        if (action == .card) return;
+                        try Frame.ensureTranscript(s);
+                        _ = try s.overlay.?.key(&s.view, k.k, false);
                     }
                 },
             }
@@ -637,7 +653,7 @@ pub fn event(s: *App, e: framing.Event) !void {
 
 pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     _ = frame.reset(.retain_capacity);
-    var size = try term.size(s.tty);
+    var size = try @import("frame.zig").ttySize(s.tty);
     // The picker's state is read only under the lock.
     const alternate = blk: {
         try s.view.mutex.lock(s.io);
@@ -1144,7 +1160,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     try projection.update(&app.view, .{ .cwd = engine.position().cwd });
     try projection.update(&app.view, .{ .status = .idle });
     // Layout supplies measured grapheme widths. Do not force an unqueried global terminal mode.
-    if (app.view.ui.fullscreen) try Frame.enter(&app, tty.writer(), try term.size(&tty));
+    if (app.view.ui.fullscreen) try Frame.enter(&app, tty.writer(), try @import("frame.zig").ttySize(&tty));
     try vx.enableDetectedFeatures(tty.writer());
     try vx.setBracketedPaste(tty.writer(), true);
     try tty.writer().writeAll("\x1b[?u");
@@ -1158,7 +1174,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         const caret = try app.awaitCaret(answer_ms);
         if (app.quitting) return;
         // After a Ctrl+Z read while waiting, the loop starts the region on `fg`.
-        if (app.held) try Terminal.startRegion(&app, try term.size(&tty), caret);
+        if (app.held) try Terminal.startRegion(&app, try @import("frame.zig").ttySize(&tty), caret);
     }
     // Lines logged since, as during the caret wait, follow the restored history.
     const late = try prefs.take_log(logs.allocator());

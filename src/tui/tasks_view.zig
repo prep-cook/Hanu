@@ -245,11 +245,8 @@ pub fn lastLine(a: A, dest: []u8, raw: []const u8) !void {
     const rows = lastRows(&one, raw);
     if (rows.len == 0) return;
     const piece = rows[0];
-    var d: Doc = .{};
-    try d.replace(a, piece);
-    const text = mem.trim(u8, mem.sliceTo(d.text.items, '\n'), " \t");
-    var stop = @min(text.len, dest.len);
-    while (stop > 0 and stop < text.len and text[stop] & 0xc0 == 0x80) stop -= 1;
+    const text = mem.trim(u8, try Doc.single(a, piece), " \t");
+    const stop = m.utf8PrefixEnd(text, dest.len);
     @memcpy(dest[0..stop], text[0..stop]);
 }
 
