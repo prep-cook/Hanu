@@ -58,16 +58,25 @@ In fullscreen mode, click a file name to read the file at the line in question. 
 
 <p align="center"><img src="docs/assets/reader.en.png" alt="Fullscreen chat on the left with underlined file names, and src/timer.zig open at line 17 on the right with the changed lines marked"></p>
 
-Click a picture's preview in fullscreen mode to see the picture itself on a full page. `/open chart.png` works in any mode. Terminals with Kitty graphics, such as kitty and Ghostty, show it sharply. Others show color blocks.
+Markdown files open laid out. Press `m` to switch to the source and back.
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="docs/assets/preview.en.png" alt="A chart in the chat as a blocky preview, with click to open in its title"></td>
+<td width="50%" valign="top"><img src="docs/assets/markdown.en.png" alt="README.md laid out: headings, a code block, a list and a table"></td>
+<td width="50%" valign="top"><img src="docs/assets/markdown-source.en.png" alt="The same file as source, with line numbers"></td>
+</tr>
+</table>
+
+Fullscreen chat shows the pictures in an answer. Click one to see it on a full page, or use `/open chart.png` in any mode. Terminals with Kitty graphics, such as kitty and Ghostty, show pictures sharply. Other terminals, and the chat outside fullscreen mode, show color blocks.
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/assets/preview.en.png" alt="A sharp chart in the chat, with click to open in its title"></td>
 <td width="50%" valign="top"><img src="docs/assets/picture.en.png" alt="The same chart on a full page, sharp enough to read every number"></td>
 </tr>
 </table>
 
-Inside tmux, the sharp picture also needs this line in `~/.tmux.conf`. Then run `tmux source-file ~/.tmux.conf`.
+Inside tmux, sharp pictures also need this line in `~/.tmux.conf`. Then run `tmux source-file ~/.tmux.conf`.
 
 ```tmux
 set -g allow-passthrough on

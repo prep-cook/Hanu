@@ -58,16 +58,25 @@ hanu setup                              # 修改外观、服务商、密钥或�
 
 <p align="center"><img src="docs/assets/reader.zh-CN.png" alt="左侧是全屏对话，文件名带下划线；右侧打开 src/timer.zig 第 17 行，修改的行已标出"></p>
 
-全屏模式下，点击图片预览即可整页查看原图。任何模式都可以用 `/open chart.png` 打开图片。支持 Kitty 图形协议的终端（如 kitty、Ghostty）显示清晰的原图，其他终端用色块显示。
+Markdown 文件打开后直接显示排版效果，按 `m` 可在排版效果和源码之间切换。
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="docs/assets/preview.zh-CN.png" alt="对话中的图表预览由色块拼成，标题提示点击打开"></td>
+<td width="50%" valign="top"><img src="docs/assets/markdown.zh-CN.png" alt="排版后的 README.md：标题、代码块、列表和表格"></td>
+<td width="50%" valign="top"><img src="docs/assets/markdown-source.zh-CN.png" alt="同一文件的源码，带行号"></td>
+</tr>
+</table>
+
+全屏对话会显示回答中的图片，点击即可整页查看；任何模式都可以用 `/open chart.png` 打开图片。支持 Kitty 图形协议的终端（如 kitty、Ghostty）显示清晰的图片；其他终端以及非全屏的对话用色块显示。
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/assets/preview.zh-CN.png" alt="对话中显示清晰的图表，标题提示点击打开"></td>
 <td width="50%" valign="top"><img src="docs/assets/picture.zh-CN.png" alt="同一张图表整页显示，每个数字都清晰可读"></td>
 </tr>
 </table>
 
-在 tmux 中查看清晰的原图，还须在 `~/.tmux.conf` 中加入下面这一行，然后执行 `tmux source-file ~/.tmux.conf`。
+在 tmux 中显示清晰的图片，还须在 `~/.tmux.conf` 中加入下面这一行，然后执行 `tmux source-file ~/.tmux.conf`。
 
 ```tmux
 set -g allow-passthrough on
