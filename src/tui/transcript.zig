@@ -321,6 +321,10 @@ fn top(s: *View, vp: *Viewport, total: usize, h: u16) usize {
     return limit;
 }
 
+pub fn pin(s: *View, vp: *Viewport) void {
+    if (vp.anchor == null and s.matchesLayout(vp)) moveTo(s, vp, vp.selection.port.top, std.math.maxInt(usize));
+}
+
 fn moveTo(s: *View, vp: *Viewport, offset: usize, bottom: usize) void {
     if (offset == bottom) {
         vp.anchor = null;

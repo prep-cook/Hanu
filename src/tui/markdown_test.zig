@@ -293,3 +293,40 @@ test "fence info and zero to three spaces agree in layout and lastCode" {
     try T.expectEqualStrings("╰", rowParts(&d, 4)[0].text);
     try T.expectEqual(.text, rowParts(&d, 6)[0].style.fg);
 }
+
+test "reader recognizes only paths in prose and inline code, including wrapped names" {
+    const check = std.testing;
+    const a = check.allocator;
+    var doc: @import("render_text.zig") = .{ .mode = .markdown };
+    defer doc.deinit(a);
+    const paths = [_][]const u8{ "lib/demo.zig:42", "./Makefile", "/opt/file.txt", "a/b-c.d", "~/dev/demo.c", "庫/來源.zig", "./第二" };
+    try doc.replace(a,
+        \\See (lib/demo.zig:42), `./Makefile`, /opt/file.txt. **a/b-c.d** ~/dev/demo.c 檔案：庫/來源.zig。另見 ./第二。
+        \\and/or 20.04/22.04 v1/x. top.zig /dev/null ../x/y.c dir/../x.go ./../secret ./name:0 a/b.h:-1 a/b.h:3a a/b.h:1:2
+        \\[a/link.py](src/label.py) https://example.org/src/a.zig `file:///a/b.c` ftp://foo/bar.c
+        \\```zig
+        \\src/fence.c
+        \\```
+        \\diff --git a/path.c b/path.c
+        \\--- a/path.c
+        \\+++ b/path.c
+        \\@@ -1 +1 @@
+        \\+ src/file.c
+    );
+    for ([_]u16{ 160, 6 }) |width| {
+        try doc.layout(a, width);
+        var i: usize = 0;
+        var size: usize = 0;
+        for (doc.parts.items) |p| if (p.file) |file| {
+            try check.expect(i < paths.len);
+            try check.expectEqualStrings(paths[i], file);
+            try check.expectEqualStrings(file[size..][0..p.text.len], p.text);
+            size += p.text.len;
+            if (size == file.len) {
+                size = 0;
+                i += 1;
+            }
+        };
+        try check.expectEqual(paths.len, i);
+    }
+}

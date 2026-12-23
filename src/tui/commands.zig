@@ -272,6 +272,8 @@ pub fn Commands(comptime App: type) type {
                 defer s.view.mutex.unlock(s.io);
                 s.closeOverlay();
                 s.overlay = .{ .help = .{} };
+            } else if (localArg(line, "/open")) |path| {
+                try PanelIO.openFile(s, path, null, s.opened.load(.monotonic));
             } else if (localArg(line, "/image")) |path| {
                 if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) return s.notify(.image_usage);
                 try s.view.mutex.lock(s.io);

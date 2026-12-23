@@ -277,7 +277,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 .pass => {},
                 .consume => {
                     // A drag that leaves a chat control selects from where it began.
-                    if (s.overlay == null and e.mouse.kind == .drag) if (press) |start| {
+                    if ((s.overlay == null or s.overlay.? == .transcript) and e.mouse.kind == .drag) if (press) |start| {
                         try Opener.mouseEvent(s, start);
                         return Opener.mouseEvent(s, e.mouse);
                     };
@@ -371,7 +371,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     const hits = s.hits.?;
                     hits.invalidate(); // no second activation before a new paint
                     if (hits.current().opening != s.opened.load(.monotonic)) return;
-                    if (s.overlay) |*o| if (!try o.resolve(&s.view, entry)) return;
+                    if (entry.target.control != .file) if (s.overlay) |*o| if (!try o.resolve(&s.view, entry)) return;
                     hits.last = .{ .entry = entry, .cell = e.mouse, .opening = hits.current().opening, .until = s.view.now() + 500 };
                 }
                 if (s.overlay == null) if (click) |entry| switch (entry.target.control) {
@@ -387,6 +387,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 s.view.clearHint();
                 if (s.overlay == null) s.view.ui.chat.selection.clear();
                 opening = s.opened.load(.monotonic);
+                if (click) |entry| if (entry.target.control == .file) break :blk null;
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
                 const o = if (s.overlay) |*o| o else {
                     if (command != null) break :blk null;
@@ -467,7 +468,11 @@ pub fn event(s: *App, e: framing.Event) !void {
                         config_request = try o.settings.config.request(kept.allocator(), action);
                     },
                     .session => |asked| picked = try asked.copy(kept.allocator()),
-                    .close, .rewind => s.closeOverlay(),
+                    .close, .rewind => {
+                        const back = o.* == .reader and o.reader.transcript;
+                        s.closeOverlay();
+                        if (back) s.overlay = .transcript;
+                    },
                     .logs => {
                         if (o.* == .transcript and s.view.ui.transcript.anchor != null) try Frame.ensureTranscript(s);
                         _ = try Commands.openLog(s, .logs);
@@ -476,6 +481,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 }
                 break :blk act;
             };
+            if (click) |entry| if (entry.target.control == .file) return PanelIO.openFile(s, "", entry.target, opening);
             if (modal) |action| {
                 // A closed settings panel leaves no read behind; joined outside the lock they take.
                 if (action == .close) PanelIO.stopReaders(s);

@@ -100,5 +100,6 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `config_connection.py` (fast, TUI) | Offline catalog edits, credential isolation, HTTP confirmation, key-variable changes on restart, resume and fork, and Bash isolation |
 | `config_collections.py` (fast, TUI) | Skills order, header and MCP validation, per-key masking, suspend, paste rejection, tab re-entry, journal isolation and viewer copy |
 | `groups.py` (fast, TUI) | three Bash calls in one turn commit as one group line with the failing call's tail |
+| `reader.py` (fast, TUI) | File clicks, `/open`, search, return to chat and stale change marks |
 | `pty_overlay.py` | completion, pager, themes, OSC, selection, links, Bash hierarchy and queue |
 | `ui.py` (hc-ui only) | disposable hc server, idle ticks, picker, context, spill, branch refs and restart |

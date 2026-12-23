@@ -38,6 +38,7 @@ pub const Overlay = union(enum) {
     pager: Pager,
     command: struct { call: Call, text: TextViewer = .{} },
     help: struct { marks: TextViewer.Marks = .{}, text: TextViewer = .{} },
+    reader: @import("reader.zig"),
     transcript,
     progress: Progress,
     sessions: Sessions,
@@ -46,7 +47,7 @@ pub const Overlay = union(enum) {
 
     pub fn deinit(o: *Overlay, a: A) void {
         switch (o.*) {
-            inline .tree, .logs => |*p| p.deinit(a),
+            inline .tree, .logs, .reader => |*p| p.deinit(a),
             inline .sessions, .settings, .model => |*p| p.deinit(),
             .transcript, .progress => {},
             inline .context, .pager, .help, .command => |*p, tag| {
@@ -63,7 +64,7 @@ pub const Overlay = union(enum) {
             .logs => |*p| p.call(ui),
             .pager => |*p| if (p.source == .call) p.source.call else null,
             .command => |*p| p.call,
-            .context, .tree, .help, .transcript, .progress, .sessions, .settings, .model => null,
+            .context, .tree, .help, .reader, .transcript, .progress, .sessions, .settings, .model => null,
         };
     }
 
@@ -112,7 +113,7 @@ pub const Overlay = union(enum) {
             .settings => |*p| if (p.tab == .config) p.config.scroll(by) else p.cursor().scroll(by),
             .context => |*p| if (p.ledger.open == .list) p.ledger.list.scroll(by) else try p.text.scroll(ui.a, null, by),
             .pager => |*p| try p.text.scroll(ui.a, if (p.archive) |*arc| arc else null, by),
-            inline .help, .command => |*p| try p.text.scroll(ui.a, null, by),
+            inline .help, .command, .reader => |*p| try p.text.scroll(ui.a, null, by),
             .tree => |*p| p.picker.move(p.entries.items.len, by),
             .logs => |*p| {
                 try p.refresh(ui);
@@ -135,7 +136,7 @@ pub const Overlay = union(enum) {
                 break :blk p.picker.mouse(ui, event);
             },
             .context => |*p| if (p.ledger.open == .list) false else p.text.mouse(ui, event),
-            inline .command, .pager, .help => |*p| p.text.mouse(ui, event),
+            inline .command, .pager, .help, .reader => |*p| p.text.mouse(ui, event),
         };
     }
 
@@ -228,7 +229,7 @@ pub const Overlay = union(enum) {
                     pick.sync(n);
                 }
             },
-            inline .context, .pager, .command, .help => |*p, tag| {
+            inline .context, .pager, .command, .help, .reader => |*p, tag| {
                 if (tag == .context and p.ledger.open == .list) return o.contextKey(ui, k, pasted);
                 const arc = if (tag == .pager and p.archive != null) &p.archive.? else null;
                 const whole = tag != .pager or p.source == .call or (p.source.background.task == null and !p.source.background.facts.log_incomplete);
@@ -259,6 +260,7 @@ pub const Overlay = union(enum) {
     pub fn render(o: *Overlay, ui: *View, frame: A, win: v.Window, pal: *const theme.Palette) !void {
         const words = &i18n.of(ui.lang).viewer;
         switch (o.*) {
+            .reader => |*p| try p.text.render(ui, frame, win, pal, .{ .title = "", .reader = p }),
             .transcript => try history.viewer(ui, &ui.ui.transcript, frame, win),
             .progress => |*p| try p.render(frame, win, ui),
             .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items, ui.ui.hits),

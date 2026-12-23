@@ -24,6 +24,8 @@ pub const Files = struct {
     pub const File = struct {
         /// Root-relative, with control bytes and invalid UTF-8 escaped.
         path: []const u8,
+        raw: []const u8 = "",
+        patch: []const u8 = "",
         added: ?u64 = null,
         deleted: ?u64 = null,
         reason: ?[]const u8 = null,
@@ -37,6 +39,8 @@ pub const Files = struct {
 
         fn deinit(f: *File, a: A) void {
             a.free(f.path);
+            a.free(f.raw);
+            a.free(f.patch);
             if (f.reason) |r| a.free(r);
             f.doc.deinit(a);
             f.shown.deinit(a);
@@ -60,6 +64,8 @@ pub const Files = struct {
         for (value.files) |in| {
             var f: File = .{ .path = try escapePath(a, in.path), .added = in.added, .deleted = in.deleted };
             errdefer f.deinit(a);
+            f.raw = try a.dupe(u8, in.path);
+            f.patch = try a.dupe(u8, in.hunks);
             if (in.reason) |r| f.reason = try a.dupe(u8, r);
             try hunks(a, &f.doc, in.hunks);
             out.list.appendAssumeCapacity(f);
@@ -76,7 +82,7 @@ pub const Files = struct {
 
 /// Show control bytes, invalid UTF-8 and the backslash itself as escapes, so
 /// a file name can neither drive the terminal nor pass for another name.
-fn escapePath(a: A, raw: []const u8) ![]const u8 {
+pub fn escapePath(a: A, raw: []const u8) ![]const u8 {
     var out: Bytes = .empty;
     errdefer out.deinit(a);
     var i: usize = 0;
@@ -170,7 +176,7 @@ pub fn Diff(comptime C: type) type {
         /// What row `j` of a files cell shows.
         const Spot = union(enum) {
             unavailable: []const u8,
-            header: *const Files.File,
+            header: usize,
             body: struct { file: *const Files.File, p: C.Body, k: usize },
             more: usize,
             truncated,
@@ -182,7 +188,7 @@ pub fn Diff(comptime C: type) type {
             const at = fileAt(f, c.pal, c.fold, .{ .row = j });
             var k = j - at.start;
             if (at.file) |file| {
-                if (k == 0) return .{ .header = file };
+                if (k == 0) return .{ .header = at.index };
                 return .{ .body = .{ .file = file, .p = at.body, .k = k - 1 } };
             }
             if (at.index < f.list.items.len) {
@@ -251,7 +257,7 @@ pub fn Diff(comptime C: type) type {
 
         pub fn selectable(f: *const Files, c: Ctx, width: u16, x: u16, j: usize) ?Selection.Row {
             return switch (spot(f, c, j)) {
-                .header => |file| if (file.shown.items.len == 0) null else .{ .text = file.shown.items, .x = x, .limit = width },
+                .header => |i| if (f.list.items[i].shown.items.len == 0) null else .{ .text = f.list.items[i].shown.items, .x = x, .limit = width },
                 .body => |at| C.selectBody(&at.file.doc, at.p, at.k, width),
                 else => null,
             };
@@ -268,14 +274,18 @@ pub fn Diff(comptime C: type) type {
                     _ = C.action(c, w, y, end, .fold);
                 },
                 .truncated => _ = pal.write(w, y, x, words.truncated, .{ .fg = pal.warning }),
-                .header => |file| {
+                .header => |index| {
+                    const file = &f.list.items[index];
                     var end = pal.write(w, y, x, file.shown.items, .{ .fg = pal.text });
+                    const active = if (c.paths) |map| map.file(w, y, x, file.shown.items, .{ .control = .file, .id = c.serial, .arg = @intCast(index) }) else false;
                     if (!file.counts) return;
                     end += header_gap;
                     if (file.added) |n| {
                         end = pal.write(w, y, end, try c.a.print("+{d}", .{n}), .{ .fg = pal.success });
-                        _ = pal.write(w, y, end + 1, try c.a.print(kit.glyph.minus ++ "{d}", .{file.deleted orelse 0}), .{ .fg = pal.@"error" });
-                    } else _ = pal.write(w, y, end, try countsText(c.a, file), .{ .fg = pal.warning });
+                        end = pal.write(w, y, end + 1, try c.a.print(kit.glyph.minus ++ "{d}", .{file.deleted orelse 0}), .{ .fg = pal.@"error" });
+                    } else end = pal.write(w, y, end, try countsText(c.a, file), .{ .fg = pal.warning });
+                    const hint = i18n.of(c.lang).viewer.click_open;
+                    if (active and w.width -| end >= theme.width(hint) + 3) _ = kit.dim(pal, w, y, end, try c.a.print(" ({s})", .{hint}));
                 },
                 .body => |at| {
                     var p = at.p;

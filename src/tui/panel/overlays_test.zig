@@ -34,6 +34,7 @@ fn fixture(a: A, kind: Kind) !O {
     return switch (kind) {
         .context => .{ .context = .{ .ledger = .{ .arena = .init(a), .open = .raw } } },
         .pager => .{ .pager = .{} },
+        .reader => .{ .reader = .{ .path = "", .jump = 0, .lines = &.{} } },
         .command => .{ .command = .{ .call = .{} } },
         .help => .{ .help = .{} },
         .tree => .{ .tree = .{} },
@@ -120,7 +121,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
         switch (panel.*) {
             .tree => |*p| try t.expect(p.picker.selected < @max(1, p.entries.items.len)),
             .logs => |*p| try t.expect(p.picker.selected < @max(1, p.count(&ui))),
-            inline .context, .pager, .help, .command => |*p| {
+            inline .context, .pager, .help, .command, .reader => |*p| {
                 try t.expect(p.text.top <= p.text.last());
                 for (p.text.body.rows.items) |row| try t.expect(std.unicode.utf8ValidateSlice(p.text.body.text.items[row.start..row.end]));
             },
@@ -672,7 +673,7 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
     var ui: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     for (std.enums.values(Kind)) |kind| {
         // Their own layouts, tested with them; /help lays out its own rows.
-        if (kind == .transcript or kind == .progress or kind == .settings or kind == .model or kind == .help) continue;
+        if (kind == .reader or kind == .transcript or kind == .progress or kind == .settings or kind == .model or kind == .help) continue;
         if (kind == .sessions) {
             // A real session picker cannot fall through to a document viewer.
             var panel: O = .{ .sessions = try Sessions.init(a, &.{ .{ .id = "one", .first = "one" }, .{ .id = "two", .first = "two" } }, .{ .current = "me", .now_ms = 0 }) };

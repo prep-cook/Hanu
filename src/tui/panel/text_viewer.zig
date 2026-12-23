@@ -51,7 +51,7 @@ pub fn layout(o: *TextViewer, a: A, width: u16) !void {
     try o.body.layout(a, width);
 }
 
-fn rowAt(doc: *const Doc, pos: usize) usize {
+pub fn rowAt(doc: *const Doc, pos: usize) usize {
     const rows = doc.rows.items;
     var lo: usize = 0;
     var hi = rows.len;
@@ -165,6 +165,7 @@ pub const Marks = struct { items: std.ArrayList(Help.Mark) = .empty, width: u16 
 pub const Header = struct {
     title: []const u8,
     badge: []const u8 = "",
+    reader: ?*@import("reader.zig") = null,
     marks: ?*Marks = null,
     calls: bool = false,
     command: bool = false,
@@ -193,7 +194,7 @@ pub fn begin(selection: *Selection, win: v.Window, pal: *const theme.Palette, ti
         selection.* = .{};
         return false;
     }
-    if (win.height > 1) {
+    if (win.height > 1 and title.len != 0) {
         kit.panelHeader(pal, win, 0, title, &.{badge});
         if (win.height >= 4) kit.rule(pal, win, 1, pal.border, &.{});
     }
@@ -231,19 +232,20 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     // Text keeps the margins; the scrollbar sits in the right one. Narrow
     // windows have none, and the scrollbar takes the text's last column.
     const margin = kit.marginAt(win.width);
+    const gutter = if (h.reader) |r| if (win.width > r.gutter() + 1) r.gutter() else 0 else 0;
     if (margin != 0) {
-        try o.reflow(ui, h.marks, win.width - 2 * margin);
+        try o.reflow(ui, h.marks, win.width - 2 * margin - gutter);
     } else {
         // A loaded document is immutable until an archive seek. Don't re-wrap
         // an entire window at both widths on every drag or search keystroke.
         const cols = if (!resized and old.overflow()) old.cols() else win.width;
-        try o.reflow(ui, h.marks, cols);
-        if (cols == win.width and cols >= 4 and o.totalRows() > o.page) try o.reflow(ui, h.marks, cols - 1);
+        try o.reflow(ui, h.marks, cols - gutter);
+        if (cols == win.width and cols >= 4 and o.totalRows() > o.page) try o.reflow(ui, h.marks, cols - 1 - gutter);
     }
     const header = o.scrollHeader();
-    var port = viewport(win, o.page, o.totalRows(), margin);
+    var port = viewport(win, o.page, o.totalRows(), margin + gutter);
     const footer = port.y + port.height;
-    const body = theme.strip(win, margin, port.cols() -| margin);
+    const body = theme.strip(win, port.x, port.cols() -| port.x);
     var y: u16 = @min(2, port.y);
     if (o.find.hit) |at| {
         o.top = header + rowAt(&o.body, at);
@@ -251,14 +253,16 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
         o.top = if (in_header) @min(header, rowAt(&o.info, anchor)) else header + rowAt(&o.body, anchor);
     }
     o.top = @min(o.top, o.last());
+    if (h.reader) |r| if (win.height >= 3) try r.header(ui, frame, win, old.width == 0);
     for (o.info.rows.items[@min(header, o.top)..]) |row| {
         if (o.height <= 4 or y >= footer) break;
         o.info.paint(pal, body, y, row, .{ .fg = pal.subtle }, links);
         y += 1;
     }
-    for (o.body.rows.items[o.top -| header..]) |row| {
+    for (o.body.rows.items[o.top -| header .. o.totalRows() - header]) |row| {
         if (y >= footer) break;
-        o.body.paint(pal, body, y, row, .{ .fg = pal.text }, links);
+        const bg = if (h.reader) |r| try r.row(frame, pal, theme.strip(win, margin, port.cols() -| margin), y, row.start, gutter) else v.Color.default;
+        o.body.paint(pal, body, y, row, .{ .fg = pal.text, .bg = bg }, links);
         // One mark per line; a key wider than a narrow window wraps.
         if (h.marks) |marks| {
             const line = std.mem.countScalar(u8, o.body.text.items[0..row.start], '\n');
