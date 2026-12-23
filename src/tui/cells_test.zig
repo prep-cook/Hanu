@@ -534,3 +534,40 @@ test "every chat cell kind uses the Chinese interface without translating data" 
         for ([_][]const u8{ "Thought", " to expand", " for logs", "earlier", "lines", "full log", "no output", "not started", "no exit", "timed out", "cancelled", "partial output", "outcome unknown", "effort", " file", "File list truncated", "unavailable", "binary" }) |en| try t.expect(mem.find(u8, text.items, en) == null);
     };
 }
+
+test "an exported path is code with a click on each of its rows; the word before it is not" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pal = theme.palette(.main);
+    var paths: @import("hit.zig").Map = .{ .width = 30, .height = 24 };
+    const c: Ctx = .{ .gpa = a, .a = a, .pal = pal, .lang = .@"zh-TW", .paths = &paths };
+    var b: Block = .{ .kind = .exported, .serial = 7 };
+    b.doc.mode = .prose;
+    try b.doc.append(a, "已匯出 ./hanu-billing-20261224-1820.md");
+    try layout(&b, c, 30, "");
+    const n: u16 = @intCast(try rows(&b, c));
+    try t.expect(n > 1);
+    const w = try testWindow(a, 30, n);
+    var shown: Bytes = .empty;
+    for (0..n) |y| {
+        try paint(&b, c, w, @intCast(y), y);
+        for (2..30) |x| {
+            const cell = w.readCell(@intCast(x), @intCast(y)).?;
+            const target = for (paths.entries[0..paths.len]) |e| {
+                if (e.row == y and x >= e.left and x < e.right) break e.target;
+            } else null;
+            if (target) |hit| {
+                try t.expectEqual(7, hit.id);
+                try t.expectEqualStrings("./hanu-billing-20261224-1820.md", b.doc.text.items[hit.arg..][0..hit.call]);
+                try t.expectEqual(pal.code, cell.style.fg);
+                try t.expectEqual(.single, cell.style.ul_style);
+                try shown.appendSlice(a, cell.char.grapheme);
+            } else try t.expect(!std.meta.eql(pal.code, cell.style.fg));
+        }
+    }
+    try t.expectEqualStrings("./hanu-billing-20261224-1820.md", shown.items);
+    try t.expectEqualStrings("●", w.readCell(0, 0).?.char.grapheme);
+    try t.expectEqual(pal.success, w.readCell(0, 0).?.style.fg);
+}

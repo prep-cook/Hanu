@@ -75,6 +75,8 @@ window_asked: ?u32 = null,
 /// posts it again, and only while Progress still asks for it.
 window_refused: ?u32 = null,
 openers: Io.Group = .init,
+/// /export files being written. Shutdown waits for them.
+exports: Io.Group = .init,
 /// Pasted files or the clipboard, being read.
 reading: ?*Images.Job = null,
 /// The files for the `@` list, being read.

@@ -247,6 +247,13 @@ fn escaped(w: *Io.Writer, text: []const u8) !void {
     };
 }
 
+fn outcome(w: *Io.Writer, cmd: anytype) !void {
+    if (cmd.task_id) |id| {
+        try w.writeAll("handed to background · ");
+        try escaped(w, id);
+    } else if (cmd.cancelled) try w.writeAll("cancelled") else if (cmd.timed_out) try w.writeAll("timeout") else if (cmd.exit_code) |code| try w.print("exit {d}", .{code}) else try w.writeAll("no exit code");
+}
+
 fn tail(w: *Io.Writer, e: anytype, omitted: usize) !void {
     try w.writeAll("\n## Commands\n\n");
     if (omitted > 0) try w.print("{d} earlier commands omitted.\n\n", .{omitted});
@@ -258,10 +265,7 @@ fn tail(w: *Io.Writer, e: anytype, omitted: usize) !void {
                 continue;
             }
             try w.print("| {d} | {?d} | ", .{ cmd.line, cmd.node });
-            if (cmd.task_id) |id| {
-                try w.writeAll("handed to background · ");
-                try escaped(w, id);
-            } else if (cmd.cancelled) try w.writeAll("cancelled") else if (cmd.timed_out) try w.writeAll("timeout") else if (cmd.exit_code) |code| try w.print("exit {d}", .{code}) else try w.writeAll("no exit code");
+            try outcome(w, cmd);
             try w.writeAll(" | `");
             try escaped(w, cmd.command orelse "");
             try w.writeAll("` |\n");
@@ -284,4 +288,121 @@ pub fn writeHandoff(a: A, io: Io, dir: Io.Dir, stem: []const u8, h: Handoff) !vo
     buffer.writer.end = 0;
     try renderJson(&buffer.writer, h);
     try fs.atomic(io, dir, try a.print("{s}.json", .{stem}), buffer.written());
+}
+
+/// The messages, answers and commands of the published branch, without
+/// thinking, command output or image data.
+const Conversation = struct {
+    w: *Io.Writer,
+    speaker: enum { none, user, model } = .none,
+    listing: bool = false,
+
+    fn begin(c: *Conversation, speaker: @FieldType(Conversation, "speaker"), listing: bool) !void {
+        const same = c.speaker == speaker;
+        if (!same) try c.w.writeAll(if (speaker == .user) "\n## User\n" else "\n## Hanu\n");
+        if (!same or !listing or !c.listing) try c.w.writeByte('\n');
+        c.speaker = speaker;
+        c.listing = listing;
+    }
+
+    fn prose(c: *Conversation, speaker: @FieldType(Conversation, "speaker"), text: []const u8) !void {
+        if (m.isBlank(text)) return;
+        try c.begin(speaker, false);
+        try c.w.print("{s}\n", .{mem.trimEnd(u8, text, "\n")});
+        // An answer cut off inside a code block would swallow the rest of the file.
+        // The same indent closes a block that belongs to a list item.
+        var open: []const u8 = "";
+        var indent: []const u8 = "";
+        var lines = mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            const line = mem.trimStart(u8, raw, " ");
+            if (line.len == 0 or (line[0] != '`' and line[0] != '~')) continue;
+            const run = line[0 .. mem.findNone(u8, line, line[0..1]) orelse line.len];
+            if (run.len < 3) continue;
+            if (open.len == 0) {
+                open = run;
+                indent = raw[0 .. raw.len - line.len];
+            } else if (mem.startsWith(u8, run, open) and m.isBlank(line[run.len..])) open = "";
+        }
+        if (open.len != 0) try c.w.print("{s}{s}\n", .{ indent, open });
+    }
+
+    fn command(c: *Conversation, speaker: @FieldType(Conversation, "speaker"), tool: m.ToolExec) !void {
+        try c.begin(speaker, true);
+        // A code span with backticks needs a longer run around it, and spaces.
+        var longest: usize = 0;
+        var run: usize = 0;
+        for (tool.command) |b| {
+            run = if (b == '`') run + 1 else 0;
+            longest = @max(longest, run);
+        }
+        const pad = if (longest == 0) "" else " ";
+        try c.w.writeAll("- ");
+        try c.w.splatByteAll('`', longest + 1);
+        try c.w.print("{s}{s}", .{ pad, if (speaker == .user) "! " else "" });
+        for (tool.command) |b| try c.w.writeByte(if (b == '\n' or b == '\r') ' ' else b);
+        try c.w.writeAll(pad);
+        try c.w.splatByteAll('`', longest + 1);
+        try c.w.writeAll(" · ");
+        try outcome(c.w, tool);
+        try c.w.writeByte('\n');
+    }
+
+    fn render(c: *Conversation, sv: *const scan.Salvage) !void {
+        for (sv.lineage) |step| {
+            if (!sv.batches[step.batch].verified) return error.UnreadableSession;
+            switch (step.node.kind) {
+                .user_message => |msg| if (msg.shell) |tool| try c.command(.user, tool) else try c.prose(.user, msg.text),
+                .model_turn => |turn| {
+                    try c.prose(.model, turn.assistant_text);
+                    if (turn.status != .completed and !m.isBlank(turn.assistant_text)) try c.w.print("\n[{s}]\n", .{if (turn.status == .interrupted) "Interrupted" else "Incomplete"});
+                },
+                .tool_exec => |tool| try c.command(.model, tool),
+                .background_result => |result| {
+                    try c.begin(.model, true);
+                    try c.w.print("- Background task {s} · ", .{result.id});
+                    if (result.exit_code) |code| try c.w.print("exit {d}\n", .{code}) else try c.w.print("{t}\n", .{result.status});
+                },
+                .bash_handover, .session_init, .context_edit => {},
+            }
+        }
+    }
+};
+
+pub const Save = struct {
+    id: []const u8,
+    name: ?[]const u8,
+    /// An absolute path, or null for `hanu-<name or ID>-<stamp>.md` in `cwd`.
+    path: ?[]const u8,
+    cwd: []const u8,
+    stamp: []const u8,
+};
+
+/// Write the conversation to a new file and return its path. The session is
+/// read without its lock, so this works during a turn and leaves the running
+/// answer out.
+pub fn saveConversation(a: A, io: Io, session: Io.Dir, to: Save) ![]const u8 {
+    const sv = try scan.peek(a, io, session);
+    if (sv.meta == null or sv.lineage.len == 0 or sv.lineage[0].node.id != .root) return error.UnreadableSession;
+    var text: Io.Writer.Allocating = .init(a);
+    try text.writer.print("# {s}\n\n- Session: {s}\n- Branch: {s}\n", .{ to.name orelse to.id, to.id, sv.meta.?.branch });
+    var c: Conversation = .{ .w = &text.writer };
+    try c.render(&sv);
+    const folder = if (to.path) |path| Io.Dir.path.dirname(path) orelse "/" else to.cwd;
+    const dir = try Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true });
+    defer dir.close(io);
+    if (to.path) |path| {
+        const name = Io.Dir.path.basename(path);
+        if (name.len > 255) return error.NameTooLong;
+        try fs.create(io, dir, name, text.written());
+        return path;
+    }
+    const label = try a.dupe(u8, to.name orelse to.id[0..@min(8, to.id.len)]);
+    mem.replaceScalar(u8, label, '/', '-');
+    var n: usize = 1;
+    while (true) : (n += 1) {
+        const name = if (n == 1) try a.print("hanu-{s}-{s}.md", .{ label, to.stamp }) else try a.print("hanu-{s}-{s}-{d}.md", .{ label, to.stamp, n });
+        fs.create(io, dir, name, text.written()) catch |err| if (err == error.PathAlreadyExists) continue else return err;
+        return Io.Dir.path.join(a, &.{ folder, name });
+    }
 }

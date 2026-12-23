@@ -63,6 +63,7 @@ pub fn Inventory(comptime verify: anytype) type {
         pub const handoffOf = report.handoffOf;
         pub const render = report.render;
         pub const writeHandoff = report.writeHandoff;
+        pub const saveConversation = report.saveConversation;
 
         /// A session's optional display name, written once at creation beside the journal.
         pub const name_file = "name";

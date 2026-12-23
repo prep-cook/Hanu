@@ -1186,7 +1186,7 @@ fn register(s: *S, a: std.mem.Allocator, before: ?*[]const u8) !m.task.Token {
         .timeout_s = 120,
         .command_hash = m.BlobHash.of(cmd),
     }} };
-    const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .exit_code = 0 } } }, 1);
+    const result = try s.commit(g, &.{ .{ .model_turn = .{ .tool_calls = &.{call} } }, .{ .tool_exec = .{ .call_id = call.call_id, .command = cmd, .exit_code = 0 } } }, 1);
     return .{
         .slot = 2,
         .generation = 3,
@@ -3460,4 +3460,161 @@ test "a journal with a changed image, a steering image or images over a limit is
     const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = try std.mem.replaceOwned(u8, a, journal, "\"bytes\":9}", "\"bytes\":8}") });
     try t.expectError(error.RecordHashMismatch, S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{}));
+}
+
+test "a saved conversation has messages, answers, commands and results, without thinking, output or image data" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const image = try m.Image.init(a, "\x89PNG\r\n\x1a\nx");
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+        defer s.close();
+        const token = try register(&s, a, null);
+        s.claim(token);
+        _ = try s.commit(try s.begin(a, .background), turn[1..], 0);
+        try settle(&s, token);
+    }
+    {
+        var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
+        defer s.close();
+        _ = try s.putBlob("\x89PNG\r\n\x1a\nx");
+        _ = try s.commit(try s.begin(a, .human), &.{
+            .{ .user_message = .{ .text = "", .shell = .{ .call_id = "typed", .command = "git status", .exit_code = 0, .head_tail_output = "SHELL OUTPUT" } } },
+            .{ .user_message = .{ .text = "why does [Image #1] fail?", .images = &.{image} } },
+            .{ .model_turn = .{ .assistant_text = "- Half of\n  ````md\n  ```\n  const x", .status = .interrupted } },
+        }, 1);
+        const calls = [_]m.Call{
+            .{ .call_id = "one", .args = .{ .command = "echo `a` |\ncat" } },
+            .{ .call_id = "two", .args = .{ .command = "sleep 9" } },
+        };
+        const g = try s.begin(a, .human);
+        for (calls) |call| try s.markIntent(g, .{ .call_id = call.call_id, .command = call.args.command });
+        _ = try s.commit(g, &.{
+            .{ .user_message = .{ .text = "go on" } },
+            .{ .model_turn = .{ .assistant_text = "Running both.", .reasoning_summary = "SECRET THOUGHT", .tool_calls = &calls } },
+            .{ .tool_exec = .{ .call_id = "one", .command = calls[0].args.command, .exit_code = 7, .head_tail_output = "TOOL OUTPUT" } },
+            .{ .tool_exec = .{ .call_id = "two", .command = calls[1].args.command, .timed_out = true } },
+            .{ .user_message = .{ .text = "shorter", .source = .steer } },
+            .{ .model_turn = .{ .assistant_text = "Done." } },
+        }, 2);
+        // A branch left behind stays out.
+        const kept = s.meta.head;
+        _ = try s.commit(try s.begin(a, .human), &.{ .{ .user_message = .{ .text = "ABANDONED" } }, turn[1] }, 3);
+        _ = try s.selectHead("retry", kept, null);
+        // The session is open and locked: the reader takes no lock.
+        const before = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+        const path = try S.inventory.saveConversation(a, t.io, tmp.dir, .{ .id = "0123456789", .name = "a/b", .path = null, .cwd = cwd, .stamp = "20261224-1820" });
+        try t.expectEqualStrings(try a.print("{s}/hanu-a-b-20261224-1820.md", .{cwd}), path);
+        try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited));
+    }
+    try t.expectEqualStrings(
+        \\# a/b
+        \\
+        \\- Session: 0123456789
+        \\- Branch: retry
+        \\
+        \\## Hanu
+        \\
+        \\- `echo staged` · exit 0
+        \\
+        \\world
+        \\
+        \\- Background task bg-2-1-1 · spawn_failed
+        \\
+        \\## User
+        \\
+        \\- `! git status` · exit 0
+        \\
+        \\why does [Image #1] fail?
+        \\
+        \\## Hanu
+        \\
+        \\- Half of
+        \\  ````md
+        \\  ```
+        \\  const x
+        \\  ````
+        \\
+        \\[Interrupted]
+        \\
+        \\## User
+        \\
+        \\go on
+        \\
+        \\## Hanu
+        \\
+        \\Running both.
+        \\
+        \\- `` echo `a` | cat `` · exit 7
+        \\- `sleep 9` · timeout
+        \\
+        \\## User
+        \\
+        \\shorter
+        \\
+        \\## Hanu
+        \\
+        \\Done.
+        \\
+    , try tmp.dir.readFileAlloc(t.io, "hanu-a-b-20261224-1820.md", a, .unlimited));
+}
+
+test "a saved conversation never replaces a file and leaves nothing behind on failure" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "session", "out" }) |dir| try tmp.dir.createDir(t.io, dir, .default_dir);
+    const dir = try tmp.dir.openDir(t.io, "session", .{ .iterate = true });
+    defer dir.close(t.io);
+    const out = try tmp.dir.openDir(t.io, "out", .{ .iterate = true });
+    defer out.close(t.io);
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, "out", a);
+    {
+        var s = try S.create(t.allocator, t.io, dir, .{}, init(), .agent);
+        defer s.close();
+        _ = try s.commit(try s.begin(a, .human), &turn, 1);
+    }
+    var to: @import("report.zig").Save = .{ .id = "0123456789", .name = null, .path = null, .cwd = cwd, .stamp = "20261224-1820" };
+    for ([_][]const u8{ "", "-2", "-3" }) |suffix|
+        try t.expectEqualStrings(try a.print("{s}/hanu-01234567-20261224-1820{s}.md", .{ cwd, suffix }), try S.inventory.saveConversation(a, t.io, dir, to));
+    const stat = try out.statFile(t.io, "hanu-01234567-20261224-1820.md", .{});
+    try t.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    // A link, even one that leads nowhere, has the name too.
+    try out.symLink(t.io, "elsewhere", "link.md", .{});
+    try out.writeFile(t.io, .{ .sub_path = "mine.md", .data = "mine" });
+    for ([_][]const u8{ "link.md", "mine.md" }) |name| {
+        to.path = try a.print("{s}/{s}", .{ cwd, name });
+        try t.expectError(error.PathAlreadyExists, S.inventory.saveConversation(a, t.io, dir, to));
+    }
+    try t.expectEqualStrings("mine", try out.readFileAlloc(t.io, "mine.md", a, .unlimited));
+    try t.expectError(error.FileNotFound, out.statFile(t.io, "elsewhere", .{}));
+    to.path = try a.print("{s}/none/x.md", .{cwd});
+    try t.expectError(error.FileNotFound, S.inventory.saveConversation(a, t.io, dir, to));
+    // The disk fills up while the file is written.
+    var io = t.io;
+    var ops = io.vtable.*;
+    ops.fileSync = struct {
+        fn full(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+            return error.NoSpaceLeft;
+        }
+    }.full;
+    io.vtable = &ops;
+    to.path = try a.print("{s}/full.md", .{cwd});
+    try t.expectError(error.NoSpaceLeft, S.inventory.saveConversation(a, io, dir, to));
+    // A damaged journal gives no partial conversation.
+    to.path = try a.print("{s}/damaged.md", .{cwd});
+    const journal = try dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+    journal[std.mem.find(u8, journal, "world").?] = 'W';
+    try dir.writeFile(t.io, .{ .sub_path = "session.jsonl", .data = journal });
+    try t.expectError(error.UnreadableSession, S.inventory.saveConversation(a, t.io, dir, to));
+    var names = out.iterate();
+    var count: usize = 0;
+    while (try names.next(t.io)) |_| count += 1;
+    try t.expectEqual(5, count);
 }

@@ -99,6 +99,7 @@ A choice applies from the next turn. Choosing a model on another provider restar
 |---|---|
 | `/resume` | Switch to another session, once the current turn ends |
 | `/rename [NAME]` | Name this session, or show its name |
+| `/export [PATH]` | [Save the conversation](#save-the-conversation) as a Markdown file |
 | `/rewind [ID]` | Return to an earlier turn; without an ID, pick one |
 | `/branch NAME [ID]` | Create or switch to a conversation branch |
 | `/clear` | Rewind to an empty history; other branches stay |
@@ -106,6 +107,12 @@ A choice applies from the next turn. Choosing a model on another provider restar
 | `/segment` | Start a fresh provider connection segment |
 
 The `ID`s for `/rewind` and `/branch` are those in the `/rewind` list.
+
+### Save the conversation
+
+`/export` writes the current branch to `hanu-NAME-DATE-TIME.md` in the current directory. An unnamed session uses the start of its ID. The file holds your messages, the answers, and each command with its exit code; it leaves out thinking, command output and image data. During a turn, the unfinished part is missing.
+
+`/export PATH` picks the file. An existing file is never replaced. Only you can read the new file, but it can hold secrets from messages and commands.
 
 ## Background tasks
 

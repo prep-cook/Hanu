@@ -199,6 +199,12 @@ pub const Chat = struct {
     /// Around an error name, a status error's fixed words, and /logs badges.
     failed_with: []const u8,
     no_request: []const u8,
+    /// `/export`: the word before the path has no space; why nothing was written.
+    exported: []const u8,
+    export_exists: []const u8,
+    export_folder: []const u8,
+    export_read: []const u8,
+    export_failed: []const u8,
     limited: []const u8,
     connect_refused: []const u8,
     connect_timeout: []const u8,
@@ -563,6 +569,7 @@ pub const About = struct {
     help: []const u8,
     skill: []const u8,
     exit: []const u8,
+    @"export": []const u8,
 };
 
 pub const Settings = struct {

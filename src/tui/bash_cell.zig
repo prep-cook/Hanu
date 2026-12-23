@@ -70,7 +70,7 @@ pub fn Bash(comptime C: type) type {
                 .thought => .pass,
                 .assistant => if (mem.trim(u8, b.doc.text.items, " \t\r\n").len == 0) .pass else .stop,
                 // A notice commits in order: the group before it must close.
-                .user, .divider, .interruption, .summary, .header, .effects, .background, .image, .stop => .stop,
+                .user, .divider, .interruption, .summary, .header, .effects, .background, .image, .stop, .exported => .stop,
             };
         }
 

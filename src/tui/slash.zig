@@ -56,6 +56,8 @@ pub const registry = [_]Command{
     .{ .name = "/help", .group = .help, .aliases = &.{ "commands", "keys" } },
     .{ .name = "/skill", .group = .help, .args = .required, .usage = "NAME", .aliases = &.{"skills"} },
     .{ .name = "/exit", .group = .help, .aliases = &.{"quit"} },
+    // After /effort and /exit: `/e` and `/ex` keep their first match.
+    .{ .name = "/export", .group = .help, .args = .optional, .usage = "[PATH]" },
 };
 
 comptime {
@@ -355,7 +357,7 @@ test "the popup filters by prefix, wraps its selection and never selects a heade
     try t.expectEqual(registry.len + 4, (Popup{}).rows("/"));
     try t.expectEqualStrings("/clear", p.selection("/").?.name);
     p.move("/", false);
-    try t.expectEqualStrings("/exit", p.selection("/").?.name);
+    try t.expectEqualStrings("/export", p.selection("/").?.name);
     p.move("/", true);
     try t.expectEqualStrings("/clear", p.selection("/").?.name);
     // A new filter starts again at its first match.

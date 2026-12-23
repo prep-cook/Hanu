@@ -273,6 +273,7 @@ pub fn Worker(comptime App: type) type {
 
         pub fn stop(s: *App) void {
             s.openers.cancel(s.io);
+            s.exports.await(s.io) catch {};
             image_input.Input(App).stop(s);
             @import("file_picker.zig").Input(App).stop(s);
             s.previews.cancel(s.io);

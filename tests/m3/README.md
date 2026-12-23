@@ -103,6 +103,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `external.py` (fast, TUI) | `Ctrl+G` with a fake editor: environment, files, refusals, stop, a turn and a resize meanwhile, SIGKILL of the editor, SIGTERM to Hanu, in both display modes |
 | `alert.py` (fast, TUI) | notification bytes at the end of a turn: OSC 9 and bell by terminal, tmux, focus, the 10 s minimum, cancel, status query, `off` and a live change in `/config` |
 | `file_picker.py` (fast, TUI) | the `@` list: outside Git, in repositories with bad names and with 100,000 paths from a slow Git, at 46 columns, with a click, and the message sent |
+| `export.py` (fast, TUI) | `/export` during a turn, after it and at exit, names in use, a missing folder, and a click that opens the file |
 | `reader.py` (fast, TUI) | File clicks, `/open`, search, return to chat and stale change marks |
 | `pty_overlay.py` | completion, pager, themes, OSC, selection, links, Bash hierarchy and queue |
 | `ui.py` (hc-ui only) | disposable hc server, idle ticks, picker, context, spill, branch refs and restart |

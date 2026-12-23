@@ -33,7 +33,7 @@
 
 - `session.zig` 管理写入方、轮次守卫和提交。`metadata.zig` 校验发布元数据并规划待处理任务。`background_history.zig` 索引任务来源与结算记录。
 - `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注，并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`call_files.zig` 为可转入后台的调用隔离编辑文件。`archives.zig` 打开、创建、复制和回收归档，交接时重命名已固定的溢出文件。
-- `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。`handoff_test.zig` 通过任务 CLI 测试分页和准入限制。
+- `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出、`/export` 文件和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。`handoff_test.zig` 通过任务 CLI 测试分页和准入限制。
 - `stats.zig` 管理每日缓存，按时间范围汇总用量。仅在没有 `meta.json` 时，合法的零字节日志才表示会话尚未开始。发布后日志被清空则计为不可读，分叉会话也一样。`src/runtime/engine.zig` 导出清单和统计接口。L3 提供私有缓存目录和当前时间。
 
 `src/runtime/` 内的职责：

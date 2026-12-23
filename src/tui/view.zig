@@ -252,7 +252,7 @@ pub fn block(s: *View, k: cells.Kind, text: []const u8, staged: bool) !usize {
     s.serial += 1;
     var b: Block = .{ .serial = s.serial, .turn = s.file_turn, .kind = k, .staged = staged };
     errdefer b.free(s.a);
-    if (k == .user or k == .thought or k == .divider or k == .effects or k == .interruption or k == .background or k == .summary) b.doc.mode = .prose;
+    if (k == .user or k == .thought or k == .divider or k == .effects or k == .interruption or k == .background or k == .summary or k == .exported) b.doc.mode = .prose;
     if (k == .assistant or k == .image) {
         b.doc.mode = .markdown;
         b.doc.preview = k == .image;

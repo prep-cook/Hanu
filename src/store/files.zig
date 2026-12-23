@@ -19,6 +19,16 @@ pub fn atomic(io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
     try syncDir(dir);
 }
 
+/// Like `atomic`, but fail with PathAlreadyExists if anything, even a link, has the name.
+pub fn create(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
+    var file = try dir.createFileAtomic(io, name, .{ .replace = false, .permissions = private });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, bytes);
+    try file.file.sync(io);
+    try file.link(io);
+    try syncDir(dir);
+}
+
 pub const Identity = struct { device: u64, inode: u64 };
 pub const Stamp = struct {
     file: Identity,

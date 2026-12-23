@@ -217,6 +217,7 @@ else
     m3 "$tui" typeahead.py
     m3 "$tui" image_paste.py
     m3 "$tui" file_picker.py
+    m3 "$tui" export.py
     m3 "$tui" settings.py
     m3 "$tui" model_picker.py
     m3 "$tui" providers.py
