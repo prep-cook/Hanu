@@ -82,7 +82,7 @@ def idle():
             press(t, HOME + DOWN, 'Choose an effort')
             press(t, b']', '[high]')
             press(t, DOWN, '❯ second')
-            for rows, cols in [(20, 60), (40, 120), (8, 40), (20, 60)]:
+            for rows, cols in [(20, 60), (40, 120), (20, 46), (16, 40), (8, 40), (20, 60)]:
                 fits = rows > 8
                 needle = '❯ second' if fits else 'Enlarge the terminal'
                 _, lines = t.repaint(rows, cols, lambda lines: any(needle in line for line in lines))

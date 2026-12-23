@@ -293,6 +293,8 @@ pub const Picker = struct {
     locked: []const u8,
     flag: []const u8,
     other_provider: []const u8,
+    /// `other_provider` for a narrow panel.
+    restarts: []const u8,
     providers: []const u8,
     unlisted: [2][]const u8,
     no_key: [2][]const u8,

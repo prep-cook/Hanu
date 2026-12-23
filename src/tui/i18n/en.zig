@@ -323,6 +323,7 @@ pub const strings: Strings = .{
         .locked = "sets it. Not saved. s to apply.",
         .flag = "Saved; applied; CLI flag takes precedence on next launch",
         .other_provider = "Conversation preserved; restart required",
+        .restarts = "Restart required",
         .providers = "Tab switch provider",
         .unlisted = .{ "No models listed · /model ", "ID" },
         .no_key = .{ " has no key. Set ", " and restart Hanu." },
