@@ -280,6 +280,8 @@ pub fn Terminal(comptime App: type) type {
         }
 
         fn finishRows(s: *App, w: *Io.Writer) bool {
+            s.deletePicture(w);
+            if (s.picture()) |p| p.reset(w);
             Frame.resetMouse(s, w) catch {};
             if (!s.view.ui.fullscreen) Frame.finishScreen(s);
             // A failed fullscreen startup before entry enabled no modes.

@@ -230,6 +230,11 @@ pub const Overlay = union(enum) {
                 }
             },
             inline .context, .pager, .command, .help, .reader => |*p, tag| {
+                if (tag == .reader) if (p.picture) |pic| {
+                    if (pasted) return .none;
+                    if (k.matches('y', .{})) try ui.enqueueCopy(pic.card.path);
+                    return if (esc or k.matches('q', .{})) .close else .none;
+                };
                 if (tag == .context and p.ledger.open == .list) return o.contextKey(ui, k, pasted);
                 const arc = if (tag == .pager and p.archive != null) &p.archive.? else null;
                 const whole = tag != .pager or p.source == .call or (p.source.background.task == null and !p.source.background.facts.log_incomplete);

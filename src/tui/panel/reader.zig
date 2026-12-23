@@ -11,6 +11,8 @@ const theme = @import("../theme.zig");
 const kit = @import("../ui.zig");
 const Reader = @This();
 const Line = struct { start: u32, added: bool = false };
+const Picture = @import("../picture.zig");
+const media = @import("../media.zig");
 const limit = 1024 * 1024;
 
 text: Viewer = .{},
@@ -19,8 +21,10 @@ lines: []Line,
 jump: usize,
 changed: bool = false,
 transcript: bool = false,
+picture: ?Picture = null,
 
 pub fn deinit(r: *Reader, a: A) void {
+    if (r.picture) |*p| p.deinit(a);
     a.free(r.path);
     a.free(r.lines);
     r.text.deinit(a);
@@ -46,6 +50,12 @@ pub const Request = struct {
             if (b.files) |f| return .{ .path = f.list.items[t.arg].raw, .turn = b.turn, .root = true };
             // A stream append or replacement invalidates the painted offsets.
             if (b.doc.laid == 0 or b.doc.laid != b.doc.text.items.len) return null;
+            if (t.op == 1) {
+                for (b.doc.rows.items) |line| if (line.start == t.arg and line.count != 0) {
+                    if (b.doc.parts.items[line.first].card) |c| return .{ .path = c.full };
+                };
+                return null;
+            }
             var req = parse(b.doc.text.items[t.arg..][0..t.call]);
             req.turn = b.turn;
             return req;
@@ -60,7 +70,7 @@ fn regular(io: Io, path: []const u8) !Io.File {
     if (path.len >= Io.Dir.max_path_bytes) return error.NameTooLong;
     var parts = mem.tokenizeScalar(u8, path, '/');
     while (parts.next()) |part| if (part.len > 255) return error.NameTooLong;
-    return @import("../media.zig").openRegular(io, path);
+    return media.openRegular(io, path);
 }
 
 pub fn load(a: A, tmp: A, io: Io, launch: []const u8, home: []const u8, req: Request) !Snapshot {
@@ -81,11 +91,27 @@ pub fn load(a: A, tmp: A, io: Io, launch: []const u8, home: []const u8, req: Req
     };
     defer file.close(io);
     const st = try file.stat(io);
-    if (st.size > limit) return error.TextTooLong;
+    if (st.size > media.max_bytes) return error.TextTooLong;
+    if (st.size > limit) {
+        var head: [26]u8 = undefined;
+        if (try file.readPositionalAll(io, &head, 0) != head.len) return error.FileChanged;
+        if (media.dimensions(&head) == null and !mem.startsWith(u8, &head, "\xff\xd8")) return error.TextTooLong;
+    }
     const raw = try tmp.alloc(u8, @intCast(st.size));
     if (try file.readPositionalAll(io, raw, 0) != raw.len) return error.FileChanged;
     const after = try file.stat(io);
     if (st.size != after.size or !std.meta.eql(st.mtime, after.mtime)) return error.FileChanged;
+    if (media.dimensions(raw) != null) image: {
+        var pic = Picture.load(a, path, raw) catch break :image;
+        errdefer pic.deinit(a);
+        return .{ .raw = raw, .relative = null, .reader = .{
+            .path = try @import("../turn_files.zig").escapePath(a, Io.Dir.path.basename(name)),
+            .lines = &.{},
+            .jump = 0,
+            .picture = pic,
+        } };
+    }
+    if (raw.len > limit) return error.TextTooLong;
     if (mem.findScalar(u8, raw, 0) != null) return error.Binary;
     if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidUtf8;
     const count = mem.countScalar(u8, raw, '\n') + @as(usize, @intFromBool(raw.len != 0 and !mem.endsWith(u8, raw, "\n")));
@@ -164,7 +190,7 @@ pub fn header(r: *Reader, ui: *View, a: A, w: v.Window, first: bool) !void {
     if (first) r.text.top = @min(target, r.text.last());
     const at_jump = r.jump != 0 and r.text.top == @min(target, r.text.last());
     const n = if (r.text.find.hit) |at| r.lineAt(at) else if (at_jump) r.jump else r.lineAt(r.text.firstByte());
-    const count = try a.print("{d}/{d}", .{ n, r.lines.len });
+    const count = if (r.picture) |*p| try a.print("{d} × {d}", .{ p.card.width, p.card.height }) else try a.print("{d}/{d}", .{ n, r.lines.len });
     const right = w.width -| margin -| theme.width(count);
     if (right > x) _ = kit.dim(pal, w, 0, right, count);
     _ = pal.write(w, 0, x + 2, try kit.cut(a, r.path, right -| x -| 3), .{ .fg = pal.text, .bold = true });

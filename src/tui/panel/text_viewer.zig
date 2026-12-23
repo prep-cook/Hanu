@@ -221,6 +221,13 @@ pub fn prompt(frame: A, f: *kit.Footer, words: *const i18n.Strings.Viewer, query
 pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const theme.Palette, h: Header) !void {
     defer theme.wrapLinks(win);
     if (!begin(&o.selection, win, pal, h.title, h.badge)) return;
+    if (h.reader) |r| if (r.picture) |*p| {
+        if (win.height >= 3) try r.header(ui, frame, win, false);
+        const words = &i18n.of(ui.lang).viewer;
+        var f = kit.Footer.init(pal, win, win.height - 1, ui.ui.hits, 'q', words.close);
+        f.key('y', words.copy_path);
+        return p.paint(frame, pal, win);
+    };
     const links = ui.links();
     const old = o.selection.port;
     const resized = old.width != 0 and (o.height != win.height or old.width != win.width);

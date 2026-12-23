@@ -50,6 +50,8 @@ pub const Event = union(enum) {
     key: struct { k: v.Key, pasted: bool },
     mouse: Mouse,
     keyboard,
+    focus_in,
+    graphics: []const u8,
     paste_start,
     paste_end,
     /// A character discarded or replaced during ordinary input.
@@ -142,6 +144,7 @@ pub const Decoder = struct {
             return;
         }
         if (mem.eql(u8, b, end)) return;
+        if (mem.eql(u8, b, "\x1b[I")) return h.event(.focus_in);
         if (@import("term_proto").isStatusQuery(b)) {
             try h.event(.query);
             return;
@@ -268,7 +271,9 @@ pub const Decoder = struct {
             if (mem.findScalar(u8, "]P_X^", kind) != null) {
                 for (b[2..], 2..) |c, i| {
                     if (c == 7 or (c == '\\' and b[i - 1] == 27)) {
-                        if (kind != '_') try s.seq(h, b[0 .. i + 1]); // discard APC replies
+                        if (kind != '_') {
+                            try s.seq(h, b[0 .. i + 1]);
+                        } else if (c != 7 and mem.startsWith(u8, b[2..], "Gi=")) try h.event(.{ .graphics = b[2 .. i - 1] });
                         return i + 1;
                     }
                 }

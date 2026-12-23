@@ -34,7 +34,7 @@ const Capture = struct {
                 if (mouse.kind == .wheel_up or mouse.kind == .wheel_down) s.pages += 1;
             },
             .query => s.queries += 1,
-            .keyboard => {},
+            .keyboard, .focus_in, .graphics => {},
             .paste_start => s.e.startPaste(),
             .paste_end => s.refused += @intFromBool(try s.e.endPaste(s.a) == .too_long),
             .invalid_text => {},

@@ -10,8 +10,8 @@ const Image = v.zigimg.Image;
 
 const RGB = [3]u8;
 const RGBA = v.zigimg.color.Rgba32;
-const max_bytes = 8 * 1024 * 1024;
-const max_dim = 4096;
+pub const max_bytes = 8 * 1024 * 1024;
+pub const max_dim = 4096;
 const max_cols = 60;
 const max_rows = 16;
 
@@ -24,6 +24,7 @@ pub const Cache = struct {
         while (c.head) |card| {
             c.head = card.next;
             a.free(card.path);
+            a.free(card.full);
             a.free(card.alt);
             a.free(card.label);
             a.free(card.pixels);
@@ -45,11 +46,12 @@ pub const Cache = struct {
         errdefer a.free(card.alt);
         if (c.io) |io| card.load(a, io, c.cwd) catch {};
         errdefer a.free(card.pixels);
+        errdefer a.free(card.full);
         const name = Io.Dir.path.basename(path);
         card.label = if (card.pixels.len == 0)
-            try a.print("🖼 {s}{s}{s} (unavailable)", .{ alt, if (alt.len > 0) " · " else "", path })
+            try a.print("{s}{s}{s} (unavailable)", .{ alt, if (alt.len > 0) " · " else "", path })
         else
-            try a.print("🖼 {s} · {d}×{d}", .{ if (alt.len > 0) alt else name, card.width, card.height });
+            try a.print("{s} · {d}×{d}", .{ if (alt.len > 0) alt else name, card.width, card.height });
         card.label_width = t.width(card.label);
         c.head = card;
         return card;
@@ -85,7 +87,7 @@ pub fn openRegular(io: Io, path: []const u8) !Io.File {
 
 // Bound the canvas *before* zigimg allocates pixel storage. Unknown formats do not
 // get a speculative decode. JPEG SOF may follow arbitrary EXIF/ICC segments.
-fn dimensions(b: []const u8) ?[2]u32 {
+pub fn dimensions(b: []const u8) ?[2]u32 {
     if (b.len < 26) return null;
     if (mem.startsWith(u8, b, "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"))
         return .{ mem.readInt(u32, b[16..20], .big), mem.readInt(u32, b[20..24], .big) };
@@ -113,7 +115,7 @@ fn dimensions(b: []const u8) ?[2]u32 {
 
 const Size = struct { w: usize, h: usize };
 
-fn fit(w: usize, h: usize, cols: usize, rows: usize) Size {
+pub fn fit(w: usize, h: usize, cols: usize, rows: usize) Size {
     const x = @min(w, cols);
     const y = @min(h, rows);
     if (x * h <= y * w) return .{ .w = x, .h = @max(1, (x * h + w / 2) / w) };
@@ -164,6 +166,7 @@ fn blend(p: RGBA, surface: RGB) RGB {
 pub const Card = struct {
     next: ?*Card,
     path: []const u8,
+    full: []const u8 = "",
     alt: []const u8 = "",
     label: []const u8 = "",
     label_width: u16 = 0,
@@ -190,6 +193,13 @@ pub const Card = struct {
             if (try file.readPositionalAll(io, data, 0) != data.len or try file.length(io) != stat.size) return error.FileChanged;
             break :blk data;
         };
+        const saved = try a.dupe(u8, full);
+        errdefer a.free(saved);
+        try card.decode(a, bytes, false);
+        card.full = saved;
+    }
+
+    pub fn decode(card: *Card, a: A, bytes: []const u8, page: bool) !void {
         const dims = dimensions(bytes) orelse return error.UnknownFormat;
         for (dims) |n| if (n == 0 or n > max_dim) return error.InvalidSize;
         // Frames and decoder scratch must also be bounded (e.g. animated GIFs).
@@ -205,7 +215,11 @@ pub const Card = struct {
         if (img.pixels.rgba32.len != img.width * img.height) return error.InvalidSize;
         card.width = img.width;
         card.height = img.height;
-        // Retain only a bounded thumbnail for reflow.
+        if (page) {
+            card.source = .{ .w = img.width, .h = img.height };
+            card.pixels = try a.dupe(RGBA, img.pixels.rgba32);
+            return;
+        }
         card.source = fit(img.width, img.height, max_cols * 12, max_rows * 24);
         card.pixels = try sample(a, img.pixels.rgba32, img.width, img.height, card.source);
     }
@@ -214,17 +228,25 @@ pub const Card = struct {
         if (card.pixels.len == 0) return;
         const size = fit(card.width, card.height, @min(max_cols, @max(1, width -| 4)), max_rows * 2);
         const rows = (size.h + 1) / 2;
-        if (card.cols == size.w and card.rows == rows) return;
-        const raster = try sample(a, card.pixels, card.source.w, card.source.h, .{ .w = size.w, .h = rows * 2 });
+        try card.scale(a, size.w, rows);
+    }
+
+    pub fn scale(card: *Card, a: A, cols: usize, rows: usize) !void {
+        if (card.cols == cols and card.rows == rows) return;
+        const raster = try sample(a, card.pixels, card.source.w, card.source.h, .{ .w = cols, .h = rows * 2 });
         a.free(card.raster);
         card.raster = raster;
-        card.cols = @intCast(size.w);
+        card.cols = @intCast(cols);
         card.rows = @intCast(rows);
+    }
+
+    pub fn edgeAt(card: *const Card, w: v.Window) u16 {
+        return @min(w.width, @max(card.cols + 4, card.label_width +| 7));
     }
 
     pub fn paint(card: *Card, pal: *const t.Palette, w: v.Window, y: u16, line: u16) void {
         const border: v.Style = .{ .fg = pal.border };
-        const edge = @min(w.width, @max(card.cols + 4, card.label_width +| 7));
+        const edge = card.edgeAt(w);
         if (line == 0 or line > card.rows) {
             const top = line == 0;
             pal.fill(w, y, 0, edge, "─", border);
@@ -247,7 +269,10 @@ pub const Card = struct {
         _ = pal.write(w, y, edge -| 1, "│", border);
         if (edge < card.cols + 4) return;
         const left = (edge - card.cols) / 2;
-        const row = line - 1;
+        card.blocks(pal, w, y, left, line - 1);
+    }
+
+    pub fn blocks(card: *const Card, pal: *const t.Palette, w: v.Window, y: u16, left: u16, row: usize) void {
         const surface: RGB = if (pal.tool_bg == .rgb)
             pal.tool_bg.rgb
         else if (pal.overlay_bg == .rgb)
@@ -372,6 +397,7 @@ test "exact-length JPEG, GIF, BMP, QOI and PNG previews through a local symlink"
         try tmp.dir.writeFile(T.io, .{ .sub_path = "source", .data = encoded });
         var card: Card = .{ .next = null, .path = "alias" };
         try card.load(a, T.io, cwd);
+        defer a.free(card.full);
         defer a.free(card.pixels);
         try T.expect(card.width == 8 and card.height == 8 and card.pixels.len == 64);
         try T.expect(card.pixels[0].r > 190 and card.pixels[0].a == 255);
@@ -406,6 +432,7 @@ test "preview rejects FIFO and bad data, accepts exact byte and dimension limits
     try T.expectError(error.InvalidSize, card.load(a, T.io, cwd));
     try file.setLength(T.io, max_bytes);
     try card.load(a, T.io, cwd);
+    defer a.free(card.full);
     defer a.free(card.pixels);
     try T.expectEqual(max_dim, card.width);
     // An ancillary chunk ending exactly at EOF is not a replacement for IEND.

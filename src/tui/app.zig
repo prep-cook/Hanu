@@ -129,6 +129,8 @@ next: ?relaunch.Next = null,
 chosen: relaunch.Chosen = .{},
 /// A signal asked Hanu to exit, which also stops a relaunch under way.
 stopped: bool = false,
+picture_id: u24 = 0,
+picture_delete: ?u24 = null,
 
 pub fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -239,7 +241,7 @@ pub fn fitReader(s: *App, cols: u16) void {
     const ui = &s.view.ui;
     if (!ui.fullscreen) return;
     if (s.overlay) |*o| {
-        if (cols >= View.pane_min and o.* == .reader and !o.reader.transcript) {
+        if (cols >= View.pane_min and o.* == .reader and !o.reader.transcript and o.reader.picture == null) {
             ui.pane = .{ .file = o.reader };
             s.overlay = null;
         }
@@ -250,7 +252,22 @@ pub fn fitReader(s: *App, cols: u16) void {
     }
 }
 
+pub fn picture(s: *App) ?*@import("picture.zig") {
+    const o = if (s.overlay) |*o| o else return null;
+    return if (o.* == .reader and o.reader.picture != null) &o.reader.picture.? else null;
+}
+
+pub fn deletePicture(s: *App, w: *Io.Writer) void {
+    if (s.picture_delete) |id| {
+        s.terminal.queueRefresh();
+        if (id != 0) @import("picture.zig").delete(w, s.view.tmux, id);
+    }
+    s.picture_delete = null;
+}
+
 pub fn closeOverlay(s: *App) void {
+    // A worker can close the overlay. Only the TTY writes the deletion.
+    if (s.picture()) |p| s.picture_delete = if (p.offset != 0) p.id else s.picture_delete orelse 0;
     _ = s.opened.fetchAdd(1, .monotonic);
     if (s.overlay) |*o| {
         switch (o.*) {
@@ -354,6 +371,16 @@ pub fn event(s: *App, e: framing.Event) !void {
             defer s.view.mutex.unlock(s.io);
             try s.view.emitStatus();
         },
+        .focus_in, .graphics => {
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            if (s.picture()) |p| {
+                if (e == .focus_in) {
+                    p.reset(s.tty.writer());
+                    s.terminal.queueRefresh();
+                } else p.reply(e.graphics, s.view.now());
+            }
+        },
         .keyboard => {
             if (!s.terminal.caps.kitty_keyboard) {
                 s.terminal.caps.kitty_keyboard = true;
@@ -391,7 +418,9 @@ pub fn event(s: *App, e: framing.Event) !void {
                     hits.last = .{ .entry = entry, .cell = e.mouse, .opening = hits.current().opening, .until = s.view.now() + 500 };
                 }
                 if (s.overlay == null) if (click) |entry| {
-                    if (s.view.ui.pane) |*pane| pane.chat_focused = e.mouse.col < s.view.chatCols(s.terminal.screen.width);
+                    if (entry.target.control != .file) if (s.view.ui.pane) |*pane| {
+                        pane.chat_focused = e.mouse.col < s.view.chatCols(s.terminal.screen.width);
+                    };
                     switch (entry.target.control) {
                         .slash => s.view.ui.slash.selected = entry.target.arg,
                         .command => command = entry.target,
@@ -608,10 +637,11 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     _ = frame.reset(.retain_capacity);
     var size = try term.size(s.tty);
     // The picker's state is read only under the lock.
-    const alternate = s.view.ui.fullscreen or blk: {
+    const alternate = blk: {
         try s.view.mutex.lock(s.io);
         defer s.view.mutex.unlock(s.io);
-        break :blk Frame.fullWindow(s);
+        s.deletePicture(s.tty.writer());
+        break :blk s.view.ui.fullscreen or Frame.fullWindow(s);
     };
     // Ask for the caret on the primary screen, not the alternate one.
     const moved = !alternate and (size.rows != s.region.rows or size.cols != s.region.cols);
@@ -645,6 +675,7 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         try w.flush();
         s.view.pending.clearRetainingCapacity();
     }
+    if (s.picture()) |p| try p.prepare(s.a, w, size, s.view.tmux);
     try Frame.paint(s, frame.allocator(), w, size.rows, size.cols, caret);
     if (!s.view.ready) {
         s.view.ready = true;
@@ -802,6 +833,24 @@ fn submitInitial(s: *App) !void {
     if (std.mem.startsWith(u8, msg, "/")) try Commands.submit(s, msg) else try Commands.message(s, msg);
 }
 
+fn sendPicture(s: *App) !bool {
+    var buf: [4352]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const sent = blk: {
+        try s.view.mutex.lock(s.io);
+        defer s.view.mutex.unlock(s.io);
+        const p = s.picture() orelse return false;
+        const sent = try p.step(&w, &s.picture_id, s.view.now());
+        if (sent and p.phase == .sharp) s.repaint = true;
+        break :blk sent;
+    };
+    if (w.end != 0) {
+        try s.tty.writer().writeAll(w.buffered());
+        try s.tty.writer().flush();
+    }
+    return sent;
+}
+
 pub fn loop(s: *App) !void {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
@@ -843,8 +892,10 @@ pub fn loop(s: *App) !void {
         if (s.escapeWait()) |left| timeout = if (timeout < 0) left else @min(left, timeout);
         // In the background, check for `fg` on each wake and every second.
         if (!s.held) timeout = 1000;
+        const sent = s.held and s.escapeWait() == null and try s.sendPicture();
+        if (sent) timeout = 0;
         var ready = try term.waitReady(s.io, Terminal.ttyFd(s), s.wake_fds[0], timeout);
-        if (ready.count == 0) s.repaint = true;
+        if (ready.count == 0 and !sent) s.repaint = true;
         if (ready.count == 0 and s.escapeWait() == 0) try s.decoder.expire(s);
         while (ready.count > 0 and !s.quitting) {
             if (!try s.pump(ready)) return;
@@ -981,6 +1032,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     hits.* = .{};
     var app: App = .{
         .hits = hits,
+        .picture_id = @truncate(@as(u64, @bitCast(Io.Clock.awake.now(io).toMilliseconds()))),
         .a = gpa,
         .io = io,
         .engine = undefined,

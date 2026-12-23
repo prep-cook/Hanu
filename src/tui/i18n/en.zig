@@ -577,6 +577,7 @@ pub const strings: Strings = .{
     .viewer = .{
         .to_chat = "Tab chat",
         .to_reader = "Tab reader",
+        .copy_path = "y copy path",
         .reader_back = "back",
         .changed = "File changed after this turn",
         .click_open = "click to open",
