@@ -24,6 +24,49 @@ pub fn PanelIO(comptime App: type) type {
     return struct {
         const Worker = @import("worker.zig").Worker(App);
 
+        pub fn openFile(s: *App, path: []const u8, click: ?@import("hit.zig").Target, opening: u64) !void {
+            const Reader = @import("panel/reader.zig");
+            var arena = std.heap.ArenaAllocator.init(s.a);
+            defer arena.deinit();
+            const tmp = arena.allocator();
+            const ui = &s.view;
+            const busy = s.busy();
+            const req = if (click) |t| blk: {
+                try ui.mutex.lock(s.io);
+                defer ui.mutex.unlock(s.io);
+                var req = Reader.Request.resolve(ui, t) orelse return;
+                req.path = try tmp.dupe(u8, req.path);
+                break :blk req;
+            } else Reader.Request.parse(path);
+            var result = Reader.load(s.a, tmp, s.io, s.launch_dir, ui.home_dir, req);
+            ui.mutex.lockUncancelable(s.io);
+            defer ui.mutex.unlock(s.io);
+            if (opening != s.opened.load(.monotonic) or (click != null and Reader.Request.resolve(ui, click.?) == null)) {
+                if (result) |*stale| stale.reader.deinit(s.a) else |_| {}
+                return;
+            }
+            const words = &i18n.of(ui.lang).viewer;
+            var snapshot = result catch |err| return ui.showFeedback(switch (err) {
+                error.FileNotFound => words.open_missing,
+                error.InvalidSize => words.open_regular,
+                error.Binary => words.open_binary,
+                error.InvalidUtf8 => words.open_utf8,
+                error.TextTooLong => words.open_large,
+                error.NoPath => words.open_usage,
+                else => words.open_failed,
+            });
+            if (req.turn != null) if (snapshot.relative) |rel| for (ui.blocks.items) |*b| {
+                if (b.turn != req.turn or b.files == null) continue;
+                for (b.files.?.list.items) |f| if (std.mem.eql(u8, rel, f.raw)) snapshot.reader.mark(snapshot.raw, f.patch);
+            };
+            const transcript = s.overlay != null;
+            if (busy) history.pin(ui, if (transcript) &ui.ui.transcript else &ui.ui.chat);
+            snapshot.reader.transcript = transcript;
+            ui.clearFeedback();
+            _ = s.opened.fetchAdd(1, .monotonic);
+            s.overlay = .{ .reader = snapshot.reader };
+        }
+
         /// Read the plan file outside `view.mutex`, then update `view.todo` under it.
         pub fn readTodo(s: *App) !void {
             if (s.view.session_dir == null) return; // immutable after startup; null in engine-less tests

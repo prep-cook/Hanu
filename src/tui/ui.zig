@@ -10,6 +10,7 @@ const theme = @import("theme.zig");
 const Palette = theme.Palette;
 
 pub const glyph = struct {
+    pub const back = "←";
     pub const prompt = "❯";
     pub const effort = "◐";
     pub const assistant = "◆";

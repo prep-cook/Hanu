@@ -289,6 +289,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.done_msg.clearRetainingCapacity();
             if (prev != .working and st == .working) {
                 s.began = s.now();
+                s.file_turn += 1;
                 s.turn = Turn.init(s.budget.usage.turn +| 1);
                 s.turn_start = s.calls.items.len;
             }

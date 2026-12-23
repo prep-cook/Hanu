@@ -209,6 +209,7 @@ else
     m3 "$tui" fork.py
     m3 "$tui" progress.py
     m3 "$tui" click.py
+    m3 "$tui" reader.py
     m3 "$tui" language.py
     m3 "$tui" look.py
     m3 "$tui" typeahead.py

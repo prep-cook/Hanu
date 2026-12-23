@@ -817,3 +817,265 @@ test "Nerd Font replaces only the pictures" {
     try t.expect(c.find("\u{f0142} request") != null);
     try t.expect(c.find("◆ π ≈ 3.14 \u{f012c}") != null);
 }
+
+const Reader = @import("panel/reader.zig");
+
+test "reader paths are relative to launch or root and follow links; refuses unsafe content at the exact limits" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = tmp.dir;
+    try dir.createDirPath(t.io, ".git");
+    try dir.createDirPath(t.io, "sub");
+    const home = try dir.realPathFileAlloc(t.io, ".", a);
+    const sub = try dir.realPathFileAlloc(t.io, "sub", a);
+    try dir.writeFile(t.io, .{ .sub_path = "name here", .data = "OK" });
+    try dir.symLink(t.io, "../name here", "sub/alias", .{});
+    for ([_][]const u8{ "name here", "~/name here", "alias", try a.print("{s}/alias", .{sub}) }) |path| {
+        var snap = try Reader.load(t.allocator, a, t.io, sub, home, .{ .path = path });
+        defer snap.reader.deinit(t.allocator);
+        try t.expectEqualStrings("OK", snap.raw);
+    }
+    var fifo = try std.process.spawn(t.io, .{ .argv = &.{ "mkfifo", "pipe" }, .cwd = .{ .dir = dir } });
+    try t.expectEqual(0, (try fifo.wait(t.io)).exited);
+    try t.expectError(error.InvalidSize, Reader.load(a, a, t.io, home, home, .{ .path = "pipe" }));
+    try t.expectError(error.InvalidSize, Reader.load(a, a, t.io, home, home, .{ .path = "sub" }));
+    try t.expectError(error.FileNotFound, Reader.load(a, a, t.io, home, home, .{ .path = "missing" }));
+    try t.expectError(error.NameTooLong, Reader.load(a, a, t.io, home, home, .{ .path = &@as([256]u8, @splat(97)) }));
+    const unreadable = try dir.createFile(t.io, "closed", .{});
+    defer unreadable.close(t.io);
+    try unreadable.setPermissions(t.io, .fromMode(0));
+    if (dir.openFile(t.io, "closed", .{})) |file| {
+        file.close(t.io); // privileged test runner
+    } else |err| try t.expectError(err, Reader.load(a, a, t.io, home, home, .{ .path = "closed" }));
+    const max = 1024 * 1024;
+    const data = try a.alloc(u8, max + 1);
+    @memset(data, 'a');
+    for ([_]struct { []const u8, anyerror }{ .{ "a\x00", error.Binary }, .{ "\xff", error.InvalidUtf8 }, .{ data, error.TextTooLong }, .{ &@as([max / 4 + 1]u8, @splat(9)), error.TextTooLong } }) |case| {
+        try dir.writeFile(t.io, .{ .sub_path = "file", .data = case[0] });
+        try t.expectError(case[1], Reader.load(a, a, t.io, home, home, .{ .path = "file" }));
+    }
+    try dir.writeFile(t.io, .{ .sub_path = "file", .data = data[0..max] });
+    const snap = try Reader.load(a, a, t.io, home, home, .{ .path = "file" });
+    try t.expectEqual(max, snap.reader.text.body.text.items.len);
+    try dir.writeFile(t.io, .{ .sub_path = "file", .data = "\x1b]ignored\n\x1b[31mred\n" });
+    const clean = try Reader.load(a, a, t.io, home, home, .{ .path = "file" });
+    try t.expectEqualStrings("\nred\n", clean.reader.text.body.text.items);
+    try t.expectEqual(0, clean.reader.text.body.runs.items.len);
+}
+
+test "reader compares every added line in several hunks before painting marks" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const raw = "context\n+aa\n\nother\nnext\n\tend\n";
+    const patch = "@@ -1,2 +1,3 @@\n context\n-old\n++aa\n+\n@@ -5 +6 @@ label\n-last\n+\tend\n\\ No newline at end of file\n";
+    for ([_][]const u8{ raw, "context\n+aa\n\nother\nnext\n    end\n", "context\n+aa\n\n" }, 0..) |bytes, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = bytes });
+        var snap = try Reader.load(a, a, t.io, root, root, .{ .path = "file" });
+        const r = &snap.reader;
+        r.mark(bytes, patch);
+        try t.expectEqual(i != 0, r.changed);
+        for (r.lines, 1..) |line, n| try t.expectEqual(i == 0 and (n == 2 or n == 3 or n == 6), line.added);
+    }
+}
+
+fn readerFile(c: *Chat, name: []const u8, content: []const u8) !t.TmpDir {
+    var tmp = t.tmpDir(.{});
+    errdefer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, ".git");
+    c.app.launch_dir = try tmp.dir.realPathFileAlloc(t.io, ".", c.arena.allocator());
+    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = content });
+    return tmp;
+}
+
+test "reader skips stale clicks and resolves wrapped suffixes by byte offset" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const name = "long-file-name-that-wraps.txt";
+    var tmp = try readerFile(&c, name, "one\ntwo\n");
+    defer tmp.cleanup();
+    c.width = 23;
+    try c.update(.{ .text = "`./" ++ name ++ ":2`" });
+    try c.paint();
+    const at = c.find(":2").?;
+    try t.expect(at.y > c.find("long-file").?.y);
+    try t.expectEqual(.single, c.vx.window().readCell(at.x, at.y).?.style.ul_style);
+    try c.mouse(0, at.x, at.y, false);
+    try c.update(.{ .text = " done" });
+    try c.mouse(0, at.x, at.y, true);
+    try t.expect(c.app.overlay == null);
+    try c.click(":2");
+    try t.expectEqual(2, c.app.overlay.?.reader.jump);
+    try t.expectEqualStrings("./" ++ name, c.app.overlay.?.reader.path);
+}
+
+test "reader keeps wide glyphs clear of the gutter, paints continuations and searches the body" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "read.txt", "first\n界界界界界界界\nlast\n");
+    defer tmp.cleanup();
+    c.width = 20;
+    try c.update(.{ .answer = "`./read.txt:99`" });
+    try projection.appendFiles(&c.app.view, .{ .files = &.{.{ .status = .M, .path = "read.txt", .hunks = "@@ -2 +2 @@\n-before\n+界界界界界界界\n", .added = 1, .deleted = 1 }} });
+    try c.paint();
+    try t.expect(c.find("click to open") == null);
+    try c.click("./read.txt");
+    try t.expectEqualStrings("  2 + 界界界界界界", try c.line(3));
+    try t.expectEqualStrings("      界", try c.line(4));
+    try t.expectEqualStrings("  3   last", try c.line(5));
+    const w = c.vx.window();
+    const pal = c.app.view.palette();
+    try t.expect(w.readCell(6, 4).?.style.bg.eql(pal.diff_add_bg));
+    const number = w.readCell(2, 5).?.style;
+    try t.expect(number.bold and number.fg.eql(pal.accent) and number.bg.eql(pal.selection_bg));
+    try t.expect(w.readCell(6, 5).?.style.bg.eql(pal.selection_bg));
+    try c.send("/first\r");
+    try t.expectEqual(0, c.app.overlay.?.reader.text.find.hit.?);
+    try t.expect(w.readCell(6, 2).?.style.bg.eql(pal.warning));
+    try c.send("/2\r");
+    try t.expect(c.app.overlay.?.reader.text.find.hit == null);
+    try c.send("/");
+    try c.click("back");
+    try t.expect(c.app.overlay.?.reader.text.find.prompt.input == null);
+    try c.click("back");
+    try t.expect(c.app.overlay == null);
+}
+
+test "reader returns to the identical find match and fold in fullscreen or inline transcript" {
+    for ([_]bool{ true, false }) |full| {
+        var c: Chat = undefined;
+        try c.init();
+        defer c.deinit();
+        var tmp = try readerFile(&c, "notes", "note\n");
+        defer tmp.cleanup();
+        c.app.view.ui.fullscreen = full;
+        try c.twoGroups();
+        if (full) try c.click("Ran 2 shell commands");
+        try c.update(.{ .answer = "See ./notes" });
+        try fill(&c, 60);
+        if (full) try c.send("\x06notes\r") else try c.send("\x0f\x1b[H");
+        const vp = &c.app.view.ui.transcript;
+        const before = vp.*;
+        const at = c.find("./notes").?;
+        try c.click("./notes");
+        try c.send("/note\rq");
+        try t.expect(c.app.overlay.? == .transcript);
+        try t.expectEqualDeep(before.anchor, vp.anchor);
+        try t.expectEqualDeep(before.find, vp.find);
+        try t.expectEqualDeep(at, c.find("./notes").?);
+        try c.send("q");
+        try t.expect(c.app.overlay == null);
+        if (full) try t.expect(c.app.view.blocks.items[c.app.view.calls.items[0]].group.expanded);
+    }
+}
+
+test "reader pins the chat when output arrives underneath it" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "notes", "note\n");
+    defer tmp.cleanup();
+    try fill(&c, 60);
+    try c.update(.{ .answer = "See ./notes" });
+    c.app.worker = .{ .any_future = null, .result = {} };
+    defer c.app.worker = null;
+    try c.paint();
+    const top = try c.line(0);
+    try c.click("./notes");
+    try c.update(.{ .text = "new output\nmore lines\n" });
+    try c.send("q");
+    try t.expectEqualStrings(top, try c.line(0));
+    try c.send("\x1b[F");
+    try t.expect(c.find("more lines") != null);
+}
+
+test "reader uses only the clicked turn and /open has no marks" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "sample", "one\ntwo\n");
+    defer tmp.cleanup();
+    for ([_][]const u8{ "@@ -0,0 +1 @@\n+one\n", "@@ -1 +2 @@\n+two\n" }, 1..) |patch, i| {
+        try c.update(.{ .status = .{ .working = .{} } });
+        try c.update(.{ .answer = if (i == 1) "First ./sample:1" else "Then ./sample:2" });
+        try projection.appendFiles(&c.app.view, .{ .head = @fromBackingInt(i), .files = &.{.{ .path = "sample", .hunks = patch, .status = .M, .added = 1 }} });
+        try c.update(.{ .status = .idle });
+    }
+    try c.paint();
+    const header = c.find("sample  +1").?;
+    try t.expectEqual(.single, c.vx.window().readCell(header.x, header.y).?.style.ul_style);
+    try t.expect(c.find("(click to open)") != null);
+    try c.click("./sample:1");
+    try t.expectEqualStrings("  1 + one", try c.line(2));
+    try t.expectEqualStrings("  2   two", try c.line(3));
+    try c.send("q");
+    try c.click("./sample:2");
+    try t.expectEqualStrings("  1   one", try c.line(2));
+    try t.expectEqualStrings("  2 + two", try c.line(3));
+    try c.send("q/open sample:2\r");
+    try t.expectEqualStrings("  1   one", try c.line(2));
+    try t.expectEqualStrings("  2   two", try c.line(3));
+    try c.send("q");
+    try fill(&c, 55);
+    try c.send("\x1b[5~");
+    const top = try c.line(0);
+    try c.send("/open sample\r");
+    try c.send("q");
+    try t.expectEqualStrings(top, try c.line(0));
+    try c.send("/open not-found\r");
+    try t.expect(c.app.overlay == null and c.find("File not found") != null);
+}
+
+test "reader stops underlining before exhausting the click map" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    for (0..400) |_| try text.appendSlice(c.arena.allocator(), "./a ");
+    try c.update(.{ .answer = text.items });
+    try c.paint();
+    const map = c.hits.current();
+    try t.expect(!map.overflow);
+    var active: usize = 0;
+    var plain: usize = 0;
+    for (0..rows) |y| {
+        for (0..cols) |x| {
+            const cell = c.vx.window().readCell(@intCast(x), @intCast(y)).?;
+            if (!std.mem.eql(u8, cell.char.grapheme, "a")) continue;
+            const hit = map.at(.{ .kind = .press, .button = .left, .col = @intCast(x), .row = @intCast(y) });
+            if (hit != null and hit.?.target.control == .file) {
+                try t.expectEqual(.single, cell.style.ul_style);
+                active += 1;
+            } else if (y < 15) {
+                try t.expectEqual(.off, cell.style.ul_style);
+                plain += 1;
+            }
+        }
+    }
+    try t.expect(active >= 200 and plain > 0);
+}
+
+test "reader opens empty files and the last valid line of a long one" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "empty", "");
+    defer tmp.cleanup();
+    try c.send("/open empty:1\r");
+    try t.expect(c.find("0/0") != null);
+    var data: std.ArrayList(u8) = .empty;
+    for (0..80) |n| try data.print(c.arena.allocator(), "line {d}\n", .{n + 1});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "long", .data = data.items });
+    try c.send("q/open long:1000\r");
+    try t.expect(c.find("80/80") != null and c.find("line 80") != null);
+    try c.send("/line 11\r");
+    try t.expect(c.find("11/80") != null and c.find("line 11") != null);
+}

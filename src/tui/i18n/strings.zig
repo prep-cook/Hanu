@@ -402,6 +402,16 @@ pub const Group = struct { title: []const u8, rows: []const Row };
 pub const Row = struct { key: []const u8, about: []const u8 };
 
 pub const Viewer = struct {
+    reader_back: []const u8,
+    changed: []const u8,
+    click_open: []const u8,
+    open_missing: []const u8,
+    open_regular: []const u8,
+    open_binary: []const u8,
+    open_utf8: []const u8,
+    open_large: []const u8,
+    open_failed: []const u8,
+    open_usage: []const u8,
     calls_title: []const u8,
     log_title: []const u8,
     command_title: []const u8,
@@ -535,6 +545,7 @@ pub const About = struct {
     logs: []const u8,
     copy: []const u8,
     pager: []const u8,
+    open: []const u8,
     image: []const u8,
     bg: []const u8,
     help: []const u8,

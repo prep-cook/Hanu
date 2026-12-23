@@ -51,8 +51,15 @@ In inline mode, finished output stays in the terminal scrollback.
 | `/context` | What the model sees, largest first. `r` file order, `Enter` open, `i` raw file, `y` copy |
 | `/compact [FOCUS]` | Ask the model to shorten its context |
 | `/copy`, `/copy code`, `/copy bash` | Copy the last answer, its code block or the last Bash output |
+| `/open PATH[:LINE]` | Read a local file without sending it to the model. `/open src/main.zig:17` highlights line 17 |
 | `/image PATH` | Preview a local image without sending it to the model |
 | `q`, `Esc` | Close a full-window view |
+
+In fullscreen chat or the expanded transcript, click an underlined path in an answer or the changed-file list. `+` marks lines that turn added. `/open` and restored sessions show no change marks.
+
+`/open` tries the launch directory first, then the Git worktree root. It also accepts absolute paths, `~/`, spaces and symbolic links. The file must be UTF-8 text without NUL bytes, at most 1 MiB before and after tab expansion.
+
+Press `/` to search, `n` or `N` for the next or previous match and `Esc` to return. Reopen the file to see later changes.
 
 ## Switch model or provider
 

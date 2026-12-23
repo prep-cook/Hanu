@@ -13,7 +13,7 @@ pub const Target = struct {
     control: Control = .key,
     arg: u32 = 0,
 
-    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option, group, slash, command };
+    pub const Control = enum(u8) { key, model, effort, tab, setting, choice, item, focus, cursor, option, group, slash, command, file };
     /// The command a `command` target submits, with the task it names.
     pub const Command = enum(u32) { context, bg, pager };
 
@@ -50,7 +50,7 @@ pub const Entry = struct {
     fn sameTarget(old: Entry, candidate: ?Entry) bool {
         const e = candidate orelse return false;
         // Selecting a row can change both the draft ID and the Enter binding.
-        if (old.cp == 0 and old.target.control != .key)
+        if (old.cp == 0 and old.target.control != .key and old.target.control != .file)
             return old.target.control == e.target.control and old.target.arg == e.target.arg;
         return std.meta.eql(old.target, e.target) and (old.cp == 0 or (old.cp == e.cp and old.ctrl == e.ctrl));
     }
@@ -84,6 +84,21 @@ pub const Map = struct {
         }
         map.entries[map.len] = .{ .left = @intCast(x), .right = @intCast(end), .row = @intCast(row), .cp = key.codepoint, .ctrl = key.mods.ctrl, .alt = key.mods.alt, .target = target };
         map.len += 1;
+    }
+
+    /// Leave room for the footer even when every word on screen is a path.
+    pub fn file(map: *Map, w: v.Window, y: u16, x: u16, label: []const u8, target: Target) bool {
+        if (map.len >= map.entries.len - 32 or map.overflow) return false;
+        const end = x +| @import("theme.zig").width(label);
+        const before = map.len;
+        map.add(w, y, x, end, .{ .codepoint = 0 }, target);
+        if (map.len == before) return false;
+        for (x..end) |col| {
+            var cell = w.readCell(@intCast(col), y).?;
+            cell.style.ul_style = .single;
+            w.writeCell(@intCast(col), y, cell);
+        }
+        return true;
     }
 
     pub fn item(map: *Map, w: v.Window, y: u16, active: bool, target: Target) void {

@@ -43,6 +43,7 @@ pub const Part = struct {
     text: []const u8 = "",
     style: Style = .{},
     link: ?[]const u8 = null,
+    file: ?[]const u8 = null,
     repeat: u16 = 0,
     kind: enum { decoration, content, gap, cell } = .decoration,
     card: ?*media.Card = null,
@@ -100,9 +101,10 @@ const Span = struct {
     style: Style,
     image: ?[]const u8 = null,
     link: ?[]const u8 = null,
+    file: ?[]const u8 = null,
 
     fn part(span: Span, x: u16, text: []const u8) Part {
-        return .{ .x = x, .text = text, .style = span.style, .link = span.link, .kind = .content };
+        return .{ .x = x, .text = text, .style = span.style, .link = span.link, .file = span.file, .kind = .content };
     }
 
     fn suffix(span: Span, at: usize) Span {
@@ -111,6 +113,34 @@ const Span = struct {
         return tail;
     }
 };
+
+const punctuation = "。，；：！？（）【】《》「」、";
+
+fn fileName(s: []const u8) ?[]const u8 {
+    var n: usize = 0;
+    while (n < s.len) : (n += 1) {
+        if (n >= std.Io.Dir.max_path_bytes) return null;
+        if (s[n] < 128) {
+            if (!std.ascii.isAlphanumeric(s[n]) and mem.findScalar(u8, "_./-+:~", s[n]) == null) break;
+        } else {
+            const len = std.unicode.utf8ByteSequenceLength(s[n]) catch return null;
+            if (len == 3 and mem.find(u8, punctuation, s[n..][0..3]) != null) break;
+            n += len - 1;
+        }
+    }
+    const token = mem.trimEnd(u8, s[0..n], ".:");
+    const path = @import("panel/reader.zig").Request.parse(token).path;
+    if (path.len == 0 or path[path.len - 1] == '/' or mem.findScalar(u8, path, ':') != null or mem.find(u8, path, "//") != null) return null;
+    const slash = mem.findScalarLast(u8, path, '/') orelse return null;
+    var parts = mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| if (mem.eql(u8, part, "..")) return null;
+    if (mem.startsWith(u8, path, "./")) return token;
+    const dot = mem.findScalarLast(u8, path, '.') orelse return null;
+    if (dot <= slash + 1) return null;
+    // Digits alone are a version, as in 1.2/1.3.
+    for (path[dot + 1 ..]) |c| if (!std.ascii.isDigit(c)) return token;
+    return null;
+}
 
 const Inline = struct {
     rest: []const u8,
@@ -177,18 +207,22 @@ const Inline = struct {
     fn next(it: *Inline) ?Span {
         var span = it.prose orelse it.markup() orelse return null;
         it.prose = null;
-        if (it.literal or span.style.fg == .code or span.image != null or span.link != null) return span;
-        var at: usize = 0;
-        while (mem.findAnyPos(u8, span.text, at, "hf")) |i| : (at = i + 1) {
-            const url = units.bareUrl(span.text[i..]) orelse continue;
+        if (it.literal or span.image != null or span.link != null) return span;
+        for (span.text, 0..) |ch, i| {
+            const url = if ((ch == 'h' or ch == 'f') and span.style.fg != .code) units.bareUrl(span.text[i..]) else null;
+            const name = url orelse blk: {
+                if (i != 0 and mem.findScalar(u8, " (['\"<,;", span.text[i - 1]) == null and
+                    !(i >= 3 and span.text[i - 3] >= 0xe0 and mem.find(u8, punctuation, span.text[i - 3 .. i]) != null)) continue;
+                break :blk fileName(span.text[i..]) orelse continue;
+            };
             if (i != 0) {
                 it.prose = span.suffix(i);
                 span.text = span.text[0..i];
                 break;
             }
-            if (url.len < span.text.len) it.prose = span.suffix(url.len);
-            span.text = url;
-            span.link = url;
+            if (name.len < span.text.len) it.prose = span.suffix(name.len);
+            span.text = name;
+            if (url == null) span.file = name else span.link = url;
             break;
         }
         return span;
@@ -493,7 +527,7 @@ pub fn layout(d: anytype, a: A, width: u16) !void {
             try l.fence(start, end, f.lang);
             continue;
         }
-        hunk = mem.startsWith(u8, line, "@@") or mem.startsWith(u8, line, "--- ") or mem.startsWith(u8, line, "+++ ") or
+        hunk = mem.startsWith(u8, line, "diff --git ") or mem.startsWith(u8, line, "@@") or mem.startsWith(u8, line, "--- ") or mem.startsWith(u8, line, "+++ ") or
             (hunk and line.len != 0 and mem.findScalar(u8, " +-\\", line[0]) != null);
         if (hunk) {
             try l.wrap(start, end, line, codeLine(line, true));

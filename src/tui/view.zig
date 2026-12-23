@@ -80,6 +80,7 @@ held: ?struct { head: m.NodeId, files: cells.Files } = null,
 notices: []const Notice = &.{},
 /// The interface language.
 lang: m.Language = .en,
+file_turn: usize = 0,
 turn_start: usize = 0,
 batch_start: usize = 0,
 ready: bool = false,
@@ -223,7 +224,7 @@ pub fn clearHistory(s: *View) void {
 
 pub fn block(s: *View, k: cells.Kind, text: []const u8, staged: bool) !usize {
     s.serial += 1;
-    var b: Block = .{ .serial = s.serial, .kind = k, .staged = staged };
+    var b: Block = .{ .serial = s.serial, .turn = s.file_turn, .kind = k, .staged = staged };
     errdefer b.free(s.a);
     if (k == .user or k == .thought or k == .divider or k == .effects or k == .interruption or k == .background or k == .summary) b.doc.mode = .prose;
     if (k == .assistant or k == .image) {
@@ -399,7 +400,7 @@ pub fn dropHeld(s: *View) void {
 
 pub fn cellCtx(s: *const View, vp: *const Viewport, a: A, tick: i64) cells.Ctx {
     const cwd = s.shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .full = s.ui.fullscreen and vp.surface == .chat, .hits = if (vp.surface == .chat) s.ui.hits else null, .surface = vp.surface, .thinking = vp.thinking, .lang = s.lang, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .full = s.ui.fullscreen and vp.surface == .chat, .paths = if (vp.surface != .progress) s.ui.hits else null, .hits = if (vp.surface == .chat) s.ui.hits else null, .surface = vp.surface, .thinking = vp.thinking, .lang = s.lang, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",

@@ -63,6 +63,7 @@ pub const Block = struct {
     /// The images sent with a user message, by type and size.
     images: []m.Image = &.{},
     ordinal: usize = 0,
+    turn: usize = 0,
     serial: usize = 0, // stable across reordering and reuse of advisory IDs
     base: []const u8 = "",
     logical_lines: usize = 0,
@@ -229,6 +230,7 @@ pub const Ctx = struct {
     full: bool = false,
     /// Where it records its controls, each with the serial of the cell being painted.
     hits: ?*Hit.Map = null,
+    paths: ?*Hit.Map = null,
     serial: usize = 0,
     surface: @import("viewport.zig").Surface = .chat,
     thinking: bool = true, // the viewer's Ctrl+T
@@ -560,6 +562,11 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
         .assistant => {
             if (k == 0) _ = pal.write(w, y, 0, kit.glyph.assistant, .{ .fg = pal.accent });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
+            if (c.paths) |map| for (b.doc.parts.items[row.first..][0..row.count]) |part| {
+                const path = part.file orelse continue;
+                const at = offset(b.doc.text.items, path) orelse continue;
+                _ = map.file(out, y, part.x, part.text, .{ .control = .file, .id = b.serial, .arg = @intCast(at), .call = @intCast(path.len) });
+            };
         },
         .effects => {
             const fg = if (b.level) |level| switch (level) {

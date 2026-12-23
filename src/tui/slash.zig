@@ -50,6 +50,7 @@ pub const registry = [_]Command{
     .{ .name = "/status", .group = .view },
     .{ .name = "/config", .group = .view, .aliases = &.{ "settings", "preferences" } },
     .{ .name = "/pager", .group = .view, .args = .optional, .usage = "[bg-ID]" },
+    .{ .name = "/open", .group = .view, .args = .required, .usage = "PATH[:LINE]" },
     .{ .name = "/image", .group = .view, .args = .required, .usage = "PATH" },
     .{ .name = "/bg", .group = .view, .args = .optional, .usage = "[ls|cancel ID|cancel all]", .subs = &.{ "ls", "cancel ", "cancel all" }, .aliases = &.{ "tasks", "jobs" } },
     .{ .name = "/help", .group = .help, .aliases = &.{ "commands", "keys" } },
