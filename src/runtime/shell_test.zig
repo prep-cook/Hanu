@@ -327,8 +327,8 @@ test "on every wire the result is a user message after unchanged history, and re
         const history: []const m.NodeKind = &.{ .{ .user_message = .{ .text = "history" } }, .{ .model_turn = .{ .assistant_text = "answer" } } };
         _ = try b.r.session.commit(try b.r.session.begin(a, .human), history, 1);
         const snap = try b.r.session.snapshot(a);
-        const plain = (try Turn.prepare(&b.r, a, budget, snap, null, &.{"next"}, null, &.{}, &.{})).body;
-        const sent = (try Turn.prepare(&b.r, a, budget, snap, null, &.{ row, "next" }, null, &.{}, &.{})).body;
+        const plain = (try Turn.prepare(&b.r, a, budget, snap, null, &.{.{ .text = "next" }}, null, &.{}, &.{})).body;
+        const sent = (try Turn.prepare(&b.r, a, budget, snap, null, &.{ .{ .text = row }, .{ .text = "next" } }, null, &.{}, &.{})).body;
         const at = std.mem.find(u8, sent, want) orelse {
             std.debug.print("{t}: {s}\n", .{ api, sent });
             return error.NoGolden;
@@ -339,7 +339,7 @@ test "on every wire the result is a user message after unchanged history, and re
             .{ .user_message = .{ .text = "next" } },
             .{ .model_turn = .{ .assistant_text = "done" } },
         }, 2);
-        const after = (try Turn.prepare(&b.r, a, budget, try b.r.session.snapshot(a), null, &.{"more"}, null, &.{}, &.{})).body;
+        const after = (try Turn.prepare(&b.r, a, budget, try b.r.session.snapshot(a), null, &.{.{ .text = "more" }}, null, &.{}, &.{})).body;
         const end = at + want.len;
         try t.expectEqualStrings(sent[0..end], after[0..end]);
     }

@@ -128,6 +128,8 @@ Messages merges each cumulative usage field by maximum from `message_start.messa
 
 Only Responses uses `previous_response_id`, WS segment clocks and the session ID as `prompt_cache_key`. `Link.roll` and `Budget.failed` in `segment.zig` make pure decisions. SSE always sends full history. Segment limits cannot guarantee socket lifetime.
 
+A Responses user message with images sends its text as `input_text`, then each image as an `input_image` data URL. A WS continuation sends only the images in new messages. Write the base64 straight into the request body.
+
 Confirming `/model` or `/effort` leaves the link intact. Before the next request, `Session.budget` compares the requested model ID with the last request’s ID. A different ID resets the link and forces full replay. Changing only effort or switching A → B → A without sending preserves a healthy, unexpired WS prefix.
 
 A move completes one tool call. Run remaining authorized siblings in order, then send their ordered results on the next legal Responses request without waiting for task exit. Do not emit a second start or tool output. One durable settlement can appear in multiple replays.

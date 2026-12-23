@@ -85,6 +85,7 @@ rejects `ui.py`. There is no automatic fallback or skip.
 | `fixup.py binary`, `projection`, `signals`, `controls`, `opaque` | byte boundaries, edit size, signal escalation, rejected controls and opaque replay |
 | `fixup.py rewind`, `batch` | observer rejection; substitute the executable from `tests/fixup/observer.zig` |
 | `fork.py` (fast, TUI) | headless fork of a live TUI, separate cache keys, WS continuity and fork refusals |
+| `images.py` (fast, headless) | `--image` over WS and SSE: exact bytes on the first send and after a resume, bad files and both size limits |
 | `resume.py` | headless restarts and 12 commands across Bash, partial streams and retry timers |
 | `w3_recovery.py` | real process loss, interrupted batches, partial and failed turns |
 | `w4_budget.py` | full edits, cache accounting, soft budgets, warning colors and PTY restores |

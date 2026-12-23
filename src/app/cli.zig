@@ -204,6 +204,8 @@ pub const Args = struct {
     name: ?Text = null,
     new_id: ?Text = null,
     prompt: ?Text = null,
+    /// Image files to send with `-p`.
+    images: []const Text = &.{},
     json: bool = false,
     print_once: bool = false,
     limits: config.Limits = .{},
@@ -238,6 +240,7 @@ pub const resume_choice = "--resume-choice";
 pub const Option = enum {
     literal,
     once,
+    image,
     resume_id,
     fork,
     events,
@@ -335,6 +338,7 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "-C", rule(.cwd, .first, .value, .single) },
     .{ "--cwd", rule(.cwd, .first, .value, .single) },
     .{ "-p", rule(.once, .run, .prompt, .single) },
+    .{ "--image", rule(.image, .run, .value, .many) },
     .{ "--json-events", rule(.events, .run, .none, .many) },
     .{ "--resume", rule(.resume_id, .run, .resume_id, .single) },
     .{ "-c", rule(.cont, .run, .none, .single) },

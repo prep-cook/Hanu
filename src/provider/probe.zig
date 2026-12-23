@@ -9,6 +9,7 @@ pub const transport = @import("transport.zig");
 
 pub const Wire = segment.Wire;
 pub const Usage = @import("common.zig").Usage;
+pub const Message = @import("common.zig").Message;
 pub const Result = union(enum) { completed: Usage, http_status: std.http.Status };
 
 pub const Options = struct {
@@ -44,7 +45,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
         .probe = true,
         .effort = opts.effort,
         .model = opts.model,
-        .messages = &.{"Reply OK."},
+        .messages = &.{.{ .text = "Reply OK." }},
     });
     try race.concurrent(.request, transport.Session.attempt, .{ &s, request, fence.issue(), transport.Observer{} });
     try race.concurrent(.timeout, std.Io.sleep, .{ io, .fromSeconds(20), .awake });

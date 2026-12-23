@@ -55,6 +55,7 @@
 - 全量重放发送每一行，但省略来自其他 API、端点或模型的私有推理内容。切回后，下一次全量重放恢复原生产者的推理内容。未绑定的旧 blob 只发给 Responses。WS 续传跳过之前的 blob。
 - 在选定历史中，引用格式错误，或 blob 缺失、损坏时，会在任何请求、重试或提交之前于本地停止重放：`PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh`。
 - 读取日志时，如果 `steer` 消息带有图片，或图片超过[大小上限](6-invariants.md#61-resource-limits)，则以 `InvalidBatch` 拒绝。
+- 选定历史中的图片缺失、损坏，或大小、类型与描述符不符时，同样在本地停止重放，报告 `ImageUnavailable`。历史或新输入中含有图片时，Chat 和 Messages 以 `ImagesUnsupported` 拒绝。绝不静默省略图片。
 
 <a id="draft-diagnostics"></a>
 ### 草稿诊断

@@ -2,6 +2,14 @@
 
 `hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。加 `-c` 或 `--resume SID` 可接续会话。
 
+## 图片
+
+`hanu -p '这里有什么问题？' --image shot.png` 随提示发送一个 PNG 或 JPEG 文件。重复 `--image` 可发送多个。Hanu 根据文件开头的字节判断类型，不看文件名，并原样发送文件。
+
+- 每张图片最大 10 MiB，当前历史中的图片合计最大 16 MiB。新图片会使合计超限时，Hanu 不发送任何内容；回退到较早的图片之前即可腾出空间。
+- 只有 Responses API 接受图片。使用其他 API 时，Hanu 拒绝新图片，也拒绝历史中含有图片的会话。回退到该图片之前，即可继续使用。
+- 会话保存图片，每次重放历史都会再次发送。旧版 Hanu 无法打开含有图片的会话。
+
 ## JSON 事件
 
 `--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/retry off"}`。

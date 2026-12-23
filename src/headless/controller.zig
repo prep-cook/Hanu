@@ -23,6 +23,8 @@ expired: bool = false,
 deadline_hit: ?u64 = null,
 handoff: ?*rt.HandoffRun = null,
 handoff_error: ?[]const u8 = null,
+/// Image files for the first prompt only.
+images: []const []const u8 = &.{},
 
 const Pending = struct {
     command: rt.Command,
@@ -183,7 +185,8 @@ pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
         defer if (ticker) |*f| f.cancel(r.io);
         var prompt = initial;
         while (true) : (prompt = null) {
-            const attempt = r.run(.human, prompt);
+            const attempt = r.runWithImages(.human, prompt, c.images);
+            c.images = &.{};
             const ok = if (attempt) |_| true else |_| false;
             const state = try c.freeze(ok) orelse continue;
             break :blk .{ attempt, ok, state };

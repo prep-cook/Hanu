@@ -126,7 +126,7 @@ test "malformed and missing private refs reach the codec unresolved" {
     const budget = try r.link.budget(true, ledgerOpts.model);
     for ([_][]const u8{ "bad", &m.BlobHash.of("missing").hex() }) |ref| {
         const rows = [_]m.context.Row{.{ .kind = .assistant, .opaque_ref = ref }};
-        const resolved = try Turn.loadBlobs(&r, a, &rows);
+        const resolved = try Turn.loadBlobs(&r, a, &rows, &.{});
         try t.expectError(error.PrivateHistoryMismatch, r.link.prepare(a, budget, .{
             .model = ledgerOpts.model,
             .history = &rows,
@@ -419,7 +419,7 @@ pub const TestPeer = struct {
         var writer = stream.writer(t.io, &out);
         var server = std.http.Server.init(&reader.interface, &writer.interface);
         var request = try server.receiveHead();
-        const body = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(4 * 1024 * 1024));
+        const body = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(24 * 1024 * 1024));
         if (status != .ok) {
             try request.respond("{\"error\":{\"code\":\"fixture\"}}", .{ .status = status, .keep_alive = false });
             return body;
@@ -651,7 +651,7 @@ test "retry wake delivered after Esc cannot emit another response.create" {
     var budget = try r.link.budget(true, r.opts.model);
     const epoch = r.epoch;
     try budget.issue(r.link.opts.policy);
-    const body = try provider.codec.encode(a, .ws, .{ .model = "fixture", .messages = &.{"hello"} }, null);
+    const body = try provider.codec.encode(a, .ws, .{ .model = "fixture", .messages = &.{.{ .text = "hello" }} }, null);
     const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const peer: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     defer peer.close(t.io);
@@ -3533,7 +3533,7 @@ fn frozenRequest(a: A, r: *Runtime, budget: provider.segment.Budget, snap: m.con
     var attempt = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer attempt.deinit();
     const sample: ?m.task.Facts = if (r.link.opts.api == .responses) .{ .running = 1, .memory = .{} } else null;
-    const req = try Turn.prepare(r, attempt.allocator(), budget, snap, if (r.link.prefix(budget) == null) null else 1, &.{"same low message"}, sample, &.{}, &.{});
+    const req = try Turn.prepare(r, attempt.allocator(), budget, snap, if (r.link.prefix(budget) == null) null else 1, &.{.{ .text = "same low message" }}, sample, &.{}, &.{});
     return a.dupe(u8, req.body);
 }
 

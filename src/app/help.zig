@@ -190,6 +190,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
 const chat_options =
     \\Options
     \\  -p PROMPT              run one plain turn or start the first JSONL turn
+    \\  --image PATH           send this PNG or JPEG with -p; repeat for more
     \\  --json-events          read JSONL from non-terminal stdin; emit JSONL without OSC
     \\  --max-turns N          completed responses, 1..10000 (-p or --json-events)
     \\  --max-cost USD         positive decimal, up to six fractional digits (headless)
