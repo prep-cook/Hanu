@@ -7,7 +7,7 @@ const image_input = @import("image_input.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 
-pub const Action = enum { none, submit, recall, cancel, exit, hint, complete, page_up, page_down, home, end, thinking, card, too_long };
+pub const Action = enum { none, submit, recall, cancel, exit, hint, complete, edit, page_up, page_down, home, end, thinking, card, too_long };
 
 pub const Editor = struct {
     pub const exit_ms = 1500;
@@ -644,13 +644,45 @@ pub const Editor = struct {
         return .none;
     }
 
+    /// Replaces the draft with `text`, made from what `expand` gave, in one undo
+    /// step. An image stays a chip where its label first stands, and goes if the
+    /// label is gone. False leaves the draft as it was: the text is too long.
+    pub fn rewrite(e: *Editor, a: A, text: []const u8) !bool {
+        var size = text.len;
+        var old = e.parts(e.bytes.items);
+        var seen: usize = 0;
+        while (old.next()) |p| if (p.slot) |i| if (e.pastes.items[i].image) {
+            seen += 1;
+            var buf: [32]u8 = undefined;
+            const was = image_input.label(&buf, e.lang, seen);
+            if (mem.find(u8, text, was) != null) size = size - was.len + p.text.len + chip_extra;
+        };
+        if (size > limit) return false;
+        try e.record(a, .none, .none);
+        e.detach(a);
+        try e.bytes.replaceRange(a, 0, e.bytes.items.len, text);
+        e.drafts +%= 1;
+        _ = e.own(0, e.bytes.items.len);
+        var it = e.parts(e.undo.getLast().text);
+        var n: usize = 0;
+        while (it.next()) |p| if (p.slot) |i| if (e.pastes.items[i].image) {
+            n += 1;
+            var buf: [32]u8 = undefined;
+            const was = image_input.label(&buf, e.lang, n);
+            if (mem.find(u8, e.bytes.items, was)) |at| e.bytes.replaceRangeAssumeCapacity(at, was.len, p.text);
+        };
+        e.extra = e.extraIn(e.bytes.items);
+        e.cursor = e.bytes.items.len;
+        return true;
+    }
+
     pub fn set(e: *Editor, a: A, s: []const u8) !void {
         e.clear(a);
         _ = try e.insert(a, s);
     }
 
     /// An editor command bound to a key; text input is not a command.
-    const Command = enum { recall, vertical, enter, interrupt, undo, yank, yank_pop, search, thinking, card, kill_start, kill_end, kill_word, word_back, word_forward, home, end, escape, page_up, page_down, tab, left, backspace, right, delete };
+    const Command = enum { recall, vertical, enter, interrupt, undo, yank, yank_pop, search, edit, thinking, card, kill_start, kill_end, kill_word, word_back, word_forward, home, end, escape, page_up, page_down, tab, left, backspace, right, delete };
 
     /// The command `press` runs for an unpasted key, or null when the key types text or does nothing.
     fn command(k: v.Key) ?Command {
@@ -664,6 +696,7 @@ pub const Editor = struct {
         if (k.matches('y', ctrl)) return .yank;
         if (k.matches('y', alt)) return .yank_pop;
         if (k.matches('r', ctrl)) return .search;
+        if (k.matches('g', ctrl)) return .edit;
         if (k.matches('t', ctrl)) return .thinking;
         if (k.matches('o', ctrl)) return .card;
         if (k.matches('u', ctrl)) return .kill_start;
@@ -751,6 +784,7 @@ pub const Editor = struct {
                 e.search.?.at = e.seek(e.history.items.len, true);
                 return .none;
             },
+            .edit => return .edit,
             .thinking => return .thinking,
             .card => return .card,
             .kill_start => return e.kill(a, lineStart(text[0..e.cursor]), e.cursor, prev),

@@ -277,6 +277,36 @@ test "a chip moves, deletes, kills, yanks and undoes as one unit, numbered by it
     try t.expect(std.mem.find(u8, e.bytes.items, "b") != null);
 }
 
+test "text from an outside editor becomes the draft in one undo step; an image follows its label" {
+    var e: Editor = .{};
+    defer e.deinit(t.allocator);
+    try press(&e, "ab\x1b[D");
+    try attach(&e, "12");
+    // Moved, repeated, and with a character that would pass for a chip.
+    try t.expect(try e.rewrite(t.allocator, "[Image #2] x\n[Image #1][Image #2]\u{100000}[Image #3]"));
+    try expectDraft(&e, "[Image #1] x\n[Image #2][Image #2]\u{fffd}[Image #3]", "21");
+    try t.expectEqual(e.bytes.items.len, e.cursor);
+    try press(&e, "\x1f");
+    try expectDraft(&e, "a[Image #1] [Image #2]b", "12");
+    try t.expect(try e.rewrite(t.allocator, "only [Image #2]"));
+    try expectDraft(&e, "only [Image #1]", "2");
+    try press(&e, "\x1f");
+    try expectDraft(&e, "a[Image #1] [Image #2]b", "12");
+    const long = try t.allocator.alloc(u8, Editor.limit + 1);
+    defer t.allocator.free(long);
+    @memset(long, 'x');
+    try t.expect(!try e.rewrite(t.allocator, long));
+    try expectDraft(&e, "a[Image #1] [Image #2]b", "12");
+    try t.expect(try e.rewrite(t.allocator, long[1..]));
+    try expectDraft(&e, long[1..], "");
+    // An image that stays counts as in any draft: 4 bytes and 16 more for its 10.
+    try press(&e, "\x1f");
+    @memcpy(long[0..10], "[Image #2]");
+    try t.expect(!try e.rewrite(t.allocator, long[0 .. Editor.limit - 9]));
+    try t.expect(try e.rewrite(t.allocator, long[0 .. Editor.limit - 10]));
+    try t.expectEqual(Editor.limit, e.bytes.items.len + e.extra);
+}
+
 test "a chip is as wide as its label for the caret, in every language" {
     var e: Editor = .{};
     defer e.deinit(t.allocator);

@@ -8,6 +8,7 @@ const A = std.mem.Allocator;
 const posix = std.posix;
 const decoder = @import("decoder.zig");
 const theme = @import("theme.zig");
+const rt = @import("hanu_runtime");
 
 /// Best-effort panic reset. Wait out a handback on another thread, never
 /// ourselves. Leave the descriptor for serve; later releases do nothing.
@@ -379,13 +380,49 @@ pub fn Terminal(comptime App: type) type {
                 const linux = std.os.linux;
                 var owner: posix.pid_t = 0;
                 if (linux.errno(linux.tcgetpgrp(fd, &owner)) != .SUCCESS) return false;
-                return owner == @as(posix.pid_t, @intCast(linux.getpgid(0)));
+                return owner == group();
             }
-            const C = struct {
-                extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
-                extern "c" fn getpgrp() posix.pid_t;
-            };
-            return C.tcgetpgrp(fd) == C.getpgrp();
+            return C.tcgetpgrp(fd) == group();
+        }
+
+        const C = struct {
+            extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
+            extern "c" fn tcsetpgrp(fd: posix.fd_t, pgrp: posix.pid_t) c_int;
+            extern "c" fn getpgrp() posix.pid_t;
+        };
+
+        fn group() posix.pid_t {
+            return if (builtin.os.tag == .linux) @intCast(std.os.linux.getpgid(0)) else C.getpgrp();
+        }
+
+        /// Make `pgrp` the terminal's foreground group. From the background, the
+        /// call would stop Hanu with SIGTTOU unless this thread blocks it.
+        pub fn give(s: *App, pgrp: posix.pid_t) void {
+            if (comptime !@hasField(v.Tty, "termios")) return;
+            var ttou = posix.sigemptyset();
+            posix.sigaddset(&ttou, .TTOU);
+            const old = rt.threadMask(posix.SIG.BLOCK, &ttou);
+            defer _ = rt.threadMask(posix.SIG.SETMASK, &old);
+            const fd = s.tty.fd.handle;
+            _ = if (builtin.os.tag == .linux) std.os.linux.tcsetpgrp(fd, &pgrp) else C.tcsetpgrp(fd, pgrp);
+        }
+
+        /// Take the terminal back from the job `give` lent it to, drop its unread
+        /// input and restore the line discipline and the modes it may have left on.
+        pub fn reclaim(s: *App) void {
+            if (comptime !@hasField(v.Tty, "termios")) return;
+            give(s, group());
+            if (!s.hung_up) {
+                const w = s.tty.writer();
+                // vaxis never sets, or resets, application keys and mouse mode 1000.
+                w.writeAll("\x1b[?1;1000l\x1b>" ++ v.ctlseqs.mouse_reset ++ v.ctlseqs.bp_reset ++ v.ctlseqs.sgr_reset ++ v.ctlseqs.show_cursor) catch {};
+                // On the primary screen rmcup alone would move the cursor to an older
+                // place; smcup saves the present one there, and does nothing on the
+                // alternate screen. Each screen has its own keyboard stack.
+                w.writeAll(v.ctlseqs.smcup ++ v.ctlseqs.csi_u_pop ++ v.ctlseqs.rmcup ++ v.ctlseqs.csi_u_pop) catch {};
+                w.flush() catch {};
+            }
+            posix.tcsetattr(s.tty.fd.handle, if (s.hung_up) .NOW else .FLUSH, s.tty.termios) catch {};
         }
 
         /// The terminal to wait on, or none while another job owns it.

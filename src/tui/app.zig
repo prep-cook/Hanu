@@ -26,6 +26,7 @@ const projection = @import("projection.zig");
 const symbols = @import("symbols.zig");
 
 const Opener = @import("opener.zig").Opener(App);
+const External = @import("external.zig").External(App);
 const Worker = @import("worker.zig").Worker(App);
 const PanelIO = @import("panel_io.zig").PanelIO(App);
 const Commands = @import("commands.zig").Commands(App);
@@ -104,11 +105,13 @@ esc_at: i64 = 0,
 next_stream_frame: i64 = 0,
 terminal: *v.Vaxis,
 tty: *v.Tty,
-/// Raw until release. No terminal I/O after Ctrl+Z until reacquire in the foreground.
+/// Raw until release. No terminal I/O after Ctrl+Z or Ctrl+G until reacquire in the foreground.
 held: bool = false,
-/// Ctrl+Z handed the region back and `fg` has not started a new one: where
+/// Ctrl+Z or Ctrl+G handed the region back and no new one has started: where
 /// its rows are now is unknown, so teardown paints none of it.
 stale: bool = false,
+/// The editor that has the draft and, until it ends, the terminal.
+external: ?@import("external.zig").Job = null,
 /// SIGHUP: the terminal may be gone or not reading, so no write may block.
 hung_up: bool = false,
 // The inline region on the primary screen, and where vaxis left the cursor
@@ -144,6 +147,7 @@ pub fn wake(s: *App) void {
 pub fn shutdown(s: *App) void {
     _ = Terminal.signaled(s); // a SIGHUP since the loop ended
     Terminal.release(s);
+    External.stop(s);
     s.engine.exiting.store(true, .release);
     Worker.stop(s);
     s.engine.clearInputs();
@@ -623,6 +627,10 @@ pub fn event(s: *App, e: framing.Event) !void {
                 .hint => try s.notify(.exit_again),
                 .cancel => _ = try Worker.ctl(s, .cancel),
                 .complete => try Commands.complete(s),
+                .edit => {
+                    if (try Images.awaited(s)) return s.note(i18n.of(s.view.lang).images.reading);
+                    try External.open(s);
+                },
                 .too_long => try s.notify(.editor_limit),
                 .page_up, .home, .page_down, .end, .thinking, .card => {
                     try s.view.mutex.lock(s.io);
@@ -891,6 +899,7 @@ pub fn loop(s: *App) !void {
         if (Terminal.signaled(s)) break;
         try Worker.endTurn(s);
         try Images.deliver(s);
+        try External.finish(s);
         // After Ctrl+Z nothing touches the terminal until this job owns it.
         if (!s.held) try Terminal.reacquire(s);
         if (s.quitting) break;

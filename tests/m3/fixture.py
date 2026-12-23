@@ -450,6 +450,8 @@ class Screen:
         elif mode == 1049 and not on and self.primary is not None:
             self.grid, self.y, self.x, self.wrap, self.saved = self.primary
             self.primary = None
+        elif mode == 1049 and not on:
+            self.y, self.x = self.saved  # as xterm and tmux do
 
     def resize(self, rows, cols):
         def fit(grid, y, keep):
@@ -735,6 +737,8 @@ def selftest():
     check((s.lines(), s.scrollback), (['x', 'y'], []), 'alternate scroll discards the top row')
     s.feed(b'\x1b[?1049l')
     check((s.lines(), s.y, s.x), (['pri', ''], 0, 3), '1049l restores the primary grid and cursor')
+    s.feed(b'\x1b[?1049l')
+    check((s.lines(), s.y, s.x), (['pri', ''], 0, 0), '1049l on the primary screen moves the cursor to the saved place')
     s.feed(b'\x1b[?2026h')
     check((s.syncing, s.syncs), (True, 0), '2026h opens a frame')
     s.feed(b'\x1b[?2026l\x1b[?25l\x1b[?2004h')
@@ -767,7 +771,7 @@ def selftest():
     check((s.lines(), s.y, s.x), (['p', ''], 0, 1), 'primary grid resized while hidden')
     # The Zig frame test compares every byte. Replay those same bytes through
     # both screens here, including the cursor saved across each panel.
-    for rows, cols, expected in ((40, 120, '1d63f91ce36e59bdfa66b6b175a9d40686579e76d61d6363022eabdca7418522'), (20, 60, '15e25a35f879e3825c9de5d86af0d919ed9ee564084b5be8037cf449f0a844e4')):
+    for rows, cols, expected in ((40, 120, 'c8e2d1c81f269eaa19d83ad001a2e8a6995936d9f1a287bef2f61ba44eb5a483'), (20, 60, 'f0697ca3156a960cf541f05ce7ce6cf0b7b6a37c1fce06260124ae50dca27e6a')):
         data = (P(__file__).resolve().parents[2] / f'src/tui/fixtures/inline-{cols}x{rows}.vt').read_bytes()
         screen = Screen(rows, cols)
         screen.y = 2

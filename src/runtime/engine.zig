@@ -36,6 +36,7 @@ pub const fork = Store.fork;
 pub const worktreeRoot = project_instructions.worktreeRoot;
 pub const gitLaunch = exec.gitLaunch;
 pub const baseEnvironment = exec.snapshot.baseEnvironment;
+pub const threadMask = exec.threadMask;
 
 pub const Selection = struct {
     model: []const u8,
