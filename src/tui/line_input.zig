@@ -2,6 +2,7 @@
 //! salvage printable scalars from a multiline paste, up to capacity.
 const std = @import("std");
 const v = @import("vaxis");
+const m = @import("hanu_model");
 
 pub fn LineInput(comptime capacity: usize) type {
     return struct {
@@ -58,7 +59,7 @@ pub fn LineInput(comptime capacity: usize) type {
             if (bytes.len == 0 or bytes.len > capacity - l.len) return false;
             const utf = std.unicode.Utf8View.init(bytes) catch return false;
             var it = utf.iterator();
-            while (it.nextCodepoint()) |c| if (c < 32 or (c >= 127 and c <= 159) or c == 0x2028 or c == 0x2029) return false;
+            while (it.nextCodepoint()) |c| if (m.isControlOrLineBreak(c)) return false;
             std.mem.copyBackwards(u8, l.buf[l.cursor + bytes.len ..][0 .. l.len - l.cursor], l.text()[l.cursor..]);
             @memcpy(l.buf[l.cursor..][0..bytes.len], bytes);
             l.len += bytes.len;
@@ -129,7 +130,7 @@ pub fn LineInput(comptime capacity: usize) type {
             const start = l.len;
             while (it.nextCodepointSlice()) |s| {
                 const c = std.unicode.utf8Decode(s) catch unreachable;
-                if (c < 32 or (c >= 127 and c <= 159) or c == 0x2028 or c == 0x2029) continue;
+                if (m.isControlOrLineBreak(c)) continue;
                 if (!l.append(s)) break;
             }
             return l.len != start;

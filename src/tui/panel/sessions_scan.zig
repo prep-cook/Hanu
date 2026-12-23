@@ -287,11 +287,9 @@ pub fn ago(a: A, lang: m.Language, then_ms: ?i64, now_ms: i64) ![]const u8 {
     if (d < std.time.ms_per_hour) return a.print("{d}m ago", .{@divFloor(d, std.time.ms_per_min)});
     if (d < std.time.ms_per_day) return a.print("{d}h ago", .{@divFloor(d, std.time.ms_per_hour)});
     const date = day(then);
-    if (lang == .en and date.year == day(now_ms).year) return a.print("{s} {d}", .{ months[date.month - 1], date.day });
+    if (lang == .en and date.year == day(now_ms).year) return a.print("{s} {d}", .{ i18n.of(.en).settings.months[date.month - 1], date.day });
     return a.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ date.year, date.month, date.day });
 }
-
-const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
 fn day(ms: i64) struct { year: u16, month: u8, day: u8 } {
     const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, @divFloor(ms, 1000))) };

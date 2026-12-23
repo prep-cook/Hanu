@@ -22,7 +22,6 @@ const Settings = @import("settings.zig");
 const Picker = @import("picker.zig");
 const Call = Picker.Call;
 const TextViewer = @import("text_viewer.zig");
-const ListCursor = @import("../list_cursor.zig");
 const Mouse = @import("../decoder.zig").Mouse;
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
@@ -204,7 +203,6 @@ pub const Overlay = union(enum) {
                     .cancel => .close,
                     .accept => .{ .model = true },
                     .session => .{ .model = false },
-                    .outer, .review => unreachable,
                 };
             },
             .settings => |*u| return settingsAction(try u.keyWithView(ui, k, pasted)),
@@ -223,11 +221,7 @@ pub const Overlay = union(enum) {
                     if (k.codepoint == v.Key.enter) return if (tag == .logs) .pager else .{ .rewind = p.entries.items[pick.selected].id };
                     if (tag == .logs and k.matches('c', .{})) return o.showCommand(ui, p.call(ui));
                 }
-                if (ListCursor.delta(k.codepoint, pick.list.page)) |by| pick.move(n, by);
-                if (k.codepoint == v.Key.home or k.codepoint == v.Key.end) {
-                    pick.selected = if (k.codepoint == v.Key.home) 0 else n -| 1;
-                    pick.sync(n);
-                }
+                _ = pick.navigate(n, k.codepoint);
             },
             inline .context, .pager, .command, .help, .reader => |*p, tag| {
                 if (tag == .reader) if (p.picture) |pic| {

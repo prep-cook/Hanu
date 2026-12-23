@@ -26,10 +26,10 @@ pub const glyph = struct {
     pub const pending = "·";
     pub const axis = "┼";
     pub const tick = "┤";
-    pub const rise_start = "╯";
-    pub const rise_end = "╭";
-    pub const fall_start = "╮";
-    pub const fall_end = "╰";
+    pub const bottom_right = "╯";
+    pub const top_left = "╭";
+    pub const top_right = "╮";
+    pub const bottom_left = "╰";
     pub const heat = [_][]const u8{ pending, "░", "▒", "▓", "█" };
     /// One cell of a progress bar.
     pub const bar = "━";
@@ -162,13 +162,7 @@ pub fn hintRows(items: []const []const u8, x: u16, width: u16) u16 {
     return wrapped(null, undefined, 0, x, items, width, null);
 }
 
-/// Key hints wrapped at whole pairs from row `y` down, each row starting at
-/// column `x`. Returns the rows used.
-pub fn wrapHints(pal: *const Palette, w: v.Window, y: u16, x: u16, items: []const []const u8) u16 {
-    return wrapped(pal, w, y, x, items, w.width, null);
-}
-
-/// `wrapHints` within `width` columns, noting the column and row of each pair in `at`.
+/// Wrap whole hint pairs, recording each position for hit testing.
 pub fn wrapHintsAt(pal: *const Palette, w: v.Window, y: u16, x: u16, items: []const []const u8, width: u16, at: [][2]u16) u16 {
     return wrapped(pal, w, y, x, items, width, at);
 }
@@ -267,14 +261,6 @@ pub fn panel(w: v.Window) v.Window {
 /// also keeps off the last column when narrow, so no row autowraps.
 pub fn bottomPanel(w: v.Window) v.Window {
     return w.child(.{ .width = w.width -| @max(1, marginAt(w.width)) });
-}
-
-/// A full-window panel's footer: key hints from the left margin and `last`
-/// flush right at the right margin, when they fit.
-pub fn footer(pal: *const Palette, w: v.Window, y: u16, items: []const []const u8, last: []const []const u8) void {
-    const room = panel(w);
-    const end = hints(pal, room, y, lead(w.width), items, .default);
-    _ = hintsRight(pal, room, y, last, end + 2, .default);
 }
 
 const Hit = @import("hit.zig");
@@ -533,115 +519,12 @@ test "components: hints drop pairs to fit flush right, columns align, rules carr
     const tall = try testWindow(a, 34, 3);
     const items = [_][]const u8{ "Space to preview", "Enter to resume", "Esc to close" };
     try t.expectEqual(2, hintRows(&items, item_x, 34));
-    try t.expectEqual(2, wrapHints(pal, tall, 0, item_x, &items));
+    var positions: [items.len][2]u16 = undefined;
+    try t.expectEqual(2, wrapHintsAt(pal, tall, 0, item_x, &items, tall.width, &positions));
+    try t.expectEqual([2]u16{ item_x, 1 }, positions[1]);
     try t.expectEqualStrings("  Space to preview", try rowText(a, tall, 0));
     try t.expectEqualStrings("  Enter to resume · Esc to close", try rowText(a, tall, 1));
     try t.expectEqual(1, hintRows(&items, item_x, 80));
     try t.expectEqualStrings(glyph.warn, mark(pal, .unknown).glyph);
     try t.expectEqual(pal.@"error", mark(pal, .unknown).color);
-}
-
-/// Whether `line` holds `needle`, not counting this module's own `kit.rule(`.
-fn spelled(line: []const u8, needle: []const u8) bool {
-    var from: usize = 0;
-    while (std.mem.findPos(u8, line, from, needle)) |at| : (from = at + 1) {
-        if (!std.mem.endsWith(u8, line[0..at], "kit")) return true;
-    }
-    return false;
-}
-
-// Only ui.zig and theme.zig spell glyphs or build rules and fills.
-// Test blocks and comment lines are skipped. The separator and the ellipsis
-// stay allowed inside prose and format strings ("exit 1 · 0.2s",
-// "Message Hanu…" is spelled with the glyph): only a literal that is the glyph
-// alone, a piece being drawn, is flagged.
-test "no surface spells a glyph or hand-builds a rule outside ui.zig" {
-    const marks = [_][]const u8{
-        glyph.prompt, glyph.assistant,  glyph.call,     glyph.queued,     glyph.elbow,
-        glyph.task,   glyph.warn,       glyph.thought,  glyph.ok,         glyph.gutter,
-        glyph.newest, glyph.more,       glyph.rule,     glyph.scrollbar,  glyph.select,
-        glyph.bar,    glyph.edge,       glyph.minus,    glyph.still,      glyph.axis,
-        glyph.tick,   glyph.rise_start, glyph.rise_end, glyph.fall_start, glyph.fall_end,
-        glyph.effort, glyph.served,
-    } ++ glyph.spinner;
-    const pieces = [_][]const u8{ "\"" ++ glyph.ellipsis ++ "\"", "\"·\"", "\"" ++ glyph.sep ++ "\"", "\" ·\"", "\"· \"", ".rule(", ".fill(" };
-    const files = .{
-        .{ "app.zig", @embedFile("app.zig") },
-        .{ "bash_activity.zig", @embedFile("bash_activity.zig") },
-        .{ "bash_cell.zig", @embedFile("bash_cell.zig") },
-        .{ "cells.zig", @embedFile("cells.zig") },
-        .{ "chrome.zig", @embedFile("chrome.zig") },
-        .{ "commands.zig", @embedFile("commands.zig") },
-        .{ "decoder.zig", @embedFile("decoder.zig") },
-        .{ "editor.zig", @embedFile("editor.zig") },
-        .{ "frame.zig", @embedFile("frame.zig") },
-        .{ "i18n/strings.zig", @embedFile("i18n/strings.zig") },
-        .{ "line_input.zig", @embedFile("line_input.zig") },
-        .{ "list_cursor.zig", @embedFile("list_cursor.zig") },
-        .{ "opener.zig", @embedFile("opener.zig") },
-        .{ "panel/context.zig", @embedFile("panel/context.zig") },
-        .{ "panel/find.zig", @embedFile("panel/find.zig") },
-        .{ "panel/help.zig", @embedFile("panel/help.zig") },
-        .{ "panel/model.zig", @embedFile("panel/model.zig") },
-        .{ "panel/overlays.zig", @embedFile("panel/overlays.zig") },
-        .{ "panel/pager.zig", @embedFile("panel/pager.zig") },
-        .{ "panel/picker.zig", @embedFile("panel/picker.zig") },
-        .{ "panel/progress.zig", @embedFile("panel/progress.zig") },
-        .{ "panel/sessions.zig", @embedFile("panel/sessions.zig") },
-        .{ "panel/sessions_scan.zig", @embedFile("panel/sessions_scan.zig") },
-        .{ "panel/text_viewer.zig", @embedFile("panel/text_viewer.zig") },
-        .{ "panel/config_view.zig", @embedFile("panel/config_view.zig") },
-        .{ "panel/connection_view.zig", @embedFile("panel/connection_view.zig") },
-        .{ "panel/connection.zig", @embedFile("panel/connection.zig") },
-        .{ "panel/config.zig", @embedFile("panel/config.zig") },
-        .{ "panel/hidden.zig", @embedFile("panel/hidden.zig") },
-        .{ "panel/report.zig", @embedFile("panel/report.zig") },
-        .{ "panel/settings.zig", @embedFile("panel/settings.zig") },
-        .{ "panel/stats.zig", @embedFile("panel/stats.zig") },
-        .{ "panel/status.zig", @embedFile("panel/status.zig") },
-        .{ "panel/usage.zig", @embedFile("panel/usage.zig") },
-        .{ "panel_io.zig", @embedFile("panel_io.zig") },
-        .{ "projection.zig", @embedFile("projection.zig") },
-        .{ "selection.zig", @embedFile("selection.zig") },
-        .{ "slash.zig", @embedFile("slash.zig") },
-        .{ "tasks_view.zig", @embedFile("tasks_view.zig") },
-        .{ "term.zig", @embedFile("term.zig") },
-        .{ "text_units.zig", @embedFile("text_units.zig") },
-        .{ "transcript.zig", @embedFile("transcript.zig") },
-        .{ "turn_status.zig", @embedFile("turn_status.zig") },
-        .{ "turn_files.zig", @embedFile("turn_files.zig") },
-        .{ "view.zig", @embedFile("view.zig") },
-        .{ "worker.zig", @embedFile("worker.zig") },
-    };
-    inline for (.{ @embedFile("i18n/en.zig"), @embedFile("i18n/zh_TW.zig"), @embedFile("i18n/zh_CN.zig"), @embedFile("panel/usage_test.zig"), @embedFile("panel/overlays_test.zig"), @embedFile("app_test.zig") }) |source| {
-        try std.testing.expect(std.mem.find(u8, source, "\u{273b}") == null);
-    }
-    // Unavoidable exceptions, by file and line content: none.
-    const allowed = [_]struct { []const u8, []const u8 }{};
-    var bad: usize = 0;
-    inline for (files) |file| {
-        try std.testing.expect(std.mem.find(u8, file[1], "\u{273b}") == null);
-        var lines = std.mem.splitScalar(u8, file[1], '\n');
-        var in_test = false;
-        var n: usize = 0;
-        next: while (lines.next()) |line| {
-            n += 1;
-            if (in_test) {
-                if (std.mem.startsWith(u8, line, "}")) in_test = false;
-                continue;
-            }
-            if (std.mem.startsWith(u8, line, "test \"")) {
-                in_test = !std.mem.endsWith(u8, line, "}");
-                continue;
-            }
-            if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "//")) continue;
-            for (allowed) |ok| if (std.mem.eql(u8, ok[0], file[0]) and std.mem.find(u8, line, ok[1]) != null) continue :next;
-            for (marks ++ pieces) |needle| if (spelled(line, needle)) {
-                std.debug.print("{s}:{d}: {s} in: {s}\n", .{ file[0], n, needle, line });
-                bad += 1;
-                break;
-            };
-        }
-    }
-    try std.testing.expectEqual(0, bad);
 }

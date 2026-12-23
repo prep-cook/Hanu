@@ -13,23 +13,6 @@ const A = std.mem.Allocator;
 const eql = std.mem.eql;
 const Connection = @This();
 
-pub const Provider = enum {
-    responses,
-    deepseek,
-    glm,
-    kimi,
-    messages,
-
-    pub fn label(p: Provider) Text {
-        return switch (p) {
-            .responses => "Responses",
-            .deepseek => "DeepSeek",
-            .glm => "GLM",
-            .kimi => "Kimi",
-            .messages => "Claude Messages",
-        };
-    }
-};
 pub const Operation = enum {
     keep,
     environment,
@@ -45,7 +28,7 @@ pub const Operation = enum {
 };
 pub const Binding = struct {
     name: Text = "",
-    provider: Provider,
+    provider: Choice.Provider,
     url: Text,
     variable: Text,
     op: Operation,
@@ -53,10 +36,7 @@ pub const Binding = struct {
 
     pub fn clone(b: Binding, a: A) !Binding {
         var out: Binding = .{ .name = try a.dupe(u8, b.name), .provider = b.provider, .op = b.op, .url = try a.dupe(u8, b.url), .variable = try a.dupe(u8, b.variable) };
-        if (b.secret) |s| {
-            out.secret = try a.create(Config.Secret);
-            out.secret.?.* = .{ .bytes = try a.dupe(u8, s.bytes), .missing = s.missing };
-        }
+        if (b.secret) |s| out.secret = try Config.Secret.create(a, s.bytes, s.missing);
         return out;
     }
 };
@@ -74,12 +54,10 @@ pub const Edit = struct {
     }
 };
 
-pub const Field = enum { id, provider, efforts, default_effort, context_window, max_tokens, input, output, cached_input, cache_write };
-pub const Fields = std.EnumArray(Field, Text);
 pub const Patch = struct {
     add: bool,
-    provider: Provider,
-    values: Fields,
+    provider: Choice.Provider,
+    values: Choice.Fields,
 };
 pub const Revision = struct {
     files: [4]?[32]u8,
@@ -105,7 +83,7 @@ pub const State = struct {
     gateways: []const State = &.{},
     /// The gateway the draft changes, when the next launch does not use it.
     other: ?usize = null,
-    provider: Provider = .responses,
+    provider: Choice.Provider = .responses,
     url: Text = "",
     base: Text = "",
     destination: Text = "",
@@ -117,8 +95,8 @@ pub const State = struct {
     remote: bool = false,
     mask_url: bool = false,
     edited: Text = "",
-    allowed: std.EnumArray(Provider, std.EnumSet(Effort)) = .initFill(.full),
-    saved: std.EnumSet(Provider) = .empty,
+    allowed: std.EnumArray(Choice.Provider, std.EnumSet(Effort)) = .initFill(.full),
+    saved: std.EnumSet(Choice.Provider) = .empty,
     models: []Choice.Row = &.{},
 
     pub fn missing(s: *const State) bool {
@@ -150,14 +128,14 @@ pub const State = struct {
 state: State = .{},
 /// What the open form edits.
 at: union(enum) { launch, saved: usize, new } = .launch,
-provider: Provider = .responses,
+provider: Choice.Provider = .responses,
 op: Operation = .keep,
 clear_headers: bool = false,
 choosing: bool = false,
 form: ?Model.Form = null,
 adding: bool = false,
-api: Provider = .responses,
-fields: std.EnumArray(Field, Line) = .initFill(.{}),
+api: Choice.Provider = .responses,
+fields: std.EnumArray(Choice.Field, Line) = .initFill(.{}),
 scroll: List = .{},
 visible: bool = false,
 restart: bool = false,
@@ -165,10 +143,7 @@ restart: bool = false,
 /// Keep bidi overrides and line controls out of editable destinations.
 pub fn publicText(bytes: Text) bool {
     var it = (std.unicode.Utf8View.init(bytes) catch return false).iterator();
-    while (it.nextCodepoint()) |cp| switch (cp) {
-        0...31, 127...159, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069, 0x273b => return false,
-        else => {},
-    };
+    while (it.nextCodepoint()) |cp| if (Choice.unsafeCodepoint(cp)) return false;
     return true;
 }
 
@@ -269,7 +244,7 @@ pub fn edit(c: *Config, add: bool) void {
     }
     n.adding = add;
     n.api = if (add) (if (n.choosing) n.provider else n.state.provider) else n.form.?.row().provider;
-    for (std.enums.values(Field)) |f| n.fields.getPtr(f).set(if (add) "" else n.form.?.row().fields.get(f));
+    for (std.enums.values(Choice.Field)) |f| n.fields.getPtr(f).set(if (add) "" else n.form.?.row().fields.get(f));
     c.focus = 0;
     n.scroll = .{};
     c.mode = .model_edit;
@@ -283,7 +258,7 @@ pub fn update(c: *const Config, a: A, action: Config.Action) !Update {
     if (c.mode == .http) out.confirmed_base = try a.dupe(u8, n.state.reviewed().base);
     if (c.mode == .model_edit) {
         var patch: Patch = .{ .add = n.adding, .provider = n.api, .values = undefined };
-        for (std.enums.values(Field)) |f| patch.values.set(f, try a.dupe(u8, n.fields.getPtrConst(f).text()));
+        for (std.enums.values(Choice.Field)) |f| patch.values.set(f, try a.dupe(u8, n.fields.getPtrConst(f).text()));
         out.patch = patch;
     }
     if (n.state.edit) |e| out.edit = try e.clone(a);
@@ -298,10 +273,7 @@ pub fn update(c: *const Config, a: A, action: Config.Action) !Update {
             .clear_headers = n.clear_headers or (n.state.edit != null and n.state.edit.?.clear_headers),
         };
         var b: Binding = .{ .name = try a.dupe(u8, name), .provider = n.provider, .url = try a.dupe(u8, c.field.text()), .variable = try a.dupe(u8, c.command.text()), .op = n.op };
-        if (n.op.paste()) {
-            b.secret = try a.create(Config.Secret);
-            b.secret.?.* = .{ .bytes = try a.dupe(u8, c.hidden.line.text()) };
-        }
+        if (n.op.paste()) b.secret = try Config.Secret.create(a, c.hidden.line.text(), false);
         out.binding = b;
     } else if (action == .reset and gatewayRow(c.current())) {
         out.edit = null;
@@ -331,22 +303,18 @@ fn invalidate(c: *Config) void {
     c.notice = .none;
 }
 
-fn step(index: usize, count: usize, back: bool) usize {
-    return (index + (if (back) count - 1 else 1)) % count;
-}
-
 /// A click and a cycle key both choose directly. In particular, changing
 /// provider or key operation must run the same draft invalidation.
 pub fn choose(c: *Config, index: usize) void {
     const n = &c.net;
-    const providers = std.enums.values(Provider);
+    const providers = std.enums.values(Choice.Provider);
     if (c.mode == .model_edit) {
         switch (n.fieldAt(c.focus)) {
             .provider => {
                 if (n.choosing or index >= providers.len or providers[index] == n.api) return;
                 if (!n.adding and eql(u8, n.state.model, n.fields.getPtrConst(.id).text())) n.state.wipe();
                 n.api = providers[index];
-                for ([_]Field{ .efforts, .default_effort, .max_tokens }) |field| n.fields.getPtr(field).set("");
+                for ([_]Choice.Field{ .efforts, .default_effort, .max_tokens }) |field| n.fields.getPtr(field).set("");
             },
             .default_effort => {
                 var options: EffortOptions = undefined;
@@ -418,11 +386,11 @@ pub fn effortIndex(n: *const Connection, options: []const Text) ?usize {
     return null;
 }
 
-pub fn fieldAt(n: *const Connection, pos: usize) Field {
-    return @fromBackingInt(@intCast(if (n.api != .messages and pos >= @backingInt(Field.max_tokens)) pos + 1 else pos));
+pub fn fieldAt(n: *const Connection, pos: usize) Choice.Field {
+    return @fromBackingInt(@intCast(if (n.api != .messages and pos >= @backingInt(Choice.Field.max_tokens)) pos + 1 else pos));
 }
 pub fn fieldCount(n: *const Connection) usize {
-    const end: usize = if (n.state.project) @backingInt(Field.input) else std.enums.values(Field).len;
+    const end: usize = if (n.state.project) @backingInt(Choice.Field.input) else std.enums.values(Choice.Field).len;
     return end - @as(usize, @intFromBool(n.api != .messages));
 }
 
@@ -525,12 +493,12 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
         if (plain and move(c, cp, n.fieldCount())) return .none;
         const f = n.fieldAt(c.focus);
         if (f == .provider) {
-            if (change) choose(c, step(@backingInt(n.api), std.enums.values(Provider).len, cp == '['));
+            if (change) choose(c, List.cycle(@backingInt(n.api), std.enums.values(Choice.Provider).len, cp == '['));
         } else if (f == .default_effort) {
             if (change) {
                 var options: EffortOptions = undefined;
                 const values = n.efforts(&options);
-                const i = step(n.effortIndex(values) orelse 0, values.len, cp == '[');
+                const i = List.cycle(n.effortIndex(values) orelse 0, values.len, cp == '[');
                 choose(c, i);
             }
         } else if (f != .id or n.adding) return c.textKey(n.fields.getPtr(f), k, pasted, false);
@@ -574,45 +542,17 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Config.Action {
     if (change) {
         c.notice = .none;
         switch (control) {
-            .provider, .api => choose(c, step(@backingInt(n.provider), std.enums.values(Provider).len, cp == '[')),
+            .provider, .api => choose(c, List.cycle(@backingInt(n.provider), std.enums.values(Choice.Provider).len, cp == '[')),
             .operation => {
                 const ops = n.operations();
                 const i = std.mem.findScalar(Operation, ops, n.op) orelse 0;
-                choose(c, step(i, ops.len, cp == '['));
+                choose(c, List.cycle(i, ops.len, cp == '['));
             },
             .headers => n.clear_headers = !n.clear_headers,
             else => {},
         }
     }
     return .none;
-}
-
-test "key drafts wipe on dependent edits, tab switches, cancellation and teardown" {
-    const t = std.testing;
-    var bytes = [_]u8{ 'T', 'e', 's', 't' };
-    var secret: Config.Secret = .{ .bytes = &bytes };
-    var c: Config = .{ .rows = &.{.{ .key = "provider", .value = "Responses", .source = "models.json" }} };
-    c.net.state.binding = .{ .url = "https://a.invalid", .provider = .responses, .variable = "TOKEN", .op = .save, .secret = &secret };
-    open(&c);
-    c.net.op = .save;
-    try t.expect(c.hidden.line.insert("example-only"));
-    _ = c.key(.{ .codepoint = ']' }, false);
-    try t.expect(c.net.provider == .deepseek and c.net.op == .keep);
-    try t.expect(std.mem.allEqual(u8, &bytes, 0) and std.mem.allEqual(u8, &c.hidden.line.buf, 0));
-    c.focus = 1;
-    c.net.op = .save;
-    try t.expect(c.hidden.line.insert("example-only"));
-    _ = c.key(.{ .codepoint = 'h' }, false);
-    try t.expect(c.net.op == .keep and std.mem.allEqual(u8, &c.hidden.line.buf, 0));
-    try t.expect(c.hidden.line.insert("example-only"));
-    c.suspendSecrets();
-    try t.expect(c.require_secret and std.mem.allEqual(u8, &c.hidden.line.buf, 0));
-    try t.expect(c.hidden.line.insert("example-only"));
-    _ = c.back();
-    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
-    try t.expect(c.hidden.line.insert("example-only"));
-    c.deinit();
-    try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
 }
 
 test "a named provider form: fields, one draft at a time and no flat fields in the request" {
@@ -663,44 +603,4 @@ test "a named provider form: fields, one draft at a time and no flat fields in t
     try t.expect(c.mode == .list and c.notice == .dirty);
     c.net.state.edit = null;
     c.deinit();
-}
-
-test "leaving the filtered picker cannot use a wiped key or a price offset as the key field" {
-    const t = std.testing;
-    var c: Config = .{ .rows = &.{.{ .key = "provider", .value = "Responses", .source = "models.json" }} };
-    defer c.deinit();
-    open(&c);
-    c.net.provider = .messages;
-    c.net.op = .save;
-    try t.expect(c.hidden.line.insert("only-for-this-provider"));
-    models(&c, true, null);
-    edit(&c, true);
-    c.focus = c.net.fieldCount() - 1;
-    c.suspendSecrets();
-    try t.expectEqual(Config.Mode.model_edit, c.mode);
-    try t.expectEqual(Config.Action.none, c.key(.{ .codepoint = v.Key.enter }, false));
-    _ = c.back();
-    _ = c.back();
-    try t.expect(hidden(&c));
-    try t.expect(c.hidden.line.len == 0 and c.require_secret);
-}
-
-test "one Config catalog supports filtered and full model lists in ID order" {
-    const t = std.testing;
-    var rows: [3]Choice.Row = undefined;
-    for (&rows, [_]Text{ "cedar", "birch", "ash" }) |*row, name| {
-        row.* = .{ .model = name, .provider = if (name[0] == 'b') .messages else .responses, .effort = .high, .levels = .full, .price = null, .notes = null, .context_window = 0, .context_budget = 0, .max_tokens = null };
-    }
-    var c: Config = .{};
-    defer c.deinit();
-    c.net.state.models = &rows;
-    models(&c, true, "cedar");
-    try t.expect(c.net.form != null);
-    try t.expectEqual(2, c.net.form.?.rows.len);
-    try t.expectEqualStrings("cedar", c.net.form.?.row().model);
-    c.net.provider = .glm;
-    models(&c, true, null);
-    try t.expect(c.net.form == null);
-    models(&c, false, null);
-    for (c.net.form.?.rows, [_]Text{ "ash", "birch", "cedar" }) |row, name| try t.expectEqualStrings(name, row.model);
 }

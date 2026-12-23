@@ -12,6 +12,13 @@ const A = std.mem.Allocator;
 const history = @import("transcript.zig");
 const symbols = @import("symbols.zig");
 
+pub fn ttySize(tty: *v.Tty) !v.Winsize {
+    var sz = try tty.getWinsize();
+    if (sz.cols == 0) sz.cols = 80;
+    if (sz.rows == 0) sz.rows = 24;
+    return sz;
+}
+
 pub fn Frame(comptime App: type) type {
     return struct {
         const PanelIO = @import("panel_io.zig").PanelIO(App);
@@ -96,7 +103,7 @@ pub fn Frame(comptime App: type) type {
                 else => return,
             } else &s.view;
             const size = if (s.held)
-                try @import("term.zig").size(s.tty)
+                try ttySize(s.tty)
             else if (s.view.ui.fullscreen)
                 winsize(s.terminal.screen.height, s.terminal.screen.width)
             else

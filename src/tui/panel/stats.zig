@@ -373,8 +373,8 @@ const Chart = struct {
 
 fn stroke(from: usize, to: usize, row: usize) []const u8 {
     if (from == to) return kit.glyph.rule;
-    if (row == from) return if (to < from) kit.glyph.rise_start else kit.glyph.fall_start;
-    if (row == to) return if (to < from) kit.glyph.rise_end else kit.glyph.fall_end;
+    if (row == from) return if (to < from) kit.glyph.bottom_right else kit.glyph.top_right;
+    if (row == to) return if (to < from) kit.glyph.top_left else kit.glyph.bottom_left;
     return kit.glyph.gutter;
 }
 

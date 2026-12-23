@@ -42,7 +42,7 @@ pub fn deinit(p: *Panel) void {
 }
 
 pub const Mode = enum { model, effort, embedded };
-pub const Action = enum { none, cancel, accept, session, review, outer };
+pub const Action = enum { none, cancel, accept, session };
 
 const no_row: Model.Row = .{ .model = "", .notes = null, .levels = .empty, .effort = null, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null };
 
@@ -121,8 +121,7 @@ pub const Form = struct {
             f.effort = choices[if (last) n - 1 else 0];
             return;
         };
-        const delta = if (by < 0) n - 1 else 1;
-        f.effort = choices[if (wrap) (i + delta) % n else @min(List.move(i, by), n - 1)];
+        f.effort = choices[if (wrap) List.cycle(i, n, by < 0) else @min(List.move(i, by), n - 1)];
     }
 
     pub fn move(f: *Form, by: i64) void {
@@ -166,8 +165,7 @@ pub const Form = struct {
         if (pasted) return .none;
         if (f.mode == .embedded) {
             if (k.matchExact('g', .{ .ctrl = true })) return .cancel;
-            if (k.matchExact('s', .{ .ctrl = true })) return .review;
-            if (k.codepoint == v.Key.tab or k.codepoint == v.Key.left or k.codepoint == v.Key.right) return .outer;
+            if (k.codepoint == v.Key.tab or k.codepoint == v.Key.left or k.codepoint == v.Key.right) return .none;
         } else if (k.matchExact('c', .{ .ctrl = true })) return .cancel;
         if (f.tabs.len != 0) for ([_]usize{ 1, f.tabs.len - 1 }, [_]bool{ false, true }) |by, back| {
             if (k.matchExact(v.Key.tab, .{ .shift = back })) f.show((f.shown + by) % f.tabs.len);
@@ -373,13 +371,10 @@ fn single(a: A, text: Text) !Text {
     var clean: std.ArrayList(u8) = .empty;
     var it = (try std.unicode.Utf8View.init(line)).iterator();
     var start: usize = 0;
-    while (it.nextCodepointSlice()) |bytes| switch (try std.unicode.utf8Decode(bytes)) {
-        0x061c, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x2069, 0x273b => {
-            try clean.appendSlice(a, line[start .. it.i - bytes.len]);
-            try clean.append(a, '?');
-            start = it.i;
-        },
-        else => {},
+    while (it.nextCodepointSlice()) |bytes| if (Model.unsafeCodepoint(try std.unicode.utf8Decode(bytes))) {
+        try clean.appendSlice(a, line[start .. it.i - bytes.len]);
+        try clean.append(a, '?');
+        start = it.i;
     };
     if (start == 0) return line;
     try clean.appendSlice(a, line[start..]);
@@ -476,7 +471,7 @@ pub fn render(p: *Panel, a: A, win: v.Window, pal: *const theme.Palette, strings
         var caps: [2]struct { at: usize, cp: u21 } = undefined;
         var n: usize = 0;
         if (p.notice == .none and f.row().disabled == null and f.effort == null) {
-            for ([_]Text{ "←", "→" }, [_]u21{ v.Key.left, v.Key.right }) |cap, cp| {
+            for ([_]Text{ kit.glyph.back, "→" }, [_]u21{ v.Key.left, v.Key.right }) |cap, cp| {
                 caps[n] = .{ .at = std.mem.find(u8, notice, cap) orelse continue, .cp = cp };
                 n += 1;
             }
@@ -562,7 +557,8 @@ test "embedded form returns a draft to its host and never applies or saves" {
     const next: v.Key = .{ .codepoint = ']' };
     try t.expectEqual(.scope, host.key(next, false).config);
     for ([_]v.Key{ .{ .codepoint = v.Key.tab }, .{ .codepoint = v.Key.tab, .mods = .{ .shift = true } }, .{ .codepoint = v.Key.left }, .{ .codepoint = v.Key.right } }, [_]Settings.Tab{ .usage, .config, .status, .config }) |k, tab| {
-        try t.expectEqual(.outer, form.key(k, false));
+        try t.expectEqual(.none, form.key(k, false));
+        try t.expectEqual(m.Effort.high, form.effort);
         _ = host.key(k, false);
         try t.expectEqual(tab, host.tab);
     }
@@ -572,7 +568,7 @@ test "embedded form returns a draft to its host and never applies or saves" {
     try t.expectEqual(m.Effort.low, form.effort);
     try t.expectEqual(.accept, form.key(.{ .codepoint = v.Key.enter }, false));
     try t.expectEqual(.none, form.key(.{ .codepoint = 's' }, false));
-    try t.expectEqual(.review, form.key(.{ .codepoint = 's', .mods = .{ .ctrl = true } }, false));
+    try t.expectEqual(.none, form.key(.{ .codepoint = 's', .mods = .{ .ctrl = true } }, false));
     try t.expectEqual(.cancel, form.key(.{ .codepoint = 'g', .mods = .{ .ctrl = true } }, false));
 }
 

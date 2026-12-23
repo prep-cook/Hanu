@@ -134,10 +134,7 @@ pub fn Worker(comptime App: type) type {
             }
             // A cancelled command can take seconds to end: keep a panel opened meanwhile.
             const keeps = e == .reconciled and e.reconciled.action == .cancel;
-            if (replaces and !keeps) {
-                s.stats_load.cancel(s.io);
-                s.agents_load.cancel(s.io);
-            }
+            if (replaces and !keeps) PanelIO.cancelReaders(s);
             const should_wake = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);

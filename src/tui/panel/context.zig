@@ -182,8 +182,7 @@ fn content(a: A, row: m.context.Row, lang: m.Language) ![]const u8 {
 /// The start of `text` on one line: escape sequences and control bytes
 /// removed, line breaks and runs of blanks folded into one space.
 pub fn preview(a: A, text: []const u8) ![]const u8 {
-    var cut = @min(text.len, 512);
-    while (cut < text.len and cut > 0 and text[cut] & 0xc0 == 0x80) cut -= 1;
+    const cut = m.utf8PrefixEnd(text, 512);
     var d: Doc = .{};
     try d.replace(a, text[0..cut]);
     var out: std.ArrayList(u8) = .empty;

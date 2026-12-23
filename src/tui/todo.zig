@@ -45,14 +45,7 @@ pub fn line(raw: []const u8) ?Line {
     };
     const text = mem.trim(u8, s[6..], " \t");
     if (text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return null;
-    return .{ .mark = mark, .text = cut(text) };
-}
-
-fn cut(text: []const u8) []const u8 {
-    if (text.len <= max_text) return text;
-    var end: usize = max_text;
-    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
-    return text[0..end];
+    return .{ .mark = mark, .text = text[0..@import("hanu_model").utf8PrefixEnd(text, max_text)] };
 }
 
 /// Replace the list with `bytes`. A list of the same length keeps each

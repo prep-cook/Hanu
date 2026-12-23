@@ -1,7 +1,7 @@
 //! Reduce live reports and replayed journal nodes into the same owned cells.
 
 const std = @import("std");
-const Usage = @import("panel/usage.zig");
+const UsageRow = @import("panel/report.zig").Row;
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
@@ -633,7 +633,7 @@ pub fn setCallBase(s: *View, tool: m.ToolExec) !void {
 pub fn includeUsage(s: *View, node: *const m.EventNode) !void {
     if (node.kind != .model_turn) return;
     const turn = node.kind.model_turn;
-    if (turn.status == .completed) (try Usage.Row.get(&s.usage_rows, s.a, turn.model)).add(turn.usage);
+    if (turn.status == .completed) (try UsageRow.get(&s.usage_rows, s.a, turn.model)).add(turn.usage);
 }
 
 /// Rebuild the cells from the lineage: under the session header at start,

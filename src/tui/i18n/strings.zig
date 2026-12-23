@@ -723,7 +723,6 @@ pub const Config = struct {
     next: []const u8,
     user_only: []const u8,
     env: []const u8,
-    read_only: []const u8,
     busy: []const u8,
     invalid: []const u8,
     dirty: []const u8,

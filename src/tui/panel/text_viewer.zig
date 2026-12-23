@@ -241,6 +241,17 @@ pub fn prompt(frame: A, f: *kit.Footer, words: *const i18n.Strings.Viewer, query
     f.key(v.Key.backspace, words.erase);
 }
 
+pub fn searchKeys(a: A, f: *kit.Footer, words: *const i18n.Strings.Viewer, status: Find.Status, query: []const u8, width: u16) !void {
+    if (status.text(words)) |state| {
+        f.add(null, state);
+        f.add(null, try kit.cut(a, try a.print("/{s}", .{try Doc.single(a, query)}), @min(24, width / 4)));
+    }
+    if (query.len != 0) {
+        f.key('n', if (status == .limited) words.more else words.next);
+        f.key('N', if (status == .limited) words.less else words.prev);
+    }
+}
+
 pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const theme.Palette, h: Header) !void {
     defer theme.wrapLinks(win);
     if (!begin(&o.selection, win, pal, h.title, h.badge)) return;
@@ -322,14 +333,7 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     if (focused) f.key(v.Key.tab, words.to_chat);
     if (ui.feedback.items.len != 0) return message(frame, &f, ui.feedback.items);
     if (o.markdown) |rendered| f.key('m', if (rendered) words.source else words.preview);
-    if (o.find.status.text(words)) |state| {
-        f.add(null, state);
-        f.add(null, try kit.cut(frame, try frame.print("/{s}", .{try Doc.single(frame, o.find.prompt.query.line.text())}), @min(24, win.width / 4)));
-    }
-    if (o.find.prompt.query.line.len != 0) {
-        f.key('n', if (o.find.status == .limited) words.more else words.next);
-        f.key('N', if (o.find.status == .limited) words.less else words.prev);
-    }
+    try searchKeys(frame, &f, words, o.find.status, o.find.prompt.query.line.text(), win.width);
     f.target = .{ .id = h.serial };
     if (h.calls) f.key('b', words.calls);
     if (h.command) f.key('c', words.command);

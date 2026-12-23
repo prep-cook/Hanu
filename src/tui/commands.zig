@@ -359,7 +359,7 @@ pub fn Commands(comptime App: type) type {
             if (arg.len == 0) return showMode(s);
             const mode = std.meta.stringToEnum(Mode, arg) orelse return s.note(words.tui.usage);
             const switching = (mode == .fullscreen) != s.view.ui.fullscreen;
-            if (switching) if (try unsettled(s)) |why| return s.note(why);
+            if (switching) if (try s.unsettled()) |why| return s.note(why);
             const service = s.config orelse return s.note(words.config.failed);
             var ar = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
             defer ar.deinit();
@@ -388,16 +388,6 @@ pub fn Commands(comptime App: type) type {
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
             s.reopen(same);
-        }
-
-        /// Why this process cannot be replaced now, or null.
-        pub fn unsettled(s: *App) !?[]const u8 {
-            const words = &i18n.of(s.view.lang).tui;
-            if (!try Worker.joinFinished(s) or s.worker != null) return words.turn;
-            if (s.engine.unsent.results.items.len != 0) return i18n.of(s.view.lang).shell.unsent;
-            if (s.engine.steered != 0 or s.engine.mail().tail != 0) return words.queued;
-            if (s.engine.readiness().pending != 0 or s.engine.canAutoWake()) return words.tasks;
-            return null;
         }
 
         /// The active mode, and the saved one when the next start changes it.

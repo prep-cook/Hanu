@@ -3,8 +3,7 @@ const cells = @import("cells.zig");
 const Selection = @import("selection.zig");
 const Viewport = @This();
 
-pub const Surface = enum { chat, transcript, progress };
-pub const Layout = struct { surface: Surface, width: u16, fold: cells.Fold, thinking: bool };
+pub const Layout = struct { surface: cells.Surface, width: u16, fold: cells.Fold, thinking: bool };
 
 pub const Anchor = struct {
     serial: usize = 0,
@@ -16,7 +15,7 @@ pub const Anchor = struct {
     after_text: bool = false,
 };
 
-surface: Surface,
+surface: cells.Surface,
 anchor: ?Anchor = null,
 selection: Selection = .{},
 fold: cells.Fold = .committed,

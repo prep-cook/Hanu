@@ -18,6 +18,10 @@ pub fn delta(cp: u21, page: usize) ?i64 {
     };
 }
 
+pub fn cycle(index: usize, count: usize, back: bool) usize {
+    return (index + (if (back) count - 1 else 1)) % count;
+}
+
 pub fn move(pos: usize, by: i64) usize {
     const n: usize = @intCast(@abs(by));
     return if (by < 0) pos -| n else pos +| n;

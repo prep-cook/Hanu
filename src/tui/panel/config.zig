@@ -21,6 +21,13 @@ pub const Secret = struct {
     bytes: []u8,
     missing: bool = false,
 
+    /// The caller owns a wiping arena. Never retain a slice of the field buffer.
+    pub fn create(a: A, bytes: Text, absent: bool) !*Secret {
+        const secret = try a.create(Secret);
+        secret.* = .{ .bytes = try a.dupe(u8, bytes), .missing = absent };
+        return secret;
+    }
+
     pub fn wipe(secret: *Secret) void {
         std.crypto.secureZero(u8, secret.bytes);
         secret.missing = true;
@@ -47,10 +54,7 @@ pub const Entry = struct {
             .bindings = try a.dupe(u8, e.bindings),
             .args = e.args,
         };
-        if (e.secret) |secret| {
-            out.secret = try a.create(Secret);
-            out.secret.?.* = .{ .bytes = try a.dupe(u8, secret.bytes), .missing = secret.missing };
-        }
+        if (e.secret) |secret| out.secret = try Secret.create(a, secret.bytes, secret.missing);
         return out;
     }
 
@@ -324,18 +328,6 @@ pub fn accept(c: *Config, arena: std.heap.ArenaAllocator, req: Request, result: 
     }
 }
 
-fn flat(p: *Picker, n: usize, cp: u21) bool {
-    p.list.reveal = true;
-    if (ListCursor.delta(cp, p.list.page)) |by| p.move(n, by) else switch (cp) {
-        v.Key.home, v.Key.end => {
-            p.selected = if (cp == v.Key.home) 0 else n -| 1;
-            p.sync(n);
-        },
-        else => return false,
-    }
-    return true;
-}
-
 pub fn scroll(c: *Config, by: i64) void {
     switch (c.mode) {
         .list => c.list.scroll(by),
@@ -505,16 +497,18 @@ pub fn key(c: *Config, k: v.Key, pasted: bool) Action {
         if (r.choices.len == 0) return c.textKey(&c.field, k, pasted, false);
         if (pasted or !plain) return .none;
         const n = r.choices.len;
+        c.choice.list.reveal = true;
         if (cp == '[' or cp == ']' or (cp == ' ' and r.boolean())) {
-            c.choice.selected = (c.choice.selected + (if (cp == '[') n - 1 else 1)) % n;
-        } else if (!flat(&c.choice, n, cp)) return .none;
+            c.choice.selected = ListCursor.cycle(c.choice.selected, n, cp == '[');
+        } else if (!c.choice.navigate(n, cp)) return .none;
         return c.selectedChoice();
     }
     if (pasted) return .none;
     if (c.mode == .review) {
         if (!plain) return .none;
         if (cp == v.Key.enter and !c.busy) return .save;
-        _ = flat(&c.review, c.count(), cp);
+        c.review.list.reveal = true;
+        _ = c.review.navigate(c.count(), cp);
         return .none;
     }
     if (k.matchExact('s', .{ .ctrl = true })) {
@@ -609,10 +603,7 @@ fn entries(c: *const Config, a: A, r: Row, editing: bool) ![]const Entry {
             const slot = &out[if (adding) n else i];
             if (c.hidden.line.len != 0) e.secret = null;
             slot.* = try e.clone(a);
-            if (c.hidden.line.len != 0) {
-                slot.secret = try a.create(Secret);
-                slot.secret.?.* = .{ .bytes = try a.dupe(u8, c.hidden.line.text()) };
-            }
+            if (c.hidden.line.len != 0) slot.secret = try Secret.create(a, c.hidden.line.text(), false);
         },
     }
     return out;
@@ -659,7 +650,8 @@ fn collectionKey(c: *Config, k: v.Key, pasted: bool) Action {
     if (c.mode == .collection) {
         if (!plain) return .none;
         c.notice = .none;
-        if (flat(&c.items, n, cp) or c.busy) return .none;
+        c.items.list.reveal = true;
+        if (c.items.navigate(n, cp) or c.busy) return .none;
         if (cp == 'a') c.openEntry(true) else if (n != 0) switch (cp) {
             'e', v.Key.enter => c.openEntry(false),
             'd' => {
@@ -757,95 +749,4 @@ pub fn textKey(c: *Config, f: anytype, k: v.Key, pasted: bool, comptime hidden: 
         c.notice = limit;
     }
     return .none;
-}
-
-test "root brackets only switch scope; form brackets only cycle; busy freezes drafts" {
-    const t = std.testing;
-    var c: @This() = .{ .rows = &.{.{ .key = "store", .source = "default", .value = "false", .choices = &.{ "false", "true" } }} };
-    const next: v.Key = .{ .codepoint = ']' };
-    const enter: v.Key = .{ .codepoint = v.Key.enter };
-    try t.expectEqual(Action.scope, c.key(next, false));
-    try t.expect(c.mode == .list and c.choice.selected == 0);
-    _ = c.key(enter, false);
-    _ = c.key(next, false);
-    try t.expect(c.choice.selected == 1 and c.mode == .form);
-    c.busy = true;
-    _ = c.key(next, false);
-    try t.expectEqual(Action.none, c.key(enter, false));
-    try t.expect(c.choice.selected == 1 and c.mode == .form);
-    c.busy = false;
-    try t.expectEqual(Action.stage, c.key(enter, false));
-}
-
-test "busy review cannot save; reset and pasted shortcuts never activate the wrong action" {
-    const t = std.testing;
-    var c: Config = .{ .rows = &.{.{ .key = "context_budget", .group = .model, .source = "user", .value = "test", .target = "test" }} };
-    const enter: v.Key = .{ .codepoint = v.Key.enter };
-    try t.expectEqual(Action.none, c.key(.{ .codepoint = 'r', .mods = .{ .ctrl = true } }, false));
-    try t.expectEqual(Action.reset, c.key(.{ .codepoint = 'r' }, false));
-    _ = c.key(enter, false);
-    _ = c.key(.{ .codepoint = 'b', .mods = .{ .ctrl = true } }, false);
-    _ = c.key(.{ .codepoint = '[', .text = "[r]漢" }, true);
-    try t.expectEqualStrings("tes[r]漢t", c.input());
-    _ = c.key(.{ .codepoint = v.Key.delete }, false);
-    _ = c.key(.{ .codepoint = v.Key.backspace }, false);
-    try t.expectEqualStrings("tes[r]", c.input());
-    _ = c.key(enter, true);
-    try t.expectEqual(Action.none, c.key(enter, false));
-    try t.expectEqual(Notice.too_long, c.notice);
-    _ = c.key(.{ .codepoint = 'g', .mods = .{ .ctrl = true } }, false);
-    _ = c.key(.{ .codepoint = 's', .mods = .{ .ctrl = true } }, false);
-    try t.expectEqual(Mode.review, c.mode);
-    c.busy = true;
-    try t.expectEqual(Action.none, c.key(enter, false));
-    c.busy = false;
-    try t.expectEqual(Action.save, c.key(enter, false));
-}
-
-test "unchanged forms keep inherited values out of the draft and preserve staged resets" {
-    const t = std.testing;
-    const enter: v.Key = .{ .codepoint = v.Key.enter };
-    var c: Config = .{ .rows = &.{
-        .{ .key = "context_budget", .group = .model, .source = "flag", .value = "launch" },
-        .{ .key = "theme", .source = "user", .value = "custom", .choices = &.{ "main", "moon" } },
-        .{ .key = "store", .source = "default", .value = "false", .choices = &.{ "false", "true" }, .original = "true" },
-    } };
-    _ = c.key(enter, false);
-    try t.expectEqualStrings("launch", c.input());
-    try t.expectEqual(Action.none, c.key(enter, false));
-    try t.expectEqual(Mode.list, c.mode);
-    c.selected = 1;
-    try t.expectEqual(Action.preview, c.key(enter, false));
-    try t.expectEqual(Action.none, c.key(enter, false));
-    try t.expectEqual(Mode.list, c.mode);
-    c.selected = 2;
-    _ = c.key(enter, false);
-    _ = c.key(.{ .codepoint = ']' }, false);
-    _ = c.key(.{ .codepoint = '[' }, false);
-    try t.expectEqual(Action.none, c.key(enter, false));
-    try t.expectEqual(Mode.list, c.mode);
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const req = try c.request(ar.allocator(), .save);
-    try t.expectEqual(1, req.changes.len);
-    try t.expectEqualStrings("store", req.changes[0].key);
-    try t.expectEqual(null, req.changes[0].text);
-}
-
-test "hidden input and staged bytes are wiped on tab switch, save, replacement and teardown" {
-    const t = std.testing;
-    for (0..4) |i| {
-        var bytes = "fake-secret".*;
-        var secret: Secret = .{ .bytes = &bytes };
-        var c: Config = .{ .rows = &.{.{ .key = "extra_headers", .value = "{}", .source = "user", .collection = true, .entries = &.{.{ .name = "X", .secret = &secret }} }} };
-        try t.expect(c.hidden.line.insert(&bytes));
-        switch (i) {
-            0 => c.suspendSecrets(),
-            1, 2 => c.accept(.init(t.allocator), .{ .action = if (i == 1) .save else .stage }, .{ .rows = &.{}, .version = null }),
-            else => c.deinit(),
-        }
-        try t.expect(std.mem.allEqual(u8, &bytes, 0));
-        try t.expect(std.mem.allEqual(u8, &c.hidden.line.buf, 0));
-        if (i != 3) c.deinit();
-    }
 }

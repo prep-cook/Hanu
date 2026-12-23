@@ -1,7 +1,6 @@
 //! One full-window panel. The TTY starts requested reads after releasing the view.
 const std = @import("std");
 const v = @import("vaxis");
-const m = @import("hanu_model");
 const theme = @import("../theme.zig");
 const Hit = @import("../hit.zig");
 const kit = @import("../ui.zig");
@@ -18,20 +17,6 @@ const Settings = @This();
 
 pub const Tab = enum { status, config, usage, stats };
 pub const Action = union(enum) { none, close, agents, stats, config: Config.Action };
-pub const Input = struct {
-    hits: ?*Hit.Map = null,
-    lang: m.Language = .en,
-    version: []const u8 = "",
-    name: []const u8 = "",
-    id: []const u8 = "",
-    cwd: []const u8 = "",
-    model: []const u8 = "",
-    effort: []const u8 = "",
-    status: Status.Data = .{},
-    meter: m.MeterSnapshot = .{},
-    rows: []const Usage.Row = &.{},
-};
-
 tab: Tab = .status,
 config: Config = .{},
 usage: Usage = .{},
@@ -81,8 +66,7 @@ pub fn mouse(s: *Settings, event: @import("../decoder.zig").Mouse) bool {
 
 fn switchTab(s: *Settings, back: bool) Action {
     const count = std.enums.values(Tab).len;
-    const step: usize = if (back) count - 1 else 1;
-    return s.selectTab(@fromBackingInt(@intCast((@backingInt(s.tab) + step) % count)));
+    return s.selectTab(@fromBackingInt(@intCast(ListCursor.cycle(@backingInt(s.tab), count, back))));
 }
 
 fn selectTab(s: *Settings, tab: Tab) Action {
@@ -213,7 +197,7 @@ fn footer(s: *const Settings, pal: *const theme.Palette, win: v.Window, words: *
     if (compact) f.tabHint(words.switch_tab);
 }
 
-pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const theme.Palette, input: Input) !void {
+pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const theme.Palette, input: Status.Input) !void {
     const pal = if (s.tab == .config) s.config.palette(active) else active;
     const lang = if (s.tab == .config) s.config.language(input.lang) else input.lang;
     s.config.net.visible = false;
@@ -262,7 +246,7 @@ pub fn render(s: *Settings, a: std.mem.Allocator, win: v.Window, active: *const 
     port.top = list.top;
 }
 
-fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, page: u16, input: Input) ![]const report.Line {
+fn layout(s: *const Settings, a: std.mem.Allocator, width: u16, page: u16, input: Status.Input) ![]const report.Line {
     const words = &i18n.of(input.lang).settings;
     return switch (s.tab) {
         .status => try Status.lines(a, width, input),

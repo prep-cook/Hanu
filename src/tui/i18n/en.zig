@@ -411,7 +411,6 @@ pub const strings: Strings = .{
         .next = "Next session",
         .user_only = "User only. Switch to User scope",
         .env = "Read only. Set by",
-        .read_only = "Read only. Edit in the config file",
         .busy = "Turn in progress; editing and saving disabled",
         .invalid = "Invalid value; check this field and related settings",
         .dirty = "Save or discard the pending changes first",

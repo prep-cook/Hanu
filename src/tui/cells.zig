@@ -217,6 +217,7 @@ pub fn docLines(d: *const Doc) usize {
 }
 
 /// Where a cell is shown. `expanded` (the Ctrl+O view) never folds output.
+pub const Surface = enum { chat, transcript, progress };
 pub const Fold = enum { committed, live, expanded };
 
 pub const Ctx = struct {
@@ -235,7 +236,7 @@ pub const Ctx = struct {
     sharp: ?@import("previews.zig").Painter = null,
     paths: ?*Hit.Map = null,
     serial: usize = 0,
-    surface: @import("viewport.zig").Surface = .chat,
+    surface: Surface = .chat,
     thinking: bool = true, // the viewer's Ctrl+T
     home: []const u8 = "",
     head: Head = .{},

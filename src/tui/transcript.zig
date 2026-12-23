@@ -584,14 +584,7 @@ pub fn viewer(s: *View, vp: *Viewport, a: A, win: v.Window) !void {
     var f = kit.Footer.init(pal, win, y, s.ui.hits, 'q', words.close);
     if (s.feedback.items.len != 0) return text_viewer.message(a, &f, s.feedback.items);
     if (vp.find) |*find| {
-        if (find.status.text(words)) |state| {
-            f.add(null, state);
-            f.add(null, try kit.cut(a, try a.print("/{s}", .{try @import("render_text.zig").single(a, find.prompt.query.line.text())}), @min(24, win.width / 4)));
-        }
-        if (find.prompt.query.line.len != 0) {
-            f.key('n', words.next);
-            f.key('N', words.prev);
-        }
+        try text_viewer.searchKeys(a, &f, words, find.status, find.prompt.query.line.text(), win.width);
         f.key('/', words.find);
         return f.navigation();
     }

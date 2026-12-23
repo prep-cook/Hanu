@@ -55,7 +55,7 @@
 `src/tui/` 内的职责：
 
 - `setup.zig` 包含设置向导的界面、事件循环和绘制。
-- `app.zig` 把 TTY 主循环接入运行时。`model_choice.zig` 定义公开的模型行数据和选择回调。`worker.zig` 协调轮次、控制命令和观察者回调，在视图锁内复制可转到后台的 Bash 调用令牌和启动时间。`term.zig` 管理信号与终端模式。`frame.zig` 绘制主屏区域（`region.zig`）和备用屏幕。全屏聊天和面板共用备用屏幕。`hit.zig` 根据 `ui.zig` 和各列表绘制的点击区域匹配按下和松开事件。`opener.zig` 处理其他鼠标事件并打开链接。`symbols.zig` 在输出每帧时替换终端无法显示的符号。
+- `app.zig` 把 TTY 主循环接入运行时。`model_choice.zig` 定义服务商和模型目录字段、公开的模型行数据及选择回调。`worker.zig` 协调轮次、控制命令和观察者回调，在视图锁内复制可转到后台的 Bash 调用令牌和启动时间。`term.zig` 管理信号与终端模式。`frame.zig` 统一处理终端尺寸，并绘制主屏区域（`region.zig`）和备用屏幕。全屏聊天和面板共用备用屏幕。`hit.zig` 根据 `ui.zig` 和各列表绘制的点击区域匹配按下和松开事件。`opener.zig` 处理其他鼠标事件并打开链接。`symbols.zig` 在输出每帧时替换终端无法显示的符号。
 - `decoder.zig` 解析输入帧。`editor.zig` 管理草稿、历史、撤销、剪切环与粘贴令牌。`image_input.zig` 读取粘贴的图片文件，并在消息中查找图片标签。`slash.zig` 定义弹窗与命令表，`commands.zig` 负责补全和提交。
 - `view.zig` 分离共享状态与 TTY 独占的 `View.ui`。`viewport.zig` 保存每个视口的位置和选区。`view.zig` 统一处理各视口的失效通知。`projection.zig` 根据报告和日志回放构建单元。`transcript.zig` 负责提交、布局、选区与滚动。`chrome.zig` 绘制输入框和状态栏。`turn_status.zig` 统计流式输出和思考耗时，设置轮次的时间格式。`tasks_view.zig` 管理任务窗口、停靠栏与归档尾读。
 - `cells.zig` 测量块与滚动锚点。`bash_cell.zig` 对调用分组，`bash_activity.zig` 按类别汇总调用，`turn_files.zig` 将变更文件映射到行。只有绘制阶段写入链接池。`text_units.zig` 为原文和 Markdown 布局定义文本边界。`media.zig` 缓存本地图片的光栅预览。
@@ -67,3 +67,5 @@
 - `panel/connection.zig` 把模型选择器和隐藏输入字段用于配置页。`panel/connection_view.zig` 绘制表单、确认页和重启选项。
 - `panel/settings.zig` 负责切换和滚动标签页。`panel/status.zig` 显示当前会话。`panel/config.zig` 管理草稿和预览。`panel/hidden.zig` 隐藏输入并清除缓冲区。`panel/config_view.zig` 绘制列表、表单和确认页。`panel/usage.zig` 和 `panel/stats.zig` 共用 `panel/report.zig` 中的表格布局。`panel/stats.zig` 绘制概览和模型视图，并生成当前视图的文本报告。
 - `list_cursor.zig` 与 `line_input.zig` 提供不分配堆内存的视口和单行编辑状态。各语言共用 `i18n/strings.zig`。只有测试构建加载同级 `*_test.zig`，包括 `app_test.zig`、`view_test.zig`、`markdown_test.zig` 以及 `panel/` 下的测试。
+- `panel/status.zig` 定义设置页的显示输入，`panel/report.zig` 管理模型用量行。`region_test.zig` 保存测试终端和回滚历史检查。`panel/config_test.zig` 和 `panel/connection_test.zig` 通过公开接口测试表单。
+- `glyph_guard_test.zig` 检查界面字形和绘制调用。`overlay_guard_test.zig` 检查面板及隐藏输入的借用方式。`i18n.zig` 核对帮助分组的行数，并检查两种中文界面中时间、显示模式和日志来源的用词区别。

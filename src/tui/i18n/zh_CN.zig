@@ -425,7 +425,6 @@ pub const strings: Strings = .{
         .next = "下次会话生效",
         .user_only = "仅限用户，切换到用户设置",
         .env = "只读，来自环境变量",
-        .read_only = "只读，在配置文件中编辑",
         .busy = "回合进行中，无法编辑或保存",
         .invalid = "值无效，检查此字段和相关设置",
         .dirty = "先保存或放弃待处理的更改",

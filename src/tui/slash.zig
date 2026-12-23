@@ -254,7 +254,7 @@ pub const Popup = struct {
     pub fn move(p: *Popup, draft: []const u8, down: bool) void {
         const n = p.count(draft);
         if (n == 0) return;
-        p.selected = if (down) (p.selected + 1) % n else (p.selected + n - 1) % n;
+        p.selected = ListCursor.cycle(p.selected, n, !down);
     }
 
     pub fn selection(p: *const Popup, draft: []const u8) ?*const Command {
