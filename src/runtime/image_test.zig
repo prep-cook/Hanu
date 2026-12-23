@@ -205,7 +205,9 @@ fn reject(listener: *Io.net.Server, status: std.http.Status) !void {
     var writer = stream.writer(t.io, &out);
     var server = std.http.Server.init(&reader.interface, &writer.interface);
     var req = try server.receiveHead();
-    _ = try req.readerExpectNone(&.{}).discardRemaining();
+    // An upgrade has no body, and the shared empty reader is constant.
+    const body_in = req.readerExpectNone(&.{});
+    if (body_in != Io.Reader.ending) _ = try body_in.discardRemaining();
     const body = "{\"error\":{\"message\":\"no image\"}}";
     try writer.interface.print("HTTP/1.1 {d} No\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ @backingInt(status), body.len, body });
     try writer.interface.flush();

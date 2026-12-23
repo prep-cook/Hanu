@@ -53,7 +53,7 @@ fn fixture(a: A, kind: Kind) !O {
 
 fn viewer(o: *O) *Viewer {
     return switch (o.*) {
-        inline .pager, .command, .help, .context => |*p| &p.text,
+        inline .pager, .command, .help, .context, .reader => |*p| &p.text,
         else => unreachable,
     };
 }
@@ -99,7 +99,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
         panel.* = try fixture(a, kind);
         switch (kind) {
             .tree => for (0..smith.valueRangeAtMost(u8, 0, 16)) |i| try panel.tree.entries.append(a, .{ .id = @fromBackingInt(i), .label = "entry" }),
-            .context, .pager, .help, .command => try viewer(panel).body.replace(a, bytes[0..cap]),
+            .context, .pager, .help, .command, .reader => try viewer(panel).body.replace(a, bytes[0..cap]),
             else => {},
         }
     }
@@ -109,7 +109,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
         const page = smith.valueRangeAtMost(u8, 1, 22);
         switch (panel.*) {
             inline .tree, .logs => |*p| p.picker.list.page = page,
-            inline .pager, .context, .command, .help => |*p| {
+            inline .pager, .context, .command, .help, .reader => |*p| {
                 try p.text.body.layout(a, smith.valueRangeAtMost(u8, 1, 40));
                 p.text.page = page;
             },

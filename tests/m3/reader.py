@@ -45,23 +45,36 @@ def main():
                 y = next(i for i, r in enumerate(rows) if row in r)
                 os.write(t.fd, click(rows, y, label))
 
+            def closed():
+                # Beside the pane the chat shows all along, so wait for the whole screen.
+                wait(lambda: t.pump(.03) or t.screen.lines() == before, 'same chat')
+
             t.submit('Add blue')
             before = see(settled)
             if listed:
                 hit(name, 'click to open')
                 assert '1/2' in see('2 + const blue')[0]
                 hit('back', '← back')
-                assert see(settled) == before
+                closed()
             hit(name, 'Added blue')
             assert '2/2' in see('2 + const blue' if listed else '2   const blue')[0]
             hit('back', '← back')
-            assert see(settled) == before
+            closed()
             hit(name, 'Added blue')
             see('const blue')
             os.write(t.fd, b'/red\r')
             see('n next')
             hit('q close', 'n next')
-            assert see(settled) == before
+            closed()
+            if listed:
+                # Before the next turn, whose file scan would claim the change.
+                text = source.read_text()
+                source.write_text('const red = 1;\nconst cyan = 3;\n')
+                hit(name, 'click to open')
+                assert 'File changed after this turn' in see('2   const cyan')[1]
+                os.write(t.fd, b'q')
+                closed()
+                source.write_text(text)
             hit(name, 'Added blue')
             t.see('const blue')
             t.key(b'/red\r', 'n next')
@@ -95,12 +108,6 @@ def main():
             assert '2/2' in see('2   const blue')[0]
             os.write(t.fd, b'q')
             see(settled)
-            if listed:
-                source.write_text('const red = 1;\nconst cyan = 3;\n')
-                hit(name, 'click to open')
-                assert 'File changed after this turn' in see('2   const cyan')[1]
-                os.write(t.fd, b'q')
-                see(settled)
             os.write(t.fd, b'/open missing\r')
             see('File not found')
             t.repaint(32, 140, lambda rows: 'Message Hanu' in '\n'.join(rows))
@@ -108,7 +115,9 @@ def main():
             os.write(t.fd, b'\x03\x03')
             t.finish(3)
         del os.environ['HANU_TUI']
-        if listed: replay(t.sid, name)
+        if listed:
+            source.write_text('const red = 1;\nconst cyan = 3;\n')
+            replay(t.sid, name)
         assert len(lab.wires) == 3
     print('PASS reader: pane, resize, focus, panels, streaming, replacement,', 'list, answer, find, back, /open and stale marks' if listed else 'answer, find, back and /open; no Git, so no list')
 
