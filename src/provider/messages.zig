@@ -27,8 +27,21 @@ const Message = struct {
     }
 };
 
+const Base64 = struct {
+    image: common.Picture,
+
+    pub fn jsonStringify(data: Base64, j: *std.json.Stringify) !void {
+        try j.beginWriteRaw();
+        try j.writer.writeByte('"');
+        try data.image.base64(j.writer);
+        try j.writer.writeByte('"');
+        j.endWriteRaw();
+    }
+};
+
 const Block = union(enum) {
     text: Text,
+    image: common.Picture,
     result: struct { id: Text, output: Text },
     call: m.Call,
     replay: Value,
@@ -36,6 +49,13 @@ const Block = union(enum) {
     pub fn jsonStringify(block: Block, j: *std.json.Stringify) !void {
         switch (block) {
             .text => |text| try j.write(.{ .type = "text", .text = text }),
+            .image => |image| try j.write(.{ .type = "image", .source = .{
+                .type = "base64",
+                .media_type = switch (image.type) {
+                    inline else => |kind| "image/" ++ @tagName(kind),
+                },
+                .data = Base64{ .image = image },
+            } }),
             .result => |r| try j.write(.{ .type = "tool_result", .tool_use_id = r.id, .content = r.output }),
             .call => |call| try j.write(.{ .type = "tool_use", .id = call.call_id, .name = call.name, .input = call.args }),
             .replay => |value| try j.write(value),
@@ -88,7 +108,11 @@ const History = struct {
             .background_result => return error.BackgroundReplayUnsupported,
             .user => {
                 if (row.environment_notice orelse false) try h.append(.user, .{ .text = "Host: " ++ m.feedback.environment_notice });
-                try h.append(.user, .{ .text = try common.wireText(a, row.text orelse return error.InvalidRow) });
+                const text = try common.wireText(a, row.text orelse return error.InvalidRow);
+                const images = try common.Picture.resolve(a, row.images orelse &.{}, blobs);
+                // Some providers refuse an empty text block beside images.
+                if (text.len != 0 or images.len == 0) try h.append(.user, .{ .text = text });
+                for (images) |image| try h.append(.user, .{ .image = image });
             },
             .note => try h.append(.assistant, .{ .text = try common.noteText(a, row) }),
             .assistant => try h.assistant(row, blobs),
@@ -104,7 +128,6 @@ const History = struct {
 
 pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     try in.rejectBackground();
-    try in.rejectImages();
     if (in.effort) |effort| {
         if (eq(u8, effort, "none")) return error.MessagesUnsupportedEffortNone;
         if (eq(u8, effort, "minimal")) return error.MessagesUnsupportedEffortMinimal;
@@ -114,7 +137,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     for (in.history) |row| try history.add(row, in.blobs);
     if (history.pending.len != 0) return error.UnclosedCalls;
     if (in.environment_notice) try history.append(.user, .{ .text = "Host: " ++ m.feedback.environment_notice });
-    for (in.messages) |msg| try history.add(.{ .kind = .user, .text = msg.text }, &.{});
+    for (in.messages) |msg| try history.add(.{ .kind = .user, .text = msg.text, .images = msg.images }, in.blobs);
     const cache = .{ .type = "ephemeral" };
     const system = .{ .type = "text", .text = try common.wireText(a, in.instructions), .cache_control = cache };
     const tool = .{ .name = "bash", .description = common.bash_description, .input_schema = common.ArgSchema };

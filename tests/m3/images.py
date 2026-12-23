@@ -1,7 +1,9 @@
 """--image sends exact bytes, every replay repeats them, and a bad file stops before a session exists."""
-import base64, hashlib, os, pathlib, stat, subprocess, sys
+import base64, hashlib, json, os, pathlib, stat, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from apis import GLM, final
 from fixture import Lab, answer, complete, exe, locate, outputs, project, setup, tool, users, write_png
+from messages import OPUS, stream
 
 
 def run(*args, stdin=''):
@@ -36,6 +38,24 @@ def main():
         assert stored == [dict(type=kind, bytes=n) for kind, n in size], stored
         assert 'base64' not in (locate('images') / 'session.jsonl').read_text()
         print('PASS first send, WS continuation, SSE fallback, next turn and resume', flush=True)
+
+    os.environ['HANU_EXTRA_HEADERS'] = '{"X-Test":"fixture-extra"}'
+    apis = {GLM: dict(api='chat_completions', profile='glm'), OPUS: dict(api='messages')}
+    (project / '.hanu/models.json').write_text(json.dumps(dict(version=1, models=apis)))
+    data = [(kind, base64.b64encode((project / name).read_bytes()).decode()) for kind, name in (('png', 'moved.png'), ('jpeg', jpeg.name))]
+    for api, model, reply, pictures in [
+        ('chat', GLM, final(GLM),
+         [dict(type='image_url', image_url=dict(url=f'data:image/{kind};base64,{text}')) for kind, text in data]),
+        ('messages', OPUS, (stream('answer'), False),
+         [dict(type='image', source=dict(type='base64', media_type='image/' + kind, data=text)) for kind, text in data]),
+    ]:
+        with Lab('images-' + api, lambda *_: reply, mode='sse') as lab:
+            lab.cli('--model', model, '--session-id', api, '-p', 'look', '--image', 'moved.png', '--image', jpeg.name, '--json-events')
+            lab.cli('--model', model, '--resume', api, '-p', 'again', '--json-events')
+            sent, resumed = [[x['content'] for x in body['messages'] if x['role'] == 'user'] for _, body in lab.wires]
+            look_there = [dict(type='text', text='look'), *pictures]
+            assert sent == [look_there] and resumed[0] == look_there and len(resumed) == 2, (sent, resumed)
+        print('PASS', api, 'sends and replays exact image bytes', flush=True)
 
     with Lab('images-refused', lambda b, i, c: ([complete(str(i), tool('call', 'true') if i == 1 else answer('ok'))], False), mode='sse') as lab:
         big = project / 'big.png'

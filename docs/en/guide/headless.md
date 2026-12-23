@@ -7,7 +7,7 @@
 `hanu -p 'What is wrong here?' --image shot.png` sends a PNG or JPEG file with the prompt. Repeat `--image` to send more. Hanu reads the type from the first bytes, not the file name, and sends the file unchanged.
 
 - Each image can be up to 10 MiB. The images in the current history can total 16 MiB. If a new image would exceed the total, Hanu sends nothing; rewind to before an earlier image to make room.
-- Only the Responses API accepts images. With another API, Hanu refuses a new image and any session whose history contains one. Rewind to before the image to continue there.
+- The model must accept images. If it does not, the provider refuses the request. When the image is already in the history, for example after a model switch, later turns fail too; rewind to before the image or start a new session.
 - The session keeps the image and sends it again whenever it replays the history. Older versions of Hanu cannot open a session that contains an image.
 
 ## JSON events

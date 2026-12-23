@@ -46,27 +46,13 @@ const Entry = union(enum) {
 
 const Content = struct {
     text: []const u8,
-    images: []const Picture,
+    images: []const common.Picture,
 
     pub fn jsonStringify(content: Content, j: *std.json.Stringify) !void {
         try j.beginArray();
         try j.write(.{ .type = "input_text", .text = content.text });
         for (content.images) |image| try j.write(.{ .type = "input_image", .image_url = image });
         try j.endArray();
-    }
-};
-
-/// A data URL, encoded straight into the request body.
-const Picture = struct {
-    type: m.Image.Type,
-    data: []const u8,
-
-    pub fn jsonStringify(image: Picture, j: *std.json.Stringify) !void {
-        try j.beginWriteRaw();
-        try j.writer.print("\"data:image/{t};base64,", .{image.type});
-        std.base64.standard.Encoder.encodeWriter(j.writer, image.data) catch return error.WriteFailed;
-        try j.writer.writeByte('"');
-        j.endWriteRaw();
     }
 };
 
@@ -77,13 +63,7 @@ fn value(a: A, v: anytype) !Entry {
 fn userEntry(a: A, text: []const u8, images: []const m.Image, blobs: []const m.context.ResolvedBlob) !Entry {
     const wire = try common.wireText(a, text);
     if (images.len == 0) return value(a, .{ .role = "user", .content = wire });
-    const pictures = try a.alloc(Picture, images.len);
-    for (images, pictures) |image, *picture| {
-        const hash = m.BlobHash.parse(image.blob) catch return error.ImageUnavailable;
-        picture.* = for (blobs) |blob| {
-            if (blob.hash.eql(hash) and blob.bytes.len == image.bytes and m.Image.typeOf(blob.bytes) == image.type) break .{ .type = image.type, .data = blob.bytes };
-        } else return error.ImageUnavailable;
-    }
+    const pictures = try common.Picture.resolve(a, images, blobs);
     return .{ .user = .{ .content = .{ .text = wire, .images = pictures } } };
 }
 

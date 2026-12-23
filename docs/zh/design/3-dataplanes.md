@@ -138,7 +138,17 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 只有 Responses 使用 `previous_response_id`、WS 分段时钟，以及作为 `prompt_cache_key` 的会话 ID。`segment.zig` 的 `Link.roll` 和 `Budget.failed` 只根据输入作出判断，不产生副作用。SSE 总是发送完整历史。分段上限不能保证套接字存活。
 
-对于带图片的用户消息，Responses 先以 `input_text` 发送文本，再以 `input_image` 数据 URL 逐张发送图片。WS 续传只发送新消息中的图片。base64 直接写入请求正文。
+带图片的用户消息先发送文本，再逐张发送图片。文本为空时，Chat Completions 和 Messages 不发送文本块：
+
+| API | 文本 | 图片 |
+|---|---|---|
+| Responses | `input_text` | `input_image`，内容为数据 URL |
+| Chat Completions | `text` | `image_url`，内容为数据 URL |
+| Messages | `text` | `image`，内容为 base64 `source` |
+
+不支持图片输入的模型会拒绝请求。被拒绝的新图片不进入历史。历史中已有的图片会使之后的每个请求失败，因此携带图片的请求收到 HTTP 400、413、415 或 422 时，错误信息以 `rewind before it or start fresh` 结尾。
+
+WS 续传只发送新消息中的图片。base64 直接写入请求正文。
 
 在 `/model` 或 `/effort` 中确认选择时，连接不变。发送下一次请求前，`Session.budget` 比较本次与上次请求的模型 ID。ID 不同时重置连接，完整重放历史。仅调整推理强度，或从 A 切到 B 再切回 A 且期间没有发送请求，都能保留正常且未过期的 WS 前缀。
 

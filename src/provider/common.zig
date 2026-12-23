@@ -72,10 +72,36 @@ pub const Input = struct {
     pub fn rejectBackground(in: Input) !void {
         if (in.running != null or in.live.len != 0 or in.starts.len != 0 or in.background.len != 0) return error.BackgroundReplayUnsupported;
     }
+};
 
-    pub fn rejectImages(in: Input) !void {
-        for (in.history) |row| if (row.images) |images| if (images.len != 0) return error.ImagesUnsupported;
-        for (in.messages) |msg| if (msg.images.len != 0) return error.ImagesUnsupported;
+/// An image of a request. Its base64 goes straight into the body.
+pub const Picture = struct {
+    type: m.Image.Type,
+    data: []const u8,
+
+    /// Refuse an image whose stored bytes are absent or differ from its descriptor.
+    pub fn resolve(a: A, images: []const m.Image, blobs: []const Blob) ![]const Picture {
+        const pictures = try a.alloc(Picture, images.len);
+        for (images, pictures) |image, *picture| {
+            const hash = m.BlobHash.parse(image.blob) catch return error.ImageUnavailable;
+            picture.* = for (blobs) |blob| {
+                if (blob.hash.eql(hash) and blob.bytes.len == image.bytes and m.Image.typeOf(blob.bytes) == image.type) break .{ .type = image.type, .data = blob.bytes };
+            } else return error.ImageUnavailable;
+        }
+        return pictures;
+    }
+
+    /// A data URL.
+    pub fn jsonStringify(image: Picture, j: *std.json.Stringify) !void {
+        try j.beginWriteRaw();
+        try j.writer.print("\"data:image/{t};base64,", .{image.type});
+        try image.base64(j.writer);
+        try j.writer.writeByte('"');
+        j.endWriteRaw();
+    }
+
+    pub fn base64(image: Picture, w: *std.Io.Writer) !void {
+        std.base64.standard.Encoder.encodeWriter(w, image.data) catch return error.WriteFailed;
     }
 };
 
