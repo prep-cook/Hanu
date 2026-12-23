@@ -54,6 +54,10 @@ Type a request and press `Enter`. `Esc` cancels a turn, `/help` shows the keys a
 </tr>
 </table>
 
+In fullscreen mode, click a file name to read the file at the line in question. A window at least 121 columns wide shows it beside the chat, and a narrower one uses the full page. The lines changed in that turn are marked. In any mode, `/open PATH` opens a file.
+
+<p align="center"><img src="docs/assets/reader.en.png" alt="Fullscreen chat on the left with underlined file names, and src/timer.zig open at line 17 on the right with the changed lines marked"></p>
+
 ## Memory use
 
 Hanu is one native binary with no JavaScript or other runtime underneath. Idle memory after the first screen:
