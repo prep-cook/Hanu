@@ -26,7 +26,9 @@ fn committable(s: *const View, i: usize) bool {
     };
     if (lineage and i >= s.published_upto) return false;
     return switch (b.kind) {
-        .assistant, .thought => !b.staged,
+        // Publication precedes the answer, which can replace a partial stream.
+        .assistant => !b.staged and (s.status != .working or s.streams.sealed_assistant != i),
+        .thought => !b.staged,
         .bash => (b.finished() or b.state == .not_started) and !b.group.open,
         else => true,
     };
