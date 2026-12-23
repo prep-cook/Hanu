@@ -1420,6 +1420,17 @@ test "durable status survives feedback, narrow states, raw TAB cursor and core d
     try view.note("theme: mist");
     try chrome.render(&view, a, w, &.{});
     try t.expect(mem.find(u8, try rowText(a, w, 6), "error lost") != null);
+    // Beside an answer that does not fit, a long error keeps its first words.
+    try projection.update(&view, .{ .status = .{ .@"error" = .{ .msg = "cannot reach the gateway at a long address" } } });
+    try view.note("Unknown command: /cofnig · similar: /config");
+    view.queued = 0;
+    const slim = try testWindow(a, 60, 1);
+    try chrome.statusLine(&view, a, slim, 0, view.began, .{}, .{});
+    const both = try rowText(a, slim, 0);
+    try t.expect(mem.find(u8, both, "error") != null and mem.endsWith(u8, both, "similar: /config"));
+    try view.notify(.exit_again);
+    try chrome.statusLine(&view, a, slim, 0, view.began, .{}, .{});
+    try t.expect(mem.endsWith(u8, try rowText(a, slim, 0), view.words().exit_again));
     var ed: Editor = .{};
     try ed.remember(a, "a\tb");
     _ = try ed.press(a, .{ .codepoint = v.Key.up }, false, false, 0);

@@ -505,7 +505,16 @@ pub fn event(s: *App, e: framing.Event) !void {
                     defer if (full) |text| s.a.free(text);
                     const text = full orelse s.editor.bytes.items;
                     // Only Enter in the editor runs a command. Text from anywhere else is a message.
-                    if (s.editor.isCommand()) try Commands.shell(s, text) else try Commands.submit(s, text);
+                    // So is a draft that starts with a space or a collapsed paste.
+                    if (s.editor.isCommand()) {
+                        try Commands.shell(s, text);
+                    } else if (!std.mem.startsWith(u8, s.editor.bytes.items, "/")) {
+                        try Commands.message(s, text);
+                    } else if (!try Commands.mistyped(s, text)) {
+                        var arena = std.heap.ArenaAllocator.init(s.a);
+                        defer arena.deinit();
+                        try Commands.submit(s, try @import("slash.zig").canonical(arena.allocator(), text));
+                    }
                 },
                 .recall => try Worker.recall(s),
                 .exit => s.quitting = true,
@@ -734,7 +743,7 @@ fn pump(s: *App, ready: term.Ready) !bool {
 fn submitInitial(s: *App) !void {
     const msg = s.initial orelse return;
     s.initial = null;
-    try Commands.submit(s, msg);
+    if (std.mem.startsWith(u8, msg, "/")) try Commands.submit(s, msg) else try Commands.message(s, msg);
 }
 
 pub fn loop(s: *App) !void {

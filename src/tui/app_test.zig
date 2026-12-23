@@ -3300,6 +3300,109 @@ test "slash popup: arrows select without history, Tab completes, Enter runs or a
     try t.expect(s.quitting);
 }
 
+test "a mistyped command sends nothing, keeps the draft and names the likely command" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    defer s.closeOverlay();
+    r.observer = Worker.observer(&s);
+    s.skills = &.{ "deploy ships it", "architecture-review x" };
+    // Busy, so anything sent would reach the queue instead of a provider.
+    s.worker = .{ .any_future = null, .result = {} };
+    defer s.worker = null;
+    for ([_][2][]const u8{
+        // A swap counts once; `/confg` needs Esc, or Enter completes the popup's guess.
+        .{ "/cofnig", "Unknown command: /cofnig · similar: /config" },
+        .{ "/confg\x1b", "Unknown command: /confg · similar: /config" },
+        .{ "/setings now", "Unknown command: /setings · similar: /config" },
+        .{ "/zzz", "Unknown command: /zzz · /help" },
+        .{ "/deploy", "Unknown command: /deploy · similar: /skill deploy" },
+    }) |case| {
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, case[0]);
+        try s.decoder.expire(&s);
+        const draft = try t.allocator.dupe(u8, s.editor.bytes.items);
+        defer t.allocator.free(draft);
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings(draft, s.editor.bytes.items);
+        try t.expectEqualStrings(case[1], s.view.hint.items);
+        try t.expect(r.queue.popCommandMatching(t.io, .all) == null);
+    }
+    // Short names allow one edit; a tie takes the first command in the registry.
+    for ([_][2][]const u8{
+        .{ "/xit", " · similar: /exit" },
+        .{ "/tiu", " · similar: /tui" },
+        .{ "/xt", " · /help" },
+        .{ "/cosy", " · similar: /cost" },
+        .{ "/CONFGI", " · similar: /config" },
+        .{ "/a_b-9", " · /help" },
+    }) |case| {
+        try t.expect(try Commands.mistyped(&s, case[0]));
+        try t.expect(std.mem.endsWith(u8, s.view.hint.items, case[1]));
+    }
+    for ([_][]const u8{ "/tmp is full", "/usr/bin is a folder", " /zzz", "/retry nonsense", "/settings", "/", "/é", "hello /zzz" }) |text|
+        try t.expect(!try Commands.mistyped(&s, text));
+    // Hanu was started with these: a space or another name makes no command.
+    for ([_][]const u8{ " /clear", "/reset" }) |text| {
+        s.initial = text;
+        try s.decoder.feed(&s, "\x15");
+        const queued = r.queue.popCommandMatching(t.io, .all) orelse return error.TestUnexpectedResult;
+        defer queued.release(t.allocator);
+        try t.expectEqualStrings(text, queued.data.command.enqueue.text);
+    }
+    // A command that takes no argument never becomes a message.
+    for ([_][]const u8{ "/settings extra", "/QUIT now" }) |text| {
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, text);
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings(i18n.of(.en).chat.invalid, s.view.hint.items);
+        try t.expect(!s.quitting and s.overlay == null and r.queue.popCommandMatching(t.io, .all) == null);
+    }
+    // Paths, a collapsed paste and anything after a space are still messages.
+    for ([_][]const u8{ "/tmp is full", " /zzz", " /quit", " /reset", " /clear", " /rewind root", "\x1b[200~/reset" ++ @as([22]u8, @splat('\n')) ++ "\x1b[201~" }) |text| {
+        s.editor.clear(s.a);
+        try s.decoder.feed(&s, text);
+        try s.decoder.feed(&s, "\r");
+        const ev = r.queue.popCommandMatching(t.io, .all) orelse return error.TestUnexpectedResult;
+        defer ev.release(t.allocator);
+        try t.expect(ev.data.command == .enqueue);
+    }
+    for ([_]i18n.Language{ .@"zh-TW", .@"zh-CN" }, [_][2][]const u8{
+        .{ "無此命令：/cofnig · 相近命令：/config", "無此命令：/zzz · /help" },
+        .{ "无此命令：/cofnig · 相近命令：/config", "无此命令：/zzz · /help" },
+    }) |lang, want| {
+        s.view.lang = lang;
+        for ([_][]const u8{ "/cofnig", "/zzz" }, want) |text, line| {
+            try t.expect(try Commands.mistyped(&s, text));
+            try t.expectEqualStrings(line, s.view.hint.items);
+        }
+    }
+    // At 60 columns the typed word is cut, never the suggestion.
+    s.view.lang = .en;
+    s.editor.clear(s.a);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var screen = try v.Screen.init(ar.allocator(), .{ .cols = 60, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+    const w: v.Window = .{ .screen = &screen, .width = 60, .height = 12, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    for ([_][2][]const u8{
+        .{ "/" ++ @as([80]u8, @splat('q')), "… · /help" },
+        .{ "/architecture-review", "/… · similar: /skill architecture-review" },
+    }) |case| {
+        try t.expect(try Commands.mistyped(&s, case[0]));
+        screen.clear();
+        try chrome.render(&s.view, ar.allocator(), w, &s.editor);
+        var seen = false;
+        for (0..12) |y| seen = seen or std.mem.endsWith(u8, try screenRow(ar.allocator(), w, @intCast(y)), case[1]);
+        try t.expect(seen);
+    }
+}
+
 test "the slash popup opens upward on the composer rule, capped at rows - 6; the composer and footer stay put" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

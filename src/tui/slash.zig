@@ -62,17 +62,38 @@ comptime {
     var seen: []const []const u8 = &.{};
     for (registry) |c| seen = seen ++ .{c.name[1..]};
     for (registry) |c| for (c.aliases) |alias| {
+        if (alias.len > longest_name) @compileError("name too long: " ++ alias);
         for (seen) |taken| if (mem.eql(u8, alias, taken)) @compileError("command name used twice: " ++ alias);
         seen = seen ++ .{alias};
     };
+}
+
+/// Longer than any name or alias.
+const longest_name = 16;
+
+/// Edits from `a` to `b` ignoring ASCII case; swapping two neighbours is one.
+fn distance(a: []const u8, b: []const u8) usize {
+    var rows: [3][longest_name + 1]usize = undefined;
+    for (&rows[0], 0..) |*cell, j| cell.* = j;
+    for (a, 1..) |x, i| {
+        const row = &rows[i % 3];
+        const above = &rows[(i - 1) % 3];
+        row[0] = i;
+        for (b, 1..) |y, j| {
+            row[j] = @min(above[j] + 1, row[j - 1] + 1, above[j - 1] + @intFromBool(std.ascii.toLower(x) != y));
+            if (i > 1 and j > 1 and std.ascii.toLower(x) == b[j - 2] and std.ascii.toLower(a[i - 2]) == y)
+                row[j] = @min(row[j], rows[(i - 2) % 3][j - 2] + 1);
+        }
+    }
+    return rows[a.len % 3][b.len];
 }
 
 /// The command a complete name or alias stands for.
 pub fn find(name: []const u8) ?*const Command {
     const text = mem.cutPrefix(u8, name, "/") orelse return null;
     for (&registry) |*c| {
-        if (mem.eql(u8, c.name[1..], text)) return c;
-        for (c.aliases) |alias| if (mem.eql(u8, alias, text)) return c;
+        if (std.ascii.eqlIgnoreCase(c.name[1..], text)) return c;
+        for (c.aliases) |alias| if (std.ascii.eqlIgnoreCase(alias, text)) return c;
     }
     return null;
 }
@@ -190,6 +211,24 @@ pub const Popup = struct {
             }
         }
         return f;
+    }
+
+    /// The command a mistyped name, without `/`, most likely meant.
+    pub fn similar(p: *const Popup, name: []const u8) ?*const Command {
+        if (name.len > longest_name) return null;
+        // One edit for a short name, else two; the first command wins a tie.
+        var bound: usize = if (name.len <= 3) 2 else 3;
+        var out: ?*const Command = null;
+        for (&registry) |*c| {
+            if (p.no_bg and mem.eql(u8, c.name, "/bg")) continue;
+            var d = distance(name, c.name[1..]);
+            for (c.aliases) |alias| d = @min(d, distance(name, alias));
+            if (d < bound) {
+                bound = d;
+                out = c;
+            }
+        }
+        return out;
     }
 
     pub fn count(p: *const Popup, draft: []const u8) usize {

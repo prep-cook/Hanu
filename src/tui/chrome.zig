@@ -406,7 +406,10 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
     // Leave room for a key's explanation even beside a long command.
     const crowded = busy and hint.len != 0 and theme.width(state) +| 3 +| theme.width(hint) > label_width;
     const label = if (crowded or available < 3) mem.sliceTo(state, ' ') else state;
-    var used = pal.write(theme.strip(room, 0, label_width), y, 0, label, .{ .fg = if (busy) pal.text else accent });
+    // A long error or retry gives way to an answer, but its first words stay.
+    const beside = label_width -| (3 +| theme.width(hint));
+    const label_room = if (busy or warning or hint.len == 0 or beside < 8) label_width else beside;
+    var used = pal.write(theme.strip(room, 0, @intCast(label_room)), y, 0, label, .{ .fg = if (busy) pal.text else accent });
     if (busy) {
         _ = pal.write(room, y, 0, spinner, .{ .fg = accent });
         var space = label_width -| used;

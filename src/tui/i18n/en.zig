@@ -82,6 +82,7 @@ pub const strings: Strings = .{
         .no_call = "No Bash card in this history",
         .list_themes = "Cannot list themes",
         .completion = "no completion",
+        .mistyped = .{ "Unknown command: ", " · similar: " },
         .open_log = "Cannot open Bash log",
         .size_mismatch = "Cannot copy: Bash log size mismatch",
         .short_read = "Cannot copy: short read of Bash log",

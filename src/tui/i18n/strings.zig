@@ -105,6 +105,8 @@ pub const Chat = struct {
     no_call: []const u8,
     list_themes: []const u8,
     completion: []const u8,
+    /// Before a mistyped command, and before the command suggested for it.
+    mistyped: [2][]const u8,
     open_log: []const u8,
     size_mismatch: []const u8,
     short_read: []const u8,

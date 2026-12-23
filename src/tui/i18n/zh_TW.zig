@@ -82,6 +82,7 @@ pub const strings: Strings = .{
         .no_call = "對話紀錄中無 Bash 呼叫",
         .list_themes = "無法列出佈景主題",
         .completion = "無可補齊項目",
+        .mistyped = .{ "無此命令：", " · 相近命令：" },
         .open_log = "無法開啟 Bash 記錄",
         .size_mismatch = "無法複製：Bash 記錄大小不符",
         .short_read = "無法複製：未讀完 Bash 記錄",

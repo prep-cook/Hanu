@@ -11,6 +11,7 @@ const Settings = @import("panel/settings.zig");
 const Config = @import("panel/config.zig");
 const Editor = @import("editor.zig").Editor;
 const slash = @import("slash.zig");
+const kit = @import("ui.zig");
 const A = std.mem.Allocator;
 const task_view = @import("tasks_view.zig");
 const history = @import("transcript.zig");
@@ -70,6 +71,29 @@ pub fn Commands(comptime App: type) type {
             var buf: [64]u8 = undefined;
             try s.editor.set(s.a, slash.completion(c, draft, &buf));
             return tab or loose or c.args == .required;
+        }
+
+        /// Enter on a `/word` that names no command or file sends nothing: the
+        /// draft stays and the hint names the likely command.
+        pub fn mistyped(s: *App, text: []const u8) !bool {
+            const word = text[0 .. std.mem.findAny(u8, text, &std.ascii.whitespace) orelse text.len];
+            const name = std.mem.cutPrefix(u8, word, "/") orelse return false;
+            if (name.len == 0 or slash.find(word) != null) return false;
+            for (name) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return false;
+            // `/tmp is full` is a message about a path.
+            if (std.Io.Dir.cwd().access(s.io, word, .{})) |_| return false else |_| {}
+            var arena = std.heap.ArenaAllocator.init(s.a);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const words = &i18n.of(s.view.lang).chat.mistyped;
+            const tail = for (s.skills) |skill| {
+                if (std.mem.eql(u8, std.mem.sliceTo(skill, ' '), name)) break try a.print("{s}/skill {s}", .{ words[1], name });
+            } else if (s.view.ui.slash.similar(name)) |c| try a.print("{s}{s}", .{ words[1], c.name }) else " · /help";
+            // Cut the typed word, never the suggestion: 49 columns fit beside an error in 60.
+            const room = @max(2, 49 -| theme.width(words[0]) -| theme.width(tail));
+            const cut = word.len > room;
+            try s.note(try a.print("{s}{s}{s}{s}", .{ words[0], word[0..if (cut) room - 1 else word.len], if (cut) kit.glyph.ellipsis else "", tail }));
+            return true;
         }
 
         pub fn complete(s: *App) !void {
@@ -168,11 +192,18 @@ pub fn Commands(comptime App: type) type {
             s.editor.clear(s.a);
         }
 
+        /// Send `raw`, even if it reads like a command.
+        pub fn message(s: *App, raw: []const u8) !void {
+            return send(s, raw, "");
+        }
+
         pub fn submit(s: *App, raw: []const u8) !void {
+            return send(s, raw, std.mem.trim(u8, raw, &std.ascii.whitespace));
+        }
+
+        /// `line` is the command to look for in `raw`; empty for none.
+        fn send(s: *App, raw: []const u8, line: []const u8) !void {
             if (m.isBlank(raw)) return;
-            var arena = std.heap.ArenaAllocator.init(s.a);
-            defer arena.deinit();
-            const line = try slash.canonical(arena.allocator(), std.mem.trim(u8, raw, &std.ascii.whitespace));
             for ([_][]const u8{ "/model", "/effort" }) |verb| {
                 if (localArg(line, verb)) |arg| {
                     const mode: @import("panel/model.zig").Mode = if (std.mem.eql(u8, verb, "/model")) .model else .effort;
@@ -263,6 +294,8 @@ pub fn Commands(comptime App: type) type {
                 var temp = std.heap.ArenaAllocator.init(s.a);
                 defer temp.deinit();
                 if (cmd == null) {
+                    // A command without arguments never becomes a message.
+                    if (std.mem.findAny(u8, line, &std.ascii.whitespace)) |end| if (slash.find(line[0..end])) |c| if (c.args == .none) return s.note(s.view.words().invalid);
                     const msg = if (localArg(line, "/skill") != null)
                         (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.notify(.skill_hint)
                     else
