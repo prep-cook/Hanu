@@ -88,6 +88,10 @@ status: std.meta.Tag(m.ProgramStatus) = .idle,
 state_record: Bytes = .empty,
 cwd: Bytes = .empty,
 cwd_dirty: bool = false,
+/// Not yet sent: a turn ended, and another may still follow at once.
+alert: ?@import("alert.zig") = null,
+/// When the first of the turns that followed one another at once began.
+alert_since: i64 = 0,
 pending: Bytes = .empty,
 previews: @import("previews.zig") = .{},
 hint: Bytes = .empty,

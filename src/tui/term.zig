@@ -10,6 +10,10 @@ const decoder = @import("decoder.zig");
 const theme = @import("theme.zig");
 const rt = @import("hanu_runtime");
 
+/// Focus reports alone; vaxis has them only together with the mouse.
+pub const focus_set = "\x1b[?1004h";
+const focus_reset = "\x1b[?1004l";
+
 /// Best-effort panic reset. Wait out a handback on another thread, never
 /// ourselves. Leave the descriptor for serve; later releases do nothing.
 pub fn recover() void {
@@ -278,6 +282,7 @@ pub fn Terminal(comptime App: type) type {
             if (s.picture()) |p| p.reset(w);
             s.view.previews.clear(s.a, w, s.view.tmux);
             Frame.resetMouse(s, w) catch {};
+            w.writeAll(focus_reset) catch {};
             if (!s.view.ui.fullscreen) Frame.finishScreen(s);
             // A failed fullscreen startup before entry enabled no modes.
             // resetState outside alternate would erase primary rows.
@@ -327,6 +332,8 @@ pub fn Terminal(comptime App: type) type {
 
         fn enter(s: *App, w: *Io.Writer) !void {
             if (s.view.ui.fullscreen) try Frame.enter(s, w, try @import("frame.zig").ttySize(s.tty));
+            s.focused = null;
+            try w.writeAll(focus_set);
         }
 
         pub fn take(s: *App, comptime first: fn (*App, *Io.Writer) anyerror!void) !void {
@@ -367,6 +374,7 @@ pub fn Terminal(comptime App: type) type {
             defer s.view.mutex.unlock(s.io);
             if (sz) |grid| try startRegion(s, grid, caret);
             s.stale = false;
+            s.view.alert = null; // the user was elsewhere in this terminal, and is back
             // release told hc `clear`; the next frame repeats the current state.
             try s.view.emitStatus();
             s.repaint = true;

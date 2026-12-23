@@ -11,7 +11,7 @@
 - **中国大陆账号：** 使用 Kimi 或 GLM 时，把 URL 改为服务商提供的地址。
 - **模型列表：** 获取失败时，修改后再按 `Enter`，或按 `Ctrl+S` 手动输入模型 ID。
 
-`/config` 在会话中编辑设置。`[` `]` 切换用户和项目文件，`Enter` 编辑、再按一次暂存，`r` 重置，`Ctrl+S` 查看更改，`Enter` 保存，`Esc` 放弃。`skills_dirs`，以及用户文件中的 `extra_headers` 和 `mcp_servers` 以列表打开：`a` 添加、`e` 编辑、`d` 删除，`[` `]` 调整目录顺序，`Ctrl+G` 返回。请求头的值和 MCP 参数在屏幕上隐藏，但以明文写入 `config.json`。由环境变量提供的项只读。语言和主题保存后立即生效，`tui` 和 `symbols` 下次启动生效，其余从下次会话起生效。
+`/config` 在会话中编辑设置。`[` `]` 切换用户和项目文件，`Enter` 编辑、再按一次暂存，`r` 重置，`Ctrl+S` 查看更改，`Enter` 保存，`Esc` 放弃。`skills_dirs`，以及用户文件中的 `extra_headers` 和 `mcp_servers` 以列表打开：`a` 添加、`e` 编辑、`d` 删除，`[` `]` 调整目录顺序，`Ctrl+G` 返回。请求头的值和 MCP 参数在屏幕上隐藏，但以明文写入 `config.json`。由环境变量提供的项只读。语言、主题和 `notify` 保存后立即生效，`tui` 和 `symbols` 下次启动生效，其余从下次会话起生效。
 
 ## 服务商
 
@@ -81,6 +81,14 @@ chmod 600 "$HOME/.config/hanu/credentials"
 
 **显示模式。** `tui` 或 `HANU_TUI`：`default`（行内）或 `fullscreen`。见 [`/tui`](commands.md#全屏与鼠标)。
 
+**通知。** 轮次用时达到 10 秒，结束或需要你处理时终端不在焦点上，Hanu 会通知你。在用户配置或 `/config` 中设置 `notify`：
+
+| 值 | 用途 |
+|---|---|
+| `auto`（默认） | 在 Ghostty、kitty、iTerm2、WezTerm 和 Linux 上的 Sumie 中发送桌面通知，其他终端响铃。在 tmux 中响铃 |
+| `bell` | 终端响铃 |
+| `off` | 不通知 |
+
 ## 语言
 
 `language` 或 `HANU_LANGUAGE`：`en`、`zh-TW` 或 `zh-CN`。未设置时依次读取 `LC_ALL`、`LC_MESSAGES`、`LANG`。Linux 控制台一律为英文，headless 和命令行输出也是英文。
@@ -127,7 +135,7 @@ hanu mcp call notes echo '{"text":"hello"}'
 
 ## 项目文件与信任
 
-Hanu 不经询问就读取启动目录的 `.hanu/config.json`，Bash 以你的身份运行，没有审批提示和沙箱。项目配置不能设置网关、密钥、请求头、服务商、MCP 服务、`store`、`tui` 和 `symbols`，但可以改 `skills_dirs`。向陌生项目提供凭据前请先检查。见[信任边界](../design/5.1-config.md#trust-boundary)。
+Hanu 不经询问就读取启动目录的 `.hanu/config.json`，Bash 以你的身份运行，没有审批提示和沙箱。项目配置不能设置网关、密钥、请求头、服务商、MCP 服务、`store`、`tui`、`symbols` 和 `notify`，但可以改 `skills_dirs`。向陌生项目提供凭据前请先检查。见[信任边界](../design/5.1-config.md#trust-boundary)。
 
 agent 角色下，Hanu 还会把最近的 `AGENTS.md`（最多 32 KiB，向上不超过 Git 工作树根目录）加入提示词。
 

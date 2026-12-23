@@ -239,6 +239,7 @@ pub const strings: Strings = .{
         .name_too_long = "Name is too long: 64 bytes at most",
     },
     .environment_notice = "Launch environment changed since the previous run",
+    .alert = .{ .done = "Done, N", .failed = "Failed, N", .blocked = "Action needed" },
     .turn = .{
         .live = .{ "Baking", "Brewing", "Simmering", "Sautéing", "Plating", "Whisking", "Braising", "Searing" },
         .past = .{ "Baked for N", "Brewed for N", "Simmered for N", "Sautéed for N", "Plated for N", "Whisked for N", "Braised for N", "Seared for N" },
@@ -557,7 +558,7 @@ pub const strings: Strings = .{
                 .{ .key = "Ctrl+W / Alt+Backspace", .about = "erase word" },
                 .{ .key = "Ctrl+Y / Alt+Y", .about = "paste erased / older text" },
                 .{ .key = "Ctrl+_ / Ctrl+/", .about = "undo" },
-                .{ .key = "Ctrl+G", .about = "edit draft in $VISUAL or $EDITOR" },
+                .{ .key = "Ctrl+G", .about = "edit draft in your editor" },
                 .{ .key = "Ctrl+V", .about = "add picture from clipboard" },
                 .{ .key = "Large paste", .about = "[pasted N lines], sent in full" },
             } },

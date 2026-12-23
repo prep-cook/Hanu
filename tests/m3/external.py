@@ -104,7 +104,7 @@ def edits(t):
     os.write(t.fd, b'stray\r')  # the editor leaves it unread
     leave(t, seen)
     composer(t, 'hello edited')
-    assert os.tcgetpgrp(t.fd) == hanu and not cooked(t.fd)
+    assert os.tcgetpgrp(t.fd) == hanu and not cooked(t.fd) and t.screen.focus_reports
     os.write(t.fd, b'\x1f')
     composer(t, 'hello')
     leave(t, press(t, 'stop'))
@@ -196,7 +196,7 @@ def terminated(t):
     t.pump(.1)
     s = t.screen
     assert not alive(seen['group']) and not P(seen['name']).parent.exists()
-    assert s.primary is None and s.cursor_visible and not s.mouse_modes, s.mouse_modes
+    assert s.primary is None and s.cursor_visible and not s.mouse_modes and not s.focus_reports, s.mouse_modes
     assert t.raw.rfind(b'\x1b[?2004l') > t.raw.rfind(b'\x1b[?2004h') and b'anu session' in t.raw[at:]
     assert not keyboard(t.raw)
 

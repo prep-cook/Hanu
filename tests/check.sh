@@ -225,6 +225,7 @@ else
     m3 "$tui" setup.py
     m3 "$tui" groups.py
     m3 "$tui" external.py
+    m3 "$tui" alert.py
     fullscreen_build
     m3 "$work/full-out/bin/hanu" fullscreen.py
 fi

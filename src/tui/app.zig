@@ -119,6 +119,11 @@ hung_up: bool = false,
 region: Region,
 saved: @FieldType(@FieldType(v.Vaxis, "state"), "cursor") = .{},
 caret: ?[2]u16 = null,
+alerts: m.Notify = .auto,
+/// As the terminal last reported it, or null before the first report.
+focused: ?bool = null,
+/// When the last key or paste arrived.
+last_key: i64 = 0,
 page_break: bool = false,
 /// `auto` waits for the background to choose its palette.
 follow: bool = false,
@@ -306,6 +311,9 @@ fn toggleGroup(s: *App, serial: ?usize) !void {
 }
 
 pub fn event(s: *App, e: framing.Event) !void {
+    if (e == .focus_in or e == .focus_out) s.focused = e == .focus_in;
+    if (e == .focus_out) return;
+    if (e == .key or e == .paste_start) s.last_key = s.view.now();
     // The prompt Hanu was started with goes before keys that beat the first frame.
     if (e == .key or e == .paste_start) try s.submitInitial();
     // Input read together with the key that quit or switched sessions belongs
@@ -408,7 +416,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 try s.terminal.enableDetectedFeatures(s.tty.writer());
             }
         },
-        .unbound => unreachable,
+        .unbound, .focus_out => unreachable,
         .mouse, .key => {
             const k: @FieldType(framing.Event, "key") = if (click) |entry| .{ .k = entry.key(), .pasted = false } else e.key;
             // A key that never reaches the editor still ends its edit chains.
@@ -898,6 +906,7 @@ pub fn loop(s: *App) !void {
         // A signal that arrived while the job was stopped, or between waits.
         if (Terminal.signaled(s)) break;
         try Worker.endTurn(s);
+        try @import("alert.zig").send(s);
         try Images.deliver(s);
         try External.finish(s);
         // After Ctrl+Z nothing touches the terminal until this job owns it.
@@ -960,6 +969,7 @@ pub const Preferences = struct {
     started: ?*bool = null,
     theme: []const u8,
     symbols: m.Symbols = .auto,
+    notify: m.Notify = .auto,
     language: m.Language,
     config_dir: ?[]const u8,
     /// Borrowed until run returns; null without a private cache.
@@ -1104,6 +1114,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         .config = prefs.config,
         .selection = prefs.selection,
         .display = prefs.display,
+        .alerts = prefs.notify,
         .cache_dir = prefs.cache_dir,
         .skills = opts.skills,
         .wake_fds = fds,
@@ -1172,6 +1183,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     if (app.view.ui.fullscreen) try Frame.enter(&app, tty.writer(), try @import("frame.zig").ttySize(&tty));
     try vx.enableDetectedFeatures(tty.writer());
     try vx.setBracketedPaste(tty.writer(), true);
+    try tty.writer().writeAll(term.focus_set);
     try tty.writer().writeAll("\x1b[?u");
     try tty.writer().flush();
     // From here on input is handled: a session may hold a message or be left for another.

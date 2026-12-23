@@ -239,6 +239,7 @@ pub const strings: Strings = .{
         .name_too_long = "名称太长：最多 64 字节",
     },
     .environment_notice = "启动环境与上次运行时不同",
+    .alert = .{ .done = "完成，N", .failed = "失败，N", .blocked = "需要你处理" },
     .turn = .{
         .live = .{ "烘焙中", "冲泡中", "炖煮中", "翻炒中", "摆盘中", "搅打中", "焖煮中", "煎封中" },
         .past = .{ "烘焙了 N", "冲泡了 N", "炖煮了 N", "翻炒了 N", "摆盘了 N", "搅打了 N", "焖煮了 N", "煎封了 N" },
@@ -571,7 +572,7 @@ pub const strings: Strings = .{
                 .{ .key = "Ctrl+W / Alt+Backspace", .about = "删除词" },
                 .{ .key = "Ctrl+Y / Alt+Y", .about = "粘贴删除的文本 / 更早的文本" },
                 .{ .key = "Ctrl+_ / Ctrl+/", .about = "撤销" },
-                .{ .key = "Ctrl+G", .about = "用 $VISUAL 或 $EDITOR 编辑草稿" },
+                .{ .key = "Ctrl+G", .about = "用编辑器编辑草稿" },
                 .{ .key = "Ctrl+V", .about = "加入剪贴板的图片" },
                 .{ .key = "大段粘贴", .about = "[粘贴内容：N 行]，完整发送" },
             } },

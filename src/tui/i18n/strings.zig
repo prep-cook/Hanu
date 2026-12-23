@@ -17,6 +17,8 @@ shell: Shell,
 images: Images,
 settings: Settings,
 turn: Turn,
+/// The notification for a turn that ended while the user was away.
+alert: struct { done: []const u8, failed: []const u8, blocked: []const u8 },
 config: Config,
 /// The display mode, `/tui` and why it cannot switch now.
 tui: Tui,

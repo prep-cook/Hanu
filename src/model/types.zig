@@ -30,6 +30,15 @@ pub const Symbols = enum {
     pub const jsonParse = ByName(Symbols).jsonParse;
 };
 
+/// How the TUI tells an absent user that a turn has ended or needs them.
+pub const Notify = enum {
+    auto,
+    bell,
+    off,
+
+    pub const jsonParse = ByName(Notify).jsonParse;
+};
+
 /// The exact name only: std.json alone would also read `1` or `"1"` as `zh-TW`.
 fn ByName(comptime T: type) type {
     return struct {
