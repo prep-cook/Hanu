@@ -27,6 +27,8 @@
 
 上限默认是软性的：模型在下一次工具结果中收到提醒，可以继续，所以 `*_limit` 停止原因也可能出现在本轮已完成时。硬限制也无法中止已发出的请求；需要严格限额时，请在网关设置预算。设了硬性费用上限但缺少单价时，Hanu 不发送请求就退出（`CostUnenforceable`，退出码 `2`）。
 
+软性的 `--timeout` 也会停止重试：到时间后，重试等待立即结束，失败的请求不再重试。原本会重试的轮次以最后一次服务商错误告终，`stop_reason` 为 `timeout`；若这是最后一轮，退出码为 `1`。本来就不重试的失败保留原有原因。已发出的请求仍可在[服务商超时](#provider-deadlines-and-billing)内完成。
+
 `stop_reason` 取值为 `done`、`cancelled`、`error`、`stream_dropped_after_tool`、`turn_limit`、`cost_limit` 或 `timeout`。
 
 ## 交接记录
@@ -57,4 +59,4 @@ SSE 和 WebSocket 都适用：
 2. 整个请求交给连接后，若在终止事件前断连，服务商仍可能计费，Hanu 报告费用未知。默认会重试；`retry.retry_on_midstream_drop: false` 禁止这类重试。
 3. 连续 30 分钟没有文本、推理、拒答或工具数据时停止，不重试。本次生成会计费。
 
-重试不会重复执行此前的工具调用。本轮执行过工具、且连接中断或关闭后只留下部分响应时，结果为 `stream_dropped_after_tool`。启用 `retry.respect_retry_after` 时遵循 `Retry-After`（秒数或 HTTP 日期），等待不超过 `retry.max_delay_ms`。
+重试不会重复执行此前的工具调用。本轮执行过工具、且连接中断或关闭后部分响应最终未能补全时，结果为 `stream_dropped_after_tool`；若因软性 `--timeout` 停止重试，则为 `timeout`。启用 `retry.respect_retry_after` 时遵循 `Retry-After`（秒数或 HTTP 日期），等待不超过 `retry.max_delay_ms`。

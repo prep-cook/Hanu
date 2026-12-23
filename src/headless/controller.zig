@@ -193,6 +193,9 @@ pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
     const blocked = r.opts.limits.hard and r.limit_hit != null;
     const result = if (frozen.canceled and (succeeded or blocked)) error.Canceled else ran;
     var outcome = HeadlessHost.Outcome.limited(result, v.terminal_status, r.limit_hit, r.opts.limits.hard, frozen.deadline);
+    if (outcome.failure) |err| if (r.retry_expired and err == error.ProviderFailed) {
+        outcome.reason = .timeout;
+    };
     if (v.dropped_after_tool and outcome.reason == .@"error") outcome.reason = .stream_dropped_after_tool;
     r.closeFiles();
     const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
