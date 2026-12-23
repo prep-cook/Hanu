@@ -89,6 +89,7 @@ state_record: Bytes = .empty,
 cwd: Bytes = .empty,
 cwd_dirty: bool = false,
 pending: Bytes = .empty,
+previews: @import("previews.zig") = .{},
 hint: Bytes = .empty,
 prompt: ?Prompt = null,
 problem: Bytes = .empty,
@@ -199,6 +200,7 @@ pub fn chatCols(s: *const View, cols: u16) u16 {
 pub fn deinit(s: *View) void {
     s.closePane();
     s.clearHistory();
+    s.previews.deinit(s.a);
     s.ui.link_pool.deinit(s.a);
     s.session_name.deinit(s.a);
     s.feedback.deinit(s.a);
@@ -215,7 +217,10 @@ pub fn deinit(s: *View) void {
 pub fn clearHistory(s: *View) void {
     UsageRow.clear(&s.usage_rows, s.a);
     s.changes = .{ .reset = true };
-    for (s.blocks.items) |*b| b.free(s.a);
+    for (s.blocks.items) |*b| {
+        s.previews.retire(&b.doc.media_cache);
+        b.free(s.a);
+    }
     s.blocks.clearRetainingCapacity();
     s.calls.clearRetainingCapacity();
     s.turn_start = 0;
@@ -415,7 +420,7 @@ pub fn dropHeld(s: *View) void {
 
 pub fn cellCtx(s: *const View, vp: *const Viewport, a: A, tick: i64) cells.Ctx {
     const cwd = s.shortCwd(a) catch "";
-    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .full = s.ui.fullscreen and vp.surface == .chat, .paths = if (vp.surface != .progress) s.ui.hits else null, .hits = if (vp.surface == .chat) s.ui.hits else null, .surface = vp.surface, .thinking = vp.thinking, .lang = s.lang, .head = .{
+    return .{ .gpa = s.a, .a = a, .pal = s.palette(), .links = @constCast(s).links(), .tick = tick, .home = s.home_dir, .blocks = s.blocks.items, .fold = vp.fold, .full = s.ui.fullscreen and vp.surface == .chat, .paths = if (vp.surface != .progress) s.ui.hits else null, .hits = if (vp.surface == .chat) s.ui.hits else null, .previews = if (s.ui.fullscreen and vp.surface == .chat) &@constCast(s).previews else null, .surface = vp.surface, .thinking = vp.thinking, .lang = s.lang, .head = .{
         .role = s.role,
         .version = s.version,
         .model = Doc.single(a, s.model) catch "",

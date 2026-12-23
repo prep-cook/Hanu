@@ -137,6 +137,7 @@ pub fn Frame(comptime App: type) type {
             if (!modal and !bottom and !chat) if (s.hits) |hits| hits.invalidate();
             defer s.view.ui.hits = null;
             if (s.view.ui.fullscreen or modal) {
+                s.view.previews.begin();
                 if (!vx.state.alt_screen) try enter(s, w, winsize(rows, cols));
                 if (vx.screen.width != cols or vx.screen.height != rows) {
                     // Resize replaces both screens, not the terminal's actual OSC 22 shape.

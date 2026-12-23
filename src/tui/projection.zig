@@ -184,6 +184,7 @@ fn rollback(s: *View) void {
         s.invalidate(i);
         if (b.kind == .bash) _ = s.calls.pop();
         var removed = s.blocks.orderedRemove(i);
+        s.previews.retire(&removed.doc.media_cache);
         removed.free(s.a);
     }
     s.streams = .{};

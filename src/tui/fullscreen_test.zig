@@ -1470,3 +1470,184 @@ test "picture smaller than a cell keeps its pixels centered on transparent paddi
     try p.prepare(t.allocator, &w, .{ .cols = 10, .rows = 10, .x_pixel = 20, .y_pixel = 20 }, false);
     try t.expectEqual(0, p.padding.len);
 }
+
+/// A chat whose answer shows `shot.png`, noise that takes two chunks, or fills one with zeros.
+const Shots = struct {
+    c: Chat,
+    tmp: t.TmpDir,
+
+    fn init(s: *Shots, fullscreen: bool) !void {
+        try s.c.init();
+        errdefer s.c.deinit();
+        var prng: std.Random.DefaultPrng = .init(1);
+        var img = try v.zigimg.Image.create(t.allocator, 40, 32, .rgba32);
+        defer img.deinit(t.allocator);
+        prng.random().bytes(std.mem.sliceAsBytes(img.pixels.rgba32));
+        var buf: [16384]u8 = undefined;
+        s.tmp = try readerFile(&s.c, "shot.png", try img.writeToMemory(t.allocator, &buf, .{ .png = .{} }));
+        try s.tmp.dir.writeFile(t.io, .{ .sub_path = "note", .data = "note body\n" });
+        const view = &s.c.app.view;
+        view.ui.fullscreen = fullscreen;
+        s.c.app.held = true;
+        s.c.app.picture_id = 0x20000;
+        try view.cwd.appendSlice(t.allocator, s.c.app.launch_dir);
+        try s.c.update(.{ .text = "![shot](shot.png)\n" });
+        try s.c.paint();
+    }
+
+    fn deinit(s: *Shots) void {
+        s.c.app.held = false;
+        s.c.deinit();
+        s.tmp.cleanup();
+    }
+
+    /// What one loop turn sends.
+    fn turn(s: *Shots) ![]const u8 {
+        s.c.tty.writer().end = 0;
+        _ = try s.c.app.sendPicture();
+        return s.c.tty.writer().buffered();
+    }
+
+    fn feed(s: *Shots, bytes: []const u8) !void {
+        try s.c.app.decoder.feed(&s.c.app, bytes);
+    }
+
+    fn sharpen(s: *Shots) !void {
+        try t.expectEqualStrings("\x1b_Ga=q,i=131073,s=1,v=1,t=d,f=24;AAAA\x1b\\", try s.turn());
+        try s.feed("\x1b_Gi=131073;OK\x1b\\");
+        try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=131074,"));
+        s.c.app.repaint = false;
+        try t.expect(std.mem.endsWith(u8, try s.turn(), "\x1b_Ga=p,U=1,i=131074,c=40,r=16,q=2\x1b\\"));
+        try t.expect(s.c.app.repaint);
+        try s.c.paint();
+        try t.expectEqual(40 * 16, s.marks());
+    }
+
+    fn marks(s: *Shots) usize {
+        const w = s.c.vx.window();
+        var n: usize = 0;
+        for (0..w.height) |y| for (0..w.width) |x| {
+            n += @intFromBool(std.mem.startsWith(u8, w.readCell(@intCast(x), @intCast(y)).?.char.grapheme, "\u{10eeee}"));
+        };
+        return n;
+    }
+};
+
+const first_gone = "\x1b_Ga=d,d=I,i=131074,q=2\x1b\\";
+
+test "a sharp card stays sharp beside a file and under /model; Ctrl+O shows half blocks" {
+    var s: Shots = undefined;
+    try s.init(true);
+    defer s.deinit();
+    try s.sharpen();
+    s.c.width = 140;
+    try s.c.send("/open note\r");
+    try t.expect(s.c.app.view.ui.pane != null);
+    try t.expectEqual(40 * 16, s.marks());
+    try s.c.send("\x0f");
+    try t.expect(s.c.app.overlay.? == .transcript);
+    try t.expectEqual(0, s.marks());
+    try t.expect(s.c.find("▀▀▀▀") != null);
+    try s.c.send("q");
+    try t.expectEqual(40 * 16, s.marks());
+    s.c.app.overlay = .{ .model = .{
+        .arena = .init(t.allocator),
+        .versions = @splat(null),
+        .form = try @import("panel/model.zig").Form.init(&.{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }}, "m", "m", .low, .model),
+    } };
+    try s.c.paint();
+    try t.expect(s.marks() > 0);
+    try t.expectEqualStrings("", try s.turn());
+    // Its rows are on screen, but the chat is covered: only the deletion goes out.
+    try s.feed("\x1b[I");
+    try s.c.paint();
+    try t.expect(s.c.find("▀▀▀▀") != null);
+    try t.expectEqualStrings(first_gone, try s.turn());
+    try t.expectEqualStrings("", try s.turn());
+}
+
+test "a transfer stops under an overlay and before the picture page's query" {
+    var s: Shots = undefined;
+    try s.init(true);
+    defer s.deinit();
+    _ = try s.turn();
+    try s.feed("\x1b_Gi=131073;OK\x1b\\");
+    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=131074,"));
+    try s.c.send("\x14");
+    try t.expect(s.c.app.overlay.? == .progress);
+    try t.expectEqualStrings(first_gone, try s.turn());
+    try t.expectEqualStrings("", try s.turn());
+    try s.c.send("q");
+    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=131075,"));
+    try s.c.send("/open shot.png\r");
+    try s.c.app.picture().?.prepare(t.allocator, s.c.tty.writer(), .{ .cols = cols, .rows = rows, .x_pixel = 640, .y_pixel = 384 }, false);
+    try t.expectEqualStrings("\x1b_Ga=d,d=I,i=131075,q=2\x1b\\", try s.turn());
+    try t.expectEqualStrings("\x1b_Ga=q,i=131076,s=1,v=1,t=d,f=24;AAAA\x1b\\", try s.turn());
+    // The page's transfer goes on although the chat has an image to delete.
+    try s.feed("\x1b_Gi=131076;OK\x1b\\");
+    try s.c.app.view.previews.items.append(t.allocator, .{ .card = null, .cols = 1, .rows = 1, .bytes = 4, .id = 9 });
+    try t.expect(std.mem.startsWith(u8, try s.turn(), "\x1b_Ga=t,i=131076,f=100,"));
+    try t.expect(std.mem.endsWith(u8, try s.turn(), "\x1b_Ga=p,U=1,i=131076,c=5,r=2,q=2\x1b\\"));
+    try t.expectEqualStrings("\x1b_Ga=d,d=I,i=9,q=2\x1b\\", try s.turn());
+}
+
+test "focus, a cleared history and a withdrawn answer replace the picture; release deletes it" {
+    for (0..4) |case| {
+        var s: Shots = undefined;
+        try s.init(true);
+        defer s.deinit();
+        try s.sharpen();
+        switch (case) {
+            0 => try s.feed("\x1b[I"),
+            1 => s.c.app.view.clearHistory(),
+            2 => try s.c.update(.rollback),
+            else => {
+                s.c.tty.writer().end = 0;
+                @import("term.zig").Terminal(App).release(&s.c.app);
+                const out = s.c.tty.writer().buffered();
+                try t.expectEqual(1, std.mem.count(u8, out, "\x1b_G"));
+                try t.expect(std.mem.find(u8, out, first_gone).? < std.mem.find(u8, out, v.ctlseqs.rmcup).?);
+                try s.c.paint();
+                try t.expectEqual(0, s.marks());
+                continue;
+            },
+        }
+        // Not while its cells are on screen.
+        try t.expectEqualStrings("", try s.turn());
+        try s.c.paint();
+        try t.expectEqual(0, s.marks());
+        try t.expectEqualStrings(first_gone, try s.turn());
+        try t.expectEqualStrings(if (case == 0) "\x1b_Ga=q,i=131075,s=1,v=1,t=d,f=24;AAAA\x1b\\" else "", try s.turn());
+    }
+}
+
+test "inline chat sends no graphics command" {
+    var s: Shots = undefined;
+    try s.init(false);
+    defer s.deinit();
+    try t.expect(s.c.app.view.blocks.items[0].doc.media_cache.head.?.rows == 16);
+    try t.expect(std.mem.find(u8, s.c.tty.writer().buffered(), "\x1b_G") == null);
+    try t.expectEqualStrings("", try s.turn());
+    try s.c.send("\x0f");
+    try t.expectEqualStrings("", try s.turn());
+    try s.feed("\x1b[I");
+    try t.expectEqualStrings("", try s.turn());
+}
+
+test "tmux passes every graphics command of the chat through" {
+    var s: Shots = undefined;
+    try s.init(true);
+    defer s.deinit();
+    s.c.app.view.tmux = true;
+    const wrapped = "\x1bPtmux;\x1b\x1b_G";
+    for ([_][]const u8{ "a=q,i=131073,", "a=t,i=131074,", "q=2,m=0;" }) |head| {
+        const out = try s.turn();
+        try t.expect(std.mem.startsWith(u8, out, wrapped));
+        try t.expect(std.mem.startsWith(u8, out[wrapped.len..], head));
+        try t.expectEqual(std.mem.count(u8, out, "\x1b_G"), std.mem.count(u8, out, wrapped));
+        try s.feed("\x1b_Gi=131073;OK\x1b\\");
+    }
+    s.c.tty.writer().end = 0;
+    @import("term.zig").Terminal(App).release(&s.c.app);
+    try t.expect(std.mem.find(u8, s.c.tty.writer().buffered(), wrapped ++ "a=d,d=I,i=131074,q=2") != null);
+}

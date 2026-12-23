@@ -231,6 +231,8 @@ pub const Ctx = struct {
     full: bool = false,
     /// Where it records its controls, each with the serial of the cell being painted.
     hits: ?*Hit.Map = null,
+    /// Fullscreen chat, the only place whose cards can be sharp.
+    previews: ?*@import("previews.zig") = null,
     paths: ?*Hit.Map = null,
     serial: usize = 0,
     surface: @import("viewport.zig").Surface = .chat,
@@ -563,6 +565,9 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
         .assistant, .image => {
             if (b.kind == .assistant and k == 0) _ = pal.write(w, y, 0, kit.glyph.assistant, .{ .fg = pal.accent });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.text }, c.links);
+            if (c.previews) |previews| for (b.doc.parts.items[row.first..][0..row.count]) |part| {
+                if (part.card) |card| try previews.paint(c.gpa, c.a, pal, out, y, card, part.x);
+            };
             if (c.paths) |map| for (b.doc.parts.items[row.first..][0..row.count]) |part| {
                 if (part.card) |card| {
                     if (card.rows == 0 or map.len >= map.entries.len - 32) continue;

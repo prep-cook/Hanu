@@ -14,6 +14,8 @@ pub const max_bytes = 8 * 1024 * 1024;
 pub const max_dim = 4096;
 const max_cols = 60;
 const max_rows = 16;
+/// Pixels kept for a preview: the fewest that leave the tick labels of a 2200 × 1500 chart readable.
+const kept: Size = .{ .w = max_cols * 15, .h = max_rows * 32 };
 
 pub const Cache = struct {
     as_text: bool = false,
@@ -164,6 +166,12 @@ fn blend(p: RGBA, surface: RGB) RGB {
     return rgb;
 }
 
+/// What transparent pixels lie on.
+pub fn backdrop(pal: *const t.Palette) RGB {
+    if (pal.tool_bg == .rgb) return pal.tool_bg.rgb;
+    return if (pal.overlay_bg == .rgb) pal.overlay_bg.rgb else .{ 0x1f, 0x1d, 0x2e };
+}
+
 pub const Card = struct {
     next: ?*Card,
     path: []const u8,
@@ -221,7 +229,7 @@ pub const Card = struct {
             card.pixels = try a.dupe(RGBA, img.pixels.rgba32);
             return;
         }
-        card.source = fit(img.width, img.height, max_cols * 12, max_rows * 24);
+        card.source = fit(img.width, img.height, kept.w, kept.h);
         card.pixels = try sample(a, img.pixels.rgba32, img.width, img.height, card.source);
     }
 
@@ -269,17 +277,16 @@ pub const Card = struct {
         _ = pal.write(w, y, 0, "│", border);
         _ = pal.write(w, y, edge -| 1, "│", border);
         if (edge < card.cols + 4) return;
-        const left = (edge - card.cols) / 2;
-        card.blocks(pal, w, y, left, line - 1);
+        card.blocks(pal, w, y, card.inset(w), line - 1);
+    }
+
+    /// The first column of the picture inside its border.
+    pub fn inset(card: *const Card, w: v.Window) u16 {
+        return (card.edgeAt(w) - card.cols) / 2;
     }
 
     pub fn blocks(card: *const Card, pal: *const t.Palette, w: v.Window, y: u16, left: u16, row: usize) void {
-        const surface: RGB = if (pal.tool_bg == .rgb)
-            pal.tool_bg.rgb
-        else if (pal.overlay_bg == .rgb)
-            pal.overlay_bg.rgb
-        else
-            .{ 0x1f, 0x1d, 0x2e };
+        const surface = backdrop(pal);
         for (0..card.cols) |x| {
             const i = row * 2 * card.cols + x;
             w.writeCell(left + @as(u16, @intCast(x)), y, .{ .char = .{ .grapheme = "▀", .width = 1 }, .style = .{ .fg = .{ .rgb = blend(card.raster[i], surface) }, .bg = .{ .rgb = blend(card.raster[i + card.cols], surface) } } });
@@ -417,6 +424,8 @@ test "preview rejects FIFO and bad data, accepts exact byte and dimension limits
     var card: Card = .{ .next = null, .path = "pipe" };
     try T.expectError(error.InvalidSize, card.load(a, T.io, cwd));
     card.path = "picture";
+    // A chart keeps 751 × 512 pixels.
+    try T.expectEqual(Size{ .w = 751, .h = 512 }, fit(2200, 1500, kept.w, kept.h));
     const file = try tmp.dir.createFile(T.io, card.path, .{});
     defer file.close(T.io);
     try T.expectError(error.InvalidSize, card.load(a, T.io, cwd));
@@ -435,7 +444,7 @@ test "preview rejects FIFO and bad data, accepts exact byte and dimension limits
     try card.load(a, T.io, cwd);
     defer a.free(card.full);
     defer a.free(card.pixels);
-    try T.expectEqual(max_dim, card.width);
+    try T.expect(card.width == max_dim and card.source.w == kept.w);
     // An ancillary chunk ending exactly at EOF is not a replacement for IEND.
     try file.setLength(T.io, png.len);
     try file.writePositionalAll(T.io, "tEXt", png.len - 8);

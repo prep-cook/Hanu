@@ -63,7 +63,9 @@ Search includes Markdown syntax. If a match is hidden, press `m` to see it. Drag
 
 `/open` tries the launch directory first, then the Git worktree root. It also accepts absolute paths, `~/`, spaces and symbolic links. Text files must use UTF-8, contain no NUL bytes and fit in 1 MiB before and after tab expansion.
 
-To see a picture on its own page, click its preview or filename in fullscreen chat or the expanded transcript. In inline or fullscreen mode, you can also type `/open chart.png`. Hanu opens PNG, JPEG, BMP, GIF and QOI files up to 8 MiB and 4096 pixels per side. It shows a half-block preview first. On terminals that support Kitty graphics and Unicode placeholders, a sharper picture replaces it. Press `y` to copy the path. Press `Esc` or `q` to return to the previous view.
+Fullscreen chat shows local pictures sharply on terminals that support Kitty graphics and Unicode placeholders. Other terminals, inline mode and the expanded transcript show them as half blocks.
+
+To see a picture on its own page, click its preview or filename in fullscreen chat or the expanded transcript. In inline or fullscreen mode, you can also type `/open chart.png`. Hanu opens PNG, JPEG, BMP, GIF and QOI files up to 8 MiB and 4096 pixels per side. It shows a half-block preview first. On terminals with those features, a sharper picture replaces it. Press `y` to copy the path. Press `Esc` or `q` to return to the previous view.
 
 Inside tmux, the sharper picture needs tmux 3.3 or later and this line in `~/.tmux.conf`. It lets programs in tmux send control sequences straight to your terminal.
 
