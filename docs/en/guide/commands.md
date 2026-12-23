@@ -2,7 +2,7 @@
 
 In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs or completes a command that needs an argument, `Esc` closes) or `/help` to see the keys.
 
-[Ask and interrupt](#ask-and-interrupt) · [Look at output](#look-at-output) · [Switch model or provider](#switch-model-or-provider) · [Sessions](#sessions) · [Background tasks](#background-tasks) · [Fullscreen and mouse](#fullscreen-and-mouse) · [Settings and usage](#settings-and-usage) · [From the shell](#from-the-shell)
+[Ask and interrupt](#ask-and-interrupt) · [Run a command yourself](#run-a-command-yourself) · [Look at output](#look-at-output) · [Switch model or provider](#switch-model-or-provider) · [Sessions](#sessions) · [Background tasks](#background-tasks) · [Fullscreen and mouse](#fullscreen-and-mouse) · [Settings and usage](#settings-and-usage) · [From the shell](#from-the-shell)
 
 ## Ask and interrupt
 
@@ -10,6 +10,7 @@ In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs o
 |---|---|
 | `Enter` | Send. During a turn, queue the message to steer it |
 | `Alt+Enter`, `Shift+Enter` | New line |
+| `! COMMAND` | [Run a command yourself](#run-a-command-yourself) |
 | `Alt+↑` on an empty draft | Take back the newest queued message |
 | `Esc`, `Ctrl+C`, `/cancel` | Stop the turn and pause the queue. Hanu keeps any answer text so you can ask it to continue. Queued messages go first when you send again |
 | `Ctrl+C` when idle | Clear the draft. Twice within 1.5 s on an empty draft exits |
@@ -22,6 +23,16 @@ In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs o
 | `/skill NAME` | Run a [Skill](configuration.md#skills-and-mcp) |
 
 A paste of 20 lines or 2 KiB or more shows as one `[pasted …]` token and is sent in full; over 64 KiB, the paste is refused.
+
+## Run a command yourself
+
+Type `! git status` and press `Enter`. Hanu runs the command at once and shows its last lines while it runs. `Esc` stops it and keeps the output so far.
+
+- **The model sees the output** with your next message. It does not answer by itself. Hanu saves the output in the session, so do not run commands that print keys here.
+- **Password input is not supported**, and neither are full-screen programs: the command has no terminal. Run those in another one.
+- `cd` and `export` do not last. Each command starts in the model's current directory.
+- You cannot run a command during a turn. To send a message that starts with `!`, type a space first.
+- After 32 commands, send a message before the next one. Exiting, or moving to another turn or branch, discards output you have not sent.
 
 ## Look at output
 

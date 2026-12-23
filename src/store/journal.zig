@@ -343,7 +343,7 @@ pub fn Replay(comptime Session: type) type {
                 for (batch) |node| switch (node.kind) {
                     .model_turn => |turn| for (turn.opaque_blobs) |h| try linkBlob(&source, dest, h),
                     .context_edit => |edit| try linkBlob(&source, dest, edit.snapshot_blob),
-                    .tool_exec => |tool| if (tool.spill_path) |path| if (meta.published(end)) try files.append(dest.gpa, .{
+                    .tool_exec, .user_message => if (node.kind.ran()) |tool| if (tool.spill_path) |path| if (meta.published(end)) try files.append(dest.gpa, .{
                         .path = path,
                         .size = if (tool.saved_bytes) |n| .{ .exact = n } else if (tool.log_incomplete) .{ .at_most = tool.total_bytes } else .{ .exact = tool.total_bytes },
                     }),
@@ -564,7 +564,10 @@ pub fn Replay(comptime Session: type) type {
                         if (entry.found_existing) return error.InvalidBackground;
                         entry.value_ptr.* = batch[batch.len - 1].id;
                     },
-                    .user_message => if (i + 1 == batch.len) return error.OpenTurn,
+                    .user_message => |msg| {
+                        if (i + 1 == batch.len) return error.OpenTurn;
+                        if (msg.shell) |tool| if (msg.text.len != 0 or tool.next_shell != null or tool.task_id != null) return error.InvalidBatch;
+                    },
                     .session_init => {},
                 }
             }

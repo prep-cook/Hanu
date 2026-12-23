@@ -6,6 +6,7 @@
 |---|---|---|---|
 | L0 `feedback` | Batch-end `cwd` (including leading space) / rejection diagnostic body | `256 B` each | Use `cwd=?` if the escaped path overflows. Fall back to a short error code for diagnostics. |
 | L2 `engine` | Mailbox / steering | `256` events / `16` messages | Drop previews to reserve space for control and worker-exit events. Reject steering with a notice when full. |
+| L2 `shell` | Unsent results of user commands | `32` | Refuse the next command. Never evict a result. |
 | Worker ledger | Reports per parent scan / file size | `256` / `4 KiB` | Read regular files without following symlinks. Invalid, oversized or unreadable reports make the sum unknown. On scan overflow, warn and set `ledger_truncated:true` in limit events and handoffs. Use the subtotal for soft limits. Treat it as unknown for hard limits. |
 | L3 headless JSON | Stdin lines / pending FIFO | `256 KiB` per line, `64 KiB` decoded user text / `16` lines plus one lookahead | Reject oversized input with a diagnostic. When full, hold the next non-cancel line without dropping it. |
 | L3 TUI | Click targets | 2 buffers per TTY, 256 entries each, at most 32 B per entry | Allocate once. On overflow discard all targets for that frame and cancel the press. Keys, scrolling and text selection still work. |

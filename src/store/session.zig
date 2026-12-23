@@ -190,7 +190,7 @@ pub fn recover(a: A, io: Io, dir: Io.Dir, launch: Launch, base_env_hash: m.BlobH
     try prepared.install(&s);
     try fs.atomic(io, s.working, "context.jsonl", checked.snap.bytes);
     s.removeDraft(meta.epoch);
-    archives.collect(&s) catch {};
+    archives.collect(&s, &.{}) catch {};
     return s;
 }
 
@@ -472,7 +472,7 @@ pub fn pendingIntents(s: *const Session, a: A) ![]const m.Intent {
 }
 
 /// Acknowledge uncertainty, not success. Never rematerialize a projection or move a ref.
-pub fn acknowledgeEffects(s: *Session) !usize {
+pub fn acknowledgeEffects(s: *Session, held: []const m.ToolExec) !usize {
     if (!s.usable) return error.ReopenRequired;
     if (s.active or s.local.count() != 0) return error.TurnActive;
     const count = s.meta.intents.len + s.meta.pending_bg.len;
@@ -481,7 +481,7 @@ pub fn acknowledgeEffects(s: *Session) !usize {
     next.epoch = try replay.advance(next.epoch);
     next.pending_bg = &.{};
     try s.writeWithoutResults(next);
-    archives.collect(s) catch {};
+    archives.collect(s, held) catch {};
     return count;
 }
 

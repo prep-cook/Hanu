@@ -5,6 +5,7 @@ const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
 const Editor = @import("editor.zig").Editor;
 const Io = std.Io;
+const i18n = @import("i18n.zig");
 const notices = @import("notices.zig");
 const projection = @import("projection.zig");
 const task_view = @import("tasks_view.zig");
@@ -141,6 +142,10 @@ pub fn Worker(comptime App: type) type {
                     .inspect => unreachable,
                     .reconciled, .effects_resolved => {
                         const same = projection.sameLineage(&s.view, s.engine);
+                        // The runtime drops these when the lineage changes.
+                        const lost = !same and for (s.view.blocks.items) |*b| {
+                            if (b.typed == .unsent) break true;
+                        } else false;
                         const serial = if (s.overlay) |*o| o.focusedCall(&s.view) else null;
                         if (!keeps or !same) s.closeOverlay();
                         // closeOverlay queues only the departing surface. A replacement
@@ -159,7 +164,11 @@ pub fn Worker(comptime App: type) type {
                             const receipt = try s.a.print("{s} {s} #{d} · {s} {d} · {s}", .{ s.view.words().unlocked, ack.branch, @backingInt(ack.head), s.view.words().acknowledged, ack.cleared, s.view.words().workspace });
                             defer s.a.free(receipt);
                             try s.view.note(receipt);
-                        } else if (e.reconciled.action != .cancel) try s.view.note(s.view.words().workspace);
+                        } else if (e.reconciled.action != .cancel) {
+                            const text = try s.a.print("{s}{s}", .{ if (lost) i18n.of(s.view.lang).shell.dropped else "", s.view.words().workspace });
+                            defer s.a.free(text);
+                            try s.view.note(text);
+                        }
                     },
                     else => {
                         const serial = if (s.overlay) |*o| o.focusedCall(&s.view) else null;
@@ -195,18 +204,20 @@ pub fn Worker(comptime App: type) type {
             if (should_wake) s.wake();
         }
 
-        fn refusal(target: anytype, err: anyerror) !void {
+        pub fn refusal(target: anytype, err: anyerror) !void {
             if (err == error.EffectsUnknown) return target.notify(.verify);
             return target.note(@errorName(err));
         }
 
-        fn turn(s: *App, origin: rt.Origin, msg: ?[]const u8) void {
+        /// Without an origin, `msg` is a command the user typed.
+        fn turn(s: *App, origin: ?rt.Origin, msg: ?[]const u8) void {
             defer {
                 if (msg) |b| s.a.free(b);
                 s.finished.store(true, .release);
                 s.wake();
             }
-            s.engine.run(origin, msg) catch |err| {
+            const ran = if (origin) |from| s.engine.run(from, msg) else s.engine.runShell(msg.?);
+            ran catch |err| {
                 if (err != error.Canceled and err != error.ProviderFailed and err != error.MissingCredential) {
                     s.view.mutex.lockUncancelable(s.io);
                     defer s.view.mutex.unlock(s.io);
@@ -215,7 +226,7 @@ pub fn Worker(comptime App: type) type {
             };
         }
 
-        pub fn startTurn(s: *App, origin: rt.Origin, msg: ?[]const u8) !void {
+        pub fn startTurn(s: *App, origin: ?rt.Origin, msg: ?[]const u8) !void {
             const owned = if (msg) |b| try s.a.dupe(u8, b) else null;
             errdefer if (owned) |b| s.a.free(b);
             s.finished.store(false, .release);

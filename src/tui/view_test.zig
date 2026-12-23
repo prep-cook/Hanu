@@ -2027,6 +2027,33 @@ test "inline: nothing commits before its batch is published, a same-head reconci
     try t.expectEqual(1, mem.count(u8, partial, "Thought"));
 }
 
+test "a user's command commits inline when it ends, and replays as the same cell once a message carried it" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer view.deinit();
+    const tool: m.ToolExec = .{ .call_id = "user-1-1", .command = "ls", .exit_code = 0, .head_tail_output = "a.txt\n", .total_bytes = 6 };
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .user_command = .{ .call_id = tool.call_id, .args = .{ .command = tool.command } } });
+    try projection.update(&view, .{ .tool_started = tool.call_id });
+    try t.expectEqualStrings("", try committedText(a, &view));
+    try projection.update(&view, rt.Report.tool(tool, tool.head_tail_output));
+    const live = try committedText(a, &view);
+    for ([_][]const u8{ "● ! ls", "a.txt" }) |part| try t.expect(mem.find(u8, live, part) != null);
+    try projection.update(&view, .{ .published = @fromBackingInt(1) });
+    try t.expectEqual(.sent, view.blocks.items[0].typed.?);
+
+    var replay: View = .{ .a = t.allocator, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    defer replay.deinit();
+    try projection.restoreNode(&replay, a, .{ .user_message = .{ .text = "", .shell = tool } });
+    try t.expectEqual(1, replay.blocks.items.len);
+    const b = &replay.blocks.items[0];
+    try t.expect(b.kind == .bash and b.typed == .sent and b.state == .ok);
+    try t.expectEqualStrings("a.txt\n", b.doc.text.items);
+}
+
 /// Commit everything ready into one tall window and return its rows.
 fn committedRows(a: A, view: *View, cols: u16) ![]const []const u8 {
     const w = try testWindow(a, cols, 200);

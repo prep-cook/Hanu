@@ -106,6 +106,37 @@ pub fn Turn(comptime Runtime: type) type {
 
         const ExecJob = @import("handover.zig").Job(Runtime);
 
+        /// Where a command's full output goes when it spills.
+        pub const Artifact = struct {
+            name: []const u8,
+            path: []const u8,
+            file: Io.File,
+
+            // Never use model-controlled IDs as filesystem paths. A name is unique to this epoch and call.
+            pub fn create(r: *Runtime, a: A, epoch: m.Epoch, id: []const u8) !Artifact {
+                const name = try a.print("artifacts/{d}-{s}.log", .{ @backingInt(epoch), m.BlobHash.of(id).hex() });
+                _ = try r.session.dir.createDirPathStatus(r.io, "artifacts", .fromMode(0o700));
+                const file = try r.session.dir.createFile(r.io, name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+                errdefer {
+                    file.close(r.io);
+                    r.session.dir.deleteFile(r.io, name) catch {};
+                }
+                return .{ .name = name, .path = try r.session.dir.realPathFileAlloc(r.io, name, a), .file = file };
+            }
+        };
+
+        /// The result of a command that never started, or whose supervision failed.
+        pub fn launchFailure(a: A, call: m.Call, cwd: []const u8, err: anyerror) !m.ToolExec {
+            return .{
+                .call_id = call.call_id,
+                .command = call.args.command,
+                .description = call.args.description,
+                .effective_cwd = cwd,
+                .cancelled = err == error.Canceled,
+                .head_tail_output = try exec.launchError(a, err, call.args),
+            };
+        }
+
         pub fn timer(p: Publish, t: tr.Ticket, ms: u32) void {
             const wake = t.wait(p.rt.io, ms) catch null;
             p.rt.queue.post(p.rt.io, p.rt.gpa, .{ .key = p.key, .data = .{ .wake = wake } }) catch unreachable;
@@ -192,16 +223,12 @@ pub fn Turn(comptime Runtime: type) type {
             for (b.planned, 1..) |call, index| {
                 try r.pollControls();
                 if (r.target != null) break; // never claim an unlaunched call as a joined result
-                // Never use model-controlled IDs as filesystem paths. A name is unique to this turn and call.
-                const artifact = try a.print("artifacts/{d}-{s}.log", .{ @backingInt(b.guard.epoch), m.BlobHash.of(call.call_id).hex() });
-                _ = try r.session.dir.createDirPathStatus(r.io, "artifacts", .fromMode(0o700));
-                const file = try r.session.dir.createFile(r.io, artifact, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+                const log = try Artifact.create(r, a, b.guard.epoch, call.call_id);
                 var transferred = false;
-                defer if (!transferred) file.close(r.io);
+                defer if (!transferred) log.file.close(r.io);
                 var authorized = false;
-                errdefer if (!authorized) r.session.dir.deleteFile(r.io, artifact) catch {};
+                errdefer if (!authorized) r.session.dir.deleteFile(r.io, log.name) catch {};
                 const draft = try r.session.draftPath(a, b.guard);
-                const dest = try r.session.dir.realPathFileAlloc(r.io, artifact, a);
                 var scratch = std.heap.ArenaAllocator.init(r.gpa);
                 defer scratch.deinit();
                 const tmp = scratch.allocator();
@@ -223,7 +250,7 @@ pub fn Turn(comptime Runtime: type) type {
                 if (r.note_file) |path| env.appendAssumeCapacity(.{ .key = "HANU_NOTE_FILE", .value = path });
                 env.appendSliceAssumeCapacity(Accounting.childEnv(r, &child, Accounting.elapsedMs(r)));
                 const token: Mail.MoveToken = .{ .key = key, .ordinal = @intCast(index) };
-                const job = try ExecJob.create(r, token, call, b.shell, file, dest, env.items, private);
+                const job = try ExecJob.create(r, token, call, b.shell, log.file, log.path, env.items, private);
                 defer if (!transferred) job.destroy();
                 defer if (private != null) r.queue.closeMove(r.io, r.gpa, token, call.call_id);
                 const cwd = try exec.effectiveCwd(a, b.shell, call.args);
@@ -258,22 +285,15 @@ pub fn Turn(comptime Runtime: type) type {
                     try r.report(.{ .tool_finished = call.call_id });
                     continue;
                 }
-                const result = job.result(a, call, cwd, dest) catch |err| blk: {
+                const result = job.result(a, call, cwd, log.path) catch |err| blk: {
                     if (job.started) switch (err) {
                         error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => {},
                         else => return err, // its effects are unknown
                     };
-                    break :blk m.ToolExec{
-                        .call_id = call.call_id,
-                        .command = call.args.command,
-                        .description = call.args.description,
-                        .effective_cwd = cwd,
-                        .cancelled = err == error.Canceled,
-                        .head_tail_output = try exec.launchError(a, err, call.args),
-                    };
+                    break :blk try launchFailure(a, call, cwd, err);
                 };
                 b.results.appendAssumeCapacity(result);
-                if (result.spill_path == null) try r.session.dir.deleteFile(r.io, artifact);
+                if (result.spill_path == null) try r.session.dir.deleteFile(r.io, log.name);
                 if (wait_error) |err| return err;
                 // A navigation racing an already reaped child must not relabel its receipt.
                 if (key.epoch != r.epoch) break;
@@ -455,6 +475,12 @@ pub fn Turn(comptime Runtime: type) type {
                 defer if (!next) endTurn(r, &ended);
                 var nodes: std.ArrayList(m.NodeKind) = .empty;
                 var msgs: std.ArrayList([]const u8) = .empty;
+                // Only a human message carries them. A background wake-up leaves them waiting.
+                if (original != null or r.steered != 0) for (r.unsent.results.items) |tool| {
+                    try msgs.append(a, try m.context.userCommand(a, tool));
+                    try nodes.append(a, .{ .user_message = .{ .text = "", .shell = tool } });
+                };
+                const carried = nodes.items.len;
                 if (original) |v| {
                     try msgs.append(a, v);
                     try nodes.append(a, .{ .user_message = .{ .text = v } });
@@ -469,7 +495,7 @@ pub fn Turn(comptime Runtime: type) type {
                 Controls.dropSteering(r);
                 Controls.publishSteering(r, false);
                 try r.report(.{ .steering_count = 0 });
-                for (msgs.items) |msg| try r.report(.{ .user = msg });
+                for (msgs.items[carried..]) |msg| try r.report(.{ .user = msg });
                 var budget = try r.link.budget(msgs.items.len != 0, r.opts.wireModel());
                 const live = try Tasks.archiveNotices(r, a);
                 const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else Tasks.backgroundFacts(r);
@@ -507,6 +533,7 @@ pub fn Turn(comptime Runtime: type) type {
                             if (interruptedTurn(job.out)) |turn| {
                                 try nodes.append(a, .{ .model_turn = turn });
                                 const committed = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+                                if (carried != 0) r.unsent.clear();
                                 nav.head = committed.head;
                                 batch.interrupted = turn.assistant_text;
                                 try r.report(.rollback);
@@ -527,7 +554,8 @@ pub fn Turn(comptime Runtime: type) type {
                                     r.provider_error = try failure.why.describe(&r.retry_buf, full and snap.background.len != 0);
                                     if (failure.why.partial or d == .incomplete) {
                                         try nodes.append(a, .{ .model_turn = failure.partial });
-                                        try reportCommit(r, try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()));
+                                        // The projection drops these messages. The next one carries the results.
+                                        try reportCommit(r, try r.session.commit(g, nodes.items[carried..], Io.Clock.real.now(r.io).toMilliseconds()));
                                         const dropped_after_tool = summary.total != 0 and failure.why.partial and
                                             (failure.why.kind == .drop or failure.why.kind == .closed);
                                         try r.report(.{ .turn_incomplete = .{
@@ -585,6 +613,7 @@ pub fn Turn(comptime Runtime: type) type {
                                 if (r.session.usable and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
                                 return err;
                             };
+                            if (carried != 0) r.unsent.clear();
                             if (committed.reset_auto) r.armed = r.opts.canTask();
                             Tasks.activate(r, &batch.plan, committed.head);
                             try Tasks.acknowledge(r, g.background.new, next_starts);

@@ -102,7 +102,8 @@ fn sweep(io: Io, dir: Io.Dir, keep: Names) !void {
     }
 }
 
-pub fn collect(s: anytype) !void {
+/// Remove archives no published node names. `held` results are not published yet.
+pub fn collect(s: anytype, held: []const m.ToolExec) !void {
     if (s.meta.intents.len != 0) return;
     var arena = std.heap.ArenaAllocator.init(s.gpa);
     defer arena.deinit();
@@ -117,13 +118,14 @@ pub fn collect(s: anytype) !void {
         }
         try background.put(try a.dupe(u8, Io.Dir.path.basename(try m.task.archivePath(&buf, p.id))), {});
     }
+    for (held) |tool| if (tool.spill_path) |path| try foreground.put(Io.Dir.path.basename(path), {});
     var start: usize = 0;
     for (s.ends.items) |end| {
         const batch = s.nodes.items[start .. @backingInt(end) + 1];
         start += batch.len;
         if (!s.meta.published(end)) continue;
         for (batch) |node| switch (node.kind) {
-            .tool_exec => |tool| if (tool.spill_path) |path| {
+            .tool_exec, .user_message => if (node.kind.ran()) |tool| if (tool.spill_path) |path| {
                 const names = if (isBackground(path)) &background else &foreground;
                 try names.put(Io.Dir.path.basename(path), {});
             },

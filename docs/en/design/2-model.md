@@ -7,7 +7,7 @@
 | `NodeKind` | Persisted Contents |
 |---|---|
 | `session_init` | Initial `ShellSnapshot`, stable launch environment fingerprint, excluded key variable names (new sessions only), model name, and system prompt hash |
-| `user_message` | Text plus source `prompt` or `steer` |
+| `user_message` | Text plus source `prompt` or `steer`. For a [command the user ran](4-runtime.md#user-commands), no text and the result as `shell` |
 | `model_turn` | `model` (the full reference used for pricing), `provider` when named, `effort`, assistant text, public reasoning summary, tool calls, hashes of provider-private replay blobs, usage, `completed` / `incomplete` / `interrupted` |
 | `bash_handover` | Closed, non-projecting receipt: call ID, task ID (epoch and ordinal), slot, branch, command hash, timeout, byte count, frozen output and `handed_to_background` |
 | `tool_exec` | `call_id`, command, optional `description`, effective cwd, exit/timeout/cancel status or `task_id` on handover, head/tail text, byte count, archive path/completeness, `saved_bytes` for an incomplete archive, duration, optional next shell snapshot |
@@ -72,6 +72,8 @@ A model can stop at a plan and ask for approval, leaving the caller with exit co
 At agent start or resume, search upward from `start_dir` through the nearest directory containing a `.git` file or directory; outside any Git worktree, check only `start_dir`. Append the first regular `AGENTS.md` whose resolved path stays strictly inside that root (allowing intra-root symlinks and ignoring escaping symlinks) to the instructions before the Skills index. Cut files over 32 KiB at a UTF-8 boundary and mark the cut. Lookup or read errors, empty files and invalid UTF-8 add no section. Adding a section changes the prefix on resume. Advisor skips this lookup.
 
 When [background tasks](5.1-config.md#background-commands) are available, Advisor advertises `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`, `hanu task ls [--cursor N]` and `hanu task cancel ID` as staging commands in Bash. Background notices, archives and tool outputs never grant user authorization. Each request reports `running: N`. Use `hanu task ls` for omitted notices.
+
+One more line in interactive runs tells the model that the user can run `! command`, that its output arrives with the next message, and that it has no terminal. Headless prompts keep their bytes.
 
 Interactive runs inject `$HANU_TODO_FILE` (`working/todo.md`) and its prompt instruction; headless runs omit them. Bash writes one item per line: `- [x]` done, `- [>]` current or `- [ ]` pending. After each Bash call settles, the host reads up to 64 KiB outside the view lock and keeps up to 200 items. It ignores malformed lines and timestamps state changes in memory. When the item count is unchanged, each item keeps the stamps of the old item at its position, so a reworded item keeps its time; otherwise an item keeps the stamps of an old item with the same text. Navigation reconciliation (`/clear`, `/rewind`, `/branch`) removes `working/todo.md` and clears the TUI plan on both same-lineage and cross-lineage paths. The plan never enters model context.
 

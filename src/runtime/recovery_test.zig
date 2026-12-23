@@ -80,7 +80,7 @@ const Trace = struct {
     }
 };
 
-fn serve(listener: *Io.net.Server, replies: []const []const u8, hold: bool) !void {
+pub fn serve(listener: *Io.net.Server, replies: []const []const u8, hold: bool) !void {
     for (replies, 0..) |reply, i| {
         const stream = try listener.accept(t.io);
         defer stream.close(t.io);

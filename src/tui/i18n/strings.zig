@@ -12,6 +12,8 @@ help: Help,
 viewer: Viewer,
 /// Bash calls, background controls and stopped tasks.
 activity: Activity,
+/// Commands the user runs with `!`.
+shell: Shell,
 settings: Settings,
 turn: Turn,
 config: Config,
@@ -563,6 +565,19 @@ pub const Settings = struct {
     unreadable_many: []const u8,
     months: [12][]const u8,
     days: [3][]const u8,
+};
+
+pub const Shell = struct {
+    /// Above a command being typed.
+    hint: []const u8,
+    /// Below a failed command that asked for one.
+    password: []const u8,
+    run: []const u8,
+    running: []const u8,
+    busy: []const u8,
+    unsent: []const u8,
+    /// Before the note that the workspace is not reverted.
+    dropped: []const u8,
 };
 
 pub const Tui = struct {

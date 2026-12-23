@@ -359,6 +359,12 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.turn.stopThinking(s.now());
             _ = try plan(s, c);
         },
+        .user_command => |c| {
+            s.turn.command = true;
+            s.batch_start = s.calls.items.len;
+            (try plan(s, c)).typed = .unsent;
+            s.batch_start = s.calls.items.len;
+        },
         .tool_ready => {},
         .tool_started => |id| {
             const b = orderCall(s, try card(s, id));
@@ -399,6 +405,8 @@ pub fn update(s: *View, e: rt.Report) !void {
             b.archive = archive;
             s.running = null;
             s.movable = null;
+            // No commit follows a command the user typed, and a later cancel must not drop it.
+            if (b.typed != null) s.published_upto = s.blocks.items.len;
             try replaceOutput(s, b, result.output, result.bytes, result.task_id);
         },
         .tool_finished => {},
@@ -528,9 +536,14 @@ fn showFiles(s: *View, head: m.NodeId, files: cells.Files) !void {
 fn publish(s: *View, head: m.NodeId) void {
     s.published_upto = s.blocks.items.len;
     s.head = head;
-    for (s.blocks.items) |*b| if (b.kind == .assistant or b.kind == .thought) {
-        b.staged = false;
-    };
+    const sent = if (s.owner) |r| r.unsent.results.items.len == 0 else true;
+    for (s.blocks.items, 0..) |*b, i| {
+        if (b.kind == .assistant or b.kind == .thought) b.staged = false;
+        if (b.typed == .unsent and sent) {
+            b.typed = .sent;
+            s.invalidate(i);
+        }
+    }
     s.streams.sealed_assistant = s.streams.assistant;
     s.streams.sealed_thought = s.streams.thought;
     s.streams.assistant = null;
@@ -686,7 +699,12 @@ pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     switch (kind) {
         .bash_handover, .session_init => {},
         .background_result => |result| try update(s, .{ .background_result = result }),
-        .user_message => |u| try update(s, .{ .user = u.text }),
+        .user_message => |u| if (u.shell) |tool| {
+            try update(s, .{ .user_command = .{ .call_id = tool.call_id, .args = .{ .command = tool.command, .timeout_s = 86400 } } });
+            s.blocks.items[s.blocks.items.len - 1].typed = .sent;
+            try setCallBase(s, tool);
+            try update(s, rt.Report.tool(tool, tool.head_tail_output));
+        } else try update(s, .{ .user = u.text }),
         .context_edit => unreachable,
         .model_turn => |turn| {
             if (turn.status == .interrupted) return finishIncomplete(s, turn.assistant_text, "", &.{}, .cancelled);

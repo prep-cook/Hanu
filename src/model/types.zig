@@ -744,17 +744,40 @@ pub const NodeKind = union(enum) {
         text: []const u8,
         source: enum { prompt, steer } = .prompt,
         environment_notice: bool = false,
+        /// A command the user ran with `!`. Its message has no text of its own.
+        shell: ?ToolExec = null,
 
-        // Keep the exact checksum input for messages written before this field.
+        // Keep the exact checksum input for messages written before these fields.
         pub fn jsonStringify(msg: @This(), j: *std.json.Stringify) !void {
-            if (msg.environment_notice) return j.write(.{ .text = msg.text, .source = msg.source, .environment_notice = true });
-            try j.write(.{ .text = msg.text, .source = msg.source });
+            try j.beginObject();
+            inline for (.{ "text", "source" }) |name| {
+                try j.objectField(name);
+                try j.write(@field(msg, name));
+            }
+            if (msg.environment_notice) {
+                try j.objectField("environment_notice");
+                try j.write(true);
+            }
+            if (msg.shell) |tool| {
+                try j.objectField("shell");
+                try j.write(tool);
+            }
+            try j.endObject();
         }
     },
     model_turn: ModelTurn,
     tool_exec: ToolExec,
     context_edit: struct { prev_hash: BlobHash, snapshot_blob: BlobHash }, // snapshot_blob is also the post hash
     background_result: BackgroundResult,
+
+    /// The foreground command this node records, run by the model or the user.
+    pub fn ran(kind: *const NodeKind) ?ToolExec {
+        return switch (kind.*) {
+            .tool_exec => |tool| tool,
+            .user_message => |msg| msg.shell,
+            else => null,
+        };
+    }
 };
 
 pub const EventNode = struct { id: NodeId, parent_id: ?NodeId, kind: NodeKind, ts_ms: i64 = 0 };

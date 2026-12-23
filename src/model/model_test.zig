@@ -492,3 +492,21 @@ test "a refusal prints its English text with the path in place" {
         .{ "\"$HOME/x\"", "readable credentials; run chmod 600 \"$HOME/x\"" },
     }) |cause, case| try t.expectFmt(case[1], "{f}", .{m.Refusal{ .cause = cause, .path = case[0] }});
 }
+
+test "a user message without a command result keeps its bytes; one with it reads back" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{
+        \\{"user_message":{"text":"hi","source":"prompt"}}
+        ,
+        \\{"user_message":{"text":"hi","source":"steer","environment_notice":true}}
+        ,
+    }) |old| {
+        const kind = try std.json.parseFromSliceLeaky(m.NodeKind, a, old, .{});
+        try t.expectEqualStrings(old, try std.json.Stringify.valueAlloc(a, kind, .{}));
+    }
+    const kind: m.NodeKind = .{ .user_message = .{ .text = "", .shell = .{ .call_id = "user-1-1", .command = "ls", .exit_code = 0, .head_tail_output = "a.txt" } } };
+    const text = try std.json.Stringify.valueAlloc(a, kind, .{});
+    try t.expectEqualDeep(kind, try std.json.parseFromSliceLeaky(m.NodeKind, a, text, .{}));
+}

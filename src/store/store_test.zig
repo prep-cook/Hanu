@@ -748,7 +748,7 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
         _ = try s.selectHead("kept", head, null);
         const g = try s.begin(a, .human);
         try s.markIntent(g, .{ .call_id = "busy", .command = "touch never", .cwd = "/" });
-        try t.expectError(error.TurnActive, s.acknowledgeEffects());
+        try t.expectError(error.TurnActive, s.acknowledgeEffects(&.{}));
         try t.expectEqual(g.epoch, s.meta.epoch);
         try t.expectEqual(1, s.meta.intent_details.len);
         break :blk head;
@@ -760,7 +760,7 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
     const working = try s.working.statFile(t.io, "context.jsonl", .{});
     try t.expectError(error.EffectsUnknown, s.selectHead("other", .root, null));
     try t.expectError(error.EffectsUnknown, s.begin(a, .human));
-    try t.expectEqual(1, try s.acknowledgeEffects());
+    try t.expectEqual(1, try s.acknowledgeEffects(&.{}));
     try t.expectEqual(@backingInt(epoch) + 1, @backingInt(s.meta.epoch));
     try t.expectEqual(head, s.meta.head);
     try t.expectEqualStrings("kept", s.meta.branch);
@@ -770,7 +770,7 @@ test "acknowledge effects refuses live work and only advances idle metadata" {
     const disk = try std.json.parseFromSliceLeaky(S.Meta, a, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited), .{});
     try t.expectEqualDeep(s.meta, disk);
     const resolved = try tmp.dir.statFile(t.io, "meta.json", .{});
-    try t.expectEqual(0, try s.acknowledgeEffects());
+    try t.expectEqual(0, try s.acknowledgeEffects(&.{}));
     try t.expectEqual(resolved.inode, (try tmp.dir.statFile(t.io, "meta.json", .{})).inode);
     _ = try s.begin(a, .human);
 }
@@ -1216,7 +1216,7 @@ test "pending_bg without local ownership is EffectsUnknown; only ack clears both
         try t.expectError(error.EffectsUnknown, s.begin(a, .human));
         s.claim(token);
         try t.expect(!s.unknown());
-        try t.expectError(error.TurnActive, s.acknowledgeEffects());
+        try t.expectError(error.TurnActive, s.acknowledgeEffects(&.{}));
         const g = try s.begin(a, .human);
         try t.expectError(error.TurnActive, finish(&s, token));
         _ = try s.commit(g, &turn, 2);
@@ -1231,7 +1231,7 @@ test "pending_bg without local ownership is EffectsUnknown; only ack clears both
     const head = restored.meta.head;
     try t.expectError(error.EffectsUnknown, restored.selectHead("fork", .root, null));
     const epoch = @backingInt(restored.meta.epoch);
-    try t.expectEqual(2, try restored.acknowledgeEffects());
+    try t.expectEqual(2, try restored.acknowledgeEffects(&.{}));
     try t.expectEqual(epoch + 1, @backingInt(restored.meta.epoch));
     try t.expect(!restored.unknown() and restored.meta.pending_bg.len == 0 and restored.meta.head == head);
 }
@@ -1274,7 +1274,7 @@ test "crash cuts: unpublished registration, unowned pending, unpublished settlem
         try t.expectEqual(@as(usize, @intFromBool(cut == 3)), snap.background.len);
         if (s.unknown()) {
             try t.expectError(error.EffectsUnknown, s.begin(a, .human));
-            try t.expectEqual(1, try s.acknowledgeEffects());
+            try t.expectEqual(1, try s.acknowledgeEffects(&.{}));
             try t.expectEqual(0, (try s.snapshot(a)).background.len);
         }
     }
@@ -1525,7 +1525,7 @@ test "releaseGuard fences stale owners and preserves unmatched foreground intent
     const empty = try s.begin(a, .human);
     s.releaseGuard(empty);
     try t.expect(!s.active and !s.unknown());
-    try t.expectEqual(0, try s.acknowledgeEffects());
+    try t.expectEqual(0, try s.acknowledgeEffects(&.{}));
     const g = try s.begin(a, .human);
     try s.markIntent(g, .{ .call_id = "no-receipt" });
     s.releaseGuard(empty);
@@ -1534,7 +1534,7 @@ test "releaseGuard fences stale owners and preserves unmatched foreground intent
     try t.expect(!s.active and s.unknown());
     try t.expectEqualStrings("no-receipt", s.meta.intents[0]);
     try t.expectError(error.EffectsUnknown, s.begin(a, .human));
-    try t.expectEqual(1, try s.acknowledgeEffects());
+    try t.expectEqual(1, try s.acknowledgeEffects(&.{}));
 }
 
 test "unpublished result ancestor invalidates log and recovery before tail repair" {
@@ -1648,7 +1648,7 @@ test "automatic debit precedes guard return; non-human selection and acknowledge
     var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer s.close();
     s.auto_limit = 6;
-    try t.expectEqual(1, try s.acknowledgeEffects());
+    try t.expectEqual(1, try s.acknowledgeEffects(&.{}));
     try t.expectEqual(6, s.meta.auto_used);
     try t.expectError(error.AutoBudgetExhausted, s.begin(a, .background));
     var g = try s.begin(a, .human);
@@ -2553,7 +2553,7 @@ test "S1 accepts five registrations and recovers disarmed" {
     var restored = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer restored.close();
     try t.expect(restored.unknown());
-    try t.expectEqual(5, try restored.acknowledgeEffects());
+    try t.expectEqual(5, try restored.acknowledgeEffects(&.{}));
 }
 
 test "S1 exclusive GC protects pending archives until ack" {
@@ -2578,7 +2578,7 @@ test "S1 exclusive GC protects pending archives until ack" {
     defer restored.close();
     try tmp.dir.access(t.io, path, .{});
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, orphan, .{}));
-    _ = try restored.acknowledgeEffects();
+    _ = try restored.acknowledgeEffects(&.{});
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, path, .{}));
 }
 
@@ -2713,7 +2713,7 @@ test "S1 257 registrations claim the highest sparse slot and cancel across calls
     var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer s.close();
     try t.expect(s.unknown() and s.meta.pending_bg[255].cancel_requested);
-    try t.expectEqual(257, try s.acknowledgeEffects());
+    try t.expectEqual(257, try s.acknowledgeEffects(&.{}));
 }
 test "S1 preserve any published spill_path that openArchive resolves" {
     var tmp = t.tmpDir(.{});
@@ -2749,6 +2749,8 @@ test "S1 GC defers uncertain intent archives and leaves unrelated entries alone"
     var buf: [128]u8 = undefined;
     const path = try m.task.archivePath(&buf, task_id);
     const link = try a.print("artifacts/2-{s}.log", .{m.BlobHash.of("link").hex()});
+    var users: [2][]const u8 = undefined;
+    for (&users, [_][]const u8{ "waiting", "lost" }) |*log, id| log.* = try a.print("artifacts/2-{s}.log", .{m.BlobHash.of(id).hex()});
     {
         var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
         defer s.close();
@@ -2756,12 +2758,16 @@ test "S1 GC defers uncertain intent archives and leaves unrelated entries alone"
         (try S.createBackgroundArchive(t.io, s.dir, task_id)).close(t.io);
         try tmp.dir.writeFile(t.io, .{ .sub_path = "artifacts/notes.log", .data = "keep" });
         try tmp.dir.symLink(t.io, "notes.log", link, .{});
+        for (users) |log| try tmp.dir.writeFile(t.io, .{ .sub_path = log, .data = "full" });
     }
     var s = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{ .role = .advisor });
     defer s.close();
     try tmp.dir.access(t.io, path, .{});
-    _ = try s.acknowledgeEffects();
+    // A result that still waits for a message keeps its log.
+    _ = try s.acknowledgeEffects(&.{.{ .call_id = "waiting", .exit_code = 0, .spill_path = users[0] }});
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, path, .{}));
+    try tmp.dir.access(t.io, users[0], .{});
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, users[1], .{}));
     try tmp.dir.access(t.io, link, .{});
 }
 
@@ -3074,7 +3080,7 @@ test "handover crash cuts keep one effect, receipt and settlement across two reo
             if (pass == 0 and cut != 6) {
                 try t.expectError(error.EffectsUnknown, s.begin(a, .human));
                 try t.expectEqual(@as(usize, @intFromBool(cut < 2)), s.meta.intents.len);
-                try t.expectEqual(1, try s.acknowledgeEffects());
+                try t.expectEqual(1, try s.acknowledgeEffects(&.{}));
             }
             const retry = try s.begin(a, .human);
             try t.expectError(error.CallAlreadyExecuted, s.markIntent(retry, .{ .call_id = call.call_id }));

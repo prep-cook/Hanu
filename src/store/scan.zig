@@ -207,7 +207,7 @@ fn scan(a: A, io: Io, journal: Io.File, meta: ?metadata.Meta, batches: *std.Arra
         switch (stop) {
             .end => {},
             .first_message => if (b.verified) for (b.nodes) |*n| {
-                if (n.kind == .user_message) return;
+                if (n.kind == .user_message and n.kind.user_message.shell == null) return;
             },
             .node => |id| for (b.nodes) |*n| {
                 if (@backingInt(n.id) >= id) return;

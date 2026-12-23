@@ -108,6 +108,8 @@ pub const Report = union(enum) {
     diagnostic: []const u8,
     user: []const u8,
     tool_call: m.Call,
+    /// Typed by the user with `!`. The tool reports that follow describe it.
+    user_command: m.Call,
     tool_preview: @FieldType(@FieldType(Mail.Event, "data"), "output"),
     tool_summary: struct {
         id: []const u8,
@@ -303,6 +305,7 @@ exiting: std.atomic.Value(bool) = .init(false),
 steered: usize = 0,
 retry_buf: [provider.segment.Failure.description_limit + 40]u8 = undefined,
 provider_error: ?[]const u8 = null,
+unsent: Shell.Unsent,
 budget: m.Budget,
 
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
@@ -359,6 +362,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .prompt = prompt,
         .base = base,
         .observer = observer,
+        .unsent = .{ .mem = .init(a) },
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
         .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
@@ -380,6 +384,7 @@ pub fn deinit(r: *Runtime) void {
     Controls.dropSteering(r);
     if (r.target) |v| r.gpa.free(v.branch);
     r.queue.clear(r.io, r.gpa);
+    r.unsent.mem.deinit();
     r.link.deinit();
     r.gpa.free(r.prompt);
     r.session.close();
@@ -401,6 +406,10 @@ pub const stats = Store.stats;
 const Turn = @import("turn.zig").Turn(Runtime);
 pub const run = Turn.run;
 pub const Batch = Turn.Batch;
+
+const Shell = @import("shell.zig").Shell(Runtime);
+pub const checkShell = Shell.checkShell;
+pub const runShell = Shell.runShell;
 
 const Tasks = @import("tasks.zig").Tasks(Runtime);
 pub const autoPaused = Tasks.autoPaused;
@@ -575,4 +584,5 @@ test {
     _ = @import("handover_test.zig");
     _ = bg;
     _ = @import("recovery_test.zig");
+    _ = @import("shell_test.zig");
 }

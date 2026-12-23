@@ -36,6 +36,7 @@ Inside `src/runtime/`:
 
 - `engine.zig` owns runtime state, initialization, shutdown and frontend queries. It binds sibling implementations to the owner type at compile time. Only test builds load `engine_test.zig` and `recovery_test.zig`.
 - `controls.zig` parses commands, manages steering and reconciles navigation. `turn.zig` owns foreground attempts, tool authorization and publication. `queue.zig` is the single mailbox.
+- `shell.zig` runs a command the user typed and holds its result until a message carries it. Only test builds load `shell_test.zig`.
 - `handover.zig` owns the Bash job and transfers the future at the publication boundary. `handover_test.zig` exercises that boundary without a terminal.
 - `tasks.zig` plans, activates and settles background work and checks auto-wake eligibility. `background.zig` manages slots, workers and archive verification.
 - `files.zig` reads the plan and captures turn files. `project_instructions.zig` locates project instructions. `accounting.zig` tracks limits, child budgets and run handoffs; `ledger.zig` reads and writes run reports.

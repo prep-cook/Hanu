@@ -10,6 +10,8 @@ const Words = i18n.Strings.Turn;
 const Turn = @This();
 
 verb: usize = 0,
+/// Not a turn: a command the user typed runs.
+command: bool = false,
 committed: Count = .{},
 streamed_bytes: u64 = 0,
 measured: u64 = 0,
