@@ -53,6 +53,7 @@ test {
     _ = relaunch;
     _ = media;
     _ = @import("input_test.zig");
+    _ = @import("alert_test.zig");
     _ = @import("overlay_guard_test.zig");
     _ = @import("fullscreen_test.zig");
     _ = i18n;

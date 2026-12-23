@@ -17,6 +17,7 @@ In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs o
 | `/exit` | Exit. Queued messages are not saved |
 | `Ctrl+Z` | Suspend; `fg` returns |
 | `Ctrl+R` | Search input history: type, `Ctrl+R` or `↑` for older, `Enter` edits, `Esc` keeps your draft |
+| `Ctrl+G` | Edit the draft in `$VISUAL`, else `$EDITOR`. If neither is set, Hanu uses `nano`, or `vi` without it. The saved text becomes the draft when the editor ends; a running turn goes on. `Ctrl+_` restores the old draft |
 | `Ctrl+A` / `Ctrl+E`, `Alt+B` / `Alt+F` | Line start or end; move by word |
 | `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | Erase to line start, to line end, or a word |
 | `Ctrl+Y` / `Alt+Y`, `Ctrl+_` | Paste erased or older text; undo |

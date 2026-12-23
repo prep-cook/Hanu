@@ -13,6 +13,7 @@ const Map = std.process.Environ.Map;
 pub const memory = @import("memory.zig");
 pub const descriptors = @import("descriptors.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const threadMask = child_process.threadMask;
 pub const gitLaunch = git.launch;
 pub const GitState = git.State;
 pub const gitState = git.state;

@@ -298,6 +298,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .status = try runningStatus(arena, cfg, credential.source),
             .theme = cfg.settings.theme,
             .symbols = cfg.settings.symbols,
+            .notify = cfg.settings.notify,
             .language = cfg.settings.language.?,
             .started = &launch.started,
             .config_dir = cfg.config_dir,

@@ -67,6 +67,13 @@ pub fn title(a: A, text: []const u8) ![]const u8 {
     return a.print("\x1b]2;{s}" ++ st, .{clean(&buf, text, false)});
 }
 
+/// A desktop notification. OSC 9 carries one string, so only `dir` may be cut:
+/// `result`, which is Hanu's own text, comes last.
+pub fn notification(a: A, dir: []const u8, result: []const u8) ![]const u8 {
+    var buf: [96]u8 = undefined;
+    return a.print("\x1b]9;Hanu · {s} · {s}" ++ st, .{ clean(&buf, dir, false), result });
+}
+
 fn validHost(raw: []const u8) bool {
     if (raw.len == 0 or raw.len > 253) return false;
     for (raw) |b| if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, ".:-[]", b) == null) return false;

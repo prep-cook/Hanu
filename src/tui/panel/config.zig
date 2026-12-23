@@ -125,6 +125,7 @@ pub const Result = struct {
     version: ?[32]u8,
     palette: ?theme.Active = null,
     language: ?i18n.Language = null,
+    notify: ?@import("hanu_model").Notify = null,
     display: Display = .{},
     dir_sync_failed: bool = false,
     /// config.json as a staged request would leave it.

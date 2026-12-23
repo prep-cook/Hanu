@@ -41,7 +41,7 @@ class Full(Terminal):
 
     def restored(self, n=1):
         raw = bytes(self.raw)
-        assert self.screen.primary is None and self.screen.cursor_visible and not self.screen.mouse_modes
+        assert self.screen.primary is None and self.screen.cursor_visible and not self.screen.mouse_modes and not self.screen.focus_reports
         assert cooked(self.fd)
         history = '\n'.join(self.screen.history())
         assert PRIMARY.decode() in history and SECRET not in history, history

@@ -51,6 +51,7 @@ pub const Event = union(enum) {
     mouse: Mouse,
     keyboard,
     focus_in,
+    focus_out,
     graphics: []const u8,
     paste_start,
     paste_end,
@@ -145,6 +146,7 @@ pub const Decoder = struct {
         }
         if (mem.eql(u8, b, end)) return;
         if (mem.eql(u8, b, "\x1b[I")) return h.event(.focus_in);
+        if (mem.eql(u8, b, "\x1b[O")) return h.event(.focus_out);
         if (@import("term_proto").isStatusQuery(b)) {
             try h.event(.query);
             return;

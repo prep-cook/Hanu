@@ -50,7 +50,7 @@ test "project locks follow the schema, including collections; environment locks 
             try t.expectError(error.InvalidConfig, service.apply(service.ctx, a, .{ .action = .save, .changes = &.{.{ .key = "store", .text = "false", .original = null }} }));
         }
     }
-    try t.expectEqual(9, locks);
+    try t.expectEqual(10, locks);
 }
 
 test "interactive validation and save keep project and flag overrides above user previews" {

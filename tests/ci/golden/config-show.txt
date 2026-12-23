@@ -14,6 +14,7 @@ theme                          "moon"                               project
 language                       "en"                                 locale
 tui                            "default"                            default
 symbols                        "auto"                               default
+notify                         "auto"                               default
 transport                      "sse"                                env
 store                          false                                default
 handoff_note                   false                                default

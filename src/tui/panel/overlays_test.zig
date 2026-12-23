@@ -946,7 +946,7 @@ test "/help: headings, keys and one description column inside the margins at 120
                 rows += 1;
             }
         }
-        try t.expectEqual(@as(usize, if (full) 24 else 23), rows);
+        try t.expectEqual(@as(usize, if (full) 25 else 24), rows);
         try t.expectEqualStrings("Ctrl+B", words.help.groups[0].rows[4].key);
         // The warning in its colour, after the glyph.
         const warn = for (2..59) |y| {

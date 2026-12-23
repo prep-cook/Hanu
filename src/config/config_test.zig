@@ -1704,14 +1704,14 @@ test "effort choices retain unknown support but never override API restrictions"
     try t.expect(limited.allowedEfforts().count() == 1 and limited.allowedEfforts().contains(.low));
 }
 
-test "all ten user-only keys reject a project reset before publication" {
+test "all eleven user-only keys reject a project reset before publication" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const env = std.process.Environ.Map.init(a);
-    const names = [_][]const u8{ "providers", "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "mcp_servers", "extra_headers", "tui", "symbols", "store" };
+    const names = [_][]const u8{ "providers", "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "mcp_servers", "extra_headers", "tui", "symbols", "notify", "store" };
     var found: usize = 0;
     for (config.keys) |key| {
         if (!key.user_only) continue;

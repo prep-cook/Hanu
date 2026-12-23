@@ -11,6 +11,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const history = @import("transcript.zig");
 const symbols = @import("symbols.zig");
+const term = @import("term.zig");
 
 pub fn ttySize(tty: *v.Tty) !v.Winsize {
     var sz = try tty.getWinsize();
@@ -301,6 +302,9 @@ pub fn Frame(comptime App: type) type {
             if (vx.state.mouse) {
                 try vx.setMouseMode(w, false);
                 vx.state.mouse = false; // vaxis leaves the flag set
+                // Its reset ends focus reports too. A terminal may answer this at
+                // once, so not when the terminal goes to another program.
+                if (s.held) try w.writeAll(term.focus_set);
             }
         }
 

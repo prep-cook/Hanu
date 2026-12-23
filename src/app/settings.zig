@@ -23,7 +23,7 @@ fn group(key: Text) Panel.Group {
     if (std.mem.startsWith(u8, key, "retry.")) return .retry;
     if (std.mem.startsWith(u8, key, "background.")) return .tools;
     for ([_]Text{ "handoff_note", "skills_dirs", "mcp_servers" }) |name| if (std.mem.eql(u8, key, name)) return .tools;
-    for ([_]Text{ "theme", "symbols", "language", "tui" }) |name| if (std.mem.eql(u8, key, name)) return .appearance;
+    for ([_]Text{ "theme", "symbols", "language", "tui", "notify" }) |name| if (std.mem.eql(u8, key, name)) return .appearance;
     for ([_]Text{ "model", "context_window", "context_budget", "reasoning_effort" }) |name| if (std.mem.eql(u8, key, name)) return .model;
     return .connection;
 }
@@ -36,7 +36,7 @@ fn choices(self: *const Adapter, a: A, key: schema.Key) ![]const Text {
         for (list, names.items[0..names.len]) |*dst, *name| dst.* = try a.dupe(u8, name.text());
         return list;
     }
-    inline for (.{ .{ "language", schema.Language }, .{ "tui", schema.Display }, .{ "symbols", schema.Symbols }, .{ "transport", schema.Transport }, .{ "reasoning_effort", config.models.Effort } }) |pair| {
+    inline for (.{ .{ "language", schema.Language }, .{ "tui", schema.Display }, .{ "symbols", schema.Symbols }, .{ "notify", schema.Notify }, .{ "transport", schema.Transport }, .{ "reasoning_effort", config.models.Effort } }) |pair| {
         if (std.mem.eql(u8, key.name, pair[0])) return std.meta.fieldNames(pair[1]);
     }
     return &.{};
@@ -316,6 +316,7 @@ fn apply(ptr: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                 };
                 if (!saving and !row.pending()) continue;
                 if (row.is("language")) result.language = std.meta.stringToEnum(schema.Language, row.value).?;
+                if (row.is("notify")) result.notify = std.meta.stringToEnum(schema.Notify, row.value).?;
                 if (row.is("theme")) {
                     if (field) |name| {
                         if (!std.mem.eql(u8, name, row.value)) _ = try tui.theme.load(tmp, self.source.io, self.config_dir, name);

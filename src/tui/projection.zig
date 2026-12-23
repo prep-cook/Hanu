@@ -290,11 +290,22 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.done_msg.clearRetainingCapacity();
             if (prev != .working and st == .working) {
                 s.began = s.now();
+                if (s.alert == null) s.alert_since = s.began;
+                s.alert = null;
                 s.file_turn += 1;
                 s.turn = Turn.init(s.budget.usage.turn +| 1);
                 s.turn_start = s.calls.items.len;
             }
             if (prev == .working and st != .working) sealLast(s);
+            // Cancelling leads to idle, as does a command the user typed.
+            if (st == .blocked or (prev == .working and (st == .done or st == .@"error"))) s.alert = .{
+                .what = switch (st) {
+                    .done => .done,
+                    .blocked => .blocked,
+                    else => .failed,
+                },
+                .ms = if (prev == .working) @intCast(@max(0, s.now() - s.alert_since)) else null,
+            };
             if (st == .done) {
                 // Render the actual calls, not a rewrite of the runtime's wire message.
                 var issues: std.enums.EnumArray(Issue, usize) = .initFill(0);

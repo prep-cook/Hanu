@@ -11,7 +11,7 @@ Precedence is **command-line flags > `HANU_*` variables > `.hanu/config.json` > 
 - **Mainland China:** for Kimi or GLM, change the URL to the one your provider gives you.
 - **Model list:** if loading it fails, fix the field and press `Enter`, or press `Ctrl+S` and type the model ID.
 
-`/config` edits settings inside a session. `[` `]` switch between the User and Project files, `Enter` edits and then stages a value, `r` resets it, `Ctrl+S` reviews and `Enter` saves. `Esc` discards. `skills_dirs`, and in the User file `extra_headers` and `mcp_servers`, open as lists: `a` adds, `e` edits, `d` removes, `[` `]` reorder directories and `Ctrl+G` goes back. Header values and MCP arguments are masked on screen but saved as plaintext in `config.json`. Values set by environment variables are read-only. Language and theme apply on save, `tui` and `symbols` on the next start, everything else in the next session.
+`/config` edits settings inside a session. `[` `]` switch between the User and Project files, `Enter` edits and then stages a value, `r` resets it, `Ctrl+S` reviews and `Enter` saves. `Esc` discards. `skills_dirs`, and in the User file `extra_headers` and `mcp_servers`, open as lists: `a` adds, `e` edits, `d` removes, `[` `]` reorder directories and `Ctrl+G` goes back. Header values and MCP arguments are masked on screen but saved as plaintext in `config.json`. Values set by environment variables are read-only. Language, theme and `notify` apply on save, `tui` and `symbols` on the next start, everything else in the next session.
 
 ## Providers
 
@@ -81,6 +81,14 @@ Advisor background tasks on the top-level gateway can get a separate key: set `w
 
 **Display mode.** `tui` or `HANU_TUI`: `default` (inline) or `fullscreen`. See [`/tui`](commands.md#fullscreen-and-mouse).
 
+**Notifications.** When a turn of 10 s or more ends or needs you while the terminal is out of focus, Hanu notifies you. Set `notify` in the user config or in `/config`:
+
+| Value | Use |
+|---|---|
+| `auto` (default) | Desktop notification in Ghostty, kitty, iTerm2, WezTerm and Sumie on Linux, otherwise the terminal bell. In tmux, the bell |
+| `bell` | Terminal bell |
+| `off` | None |
+
 ## Language
 
 `language` or `HANU_LANGUAGE`: `en`, `zh-TW` or `zh-CN`. Unset, Hanu follows `LC_ALL`, `LC_MESSAGES`, then `LANG`. The Linux console is always English, as are headless and CLI output.
@@ -127,7 +135,7 @@ hanu mcp call notes echo '{"text":"hello"}'
 
 ## Project files and trust
 
-Hanu loads `.hanu/config.json` from the launch directory without asking, and Bash runs as you with no approval prompt or sandbox. Project config cannot set the gateway, keys, headers, providers, MCP servers, `store`, `tui` or `symbols`, but it can change `skills_dirs`. Check unfamiliar projects before giving them credentials. See [trust boundary](../design/5.1-config.md#trust-boundary).
+Hanu loads `.hanu/config.json` from the launch directory without asking, and Bash runs as you with no approval prompt or sandbox. Project config cannot set the gateway, keys, headers, providers, MCP servers, `store`, `tui`, `symbols` or `notify`, but it can change `skills_dirs`. Check unfamiliar projects before giving them credentials. See [trust boundary](../design/5.1-config.md#trust-boundary).
 
 In the agent role, Hanu also adds the nearest `AGENTS.md` (up to 32 KiB, no higher than the Git worktree root) to the prompt.
 

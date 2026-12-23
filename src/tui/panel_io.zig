@@ -303,6 +303,7 @@ pub fn PanelIO(comptime App: type) type {
             if (req.action == .save and data.partial.len == 0) {
                 if (data.palette) |active| s.view.ui.active = active;
                 if (data.language) |lang| s.view.lang = lang;
+                if (data.notify) |mode| s.alerts = mode;
                 s.display = data.display;
             }
             c.accept(ar, req, data);

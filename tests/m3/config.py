@@ -29,7 +29,7 @@ def main():
         see(term, 'Source     flag')
         keys(b'\r\x13', 'No pending changes')
         assert user.read_bytes() == user_before
-        keys(END, 'Applies on next start')
+        keys(END + UP, 'Applies on next start')
         keys(HOME + b']', 'User only')
         keys(b'\r' + DOWN * 8 + b'\r', 'Enter stage')
         keys(b']\r', 'Pending: 1')  # ws -> sse
@@ -56,8 +56,8 @@ def main():
         del expected['model']
         assert json.loads(path.read_bytes()) == expected
         keys(END + b'\r', 'User only')
-        keys(UP * 9 + b'r\r', 'HANU_HANDOFF_NOTE')
-        keys(HOME + b'[' + END + UP + b'\r]\r\x13\r', 'Saved')
+        keys(UP * 10 + b'r\r', 'HANU_HANDOFF_NOTE')
+        keys(HOME + b'[' + END + UP * 2 + b'\r]\r\x13\r', 'Saved')
         assert json.loads(user.read_bytes()) == dict(base_url=lab.base_url, tui='fullscreen')
         keys(UP + b'\r]', '繁體中文')
         keys(b'\t\x1b[Z\x07', 'Write to: User')
@@ -71,7 +71,7 @@ def main():
         see(term, 'Display mode: inline · set to fullscreen (config.json)')
         term.submit('/config', None)
         see(term, 'Write to: User')
-        keys(END + UP * 2 + b'\r]\r\x13\r', '已儲存')
+        keys(END + UP * 3 + b'\r]\r\x13\r', '已儲存')
         close(term, '傳訊息給 Hanu')
         term.submit('/status', None)
         see(term, '狀態 · 設定 · 用量 · 統計')
