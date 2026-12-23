@@ -957,6 +957,7 @@ test "reader returns to the identical find match and fold in fullscreen or inlin
         var tmp = try readerFile(&c, "notes", "note\n");
         defer tmp.cleanup();
         c.app.view.ui.fullscreen = full;
+        c.width = 140;
         try c.twoGroups();
         if (full) try c.click("Ran 2 shell commands");
         try c.update(.{ .answer = "See ./notes" });
@@ -966,6 +967,7 @@ test "reader returns to the identical find match and fold in fullscreen or inlin
         const before = vp.*;
         const at = c.find("./notes").?;
         try c.click("./notes");
+        try t.expect(c.app.view.ui.pane == null);
         try c.send("/note\rq");
         try t.expect(c.app.overlay.? == .transcript);
         try t.expectEqualDeep(before.anchor, vp.anchor);
@@ -1078,4 +1080,177 @@ test "reader opens empty files and the last valid line of a long one" {
     try t.expect(c.find("80/80") != null and c.find("line 80") != null);
     try c.send("/line 11\r");
     try t.expect(c.find("11/80") != null and c.find("line 11") != null);
+}
+
+fn repeated(comptime text: []const u8, comptime n: usize) [text.len * n]u8 {
+    return @bitCast(@as([n][text.len]u8, @splat(text[0..text.len].*)));
+}
+
+test "reader pane keeps both positions, the search and marks across 120 and 121 columns" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "notes", &(repeated("a\n", 30) ++ "needle\n".* ++ repeated("b\n", 40)));
+    defer tmp.cleanup();
+    c.width = 120;
+    try fill(&c, 60);
+    try c.update(.{ .answer = "See ./notes" });
+    try projection.appendFiles(&c.app.view, .{ .files = &.{.{ .status = .M, .path = "notes", .hunks = "@@ -31 +31 @@\n-before\n+needle\n", .added = 1 }} });
+    try c.paint();
+    try c.mouse(64, 5, 8, false);
+    const top = try c.line(0);
+    try t.expect(c.app.view.ui.chat.anchor != null and top.len > 0);
+    try c.click("./notes");
+    try c.send("/needle\r");
+    const hit = c.app.overlay.?.reader.text.find.hit.?;
+    try tmp.dir.deleteFile(t.io, "notes");
+    for (0..2) |_| {
+        try t.expect(c.find("Tab chat") == null);
+        try t.expectEqual(hit, c.app.overlay.?.reader.text.find.hit.?);
+        try t.expectEqual(2, c.find("31 + needle").?.y);
+        c.width = 121;
+        try c.paint();
+        try t.expectEqual(hit, c.app.view.ui.pane.?.file.text.find.hit.?);
+        try t.expectEqual(2, c.find("31 + needle").?.y);
+        try t.expectEqual(63, c.app.view.ui.chat.selection.port.width);
+        try t.expect(std.mem.startsWith(u8, try c.line(0), top));
+        try t.expect(c.find("Tab chat") != null);
+        c.width = 120;
+        try c.paint();
+    }
+    try c.send("q");
+    try t.expectEqualStrings(top, try c.line(0));
+}
+
+test "reader pane routes keys, paste, completion, panel shortcuts and clicks by focus" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "first", "red\n");
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "second", .data = "blue\n" });
+    c.width = 140;
+    try c.update(.{ .answer = "See ./first and ./second" });
+    try c.paint();
+    try c.click("./first");
+    try c.send("x\x1b[200~abc");
+    // The draft takes no part of it, so an empty paste cannot attach the clipboard's picture.
+    try t.expect(c.app.editor.paste == null);
+    try c.send("\x1b[201~");
+    try t.expect(!c.vx.screen.cursor_vis and c.find("Tab reader") == null);
+    try t.expectEqualStrings("", c.app.editor.bytes.items);
+    try c.send("\x0f");
+    try t.expect(c.app.overlay.? == .transcript and c.find("← back") == null);
+    try c.send("q");
+    try c.click("Tab chat");
+    try c.send("q\x1b[200~abc\x1b[201~");
+    try t.expectEqualStrings("qabc", c.app.editor.bytes.items);
+    try t.expect(c.vx.screen.cursor_vis and c.vx.screen.cursor.col < 77 and c.find("Tab chat") == null);
+    try c.send("\x1b");
+    try c.app.decoder.expire(&c.app);
+    try c.paint();
+    try t.expect(c.app.view.ui.pane != null);
+    try c.click("Tab reader");
+    try c.send("\x03");
+    try t.expectEqualStrings("", c.app.editor.bytes.items);
+    try c.click("See");
+    try c.send("/hel\t");
+    try t.expectEqualStrings("/help", c.app.editor.bytes.items);
+    try c.send("\x15/tui f\t");
+    try t.expectEqualStrings("/tui fullscreen", c.app.editor.bytes.items);
+    try c.send("\x15\x0f");
+    try t.expect(c.app.overlay.? == .transcript and c.find("← back") == null);
+    try c.send("q");
+    try t.expect(c.find("Tab reader") != null and c.find("1   red") != null);
+    try c.click("./second");
+    try t.expect(c.find("1   blue") != null and c.find("1   red") == null and !c.vx.screen.cursor_vis);
+    try c.send("\tdraft");
+    try c.click("blue");
+    try c.send("zq");
+    try t.expect(c.app.view.ui.pane == null);
+    try t.expectEqualStrings("draft", c.app.editor.bytes.items);
+    try c.click("./first");
+    try c.send("\x1b");
+    try c.app.decoder.expire(&c.app);
+    try c.paint();
+    try t.expect(c.app.view.ui.pane == null);
+    try c.click("./first");
+    try c.send("/red\t");
+    try t.expect(c.find("Tab reader") != null);
+    try c.click("back");
+    try t.expect(c.app.view.ui.pane == null);
+}
+
+test "reader pane scrolls under the pointer and copies only where the drag started" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "notes", &repeated("file text\n", 50));
+    defer tmp.cleanup();
+    c.width = 140;
+    try fill(&c, 60);
+    try c.send("/open notes\r");
+    const pane = &c.app.view.ui.pane.?;
+    try Frame.ensureTranscript(&c.app);
+    try t.expectEqual(77, c.app.view.ui.chat.selection.port.width);
+    const p = &c.app.view.ui.chat.selection.port;
+    const bottom = p.top;
+    try c.mouse(64, 5, 5, false);
+    try t.expectEqual(bottom - 3, p.top);
+    try t.expect(!pane.chat_focused and pane.file.text.top == 0);
+    const row = c.find("row 050").?;
+    try c.mouse(0, row.x, row.y, false);
+    try c.mouse(32, 100, row.y, false);
+    try t.expectEqualStrings("row 050 word", try release(&c, 100, row.y));
+    try c.mouse(65, 100, 5, false);
+    try t.expect(pane.chat_focused and pane.file.text.top == 3);
+    try t.expect(c.find("End ↓") != null and c.find("Tab reader") != null);
+    try t.expectEqual(bottom - 3, p.top);
+    const file = c.find("file text").?;
+    try c.mouse(0, file.x + 3, file.y + 1, false);
+    try c.mouse(32, 5, file.y + 1, false);
+    try t.expectEqualStrings("file", try release(&c, 5, file.y + 1));
+    try t.expect(!pane.chat_focused);
+}
+
+test "reader pane leaves a border and a gap beside wide glyphs as a turn streams" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "notes", &repeated("界", 64));
+    defer tmp.cleanup();
+    c.width = 140;
+    try fill(&c, 60);
+    try c.update(.{ .text = "See ./notes\n" });
+    try c.paint();
+    c.app.worker = .{ .any_future = null, .result = {} };
+    defer c.app.worker = null;
+    try c.click("./notes");
+    try c.update(.{ .text = &(repeated("界", 96) ++ "\nstreamed".*) });
+    try c.paint();
+    try t.expect(c.find("streamed").?.x < 77);
+    const w = c.vx.window();
+    for (0..rows) |i| {
+        const y: u16 = @intCast(i);
+        const line = w.readCell(77, y).?;
+        try t.expectEqualStrings("│", line.char.grapheme);
+        try t.expect(line.style.fg.eql(c.app.view.palette().border));
+        try t.expect(w.readCell(76, y).?.char.width <= 1);
+        try t.expect(std.mem.trim(u8, w.readCell(78, y).?.char.grapheme, " ").len == 0);
+    }
+    try t.expectEqualStrings("界", w.readCell(85, 2).?.char.grapheme);
+}
+
+test "reader stays a full page in wide inline mode" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "notes", "one\ntwo\n");
+    defer tmp.cleanup();
+    c.app.view.ui.fullscreen = false;
+    c.width = 140;
+    try c.send("/open notes\r");
+    try t.expect(c.app.view.ui.pane == null and c.app.overlay.? == .reader);
+    try t.expectEqualStrings("  1   one", try c.line(2));
+    try t.expect(c.find("Tab chat") == null);
 }

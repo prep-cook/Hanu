@@ -147,6 +147,7 @@ ui: struct {
     /// painted cells: the /resume preview's links stay readable after it closes.
     borrowed_links: ?*Doc.LinkPool = null,
     fullscreen: bool = false,
+    pane: ?struct { file: @import("panel/reader.zig"), chat_focused: bool = false } = null,
     chat: Viewport = .{ .surface = .chat },
     transcript: Viewport = .{ .surface = .transcript },
     progress: Viewport = .{ .surface = .progress },
@@ -182,7 +183,21 @@ pub const DockTasks = [4]?rt.TaskView;
 
 pub const Asked = @FieldType(rt.Command, "bg");
 
+pub fn closePane(s: *View) void {
+    if (s.ui.pane) |*p| p.file.deinit(s.a);
+    s.ui.pane = null;
+}
+
+pub const pane_min = 121;
+
+pub fn chatCols(s: *const View, cols: u16) u16 {
+    if (s.ui.pane == null or cols < pane_min) return cols;
+    // Reserve the divider, a space and at least 56 columns for the file.
+    return @min(cols - 58, @as(u32, cols) * 55 / 100);
+}
+
 pub fn deinit(s: *View) void {
+    s.closePane();
     s.clearHistory();
     s.ui.link_pool.deinit(s.a);
     s.session_name.deinit(s.a);

@@ -93,6 +93,11 @@ pub fn separator(pal: *const Palette, w: v.Window, y: u16, x: u16, bg: v.Color) 
     return pal.write(w, y, x, glyph.sep, .{ .fg = pal.muted, .bg = bg });
 }
 
+pub fn paneDivider(pal: *const Palette, gap: v.Window) void {
+    pal.canvas(gap);
+    for (0..gap.height) |y| _ = pal.write(gap, @intCast(y), 0, glyph.gutter, .{ .fg = pal.border });
+}
+
 /// A full-width rule, with an optional key hint flush right on it.
 pub fn rule(pal: *const Palette, w: v.Window, y: u16, color: v.Color, hint: []const []const u8) void {
     pal.fill(w, y, 0, w.width, glyph.rule, .{ .fg = color });

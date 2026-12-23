@@ -105,7 +105,7 @@ pub fn Frame(comptime App: type) type {
             var frame = std.heap.ArenaAllocator.init(s.a);
             defer frame.deinit();
             const a = frame.allocator();
-            const o = if (s.overlay) |*overlay| overlay else return chrome.ensureChat(view, a, size.cols, size.rows, &s.editor);
+            const o = if (s.overlay) |*overlay| overlay else return chrome.ensureChat(view, a, view.chatCols(size.cols), size.rows, &s.editor);
             const vp = &view.ui.transcript;
             const port = vp.selection.port;
             const height = history.bodyHeight(size.rows);
@@ -127,6 +127,7 @@ pub fn Frame(comptime App: type) type {
         pub fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !void {
             try s.view.syncUi();
             const vx = s.terminal;
+            s.fitReader(cols);
             const modal = fullWindow(s);
             // A bottom panel, /model, /effort or /resume, takes the mouse while open.
             const bottom = panel(s) != null;
@@ -155,7 +156,17 @@ pub fn Frame(comptime App: type) type {
                     if (chat) if (s.hits) |hits| {
                         s.view.ui.hits = hits.begin(vx.window(), s.opened.load(.monotonic));
                     };
-                    try chrome.render(&s.view, a, vx.window(), &s.editor);
+                    const win = vx.window();
+                    if (chat and s.view.ui.pane != null) {
+                        const pane = &s.view.ui.pane.?;
+                        const width = s.view.chatCols(cols);
+                        const pal = s.view.palette();
+                        @import("ui.zig").paneDivider(pal, win.child(.{ .x_off = width, .width = 2 }));
+                        const file = &pane.file;
+                        try file.text.render(&s.view, a, win.child(.{ .x_off = width + 2 }), pal, .{ .title = "", .reader = file });
+                        try chrome.render(&s.view, a, win.child(.{ .width = width }), &s.editor);
+                        if (!pane.chat_focused) win.hideCursor();
+                    } else try chrome.render(&s.view, a, win, &s.editor);
                     if (bottom) if (s.hits) |hits| {
                         s.view.ui.hits = hits.begin(vx.window(), s.opened.load(.monotonic));
                     };

@@ -575,6 +575,8 @@ pub const strings: Strings = .{
         .warning = "/rewind, /branch, and /clear do not revert workspace files or Git",
     },
     .viewer = .{
+        .to_chat = "Tab chat",
+        .to_reader = "Tab reader",
         .reader_back = "back",
         .changed = "File changed after this turn",
         .click_open = "click to open",

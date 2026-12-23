@@ -60,11 +60,13 @@ pub fn PanelIO(comptime App: type) type {
                 for (b.files.?.list.items) |f| if (std.mem.eql(u8, rel, f.raw)) snapshot.reader.mark(snapshot.raw, f.patch);
             };
             const transcript = s.overlay != null;
-            if (busy) history.pin(ui, if (transcript) &ui.ui.transcript else &ui.ui.chat);
+            ui.closePane();
             snapshot.reader.transcript = transcript;
             ui.clearFeedback();
             _ = s.opened.fetchAdd(1, .monotonic);
             s.overlay = .{ .reader = snapshot.reader };
+            if (ui.ui.fullscreen) s.fitReader(s.terminal.screen.width);
+            if (busy and s.overlay != null) history.pin(ui, if (transcript) &ui.ui.transcript else &ui.ui.chat);
         }
 
         /// Read the plan file outside `view.mutex`, then update `view.todo` under it.

@@ -59,7 +59,11 @@ In fullscreen chat or the expanded transcript, click an underlined path in an an
 
 `/open` tries the launch directory first, then the Git worktree root. It also accepts absolute paths, `~/`, spaces and symbolic links. The file must be UTF-8 text without NUL bytes, at most 1 MiB before and after tab expansion.
 
-Press `/` to search, `n` or `N` for the next or previous match and `Esc` to return. Reopen the file to see later changes.
+In fullscreen chat, a window at least 121 columns wide shows the file on the right. You can send messages and watch the reply on the left. Click another path to read a different file. A narrower window shows just the file. Resizing keeps your place on both sides.
+
+The reader has focus when it opens. Click either side or press `Tab` to switch focus. In chat, `Tab` still completes commands. The wheel scrolls the side under the pointer. Drag to copy text from one side only.
+
+In the reader, press `/` to search and `n` or `N` for the next or previous match. Press `Esc` to cancel the search prompt. To close the reader, click `← back` or press `Esc` or `q` with the reader focused. Reopen the file to see later changes.
 
 ## Switch model or provider
 
@@ -112,7 +116,8 @@ In fullscreen:
 | Key or mouse | Effect |
 |---|---|
 | Wheel, `PgUp`, `PgDn` | Scroll; on an empty draft `Home` goes to the start and `End` follows new output |
-| `Ctrl+O`, click a command group | Open or close the group |
+| Click a command group | Open or close the group |
+| `Ctrl+O` | Open the full transcript if the reader pane is open. Otherwise toggle a visible command group |
 | `Ctrl+F` | Find: `Enter` goes to a match, `n`/`N` next or previous, `Esc` returns. `Ctrl+T` there shows or hides thinking |
 | Click a key hint | Same as pressing the key |
 | Click a command in the `/` list | Complete it without running it |

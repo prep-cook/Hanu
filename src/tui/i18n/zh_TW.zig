@@ -589,6 +589,8 @@ pub const strings: Strings = .{
         .warning = "/rewind、/branch 與 /clear 不會還原工作區檔案或 Git",
     },
     .viewer = .{
+        .to_chat = "Tab 對話",
+        .to_reader = "Tab 閱讀器",
         .reader_back = "返回",
         .changed = "本輪結束後檔案有變更",
         .click_open = "點擊開啟",
