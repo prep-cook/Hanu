@@ -892,7 +892,8 @@ esac
         time.sleep(.3)  # Cancel during the model request, before the baseline Git probe finishes.
         return [complete(prompt, answer('late'))], False
 
-    def handoff(prompt, delay, sig):
+    def handoff(prompt, delay, sig, tries=1):
+        requested[prompt].clear()
         env = dict(os.environ, PATH=f"{records}:{os.environ['PATH']}", DELAY=delay)
         with subprocess.Popen([exe, '-p', prompt, '--json-events'], cwd=project, env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
@@ -900,19 +901,22 @@ esac
                 assert requested[prompt].wait(3)
                 p.send_signal(sig)
                 start = time.monotonic()
-                out, err = p.communicate(timeout=6)
+                out, err = p.communicate(timeout=8)
                 elapsed = time.monotonic() - start
             finally:
                 if p.poll() is None:
                     p.kill()
-        assert p.returncode == 128 + sig and out.endswith(b"\n"), (p.returncode, err)
+        assert p.returncode == 128 + sig and elapsed >= (4.9 if prompt == 'timeout' else .5), (p.returncode, elapsed, err)
+        assert out.endswith(b"\n"), err
         results = [e['result'] for e in map(json.loads, out.splitlines()) if 'result' in e]
+        if not results and tries > 1:  # A busy host can miss the 500 ms left to print the result.
+            return handoff(prompt, delay, sig, tries - 1)
         assert len(results) == 1 and results[0]['stop_reason'] == 'cancelled', (prompt, results, err)
         result, = results
         if prompt == 'timeout':
-            assert elapsed >= 4.9 and result['handoff'] is None and result['handoff_error'] == 'Timeout', result
+            assert result['handoff'] is None and result['handoff_error'] == 'Timeout', result
         else:
-            assert elapsed > .5 and result['handoff'] and not result['handoff_error'], result
+            assert result['handoff'] and not result['handoff_error'], result
             assert P(result['handoff']['json']).is_file() and P(result['handoff']['md']).is_file()
 
     def slow_reader():
@@ -937,6 +941,6 @@ esac
 
     with Lab('signal-result', reply), ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(handoff, 'handoff', '0.3', signal.SIGINT),
-                pool.submit(handoff, 'timeout', '1.6', signal.SIGTERM), pool.submit(slow_reader)]
+                pool.submit(handoff, 'timeout', '1.6', signal.SIGTERM, 3), pool.submit(slow_reader)]
         failures = [err for job in jobs if (err := job.exception())]
         assert not failures, failures

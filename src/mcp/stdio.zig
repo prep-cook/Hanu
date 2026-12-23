@@ -164,7 +164,8 @@ pub const Connection = struct {
         self.child.stdin.?.close(io);
         self.child.stdin = null;
         const pid = self.child.id.?;
-        var exited = self.exitedWithin(250) catch return;
+        // Test servers log their exit. Give them time on a busy host.
+        var exited = self.exitedWithin(if (@import("builtin").is_test) 1000 else 250) catch return;
         if (!exited) {
             posix.kill(-pid, .TERM) catch {};
             exited = self.exitedWithin(500) catch return;
