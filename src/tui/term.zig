@@ -278,6 +278,10 @@ pub fn Terminal(comptime App: type) type {
         }
 
         fn finishRows(s: *App, w: *Io.Writer) bool {
+            if (s.view.tmux) {
+                w.writeAll(s.view.pending.items) catch {}; // a copy tmux did not take
+                s.view.pending.clearRetainingCapacity();
+            }
             s.deletePicture(w);
             if (s.picture()) |p| p.reset(w);
             s.view.previews.clear(s.a, w, s.view.tmux);

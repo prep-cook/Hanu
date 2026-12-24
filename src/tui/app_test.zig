@@ -1037,6 +1037,67 @@ test "Ctrl-click reads stable painted links across view, overlay, frame reset an
     try t.expectEqualStrings("", w.readCell(10, 10).?.link.uri);
 }
 
+test "inside tmux the newest copy goes to load-buffer, or to OSC 52 when tmux fails" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("OUT", dir);
+    try env.put("PATH", dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tmux", .data = "#!/bin/sh\necho \"$*\" >>\"$OUT/args\"\n[ -e \"$OUT/fail\" ] && exit 1\n/bin/cat >>\"$OUT/got\"\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    var engine: rt = undefined;
+    engine.base = &env;
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    s.view.tmux = true;
+    const large = try a.alloc(u8, proto.max_clipboard + 1);
+    defer a.free(large);
+    @memset(large, 'x');
+    try t.expectError(error.ClipboardTooLarge, s.view.enqueueCopy(large));
+
+    try s.view.enqueueCopy("older ");
+    try s.view.enqueueCopy("first ");
+    {
+        try s.view.mutex.lock(t.io);
+        defer s.view.mutex.unlock(t.io);
+        Opener.startCopy(&s);
+        // One waits while tmux has another.
+        try s.view.enqueueCopy(large[1..]);
+        Opener.startCopy(&s);
+        try t.expect(s.copying and s.view.tmux_copy != null);
+    }
+    Opener.finishCopies(&s);
+    const got = try tmp.dir.readFileAlloc(t.io, "got", a, .unlimited);
+    defer a.free(got);
+    try t.expect(std.mem.startsWith(u8, got, "first x") and got.len == "first ".len + proto.max_clipboard);
+    const args = try tmp.dir.readFileAlloc(t.io, "args", a, .unlimited);
+    defer a.free(args);
+    try t.expectEqualStrings("load-buffer -w -\nload-buffer -w -\n", args);
+    try t.expectEqual(0, s.view.pending.items.len);
+
+    // Refused without reading its input, then not found at all.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "fail", .data = "" });
+    for (0..2) |_| {
+        try s.view.enqueueCopy(large[1..]);
+        {
+            try s.view.mutex.lock(t.io);
+            defer s.view.mutex.unlock(t.io);
+            Opener.startCopy(&s);
+            try s.view.enqueueCopy("newer");
+        }
+        Opener.finishCopies(&s);
+        const record = try proto.clipboard(a, "newer");
+        defer a.free(record);
+        try t.expectEqualStrings(record, s.view.pending.items);
+        s.view.pending.clearRetainingCapacity();
+        try env.put("PATH", "relative");
+    }
+}
+
 test "local copy completes, chooses last complete fence or raw Bash, rejects oversize and misses" {
     const t = std.testing;
     var s = testApp(undefined);

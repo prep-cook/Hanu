@@ -93,6 +93,8 @@ alert: ?@import("alert.zig") = null,
 /// When the first of the turns that followed one another at once began.
 alert_since: i64 = 0,
 pending: Bytes = .empty,
+/// Inside tmux: the newest copy, until the TTY hands it to `tmux load-buffer`.
+tmux_copy: ?[]const u8 = null,
 previews: @import("previews.zig") = .{},
 hint: Bytes = .empty,
 prompt: ?Prompt = null,
@@ -209,6 +211,7 @@ pub fn deinit(s: *View) void {
     s.previews.deinit(s.a);
     s.ui.link_pool.deinit(s.a);
     s.session_name.deinit(s.a);
+    if (s.tmux_copy) |text| s.a.free(text);
     s.feedback.deinit(s.a);
     s.blocks.deinit(s.a);
     s.calls.deinit(s.a);
@@ -337,6 +340,14 @@ pub fn showFeedback(s: *View, text: []const u8) !void {
 }
 
 pub fn enqueueCopy(s: *View, text: []const u8) !void {
+    if (!s.tmux) return s.enqueueOsc52(text);
+    if (text.len > proto.max_clipboard) return error.ClipboardTooLarge;
+    const owned = try s.a.dupe(u8, text);
+    if (s.tmux_copy) |older| s.a.free(older);
+    s.tmux_copy = owned;
+}
+
+pub fn enqueueOsc52(s: *View, text: []const u8) !void {
     const record = try proto.clipboard(s.a, text);
     defer s.a.free(record);
     try s.pending.appendSlice(s.a, record);

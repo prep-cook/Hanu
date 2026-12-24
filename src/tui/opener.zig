@@ -1,4 +1,4 @@
-//! Overlay mouse input and bounded, shell-free link opening.
+//! Overlay mouse input, bounded, shell-free link opening and copying through tmux.
 
 const std = @import("std");
 const proto = @import("term_proto");
@@ -31,26 +31,29 @@ pub fn Opener(comptime App: type) type {
             try s.view.showFeedback(if (remote) s.view.words().link_remote else s.view.words().link_fallback);
         }
 
-        fn spawnOpener(s: *App, uri: []const u8) !std.process.Child {
+        fn spawn(s: *App, name: []const u8, args: []const []const u8, stdin: std.process.SpawnOptions.StdIo) !std.process.Child {
             // Never search the (possibly tool-changed) cwd, or pass the provider key.
             var paths = std.mem.splitScalar(u8, s.engine.base.get("PATH") orelse "", ':');
             while (paths.next()) |dir| {
                 if (!Io.Dir.path.isAbsolute(dir)) continue;
                 var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-                const exe = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, desktop.opener }) catch continue;
+                const exe = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch continue;
                 Io.Dir.accessAbsolute(s.io, exe, .{ .execute = true }) catch |err| switch (err) {
                     error.Canceled => return err,
                     else => continue,
                 };
+                var argv: [4][]const u8 = undefined;
+                argv[0] = exe;
+                @memcpy(argv[1..][0..args.len], args);
                 return std.process.spawn(s.io, .{
-                    .argv = &.{ exe, uri },
+                    .argv = argv[0 .. args.len + 1],
                     .environ_map = s.engine.base,
-                    .stdin = .ignore,
+                    .stdin = stdin,
                     .stdout = .ignore,
                     .stderr = .ignore,
                 }) catch |err| {
                     // Zig 0.17 on Linux returns exec failure without the forked PID.
-                    // Reap only this opener task's child, never a runtime worker's Bash.
+                    // Reap only this task's child, never a runtime worker's Bash.
                     if (desktop.linux) {
                         const linux = std.os.linux;
                         const nothread = 0x20000000; // __WNOTHREAD
@@ -61,6 +64,19 @@ pub fn Opener(comptime App: type) type {
                 };
             }
             return error.FileNotFound;
+        }
+
+        fn succeeded(s: *App, child: std.process.Child) bool {
+            // Threaded.wait invalidates its handle even on cancellation. Retain the
+            // original for uncancelable cleanup if the wait was interrupted.
+            var original = child;
+            var waiter = child;
+            const term = waiter.wait(s.io) catch {
+                std.posix.kill(child.id.?, .KILL) catch {};
+                original.kill(s.io);
+                return false;
+            };
+            return term.success();
         }
 
         /// The URI is interned until after stop joins this group. Only the TTY owner
@@ -79,17 +95,66 @@ pub fn Opener(comptime App: type) type {
                     s.wake();
                 }
             }
-            var child = spawnOpener(s, uri) catch return;
-            result = false;
-            // Threaded.wait invalidates its handle even on cancellation. Retain the
-            // original for uncancelable cleanup if shutdown interrupted the wait.
-            var waiter = child;
-            const term = waiter.wait(s.io) catch {
-                std.posix.kill(child.id.?, .KILL) catch {};
-                child.kill(s.io);
-                return;
-            };
-            result = term == .exited and term.exited == 0;
+            const child = spawn(s, desktop.opener, &.{uri}, .ignore) catch return;
+            result = succeeded(s, child);
+        }
+
+        /// Under view.mutex: hand the waiting copy to tmux, one at a time.
+        pub fn startCopy(s: *App) void {
+            if (s.copying) return;
+            const text = s.view.tmux_copy orelse return;
+            s.view.tmux_copy = null;
+            s.copies.concurrent(s.io, copyTask, .{ s, text }) catch return copied(s, text, false);
+            s.copying = true;
+        }
+
+        /// Before the terminal is released: every copy reaches tmux or `pending`.
+        pub fn finishCopies(s: *App) void {
+            s.copies.await(s.io) catch {};
+            {
+                s.view.mutex.lockUncancelable(s.io);
+                defer s.view.mutex.unlock(s.io);
+                startCopy(s);
+            }
+            s.copies.await(s.io) catch {};
+        }
+
+        fn copyTask(s: *App, text: []const u8) void {
+            const ok = tmuxCopy(s, text);
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.copying = false;
+            copied(s, text, ok);
+        }
+
+        /// Without tmux, send OSC 52, unless a newer copy is waiting.
+        fn copied(s: *App, text: []const u8, ok: bool) void {
+            defer s.a.free(text);
+            if (!ok and s.view.tmux_copy == null) s.view.enqueueOsc52(text) catch {};
+            s.wake();
+        }
+
+        fn tmuxCopy(s: *App, text: []const u8) bool {
+            const Race = union(enum) { loaded: bool, timeout: Io.Cancelable!void };
+            var buf: [2]Race = undefined;
+            var race = Io.Select(Race).init(s.io, &buf);
+            // Cancelling kills and reaps a tmux that is late.
+            defer race.cancelDiscard();
+            race.concurrent(.timeout, Io.sleep, .{ s.io, .fromSeconds(2), .awake }) catch return false;
+            race.concurrent(.loaded, loadBuffer, .{ s, text }) catch return false;
+            const first = race.await() catch return false;
+            return first == .loaded and first.loaded;
+        }
+
+        /// `-w` (tmux 3.2) also sets the outer terminal's clipboard, which tmux
+        /// by default refuses to a program's own OSC 52.
+        fn loadBuffer(s: *App, text: []const u8) bool {
+            var child = spawn(s, "tmux", &.{ "load-buffer", "-w", "-" }, .pipe) catch return false;
+            const written = if (child.stdin.?.writeStreamingAll(s.io, text)) true else |_| false;
+            child.stdin.?.close(s.io);
+            child.stdin = null;
+            if (!written) std.posix.kill(child.id.?, .KILL) catch {};
+            return succeeded(s, child) and written;
         }
 
         pub fn mouseEvent(s: *App, mouse: framing.Mouse) !void {

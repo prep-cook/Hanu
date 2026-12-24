@@ -75,6 +75,9 @@ window_asked: ?u32 = null,
 /// posts it again, and only while Progress still asks for it.
 window_refused: ?u32 = null,
 openers: Io.Group = .init,
+/// The copy tmux is taking.
+copies: Io.Group = .init,
+copying: bool = false, // protected by view.mutex
 /// /export files being written. Shutdown waits for them.
 exports: Io.Group = .init,
 /// Pasted files or the clipboard, being read.
@@ -155,6 +158,7 @@ pub fn wake(s: *App) void {
 
 /// Return the terminal before any worker or background joins; serve prints late receipts.
 pub fn shutdown(s: *App) void {
+    Opener.finishCopies(s);
     _ = Terminal.signaled(s); // a SIGHUP since the loop ended
     Terminal.release(s);
     External.stop(s);
@@ -716,6 +720,7 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
         try w.flush();
         s.view.pending.clearRetainingCapacity();
     }
+    Opener.startCopy(s);
     if (s.picture()) |p| try p.prepare(s.a, w, size, s.view.tmux);
     s.view.previews.resize(size);
     try Frame.paint(s, frame.allocator(), w, size.rows, size.cols, caret);
@@ -1106,7 +1111,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .host = host,
             .ui = .{ .active = active, .fullscreen = fullscreen },
             .lang = prefs.language,
-            .tmux = base.get("TMUX") != null,
+            .tmux = if (base.get("TMUX")) |value| value.len != 0 else false,
             .zone = if (zone) |*z| z else null,
             .twelve_hour = Turn.timeLocale(gpa, io, base),
             .reduced_motion = set == .nerd or if (base.get("NO_MOTION")) |value| value.len != 0 else false,
