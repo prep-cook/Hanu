@@ -344,7 +344,8 @@ pub fn callFromValue(a: A, call_id: ?[]const u8, name: ?[]const u8, value: std.j
     if (id.len == 0 or id.len > 256 or !eq(u8, name orelse "", "bash")) return error.InvalidCall;
     if (value != .object) return error.InvalidArguments;
     if (value.object.get("description")) |d| if (d != .string) return error.InvalidArguments;
-    var command = try std.json.parseFromValueLeaky(m.CommandSpec, a, value, .{});
+    // Some models add keys although the schema forbids them.
+    var command = try std.json.parseFromValueLeaky(m.CommandSpec, a, value, .{ .ignore_unknown_fields = true });
     if (command.description) |text| command.description = try cleanDescription(a, text);
     if (command.timeout_s == 0 or command.timeout_s > 86400 or std.mem.findScalar(u8, command.command, 0) != null) return error.InvalidArguments;
     if (command.cwd) |p| if (p.len == 0 or std.mem.findScalar(u8, p, 0) != null) return error.InvalidArguments;

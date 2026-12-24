@@ -35,7 +35,7 @@ An `incomplete` response drops its staged user messages and answer from model co
 
 ### From preview to commit
 
-1. Sealed calls remain previews until Responses validates `response.completed` or Chat receives a valid `tool_calls` finish followed by `[DONE]`. Messages requires `tool_use` followed by `message_stop`. Run Bash calls sequentially. Persist each intent before spawn.
+1. Sealed calls remain previews until Responses validates `response.completed` or Chat receives a valid `tool_calls` finish followed by `[DONE]`. Messages requires `tool_use` followed by `message_stop`. Ignore argument names that the Bash schema does not define. Run Bash calls sequentially. Persist each intent before spawn.
 2. Replace drafts atomically. After all results return, L0 checks row kinds, closed turns, ordered outputs and unique call IDs. No ID may collide with this batch. Assistant rows may use `opaque_ref` (one) or `opaque_refs` (many), never both. Each reference must be the full 64-hex-character SHA-256 of a private replay blob authorized by an ancestor.
 3. Before changing in-memory nodes or appending to the log, check the final projection with the current message, model turn and tool results. Put a valid `context_edit` first in the same batch.
 4. If the draft fails validation or the append exceeds the [projection limit](6-invariants.md#61-resource-limits), try to save the draft as read to `working/context.jsonl.rejected`. Restore the original baseline and commit the turn there. Attach the rejection diagnostic to the last tool result if it fits.

@@ -39,7 +39,7 @@
 
 ### 从预览到提交
 
-1. 已封口的调用仍是预览，直到 Responses 校验 `response.completed`，或 Chat 收到有效的 `tool_calls` 结束事件并随后收到 `[DONE]`。Messages 要求 `tool_use` 之后收到 `message_stop`。按顺序运行 Bash 调用。每次启动前持久化其 intent。
+1. 已封口的调用仍是预览，直到 Responses 校验 `response.completed`，或 Chat 收到有效的 `tool_calls` 结束事件并随后收到 `[DONE]`。Messages 要求 `tool_use` 之后收到 `message_stop`。忽略 Bash schema 未定义的参数名。按顺序运行 Bash 调用。每次启动前持久化其 intent。
 2. 原子替换草稿。所有结果返回后，L0 校验行类型、闭合轮次、有序输出和唯一调用 ID。任何 ID 都不得与本批冲突。助手行可以使用 `opaque_ref`（单个）或 `opaque_refs`（多个），不能同时使用。每个引用都必须是经祖先节点授权的私有重放 blob 的完整 SHA-256 哈希（64 个十六进制字符）。
 3. 在修改内存节点或向日志追加之前，检查包含当前消息、模型轮次和工具结果的最终投影。将有效的 `context_edit` 放在同一批的首位。
 4. 若草稿未通过校验，或追加超出[投影上限](6-invariants.md#61-resource-limits)，尝试按已读内容将草稿保存到 `working/context.jsonl.rejected`。恢复原基线并基于它提交本轮。若放得下，将拒绝诊断附加到最后一条工具结果。

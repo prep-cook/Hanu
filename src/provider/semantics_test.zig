@@ -708,6 +708,22 @@ test "Bash description rejects non-strings including null and byte arrays" {
     }
 }
 
+test "Bash arguments ignore unknown keys and still check the known ones" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const call = try common.asCall(a, "id", "bash",
+        \\{"note":{"command":"no"},"command":"pwd","timeout":5,"cwd":"/tmp","run_in_background":true}
+    );
+    try t.expectEqualDeep(m.CommandSpec{ .command = "pwd", .cwd = "/tmp" }, call.args);
+    try t.expectError(error.MissingField, common.asCall(a, "id", "bash",
+        \\{"cmd":"pwd"}
+    ));
+    try t.expectError(error.InvalidArguments, common.asCall(a, "id", "bash",
+        \\{"command":"pwd","timeout_s":0,"note":1}
+    ));
+}
+
 test "private replay omits foreign items and treats legacy items as Responses" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
