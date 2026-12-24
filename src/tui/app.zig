@@ -158,8 +158,8 @@ pub fn wake(s: *App) void {
 
 /// Return the terminal before any worker or background joins; serve prints late receipts.
 pub fn shutdown(s: *App) void {
-    _ = Terminal.signaled(s); // a SIGHUP since the loop ended
     Opener.finishCopies(s);
+    _ = Terminal.signaled(s); // a SIGHUP since the loop ended
     Terminal.release(s);
     External.stop(s);
     s.engine.exiting.store(true, .release);
@@ -1111,7 +1111,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .host = host,
             .ui = .{ .active = active, .fullscreen = fullscreen },
             .lang = prefs.language,
-            .tmux = base.get("TMUX") != null,
+            .tmux = if (base.get("TMUX")) |value| value.len != 0 else false,
             .zone = if (zone) |*z| z else null,
             .twelve_hour = Turn.timeLocale(gpa, io, base),
             .reduced_motion = set == .nerd or if (base.get("NO_MOTION")) |value| value.len != 0 else false,

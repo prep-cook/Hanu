@@ -1,4 +1,5 @@
-"""Copying inside tmux, with a fake tmux: delivery, a refusal, and leaving right after a copy."""
+"""Copying inside tmux, with a fake tmux: delivery, a refusal, and leaving right after a copy.
+An empty TMUX means no tmux."""
 import base64, os, pathlib, sys
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -36,6 +37,9 @@ def case(do, leave):
             wait(lambda: t.pump(.02) or (box / 'got').exists(), 'the copy')
         else:
             t.until(at, [OSC])
+        if do == 'none':
+            assert not (box / 'args').exists()
+            return
         pid, args = (box / 'args').read_text().strip().split(' ', 1)
         assert args == 'load-buffer -w -', args
         if do == 'take':
@@ -57,4 +61,6 @@ if __name__ == '__main__':
         for do in ('take', 'fail', 'hang'):
             for leave in (False, True):
                 case(do, leave)
-    print('PASS copying inside tmux: taken, refused and late, also when leaving at once', flush=True)
+    with patch.dict(os.environ, TMUX=''):
+        case('none', False)
+    print('PASS copying inside tmux: taken, refused and late, also when leaving at once; none', flush=True)
