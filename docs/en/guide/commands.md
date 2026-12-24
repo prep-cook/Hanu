@@ -154,7 +154,7 @@ In fullscreen:
 - Click a row or option to select it, and click a row again to act like `Enter` (in `/rewind`, this rewinds). In `/model` and `/effort`, clicking only selects; in `/model`, click a provider name to show its models.
 - In settings, click a tab or field. Double-clicking never approves HTTP, saves a key or restarts. The `/ack-effects` and `/bg cancel` hints and the exit reminder ignore clicks.
 
-**Selecting text.** In inline chat, select and `Cmd`/`Ctrl`-click links as usual. In fullscreen chat and full-window views other than Progress and settings, drag, double-click or triple-click to copy on release (OSC 52). In those views `y` also copies the selection; in chat it types a letter. `Ctrl`+click opens a link (over SSH it copies the link). For the terminal's own selection, including in `/model` and `/resume`, hold your terminal's bypass key while dragging: usually `Shift`, or `Option` in some macOS terminals.
+**Selecting text.** In inline chat, select and `Cmd`/`Ctrl`-click links as usual. In fullscreen chat and full-window views other than Progress and settings, drag, double-click or triple-click to copy on release (OSC 52). In those views `y` also copies the selection; in chat it types a letter. Copying also works inside tmux 3.2 or later with its default settings. `Ctrl`+click opens a link (over SSH it copies the link). For the terminal's own selection, including in `/model` and `/resume`, hold your terminal's bypass key while dragging: usually `Shift`, or `Option` in some macOS terminals.
 
 ## Settings and usage
 
