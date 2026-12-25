@@ -13,7 +13,7 @@ Hanu is a terminal coding agent for Linux and macOS whose model uses one tool, `
 Requires Linux or macOS, and `bash` and an `env` supporting `-0` on `PATH`.
 
 ```sh
-v=0.1.0-alpha.4 target=x86_64-linux       # or aarch64-linux, aarch64-macos
+v=0.1.0-alpha.5 target=x86_64-linux       # or aarch64-linux, aarch64-macos
 curl -fLO https://github.com/prep-cook/Hanu/releases/download/v$v/hanu-$v-$target.tar.gz
 tar -xzf hanu-$v-$target.tar.gz hanu
 mkdir -p ~/.local/bin && install -m 755 hanu ~/.local/bin/   # or another directory on PATH

@@ -1,6 +1,6 @@
 .{
     .name = .Hanu,
-    .version = "0.1.0-alpha.4",
+    .version = "0.1.0-alpha.5",
     .fingerprint = 0xede0cd43bf712766,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
