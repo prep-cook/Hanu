@@ -112,7 +112,7 @@ const Format = enum { screen, copy };
 fn tokenCount(a: A, n: u64, format: Format) ![]const u8 {
     if (format == .copy or n < 1000) return a.print("{d}", .{n});
     var unit: u64 = 1000;
-    for ("kMGTPE") |suffix| {
+    for ("kMBTPE") |suffix| {
         const tenths = scale(n, 10, unit);
         if (tenths < 10_000) return a.print("{d}.{d}{c}", .{ tenths / 10, tenths % 10, suffix });
         unit *= 1000;
@@ -498,7 +498,7 @@ test "Stats token counts carry rounded tenths without changing exact copies" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]u64{ 999_949, 999_950, 999_960, 999_960_000, 999_960_000_000, std.math.maxInt(u64) }, [_][]const u8{ "999.9k", "1.0M", "1.0M", "1.0G", "1.0T", "18.4E" }) |n, expected| {
+    for ([_]u64{ 999_949, 999_950, 999_960, 999_960_000, 999_960_000_000, std.math.maxInt(u64) }, [_][]const u8{ "999.9k", "1.0M", "1.0M", "1.0B", "1.0T", "18.4E" }) |n, expected| {
         try std.testing.expectEqualStrings(expected, try tokenCount(a, n, .screen));
         try std.testing.expectEqualStrings(try a.print("{d}", .{n}), try tokenCount(a, n, .copy));
     }
