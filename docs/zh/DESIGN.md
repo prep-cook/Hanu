@@ -16,3 +16,7 @@
 | §6 | [6-invariants.md](design/6-invariants.md) | 资源上限、故障与恢复规则 |
 | §7 | [7-source-layout.md](design/7-source-layout.md) | 源码布局 |
 | §8 | [8-future.md](design/8-future.md) | M4 的插件、Hooks 与 RPC 设想 |
+
+## 评审草案（非现行契约）
+
+- [反馈与递归自改进（RFC v2）](rfc/feedback-rsi-v2.md)
