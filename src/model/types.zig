@@ -7,6 +7,7 @@ pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
 pub const Refusal = @import("refusal.zig").Refusal;
 pub const task = @import("task.zig");
+pub const user_feedback = @import("user_feedback.zig");
 
 pub const BackgroundResult = task.Result;
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
@@ -19,6 +20,7 @@ pub const Language = enum {
     @"zh-CN",
 
     pub const jsonParse = ByName(Language).jsonParse;
+    pub const jsonParseFromValue = ByName(Language).jsonParseFromValue;
 };
 /// The symbols the TUI draws with. `auto` follows the terminal.
 pub const Symbols = enum {
@@ -28,6 +30,7 @@ pub const Symbols = enum {
     ascii,
 
     pub const jsonParse = ByName(Symbols).jsonParse;
+    pub const jsonParseFromValue = ByName(Symbols).jsonParseFromValue;
 };
 
 /// How the TUI tells an absent user that a turn has ended or needs them.
@@ -37,15 +40,31 @@ pub const Notify = enum {
     off,
 
     pub const jsonParse = ByName(Notify).jsonParse;
+    pub const jsonParseFromValue = ByName(Notify).jsonParseFromValue;
+};
+
+/// Classification of a run so evaluation and RSI traffic stay separate from everyday work.
+pub const RunPurpose = enum {
+    normal,
+    eval,
+    rsi,
+
+    pub const jsonParse = ByName(RunPurpose).jsonParse;
+    pub const jsonParseFromValue = ByName(RunPurpose).jsonParseFromValue;
 };
 
 /// The exact name only: std.json alone would also read `1` or `"1"` as `zh-TW`.
-fn ByName(comptime T: type) type {
+pub fn ByName(comptime T: type) type {
     return struct {
-        fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !T {
+        pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !T {
             if (try source.peekNextTokenType() != .string) return error.InvalidEnumTag;
             const name = try std.json.innerParse([]const u8, a, source, options);
             return std.meta.stringToEnum(T, name) orelse error.InvalidEnumTag;
+        }
+
+        pub fn jsonParseFromValue(_: std.mem.Allocator, source: std.json.Value, _: std.json.ParseOptions) !T {
+            if (source != .string) return error.InvalidEnumTag;
+            return std.meta.stringToEnum(T, source.string) orelse error.InvalidEnumTag;
         }
     };
 }
@@ -156,11 +175,22 @@ pub const ShellSnapshot = struct { cwd: []const u8, env_delta: []const EnvEntry 
 pub fn reservedEnv(key: []const u8, private: []const []const u8) bool {
     for (private) |name| if (std.mem.eql(u8, key, name)) return true;
     for ([_][]const u8{ "HANU_TASK_", "HANU_AGENT_", "HANU_MAX_" }) |prefix| if (std.mem.startsWith(u8, key, prefix)) return true;
-    for ([_][]const u8{ "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_EXTRA_HEADERS", "HANU_CONTEXT_FILE", "HANU_TODO_FILE", "HANU_NOTE_FILE", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| if (std.mem.eql(u8, key, name)) return true;
+    for ([_][]const u8{ "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_EXTRA_HEADERS", "HANU_CONTEXT_FILE", "HANU_TODO_FILE", "HANU_NOTE_FILE", "HANU_TIMEOUT", "HANU_HARD_LIMITS", "HANU_RUN_PURPOSE" }) |name| if (std.mem.eql(u8, key, name)) return true;
     return false;
 }
 
-pub const StopReason = enum { done, turn_limit, cost_limit, timeout, cancelled, stream_dropped_after_tool, @"error" };
+pub const StopReason = enum {
+    done,
+    turn_limit,
+    cost_limit,
+    timeout,
+    cancelled,
+    stream_dropped_after_tool,
+    @"error",
+
+    pub const jsonParse = ByName(StopReason).jsonParse;
+    pub const jsonParseFromValue = ByName(StopReason).jsonParseFromValue;
+};
 
 pub const GitLaunch = struct {
     git_branch: []const u8 = "",
@@ -562,6 +592,11 @@ pub const ModelTurn = struct {
     opaque_blobs: []const BlobHash = &.{},
     usage: MeterSnapshot = .{},
     status: enum { completed, incomplete, interrupted } = .completed,
+    route_key: ?[]const u8 = null,
+    effective_prompt_hash: ?[]const u8 = null,
+    run_purpose: ?RunPurpose = null,
+    served_model: ?[]const u8 = null,
+    system_fingerprint: ?[]const u8 = null,
 
     pub fn projectedText(turn: ModelTurn, a: std.mem.Allocator) ![]const u8 {
         const suffix = "\n\n[The user interrupted this response here.]";
@@ -776,6 +811,8 @@ pub const EventTree = struct {
 test {
     _ = context;
     _ = task;
+    _ = user_feedback;
     _ = @import("model_test.zig");
     _ = @import("task_test.zig");
+    _ = @import("user_feedback_test.zig");
 }

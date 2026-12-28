@@ -838,3 +838,51 @@ test "handover receipt requires the exact final marker even when tool output has
     move.receipt = "x" ++ line;
     try t.expectError(error.InvalidBackground, move.validate());
 }
+
+test "legacy ModelTurn reserializes byte-identically with unchanged checksum when new provenance fields are null" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const legacies = [_][]const u8{
+        \\{"model":"gpt-5.4","assistant_text":"ok","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":10,"capacity":4096,"input":8,"cached":2,"output":2,"cost_microusd":null,"cost_estimated":false,"turn":1,"elapsed_s":1},"status":"completed"}
+        ,
+        \\{"model":"openai/gpt-5.4","provider":"openai","effort":"high","assistant_text":"cut","reasoning_summary":"","tool_calls":[],"opaque_blobs":[],"usage":{"context":0,"capacity":0,"input":0,"cached":0,"output":0,"cost_microusd":null,"cost_estimated":false,"turn":0,"elapsed_s":0},"status":"interrupted"}
+        ,
+    };
+    for (legacies) |old| {
+        const turn = try std.json.parseFromSliceLeaky(m.ModelTurn, a, old, .{});
+        try t.expect(turn.route_key == null and turn.effective_prompt_hash == null and turn.run_purpose == null and turn.served_model == null and turn.system_fingerprint == null);
+        const reserialized = try std.json.Stringify.valueAlloc(a, turn, .{});
+        try t.expectEqualStrings(old, reserialized);
+        try t.expect(m.BlobHash.of(old).eql(m.BlobHash.of(reserialized)));
+    }
+
+    const with_provenance: m.ModelTurn = .{
+        .model = "gpt-5.4",
+        .effort = .high,
+        .assistant_text = "done",
+        .route_key = &m.BlobHash.of("route").hex(),
+        .effective_prompt_hash = &m.BlobHash.of("prompt").hex(),
+        .run_purpose = .eval,
+        .served_model = "gpt-5.4-2026-01-01",
+        .system_fingerprint = "fp_abc123",
+    };
+    const encoded = try std.json.Stringify.valueAlloc(a, with_provenance, .{});
+    const decoded = try std.json.parseFromSliceLeaky(m.ModelTurn, a, encoded, .{});
+    try t.expectEqualDeep(with_provenance, decoded);
+}
+
+test "RunPurpose parses strictly by name and HANU_RUN_PURPOSE is reserved" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    try t.expectEqual(m.RunPurpose.normal, try std.json.parseFromSliceLeaky(m.RunPurpose, a, "\"normal\"", .{}));
+    try t.expectEqual(m.RunPurpose.eval, try std.json.parseFromSliceLeaky(m.RunPurpose, a, "\"eval\"", .{}));
+    try t.expectEqual(m.RunPurpose.rsi, try std.json.parseFromSliceLeaky(m.RunPurpose, a, "\"rsi\"", .{}));
+    for ([_][]const u8{ "0", "1", "\"0\"", "\"1\"", "\"NORMAL\"", "\"other\"" }) |bad| {
+        try t.expectError(error.InvalidEnumTag, std.json.parseFromSliceLeaky(m.RunPurpose, a, bad, .{}));
+    }
+    try t.expect(m.reservedEnv("HANU_RUN_PURPOSE", &.{}));
+}

@@ -25,7 +25,9 @@ pub const ExplainOptions = schema.ExplainOptions;
 pub const Edit = @import("edit.zig").Edit(@This());
 pub const mcp = @import("mcp.zig");
 pub const skills = @import("skills.zig");
-pub const Limits = @import("hanu_model").Limits;
+const m = @import("hanu_model");
+pub const Limits = m.Limits;
+pub const RunPurpose = m.RunPurpose;
 pub const Choice = schema.Choice;
 
 pub fn maxTurns(text: []const u8) !u32 {
@@ -82,6 +84,18 @@ pub fn runLimits(env: *const Env, cli: Limits) !Limits {
     };
     if (l.hard and (l.max_turns == 0 or l.max_cost_microusd == 0 or l.timeout_ms == 0)) return error.BudgetExhausted;
     return l;
+}
+
+pub fn parseRunPurpose(text: []const u8) !m.RunPurpose {
+    return std.meta.stringToEnum(m.RunPurpose, text) orelse error.InvalidRunPurpose;
+}
+
+/// Resolve run purpose from CLI flag > `HANU_RUN_PURPOSE` > `.normal`.
+/// Never read from `config.json`.
+pub fn runPurpose(env: *const Env, cli: ?m.RunPurpose) !m.RunPurpose {
+    if (cli) |p| return p;
+    if (env.get("HANU_RUN_PURPOSE")) |v| return parseRunPurpose(v);
+    return .normal;
 }
 
 /// The interface language the locale asks for. The first nonempty of
@@ -368,12 +382,24 @@ pub fn gateway(a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []
     };
 }
 
-pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
-    const dir = schema.absolute(env, "XDG_DATA_HOME") orelse try Io.Dir.path.join(arena, &.{ schema.absolute(env, "HOME") orelse return null, ".local/share" });
+/// Resolve `${XDG_DATA_HOME:-$HOME/.local/share}/hanu`, or null without an absolute root.
+pub fn dataRoot(arena: Allocator, env: *const Env) !?[]const u8 {
+    if (schema.absolute(env, "XDG_DATA_HOME")) |dir| return try Io.Dir.path.join(arena, &.{ dir, "hanu" });
+    const home = schema.absolute(env, "HOME") orelse return null;
+    return try Io.Dir.path.join(arena, &.{ home, ".local/share", "hanu" });
+}
+
+/// Lowercase SHA-256 hex digest of the launch directory's canonical absolute path.
+pub fn projectKey(arena: Allocator, io: Io, project: Io.Dir) ![64]u8 {
     const canon = try project.realPathFileAlloc(io, ".", arena);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(canon, &digest, .{});
-    return try Io.Dir.path.join(arena, &.{ dir, "hanu/sessions", &std.fmt.bytesToHex(digest, .lower) });
+    defer arena.free(canon);
+    return m.BlobHash.of(canon).hex();
+}
+
+pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
+    const root = try dataRoot(arena, env) orelse return null;
+    const key = try projectKey(arena, io, project);
+    return try Io.Dir.path.join(arena, &.{ root, "sessions", &key });
 }
 
 /// One effective value (encoded JSON) and the layer it came from.

@@ -338,7 +338,7 @@ test "worker source cannot alias credentials or reserved launch names" {
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("HANU_AA_API_KEY_ENV", "AA");
-    for ([_][]const u8{ "", "A=B", "PARENT", "AA", config.schema.default_aa_env, "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_TASK_X", "HANU_NOTE_FILE", "HANU_AGENT_X", "HANU_MAX_X", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| {
+    for ([_][]const u8{ "", "A=B", "PARENT", "AA", config.schema.default_aa_env, "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_TASK_X", "HANU_NOTE_FILE", "HANU_AGENT_X", "HANU_MAX_X", "HANU_TIMEOUT", "HANU_HARD_LIMITS", "HANU_RUN_PURPOSE" }) |name| {
         try env.put("HANU_WORKER_API_KEY_ENV", name);
         try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--api-key-env", "PARENT" }, .run));
     }
@@ -1721,4 +1721,71 @@ test "all eleven user-only keys reject a project reset before publication" {
     try t.expectEqual(names.len, found);
     for (names) |name| try t.expect(config.schema.findKey(name).?.user_only);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu", .{}));
+}
+
+test "dataRoot and projectKey match sessionRoot across XDG, HOME and symlinked dirs" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const project = try tmp.dir.createDirPathOpen(t.io, "workspace", .{});
+    defer project.close(t.io);
+    try tmp.dir.symLink(t.io, "workspace", "link", .{ .is_directory = true });
+    const link = try tmp.dir.openDir(t.io, "link", .{});
+    defer link.close(t.io);
+
+    const k_real = try config.projectKey(t.allocator, t.io, project);
+    const k_link = try config.projectKey(t.allocator, t.io, link);
+    try t.expectEqualStrings(&k_real, &k_link);
+
+    var env = std.process.Environ.Map.init(a);
+    try t.expectEqual(@as(?[]const u8, null), try config.dataRoot(a, &env));
+    try t.expectEqual(@as(?[]const u8, null), try config.sessionRoot(a, t.io, project, &env));
+
+    try env.put("HOME", home);
+    try env.put("XDG_DATA_HOME", "relative");
+    try t.expectEqualStrings(try a.print("{s}/.local/share/hanu", .{home}), (try config.dataRoot(a, &env)).?);
+    try t.expectEqualStrings(try a.print("{s}/.local/share/hanu/sessions/{s}", .{ home, &k_real }), (try config.sessionRoot(a, t.io, link, &env)).?);
+
+    const xdg = try a.print("{s}/xdg-data", .{home});
+    try env.put("XDG_DATA_HOME", xdg);
+    try t.expectEqualStrings(try a.print("{s}/hanu", .{xdg}), (try config.dataRoot(a, &env)).?);
+    try t.expectEqualStrings(try a.print("{s}/hanu/sessions/{s}", .{ xdg, &k_real }), (try config.sessionRoot(a, t.io, project, &env)).?);
+}
+
+test "runPurpose follows CLI > HANU_RUN_PURPOSE > normal and is never read from config.json" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    try t.expectEqual(config.RunPurpose.normal, try config.parseRunPurpose("normal"));
+    try t.expectEqual(config.RunPurpose.eval, try config.parseRunPurpose("eval"));
+    try t.expectEqual(config.RunPurpose.rsi, try config.parseRunPurpose("rsi"));
+    for ([_][]const u8{ "", "NORMAL", "Eval", "0", "1", "test" }) |bad| {
+        try t.expectError(error.InvalidRunPurpose, config.parseRunPurpose(bad));
+    }
+
+    var env = std.process.Environ.Map.init(a);
+    try t.expectEqual(config.RunPurpose.normal, try config.runPurpose(&env, null));
+    try t.expectEqual(config.RunPurpose.eval, try config.runPurpose(&env, .eval));
+
+    try env.put("HANU_RUN_PURPOSE", "rsi");
+    try t.expectEqual(config.RunPurpose.rsi, try config.runPurpose(&env, null));
+    try t.expectEqual(config.RunPurpose.eval, try config.runPurpose(&env, .eval));
+    try t.expectEqual(config.RunPurpose.normal, try config.runPurpose(&env, .normal));
+
+    try env.put("HANU_RUN_PURPOSE", "invalid");
+    try t.expectError(error.InvalidRunPurpose, config.runPurpose(&env, null));
+    // Explicit CLI overrides even an invalid env value, matching runLimits precedence.
+    try t.expectEqual(config.RunPurpose.rsi, try config.runPurpose(&env, .rsi));
+
+    // config.json must not accept run_purpose.
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"run_purpose\":\"eval\"}" });
+    try t.expectError(error.UnknownField, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
 }
