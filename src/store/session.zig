@@ -17,6 +17,7 @@ pub const CallFiles = @import("call_files.zig");
 pub const inventory = @import("inventory.zig").Inventory(verify);
 pub const stats = @import("stats.zig");
 pub const feedback = @import("feedback.zig");
+pub const signals = @import("signals.zig");
 
 const mem = std.mem;
 const Session = @This();
@@ -767,7 +768,9 @@ pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
 test {
     _ = Handoff;
     _ = feedback;
+    _ = signals;
     _ = @import("feedback_test.zig");
+    _ = @import("signals_test.zig");
     _ = @import("handoff_test.zig");
     _ = @import("inventory_test.zig");
     _ = @import("store_test.zig");

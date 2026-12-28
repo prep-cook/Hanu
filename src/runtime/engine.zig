@@ -507,6 +507,7 @@ pub const log = Store.writeLog;
 pub const inventory = Store.inventory;
 pub const stats = Store.stats;
 pub const feedback = Store.feedback;
+pub const signals = Store.signals;
 
 const Feedback = FeedbackMod.Feedback(Runtime);
 pub const flushFeedback = Feedback.flushFeedback;

@@ -872,7 +872,7 @@ fn dupePayload(a: A, p: uf.Payload) !uf.Payload {
     };
 }
 
-fn dupeRouteDescriptor(a: A, d: uf.RouteDescriptor) !uf.RouteDescriptor {
+pub fn dupeRouteDescriptor(a: A, d: uf.RouteDescriptor) !uf.RouteDescriptor {
     return .{
         .version = d.version,
         .route_key = try a.dupe(u8, d.route_key),
@@ -1188,7 +1188,7 @@ pub const ExportResult = struct {
     skipped_corrupt: usize = 0,
 };
 
-const Redactor = struct {
+pub const Redactor = struct {
     a: A,
     key_set: std.StringHashMapUnmanaged(void) = .empty,
     val_set: std.StringHashMapUnmanaged(void) = .empty,
@@ -1196,27 +1196,29 @@ const Redactor = struct {
     vals: std.ArrayList([]const u8) = .empty,
     finalized: bool = false,
 
-    fn addValue(r: *Redactor, v: []const u8) !void {
+    pub fn addValue(r: *Redactor, v: []const u8) !void {
         if (v.len == 0) return;
         if (r.val_set.contains(v)) return;
         const duped = try r.a.dupe(u8, v);
         try r.val_set.put(r.a, duped, {});
         try r.vals.append(r.a, duped);
+        r.finalized = false;
     }
 
-    fn addKey(r: *Redactor, k: []const u8, env: ?*const std.process.Environ.Map) !void {
+    pub fn addKey(r: *Redactor, k: []const u8, env: ?*const std.process.Environ.Map) !void {
         if (k.len == 0) return;
         if (!r.key_set.contains(k)) {
             const duped = try r.a.dupe(u8, k);
             try r.key_set.put(r.a, duped, {});
             try r.keys.append(r.a, duped);
+            r.finalized = false;
         }
         if (env) |e| {
             if (e.get(k)) |v| try r.addValue(v);
         }
     }
 
-    fn addSecrets(r: *Redactor, s: RedactSecrets) !void {
+    pub fn addSecrets(r: *Redactor, s: RedactSecrets) !void {
         for (s.secret_values) |v| try r.addValue(v);
         for (s.extra_header_values) |v| try r.addValue(v);
         for (s.private_env_names) |k| try r.addKey(k, s.env);
@@ -1249,7 +1251,7 @@ const Redactor = struct {
         return mem.lessThan(u8, x, y);
     }
 
-    fn finalize(r: *Redactor) void {
+    pub fn finalize(r: *Redactor) void {
         if (r.finalized) return;
         mem.sort([]const u8, r.vals.items, {}, longerFirst);
         mem.sort([]const u8, r.keys.items, {}, longerFirst);
@@ -1286,7 +1288,7 @@ const Redactor = struct {
         return i;
     }
 
-    fn redactText(r: *const Redactor, a: A, text: []const u8) ![]const u8 {
+    pub fn redactText(r: *const Redactor, a: A, text: []const u8) ![]const u8 {
         if (text.len == 0 or (r.vals.items.len == 0 and r.keys.items.len == 0)) return text;
 
         var cur = text;
@@ -1352,18 +1354,18 @@ const Redactor = struct {
         return cur;
     }
 
-    fn redactOpt(r: *const Redactor, a: A, s: ?[]const u8) !?[]const u8 {
+    pub fn redactOpt(r: *const Redactor, a: A, s: ?[]const u8) !?[]const u8 {
         const v = s orelse return null;
         return try r.redactText(a, v);
     }
 
-    fn redactTarget(r: *const Redactor, a: A, tgt: uf.Target) !uf.Target {
+    pub fn redactTarget(r: *const Redactor, a: A, tgt: uf.Target) !uf.Target {
         var out = tgt;
         out.call_id = try r.redactOpt(a, tgt.call_id);
         return out;
     }
 
-    fn redactPayload(r: *const Redactor, a: A, p: uf.Payload) !uf.Payload {
+    pub fn redactPayload(r: *const Redactor, a: A, p: uf.Payload) !uf.Payload {
         return switch (p) {
             .feedback => |fb| blk: {
                 var out = fb;
@@ -1392,23 +1394,27 @@ const Redactor = struct {
         };
     }
 
-    fn redactProvenance(r: *const Redactor, a: A, p: Provenance) !Provenance {
+    pub fn redactRoute(r: *const Redactor, a: A, rt: uf.RouteDescriptor) !uf.RouteDescriptor {
+        var rcopy = rt;
+        rcopy.normalized_base_url = try r.redactText(a, rt.normalized_base_url);
+        rcopy.wire_model = try r.redactText(a, rt.wire_model);
+        rcopy.profile = try r.redactOpt(a, rt.profile);
+        return rcopy;
+    }
+
+    pub fn redactProvenance(r: *const Redactor, a: A, p: Provenance) !Provenance {
         var out = p;
         out.model = try r.redactOpt(a, p.model);
         out.served_model = try r.redactOpt(a, p.served_model);
         out.system_fingerprint = try r.redactOpt(a, p.system_fingerprint);
         if (p.route) |rt| {
-            var rcopy = rt;
-            rcopy.normalized_base_url = try r.redactText(a, rt.normalized_base_url);
-            rcopy.wire_model = try r.redactText(a, rt.wire_model);
-            rcopy.profile = try r.redactOpt(a, rt.profile);
-            out.route = rcopy;
+            out.route = try r.redactRoute(a, rt);
         }
         return out;
     }
 };
 
-const ExportSegment = struct {
+pub const ExportSegment = struct {
     stem: []const u8,
     seq: ?u64,
     mtime_ns: i96,
@@ -1417,7 +1423,7 @@ const ExportSegment = struct {
     records: []const ExportRecord,
     jsonl: []const u8,
 
-    fn newestFirst(_: void, x: ExportSegment, y: ExportSegment) bool {
+    pub fn newestFirst(_: void, x: ExportSegment, y: ExportSegment) bool {
         if (x.max_ts_ms != y.max_ts_ms) return x.max_ts_ms > y.max_ts_ms;
         if (x.mtime_ns != y.mtime_ns) return x.mtime_ns > y.mtime_ns;
         if (!mem.eql(u8, x.stem, y.stem)) return mem.lessThan(u8, x.stem, y.stem);
@@ -1427,7 +1433,12 @@ const ExportSegment = struct {
     }
 };
 
-fn dupeExportRecord(a: A, r: ExportRecord) !ExportRecord {
+pub const ExplicitSegments = struct {
+    segments: []ExportSegment,
+    skipped_corrupt: usize = 0,
+};
+
+pub fn dupeExportRecord(a: A, r: ExportRecord) !ExportRecord {
     return .{
         .v = r.v,
         .stem = try a.dupe(u8, r.stem),
@@ -1439,29 +1450,26 @@ fn dupeExportRecord(a: A, r: ExportRecord) !ExportRecord {
     };
 }
 
-/// Lock-free explicit feedback export with redaction and whole-segment truncation.
-/// Enforces RFC v2 §8 bounds (`<= 200` newest segments, `<= 1 MiB` JSONL) and never reads `blobs/` or `credentials`.
-pub fn exportExplicit(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: ExportOptions) !ExportResult {
+/// Collect and render redacted explicit feedback segments into `tmp` using the caller's
+/// `redactor` (augmenting it with `key_names`/`private_env` from every peeked session and
+/// finalizing it before rendering). Shared by `exportExplicit` and `signals.exportBundle`.
+pub fn collectExplicitSegments(tmp: A, io: Io, data_root: Io.Dir, opts: ExportOptions, redactor: *Redactor) !ExplicitSegments {
     switch (opts.scope) {
         .stem => |s| if (!validStem(s)) return error.InvalidStem,
         .all => {},
     }
     const fb_dir = openPrivateDir(io, data_root, "feedback") catch |err| switch (err) {
-        error.FileNotFound => return .{ .jsonl = "", .records = &.{} },
+        error.FileNotFound => {
+            redactor.finalize();
+            return .{ .segments = &.{} };
+        },
         else => return err,
     };
     defer fb_dir.close(io);
 
-    var scratch = std.heap.ArenaAllocator.init(gpa);
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-
     const stems = try resolveScopeStems(tmp, io, fb_dir, opts.scope);
     var sc: SessionCache = .{ .a = tmp, .io = io, .data_root = data_root };
     defer sc.deinit();
-
-    var redactor: Redactor = .{ .a = tmp };
-    try redactor.addSecrets(opts.secrets);
 
     const FoldedMeta = struct {
         included: bool,
@@ -1578,23 +1586,42 @@ pub fn exportExplicit(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: ExportO
         }
     }
 
-    mem.sort(ExportSegment, segs.items, {}, ExportSegment.newestFirst);
+    return .{
+        .segments = segs.items,
+        .skipped_corrupt = skipped,
+    };
+}
+
+/// Lock-free explicit feedback export with redaction and whole-segment truncation.
+/// Enforces RFC v2 §8 bounds (`<= 200` newest segments, `<= 1 MiB` JSONL) and never reads `blobs/` or `credentials`.
+pub fn exportExplicit(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: ExportOptions) !ExportResult {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+
+    var redactor: Redactor = .{ .a = tmp };
+    try redactor.addSecrets(opts.secrets);
+    const collected = try collectExplicitSegments(tmp, io, data_root, opts, &redactor);
+    const segs = collected.segments;
+    const skipped = collected.skipped_corrupt;
+
+    mem.sort(ExportSegment, segs, {}, ExportSegment.newestFirst);
 
     // Whole-segment truncation: select contiguous newest prefix fitting <= 200 segments and <= 1 MiB.
     var take: usize = 0;
     var total_bytes: usize = 0;
     var total_records: usize = 0;
-    for (segs.items) |seg| {
+    for (segs) |seg| {
         if (take >= uf.max_export_segments or total_bytes + seg.jsonl.len > uf.max_export_bytes) break;
         take += 1;
         total_bytes += seg.jsonl.len;
         total_records += seg.records.len;
     }
 
-    const truncated = take < segs.items.len;
-    const omitted_segments = segs.items.len - take;
+    const truncated = take < segs.len;
+    const omitted_segments = segs.len - take;
     var omitted_records: usize = 0;
-    for (segs.items[take..]) |seg| omitted_records += seg.records.len;
+    for (segs[take..]) |seg| omitted_records += seg.records.len;
 
     const jsonl_out = try arena.alloc(u8, total_bytes);
     const records_out = try arena.alloc(ExportRecord, total_records);
@@ -1607,7 +1634,7 @@ pub fn exportExplicit(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: ExportO
     var idx = take;
     while (idx > 0) {
         idx -= 1;
-        const seg = segs.items[idx];
+        const seg = segs[idx];
         @memcpy(jsonl_out[jsonl_pos..][0..seg.jsonl.len], seg.jsonl);
         jsonl_pos += seg.jsonl.len;
         for (seg.records) |r| {
@@ -1632,6 +1659,49 @@ pub fn exportExplicit(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: ExportO
     };
 }
 
+/// Render a single exported feedback record bullet in Markdown.
+pub fn renderExportRecordMarkdown(w: *Io.Writer, rec: ExportRecord) !void {
+    switch (rec.payload) {
+        .feedback => |fb| {
+            const bind = rec.effective_binding orelse fb.binding;
+            try w.print("- `{s}` ({s}) rating={t} kind={t} source={t} binding={t} ts={d}", .{
+                fb.id,
+                rec.stem,
+                fb.rating,
+                fb.kind,
+                fb.source,
+                bind,
+                fb.ts_ms,
+            });
+            if (fb.acceptance) |acc| try w.print(" acceptance={t}", .{acc});
+            if (rec.effective_status) |st| try w.print(" status={t}", .{st});
+            if (rec.provenance) |prov| {
+                if (prov.model) |model| try w.print(" model=`{s}`", .{model});
+                if (prov.route_key) |rk| try w.print(" route=`{s}`", .{rk});
+                if (prov.served_model) |sm| try w.print(" served_model=`{s}`", .{sm});
+                if (prov.system_fingerprint) |fp| try w.print(" fingerprint=`{s}`", .{fp});
+                if (prov.run_purpose) |rp| try w.print(" purpose={t}", .{rp});
+                if (prov.effort) |ef| try w.print(" effort={t}", .{ef});
+                if (prov.mixed_models) try w.writeAll(" mixed_models=true");
+            }
+            if (fb.note) |note| try w.print(" — {s}", .{note});
+            try w.writeByte('\n');
+        },
+        .bind => |b| {
+            try w.print("- bind `{s}` -> `{s}` status={t} ts={d}", .{ b.id, b.fb_id, b.status, b.ts_ms });
+            if (b.reason) |reason| try w.print(" ({s})", .{reason});
+            try w.writeByte('\n');
+        },
+        .resolution => |r| {
+            try w.print("- resolution `{s}` -> `{s}` status={t} ts={d}", .{ r.id, r.fb_id, r.status, r.ts_ms });
+            if (r.proposal_id) |pid| try w.print(" proposal=`{s}`", .{pid});
+            if (r.ref) |ref| try w.print(" ref=`{s}`", .{ref});
+            if (r.note) |note| try w.print(" — {s}", .{note});
+            try w.writeByte('\n');
+        },
+    }
+}
+
 /// Render an explicit feedback export as Markdown, including truncation and coverage metadata.
 pub fn renderExportMarkdown(w: *Io.Writer, res: ExportResult) !void {
     try w.writeAll("# Feedback Export\n\n");
@@ -1648,47 +1718,7 @@ pub fn renderExportMarkdown(w: *Io.Writer, res: ExportResult) !void {
         try w.writeAll("None.\n");
         return;
     }
-    for (res.records) |rec| {
-        switch (rec.payload) {
-            .feedback => |fb| {
-                const bind = rec.effective_binding orelse fb.binding;
-                try w.print("- `{s}` ({s}) rating={t} kind={t} source={t} binding={t} ts={d}", .{
-                    fb.id,
-                    rec.stem,
-                    fb.rating,
-                    fb.kind,
-                    fb.source,
-                    bind,
-                    fb.ts_ms,
-                });
-                if (fb.acceptance) |acc| try w.print(" acceptance={t}", .{acc});
-                if (rec.effective_status) |st| try w.print(" status={t}", .{st});
-                if (rec.provenance) |prov| {
-                    if (prov.model) |model| try w.print(" model=`{s}`", .{model});
-                    if (prov.route_key) |rk| try w.print(" route=`{s}`", .{rk});
-                    if (prov.served_model) |sm| try w.print(" served_model=`{s}`", .{sm});
-                    if (prov.system_fingerprint) |fp| try w.print(" fingerprint=`{s}`", .{fp});
-                    if (prov.run_purpose) |rp| try w.print(" purpose={t}", .{rp});
-                    if (prov.effort) |ef| try w.print(" effort={t}", .{ef});
-                    if (prov.mixed_models) try w.writeAll(" mixed_models=true");
-                }
-                if (fb.note) |note| try w.print(" — {s}", .{note});
-                try w.writeByte('\n');
-            },
-            .bind => |b| {
-                try w.print("- bind `{s}` -> `{s}` status={t} ts={d}", .{ b.id, b.fb_id, b.status, b.ts_ms });
-                if (b.reason) |reason| try w.print(" ({s})", .{reason});
-                try w.writeByte('\n');
-            },
-            .resolution => |r| {
-                try w.print("- resolution `{s}` -> `{s}` status={t} ts={d}", .{ r.id, r.fb_id, r.status, r.ts_ms });
-                if (r.proposal_id) |pid| try w.print(" proposal=`{s}`", .{pid});
-                if (r.ref) |ref| try w.print(" ref=`{s}`", .{ref});
-                if (r.note) |note| try w.print(" — {s}", .{note});
-                try w.writeByte('\n');
-            },
-        }
-    }
+    for (res.records) |rec| try renderExportRecordMarkdown(w, rec);
 }
 
 /// Atomically create a new `0600` export file without following symlinks or clobbering
