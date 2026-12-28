@@ -40,7 +40,7 @@ fn entries(comptime value: anytype) []const []const u8 {
 
 /// Words that are neither symbols nor single letters yet stay English: key
 /// names and the argument placeholders.
-const literal = [_][]const u8{ "Esc", "Tab", "Enter", "Space", "Backspace", "Home", "End", "PgUp", "PgDn", "Up", "Down", "Left", "Right", "Ctrl", "Alt", "Shift", "NAME", "ID", "PATH", "FOCUS", "KiB", "MiB" };
+const literal = [_][]const u8{ "Esc", "Tab", "Enter", "Space", "Backspace", "Home", "End", "PgUp", "PgDn", "Up", "Down", "Left", "Right", "Ctrl", "Alt", "Shift", "NAME", "ID", "PATH", "FOCUS", "NOTE", "KiB", "MiB" };
 
 /// Whether a word of English must appear unchanged in a translation: a
 /// literal, a single-letter key, or anything with a digit or symbol, such as

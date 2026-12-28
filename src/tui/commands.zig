@@ -274,6 +274,8 @@ pub fn Commands(comptime App: type) type {
                 s.overlay = .{ .help = .{} };
             } else if (localArg(line, "/open")) |path| {
                 try PanelIO.openFile(s, path, null, s.opened.load(.monotonic));
+            } else if (localArg(line, "/fb") orelse localArg(line, "/feedback")) |arg| {
+                if (!try feedback(s, arg)) return;
             } else if (localArg(line, "/export")) |path| {
                 try exportChat(s, path);
             } else if (localArg(line, "/image")) |path| {
@@ -340,6 +342,47 @@ pub fn Commands(comptime App: type) type {
             }
             try s.editor.remember(s.a, raw);
             s.editor.clear(s.a);
+        }
+
+        /// `/fb [+|-|bug|model] [NOTE]` submits feedback non-blocking; bare `/fb` opens
+        /// the target picker. Refusals keep the draft and cursor intact.
+        fn feedback(s: *App, arg: []const u8) !bool {
+            const words = &i18n.of(s.view.lang).feedback;
+            if (arg.len == 0) return PanelIO.openFeedback(s);
+            const sep = std.mem.findAny(u8, arg, &std.ascii.whitespace);
+            const head = arg[0 .. sep orelse arg.len];
+            const note_raw = if (sep) |i| std.mem.trim(u8, arg[i..], &std.ascii.whitespace) else "";
+            const parsed: struct { rating: m.user_feedback.Rating, kind: m.user_feedback.Kind } =
+                if (std.mem.eql(u8, head, "+"))
+                    .{ .rating = .up, .kind = .unknown }
+                else if (std.mem.eql(u8, head, "-"))
+                    .{ .rating = .down, .kind = .unknown }
+                else if (std.mem.eql(u8, head, "bug"))
+                    .{ .rating = .down, .kind = .hanu_bug }
+                else if (std.mem.eql(u8, head, "model"))
+                    .{ .rating = .down, .kind = .model }
+                else {
+                    try s.note(words.usage);
+                    return false;
+                };
+            const note: ?[]const u8 = if (note_raw.len == 0) null else note_raw;
+            if (note) |text| m.user_feedback.validateNote(text) catch |err| {
+                try s.note(if (err == error.NoteTooLarge) words.note_too_long else words.note_invalid);
+                return false;
+            };
+            return switch (try Worker.submitFeedback(s, .{
+                .source = .human,
+                .rating = parsed.rating,
+                .kind = parsed.kind,
+                .note = note,
+            })) {
+                .accepted => true,
+                .queue_full => blk: {
+                    try s.note(words.queue_full);
+                    break :blk false;
+                },
+                .refused => false,
+            };
         }
 
         /// Off the TTY: a long journal takes time to read, and a turn can go on.

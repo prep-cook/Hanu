@@ -20,13 +20,14 @@ const report = @import("report.zig");
 const Sessions = @import("sessions.zig");
 const Settings = @import("settings.zig");
 const Picker = @import("picker.zig");
+const FeedbackPicker = @import("feedback_picker.zig");
 const Call = Picker.Call;
 const TextViewer = @import("text_viewer.zig");
 const Mouse = @import("../decoder.zig").Mouse;
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
 /// `agents` and `stats` request a reader after the view lock is released.
-pub const Action = union(enum) { none, close, logs, pager, agents, stats, model: bool, catalog: bool, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action };
+pub const Action = union(enum) { none, close, logs, pager, agents, stats, model: bool, catalog: bool, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action, feedback };
 
 /// App lends the view under its mutex. Keep ordinals, never pointers into
 /// the growing transcript or copies of unselected logs.
@@ -43,11 +44,12 @@ pub const Overlay = union(enum) {
     sessions: Sessions,
     settings: Settings,
     model: @import("model.zig"),
+    feedback: FeedbackPicker,
 
     pub fn deinit(o: *Overlay, a: A) void {
         switch (o.*) {
             inline .tree, .logs, .reader => |*p| p.deinit(a),
-            inline .sessions, .settings, .model => |*p| p.deinit(),
+            inline .sessions, .settings, .model, .feedback => |*p| p.deinit(),
             .transcript, .progress => {},
             inline .context, .pager, .help, .command => |*p, tag| {
                 if (tag == .context) p.ledger.deinit();
@@ -63,7 +65,7 @@ pub const Overlay = union(enum) {
             .logs => |*p| p.call(ui),
             .pager => |*p| if (p.source == .call) p.source.call else null,
             .command => |*p| p.call,
-            .context, .tree, .help, .reader, .transcript, .progress, .sessions, .settings, .model => null,
+            .context, .tree, .help, .reader, .transcript, .progress, .sessions, .settings, .model, .feedback => null,
         };
     }
 
@@ -109,6 +111,7 @@ pub const Overlay = union(enum) {
                 p.notice = .none;
                 p.form.move(by);
             },
+            .feedback => |*p| p.scroll(by),
             .settings => |*p| if (p.tab == .config) p.config.scroll(by) else p.cursor().scroll(by),
             .context => |*p| if (p.ledger.open == .list) p.ledger.list.scroll(by) else try p.text.scroll(ui.a, null, by),
             .pager => |*p| try p.text.scroll(ui.a, if (p.archive) |*arc| arc else null, by),
@@ -126,6 +129,7 @@ pub const Overlay = union(enum) {
             .transcript => history.mouse(ui, &ui.ui.transcript, event),
             .settings => |*s| s.mouse(event),
             .progress, .sessions, .model => false,
+            .feedback => |*p| p.picker.mouse(ui, event),
             .tree => |*p| p.picker.mouse(ui, event),
             .logs => |*p| blk: {
                 if (p.remap != null) {
@@ -149,6 +153,15 @@ pub const Overlay = union(enum) {
             .model => |*p| {
                 if (e.cp != 0) return p.form.target(.{}).id == id;
                 if (p.form.pick(.{}, e.target)) p.notice = .none;
+            },
+            .feedback => |*p| {
+                if (e.cp == 0 and e.target.control == .item and e.target.arg < p.choices.len) {
+                    p.picker.selected = e.target.arg;
+                    p.picker.sync(p.choices.len);
+                    p.focus = .target;
+                    p.clearNotice();
+                    return false;
+                }
             },
             .logs => |*p| {
                 if (p.remap != null and e.cp != 'q') return false;
@@ -211,6 +224,11 @@ pub const Overlay = union(enum) {
                 .close => .close,
                 else => |act| .{ .session = act },
             },
+            .feedback => |*p| return switch (p.key(k, pasted, &i18n.of(ui.lang).feedback)) {
+                .none => .none,
+                .cancel => .close,
+                .submit => .feedback,
+            },
             inline .logs, .tree => |*p, tag| {
                 const pick = &p.picker;
                 pick.selection.clear();
@@ -264,6 +282,7 @@ pub const Overlay = union(enum) {
             .progress => |*p| try p.render(frame, win, ui),
             .sessions => |*p| try p.render(frame, win, pal, ui.feedback.items, ui.ui.hits),
             .model => |*p| try p.render(frame, win, pal, i18n.of(ui.lang), ui.ui.hits),
+            .feedback => |*p| try p.render(ui, frame, win, pal),
             .settings => |*p| try p.render(frame, win, pal, .{
                 .lang = ui.lang,
                 .hits = ui.ui.hits,

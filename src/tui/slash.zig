@@ -56,6 +56,7 @@ pub const registry = [_]Command{
     .{ .name = "/help", .group = .help, .aliases = &.{ "commands", "keys" } },
     .{ .name = "/skill", .group = .help, .args = .required, .usage = "NAME", .aliases = &.{"skills"} },
     .{ .name = "/exit", .group = .help, .aliases = &.{"quit"} },
+    .{ .name = "/fb", .group = .help, .args = .optional, .usage = "[+|-|bug|model] [NOTE]", .subs = &.{ "+ ", "- ", "bug ", "model " }, .aliases = &.{"feedback"} },
     // After /effort and /exit: `/e` and `/ex` keep their first match.
     .{ .name = "/export", .group = .help, .args = .optional, .usage = "[PATH]" },
 };
@@ -593,4 +594,36 @@ test "typed text gives one flat list; a matched alias leads the description, als
     // Eight matches across groups: no group headers, one row for the keys.
     try t.expect(p.active("/co", false));
     try t.expectEqual(9, p.rows("/co"));
+}
+
+test "/fb sits before /export with /feedback alias, optional args, and quick subcommands" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    // Preserves .session count (index 8 stays /model) and keeps /export last.
+    try t.expectEqualStrings("/model", registry[8].name);
+    try t.expectEqualStrings("/fb", registry[registry.len - 2].name);
+    try t.expectEqualStrings("/export", registry[registry.len - 1].name);
+
+    const fb = find("/fb").?;
+    try t.expectEqual(Group.help, fb.group);
+    try t.expectEqual(Args.optional, fb.args);
+    try t.expectEqualStrings("[+|-|bug|model] [NOTE]", fb.usage);
+    try t.expectEqual(fb, find("/feedback").?);
+    try t.expectEqualDeep(&[_][]const u8{ "+ ", "- ", "bug ", "model " }, fb.subs);
+
+    try t.expectEqualStrings("/fb", try canonical(a, "/feedback"));
+    try t.expectEqualStrings("/fb + great", try canonical(a, "/feedback + great"));
+    try t.expectEqualStrings("/fb bug crash", try canonical(a, "/feedback bug crash"));
+
+    var p: Popup = .{};
+    try t.expect(p.active("/fb", false));
+    try t.expectEqualStrings("/fb", p.selection("/fb").?.name);
+    try t.expect(p.active("/feedback", false));
+    try t.expectEqualStrings("/fb", p.selection("/feedback").?.name);
+
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("/fb ", completion(fb, "/fb", &buf));
 }

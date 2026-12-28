@@ -219,7 +219,12 @@ fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64, task_id:
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
         .inspect, .reconciled, .effects_resolved => {}, // owner-synchronous actions handled by App
-        .limit, .feedback_ack => {},
+        .limit => {},
+        .feedback_ack => |ack| {
+            const msg = try feedbackAckMessage(s.a, s.lang, ack);
+            defer s.a.free(msg);
+            try s.showFeedback(msg);
+        },
         .published => |head| publish(s, head),
         .effects_unknown => |lost| {
             s.unknown_effects = lost.intents;
@@ -708,6 +713,25 @@ fn sealLast(s: *View) void {
         b.sealed = true;
         return;
     }
+}
+
+pub fn feedbackAckMessage(a: A, lang: m.Language, ack: rt.FeedbackAck) ![]const u8 {
+    const words = &i18n.of(lang).feedback;
+    if (ack.saved) {
+        if (ack.deduplicated) return a.dupe(u8, words.deduplicated);
+        if (ack.binding == .pending) return a.dupe(u8, words.saved_pending);
+        return a.dupe(u8, words.saved);
+    }
+    const err_name = ack.@"error" orelse "WriteFailed";
+    if (mem.eql(u8, err_name, "FeedbackQueueFull") or mem.eql(u8, err_name, "QueueFull"))
+        return a.dupe(u8, words.queue_full);
+    if (mem.eql(u8, err_name, "FeedbackUnavailable") or mem.eql(u8, err_name, "FeedbackWriterUnavailable"))
+        return a.dupe(u8, words.unavailable);
+    if (mem.eql(u8, err_name, "NoteTooLarge"))
+        return a.dupe(u8, words.note_too_long);
+    if (mem.eql(u8, err_name, "InvalidNote"))
+        return a.dupe(u8, words.note_invalid);
+    return Turn.substitute(a, words.failed, err_name);
 }
 
 pub fn withoutMeter(a: A, output: []const u8) ![]const u8 {

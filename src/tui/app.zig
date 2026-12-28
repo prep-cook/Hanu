@@ -147,6 +147,12 @@ chosen: relaunch.Chosen = .{},
 stopped: bool = false,
 picture_id: u32 = 0,
 picture_delete: ?u32 = null,
+/// Under view.mutex: feedback submissions awaiting an acknowledgment, and failed writes.
+fb_in_flight: usize = 0,
+fb_failed: usize = 0,
+/// Under view.mutex: active synchronous submit thread so worker acks cannot race it.
+fb_submit_thread: ?std.Thread.Id = null,
+fb_sync_refused: bool = false,
 
 pub fn wake(s: *App) void {
     while (true) switch (posix.errno(posix.system.write(s.wake_fds[1], "\x01", 1))) {
@@ -438,6 +444,7 @@ pub fn event(s: *App, e: framing.Event) !void {
             var picked: ?Sessions.Action = null;
             var config_request: ?Config.Request = null;
             var model_request: ?ModelChoice.Choice = null;
+            var feedback_request: ?rt.FeedbackInput = null;
             var command: ?Hit.Target = null;
             var clip = false;
             var kept = std.heap.ArenaAllocator.init(Config.Hidden.wiping(&s.a));
@@ -445,8 +452,8 @@ pub fn event(s: *App, e: framing.Event) !void {
             const modal: ?overlays.Action = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
-                // Outside Settings and /model, backtab is unbound and only interrupts edit chains.
-                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or (s.overlay.? != .settings and s.overlay.? != .model))) return;
+                // Outside Settings, /model and /fb, backtab is unbound and only interrupts edit chains.
+                if (k.k.matchExact(v.Key.tab, .{ .shift = true }) and (s.overlay == null or (s.overlay.? != .settings and s.overlay.? != .model and s.overlay.? != .feedback))) return;
                 try s.view.syncUi();
                 if (click) |entry| {
                     const hits = s.hits.?;
@@ -572,6 +579,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                         config_request = try o.settings.config.request(kept.allocator(), action);
                     },
                     .session => |asked| picked = try asked.copy(kept.allocator()),
+                    .feedback => feedback_request = try o.feedback.request(kept.allocator()),
                     .close, .rewind => {
                         const back = o.* == .reader and o.reader.transcript;
                         s.closeOverlay();
@@ -595,6 +603,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (action == .stats) PanelIO.readStats(s, opening);
                 if (action == .rewind) _ = try Worker.ctl(s, .{ .rewind = action.rewind });
                 if (picked) |act| try PanelIO.sessionAction(s, act);
+                if (feedback_request) |req| try PanelIO.feedbackAction(s, opening, req);
                 try Worker.askWindow(s, .ask);
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
@@ -1043,6 +1052,27 @@ pub fn writeExitLine(out: *Io.Writer, lang: m.Language, id: []const u8, tokens: 
     out.flush() catch {};
 }
 
+pub fn writeFeedbackExitWarning(out: *Io.Writer, lang: m.Language, unsaved: usize, failed: usize) void {
+    if (unsaved == 0 and failed == 0) return;
+    const words = &@import("i18n.zig").of(lang).feedback;
+    const Turn = @import("turn_status.zig");
+    var stack: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack);
+    const a = fba.allocator();
+    out.writeAll(words.exit_prefix) catch {};
+    if (unsaved != 0) {
+        const tmpl = if (unsaved == 1) words.exit_unsaved_one else words.exit_unsaved_many;
+        if (Turn.counted(a, tmpl, unsaved)) |msg| out.writeAll(msg) catch {} else |_| out.writeAll(tmpl) catch {};
+    }
+    if (unsaved != 0 and failed != 0) out.writeAll(@import("ui.zig").glyph.sep) catch {};
+    if (failed != 0) {
+        const tmpl = if (failed == 1) words.exit_failed_one else words.exit_failed_many;
+        if (Turn.counted(a, tmpl, failed)) |msg| out.writeAll(msg) catch {} else |_| out.writeAll(tmpl) catch {};
+    }
+    out.writeByte('\n') catch {};
+    out.flush() catch {};
+}
+
 fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []const u8, opts: rt.Options, resuming: bool, initial: ?[]const u8, prefs: Preferences, out: *Io.Writer, next: *?relaunch.Next) !void {
     var started = false;
     // Log lines taken for the screen that no frame showed still reach stderr.
@@ -1076,6 +1106,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     var owned = false;
     var tokens: ?Tokens = null;
     var discarded = false;
+    var fb_unsaved: usize = 0;
+    var fb_failed: usize = 0;
     var lang = prefs.language;
     defer {
         term.close(io, &tty);
@@ -1088,6 +1120,12 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
                 out.print("{s}\n", .{@import("i18n.zig").of(lang).chat.exit_unsaved}) catch {};
                 out.flush() catch {};
             } else writeExitLine(out, lang, opts.session_id, tokens);
+        }
+        if (owned and (fb_unsaved != 0 or fb_failed != 0)) {
+            var fb_buf: [256]u8 = undefined;
+            const stderr = std.debug.lockStderr(&fb_buf);
+            defer std.debug.unlockStderr();
+            writeFeedbackExitWarning(&stderr.file_writer.interface, lang, fb_unsaved, fb_failed);
         }
     }
     var vx = try term.init(io, gpa, base);
@@ -1169,6 +1207,11 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
         lang = app.view.lang;
         app.shutdown();
         engine.shutdownBackground() catch |err| std.log.err("background shutdown: {t}", .{err});
+        const fb_flush = engine.flushFeedback(2000);
+        app.view.mutex.lockUncancelable(io);
+        fb_unsaved = @max(fb_flush.unsaved, app.fb_in_flight);
+        fb_failed = @max(fb_flush.failed, app.fb_failed);
+        app.view.mutex.unlock(io);
         // The receipts of stopped background slots too, unless the terminal
         // is not Hanu's any more: then nothing is written.
         owned = Terminal.owns(&app);

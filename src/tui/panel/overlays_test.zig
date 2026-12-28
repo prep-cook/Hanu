@@ -48,6 +48,10 @@ fn fixture(a: A, kind: Kind) !O {
             .form = try @import("model.zig").Form.init(&.{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }}, "m", "m", .low, .model),
         } },
         .sessions => .{ .sessions = try Sessions.init(a, &.{}, .{ .current = "me", .now_ms = 0 }) },
+        .feedback => .{ .feedback = try @import("feedback_picker.zig").init(a, &.{
+            .{ .label = "task", .target_type = .episode, .start_node = 1, .end_node = 2 },
+            .{ .label = "Hanu (host)", .target_type = .host },
+        }) },
     };
 }
 
@@ -130,7 +134,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
                 try t.expect(p.text.top <= p.text.last());
                 for (p.text.body.rows.items) |row| try t.expect(std.unicode.utf8ValidateSlice(p.text.body.text.items[row.start..row.end]));
             },
-            .progress, .sessions, .transcript, .settings, .model => {
+            .progress, .sessions, .transcript, .settings, .model, .feedback => {
                 const w = try testScreen(a, 60, @intCast(page + 4));
                 try panel.render(&ui, a, w, ui.palette());
                 switch (panel.*) {
@@ -144,6 +148,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
                         try panel.render(&ui, a, w, ui.palette());
                         try t.expect(top <= p.cursor().top and p.cursor().top < std.math.maxInt(u32));
                     },
+                    .feedback => |*p| try t.expect(p.picker.selected < @max(1, p.choices.len)),
                     else => unreachable,
                 }
             },
@@ -692,6 +697,40 @@ test "all overlays reserve exactly one column on overflow, pickers drag without 
             try t.expectEqual(0, panel.sessions.list.top);
             continue;
         }
+        if (kind == .feedback) {
+            // Target picker has its own header/meta/note rows, reserves column 17 on list overflow, and never selects text on drag.
+            const FeedbackPicker = @import("feedback_picker.zig");
+            const choices = [_]rt.FeedbackTargetChoice{
+                .{ .label = "task-0", .target_type = .episode, .start_node = 1, .end_node = 2 },
+                .{ .label = "task-1", .target_type = .episode, .start_node = 3, .end_node = 4 },
+                .{ .label = "task-2", .target_type = .episode, .start_node = 5, .end_node = 6 },
+                .{ .label = "session", .target_type = .session },
+                .{ .label = "Hanu (host)", .target_type = .host },
+            };
+            var panel: O = .{ .feedback = try FeedbackPicker.init(a, &choices) };
+            defer panel.deinit(a);
+            try panel.render(&ui, a, win, pal);
+            try t.expectEqual(@as(u16, 17), panel.feedback.picker.selection.port.cols());
+            try t.expectEqualStrings("▕", win.readCell(17, 2).?.char.grapheme);
+            try t.expectEqual(pal.muted, win.readCell(17, 2).?.style.fg);
+            try t.expect(try panel.mouse(&ui, .{ .col = 17, .row = 2, .kind = .press, .button = .left }));
+            try t.expect(try panel.mouse(&ui, .{ .col = 16, .row = 3, .kind = .drag, .button = .left }));
+            try panel.render(&ui, a, win, pal);
+            try t.expectEqual(@as(usize, 3), panel.feedback.picker.list.top);
+            try t.expectEqualStrings("▕", win.readCell(17, 3).?.char.grapheme);
+            try t.expectEqual(pal.subtle, win.readCell(17, 3).?.style.fg);
+            try t.expect(try panel.mouse(&ui, .{ .col = 16, .row = 3, .kind = .release, .button = .left }));
+            const before = panel.feedback.picker.selected;
+            _ = try panel.mouse(&ui, .{ .col = 1, .row = 2, .kind = .press, .button = .left });
+            _ = try panel.mouse(&ui, .{ .col = 4, .row = 3, .kind = .drag, .button = .left });
+            _ = try panel.mouse(&ui, .{ .col = 4, .row = 3, .kind = .release, .button = .left });
+            try t.expect(panel.feedback.picker.selection.range == null and ui.pending.items.len == 0);
+            _ = try panel.key(&ui, .{ .codepoint = v.Key.down }, false);
+            try t.expectEqual(@min(choices.len - 1, before + 1), panel.feedback.picker.selected);
+            try panel.render(&ui, a, tall, pal);
+            try t.expectEqual(@as(u16, 18), panel.feedback.picker.selection.port.cols());
+            continue;
+        }
         var o = try fixture(a, kind);
         if (pick(&o) != null) {
             for (0..8) |i| {
@@ -946,7 +985,7 @@ test "/help: headings, keys and one description column inside the margins at 120
                 rows += 1;
             }
         }
-        try t.expectEqual(@as(usize, if (full) 27 else 26), rows);
+        try t.expectEqual(@as(usize, if (full) 28 else 27), rows);
         try t.expectEqualStrings("Ctrl+B", words.help.groups[0].rows[4].key);
         // The warning in its colour, after the glyph.
         const warn = for (2..59) |y| {

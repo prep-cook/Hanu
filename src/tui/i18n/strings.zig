@@ -29,6 +29,8 @@ chat: Chat,
 sessions: Sessions,
 /// The first run and `hanu setup`.
 setup: Setup,
+/// Feedback command `/fb`, target picker, acknowledgments and exit warnings.
+feedback: Feedback,
 environment_notice: []const u8,
 
 pub const Chat = struct {
@@ -568,6 +570,7 @@ pub const About = struct {
     help: []const u8,
     skill: []const u8,
     exit: []const u8,
+    fb: []const u8,
     @"export": []const u8,
 };
 
@@ -863,4 +866,40 @@ pub const Setup = struct {
         start: []const u8,
     },
     done: []const u8,
+};
+
+pub const Feedback = struct {
+    title: []const u8,
+    target: []const u8,
+    rating: []const u8,
+    kind: []const u8,
+    note: []const u8,
+    note_placeholder: []const u8,
+    live: []const u8,
+    target_types: [5][]const u8,
+    ratings: [3][]const u8,
+    kinds: [7][]const u8,
+    move: []const u8,
+    rate: []const u8,
+    cycle_kind: []const u8,
+    focus_note: []const u8,
+    focus_target: []const u8,
+    submit: []const u8,
+    cancel: []const u8,
+    empty: []const u8,
+    small: []const u8,
+    usage: []const u8,
+    note_too_long: []const u8,
+    note_invalid: []const u8,
+    saved: []const u8,
+    saved_pending: []const u8,
+    deduplicated: []const u8,
+    queue_full: []const u8,
+    unavailable: []const u8,
+    failed: []const u8,
+    exit_prefix: []const u8,
+    exit_unsaved_one: []const u8,
+    exit_unsaved_many: []const u8,
+    exit_failed_one: []const u8,
+    exit_failed_many: []const u8,
 };
