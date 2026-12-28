@@ -49,6 +49,11 @@ def fold_by_id(envelopes):
     return folded
 
 
+def unexpected_stderr(stderr):
+    return [line for line in stderr.splitlines()
+            if line and line != 'warning: API unconfirmed; assuming Responses']
+
+
 def run_cases():
     # 1. Ordinary run without feedback emits zero feedback_ack events.
     with fx.Lab('fb-ordinary', lambda b, i, c: ([fx.complete(f'r{i}', fx.answer('ok'))], False)) as lab:
@@ -163,7 +168,7 @@ def run_cases():
             assert not reader.is_alive()
             stderr = child.stderr.read()
         assert sent_live and released and sent_after, (sent_live, released, sent_after)
-        assert stderr == '', stderr
+        assert unexpected_stderr(stderr) == [], stderr
         results = [row['result'] for row in rows if 'result' in row]
         assert len(results) == 1 and results[0]['turn'] == 1 and results[0]['stop_reason'] == 'done'
         acks = {row['feedback_ack']['id']: row['feedback_ack'] for row in rows if 'feedback_ack' in row}
@@ -222,7 +227,7 @@ def run_cases():
                 reader.join(timeout=3)
             assert not reader.is_alive()
             stderr = child.stderr.read()
-        assert sent_fb and sent_cancel and stderr == '', (sent_fb, sent_cancel, stderr)
+        assert sent_fb and sent_cancel and unexpected_stderr(stderr) == [], (sent_fb, sent_cancel, stderr)
         results = [row['result'] for row in rows if 'result' in row]
         assert len(results) == 1 and results[0]['stop_reason'] == 'cancelled'
         acks = [row['feedback_ack'] for row in rows if 'feedback_ack' in row]

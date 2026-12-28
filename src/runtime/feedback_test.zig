@@ -1513,3 +1513,51 @@ test "corrupt active feedback log fails write ack and skips orphan bind" {
     try t.expect(!obs.acks.items[0].saved);
     try t.expectEqualStrings("CorruptFeedbackLog", obs.acks.items[0].err.?);
 }
+
+test "flushFeedback drains queued mailbox feedback on shutdown and counts mailbox items on zero timeout" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    // 1. Queued mailbox feedback posted without drainCommands is persisted by flushFeedback(2000).
+    {
+        var te = try TestEnv.init(t.allocator, t.io, "sess-mail-flush");
+        defer te.deinit(t.allocator, t.io);
+        var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
+        defer obs.deinit();
+
+        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-mail-flush"), false, obs.observer());
+        defer r.deinit();
+
+        try r.post(.{ .feedback = .{ .id = "fb-mail-1", .rating = .up, .note = "posted right before exit" } });
+        const summary = r.flushFeedback(2000);
+        try t.expectEqual(@as(usize, 0), summary.unsaved);
+        try t.expectEqual(@as(usize, 0), summary.failed);
+        try obs.waitAcks(1, 5000);
+        try t.expect(obs.acks.items[0].saved);
+        try t.expectEqualStrings("fb-mail-1", obs.acks.items[0].id);
+
+        var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
+        defer data_dir.close(t.io);
+        const shown = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-mail-1")).?;
+        try t.expectEqual(uf.BindState.bound, shown.entry.binding);
+        try t.expectEqualStrings("posted right before exit", shown.entry.folded.feedback.note.?);
+    }
+
+    // 2. Zero-timeout flush reports undrained mailbox feedback as unsaved without blocking.
+    {
+        var te = try TestEnv.init(t.allocator, t.io, "sess-mail-zero");
+        defer te.deinit(t.allocator, t.io);
+        var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
+        defer obs.deinit();
+
+        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-mail-zero"), false, obs.observer());
+        defer r.deinit();
+
+        try r.post(.{ .feedback = .{ .id = "fb-mail-zero", .rating = .down, .note = "not drained" } });
+        const summary = r.flushFeedback(0);
+        try t.expectEqual(@as(usize, 1), summary.unsaved);
+        try t.expectEqual(@as(usize, 0), summary.failed);
+    }
+}

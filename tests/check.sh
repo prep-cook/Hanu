@@ -176,11 +176,13 @@ smoke "$tui"
 "$python" -IB tests/ci/credentials.py "$headless"
 "$python" -IB tests/ci/doc_links.py
 "$python" -IB tests/ci/user_agent.py "$headless"
+"$python" -IB tests/ci/feedback_cli.py "$headless"
 if [[ -e .git ]]; then
     ZIG_GLOBAL_CACHE_DIR=$H_OUT/global bash tests/ci/version.sh
 fi
 
 if [[ $os == Darwin ]]; then
+    "$python" -IB tests/m3/feedback.py "$headless"
     "$python" -IBu tests/ci/macos_smoke.py "$headless" "$tui"
 else
     m3 "$headless" matrix.py drops
@@ -189,6 +191,7 @@ else
     m3 "$headless" matrix.py jsonl_multi_turn
     m3 "$headless" matrix.py signals
     m3 "$headless" matrix.py jsonl_stdin_modes
+    m3 "$headless" feedback.py
     m3 "$headless" fixup.py wire
     m3 "$headless" w4_budget.py soft-headless
     m3 "$headless" w5_limits.py
@@ -218,6 +221,7 @@ else
     m3 "$tui" image_paste.py
     m3 "$tui" file_picker.py
     m3 "$tui" export.py
+    m3 "$tui" feedback_tui.py
     m3 "$tui" settings.py
     m3 "$tui" model_picker.py
     m3 "$tui" providers.py

@@ -952,10 +952,22 @@ pub fn Feedback(comptime Runtime: type) type {
             }
         }
 
-        /// Resolve any lingering pending feedback as `unbound`, then drain the FIFO writer
+        /// Resolve any lingering pending feedback as `unbound`, drain queued mailbox
+        /// feedback commands (when `timeout_ms > 0`), and drain the FIFO writer
         /// up to `timeout_ms`. Safe to call multiple times.
         pub fn flushFeedback(r: *Runtime, timeout_ms: u64) FlushSummary {
+            if (timeout_ms > 0) {
+                while (r.queue.popCommandMatching(r.io, .feedback)) |ev| {
+                    defer ev.release(r.gpa);
+                    submit(r, ev.data.command.feedback) catch {
+                        r.feedback_writer.mutex.lockUncancelable(r.io);
+                        r.feedback_writer.failed += 1;
+                        r.feedback_writer.mutex.unlock(r.io);
+                    };
+                }
+            }
             abandonPending(r, null, "shutdown");
+            const queued_mail = if (timeout_ms == 0) r.queue.countFeedback(r.io) else 0;
             const w = &r.feedback_writer;
             w.mutex.lockUncancelable(r.io);
             defer w.mutex.unlock(r.io);
@@ -971,7 +983,7 @@ pub fn Feedback(comptime Runtime: type) type {
                     error.Timeout, error.Canceled => break,
                 };
             }
-            const remaining = w.count + @intFromBool(w.busy);
+            const remaining = w.count + @intFromBool(w.busy) + queued_mail;
             if (remaining > 0) {
                 w.timed_out = true;
                 w.cond.broadcast(r.io);

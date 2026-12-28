@@ -63,7 +63,7 @@
 - `markdown.zig` 在折行时保留回答中的完整路径。`panel_io.zig` 处理点击路径和 `/open` 请求。`panel/reader.zig` 保存文件快照，核对新增行，在 `panel/text_viewer.zig` 可搜索的正文旁绘制行号和标记。`app.zig` 在全窗口面板与 `View.ui.pane` 之间移动阅读器。`frame.zig` 绘制两个子窗口时共用一张点击映射表。`opener.zig` 把鼠标坐标换算成窗格内的坐标。
 - `media.zig` 为预览和图片页解码图片。`picture.zig` 按窗口大小缩放图片，绘制半块字符或 Unicode 占位符，并封装 Kitty 命令。`previews.zig` 上传和删除全屏聊天中的图片。`app.zig` 每轮输入循环发送一个数据块。`term.zig` 在交还终端前删除图片。
 - `panel_io.zig` 负责读取会话、预览、用量快照、代理账本和计划。`panel/overlays.zig` 用标签联合体分派面板。`panel/picker.zig` 绘制回退和日志列表。`panel/text_viewer.zig` 和对话记录查看器用 `panel/find.zig` 搜索，`text_viewer.zig` 用 `panel/pager.zig` 读取归档窗口。
-- `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/context.zig` 和 `panel/help.zig` 绘制上下文和帮助面板。
+- `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/context.zig` 和 `panel/help.zig` 绘制上下文和帮助面板。`panel/feedback_picker.zig` 绘制 `/fb` 目标选择器与单行说明表单，不导入 `config` 或 `hanu_store`。
 - `panel/model.zig` 绘制模型和推理强度表单，处理按键。`panel_io.zig` 在视图锁外读取目录并提交选择的副本。
 - `panel/connection.zig` 把模型选择器和隐藏输入字段用于配置页。`panel/connection_view.zig` 绘制表单、确认页和重启选项。
 - `panel/settings.zig` 负责切换和滚动标签页。`panel/status.zig` 显示当前会话。`panel/config.zig` 管理草稿和预览。`panel/hidden.zig` 隐藏输入并清除缓冲区。`panel/config_view.zig` 绘制列表、表单和确认页。`panel/usage.zig` 和 `panel/stats.zig` 共用 `panel/report.zig` 中的表格布局。`panel/stats.zig` 绘制概览和模型视图，并生成当前视图的文本报告。

@@ -10,7 +10,7 @@ const Q = @This();
 pub const FeedbackInput = fb.FeedbackInput;
 
 pub const steering_bound = 16;
-pub const CommandMode = enum { all, live, steering, controls, window, any_input };
+pub const CommandMode = enum { all, live, steering, controls, window, any_input, feedback };
 
 pub const Inspect = enum { tree, context };
 pub const Background = union(enum) { list, all, cancel: m.task.Id };
@@ -278,6 +278,7 @@ pub fn commandIndex(q: *Q, mode: CommandMode) ?usize {
             .all => return i,
             .window => if (cmd == .task_window) return i,
             .any_input => if (cmd == .steer or cmd == .enqueue) return i,
+            .feedback => if (cmd == .feedback) return i,
             .steering => switch (cmd) {
                 .task_window, .feedback, .feedback_targets => continue,
                 .steer, .enqueue => return i,
@@ -300,11 +301,21 @@ pub fn commandIndex(q: *Q, mode: CommandMode) ?usize {
 
 fn commandLocked(q: *Q, mode: CommandMode) ?Event {
     if (q.cancel_pending) {
-        if (mode == .steering) return null;
+        if (mode == .steering or mode == .feedback) return null;
         q.cancel_pending = false;
         return .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .{ .command = .cancel } };
     }
     return if (q.commandIndex(mode)) |i| q.remove(i) else null;
+}
+
+pub fn countFeedback(q: *Q, io: Io) usize {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    var n: usize = 0;
+    for (q.items[0..q.len]) |e| {
+        if (e.data == .command and e.data.command == .feedback) n += 1;
+    }
+    return n;
 }
 
 // A notification is not a receipt: leave the level intact for collect.
