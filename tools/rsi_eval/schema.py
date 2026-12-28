@@ -412,10 +412,18 @@ def read_regular_file_safe(
         os.close(fd)
 
 
-def assert_tree_no_escaping_symlinks(directory: Path, *, root: Path, label: str, forbid_all_symlinks: bool = False) -> None:
+def assert_tree_no_escaping_symlinks(
+    directory: Path,
+    *,
+    root: Path,
+    label: str,
+    forbid_all_symlinks: bool = False,
+    exclude_dir: Path | None = None,
+) -> None:
     """Walk `directory` without following symlinks and reject escaping symlinks and special files."""
     real_root = Path(os.path.realpath(root))
     real_dir = Path(os.path.realpath(directory))
+    real_exclude = Path(os.path.realpath(exclude_dir)) if exclude_dir is not None else None
     if not is_path_inside(real_root, real_dir):
         raise SafetyError("EscapingSymlink", f"{label}: directory {directory} escapes {real_root}")
     if not real_dir.is_dir():
@@ -431,6 +439,8 @@ def assert_tree_no_escaping_symlinks(directory: Path, *, root: Path, label: str,
             raise SafetyError("UnsafeDirectory", f"{label}: cannot scan {cur}: {exc}") from exc
         for entry in entries:
             entry_path = Path(entry.path)
+            if real_exclude is not None and entry_path == real_exclude:
+                continue
             st = os.lstat(entry_path)
             mode = st.st_mode
             if stat.S_ISLNK(mode):
@@ -441,6 +451,11 @@ def assert_tree_no_escaping_symlinks(directory: Path, *, root: Path, label: str,
                     raise SafetyError(
                         "EscapingSymlink",
                         f"{label}: symlink {entry_path} -> {target_real} escapes {real_root}",
+                    )
+                if real_exclude is not None and is_path_inside(real_exclude, target_real):
+                    raise SafetyError(
+                        "EscapingSymlink",
+                        f"{label}: symlink {entry_path} -> {target_real} targets excluded path {real_exclude}",
                     )
             elif stat.S_ISDIR(mode):
                 stack.append(entry_path)
@@ -610,11 +625,14 @@ def load_overlay(
         contain_root = Path(os.path.realpath(base_dir))
     elif base_dir is not None:
         real_base = Path(os.path.realpath(base_dir))
-        try:
-            Path(os.path.abspath(os.fspath(path))).relative_to(real_base)
+        logical_base = Path(os.path.abspath(os.fspath(base_dir)))
+        abs_path = Path(os.path.abspath(os.fspath(path)))
+        if (
+            is_path_inside(real_base, abs_path)
+            or is_path_inside(logical_base, abs_path)
+            or any(Path(os.path.realpath(anc)) == real_base for anc in abs_path.parents)
+        ):
             contain_root = real_base
-        except ValueError:
-            contain_root = None
 
     raw_bytes, resolved = read_regular_file_safe(
         path,
@@ -879,7 +897,6 @@ def load_case(case_dir: str | Path) -> CaseSpec:
     init_real = Path(os.path.realpath(init_candidate))
     if not is_path_inside(case_real, init_real) or not init_real.is_dir():
         raise SafetyError("EscapingSymlink", f"{dir_name}: initial_state escapes case dir or is not a directory")
-    assert_tree_no_escaping_symlinks(init_real, root=init_real, label=f"{dir_name}.initial_state", forbid_all_symlinks=False)
 
     seed_rel_str: str | None = None
     seed_real: Path | None = None
@@ -899,6 +916,14 @@ def load_case(case_dir: str | Path) -> CaseSpec:
             if rel_sub == Path("."):
                 raise SchemaError("InvalidCase", f"{dir_name}: seed_session cannot equal initial_state root")
             seed_in_init = PurePosixPath(*rel_sub.parts)
+
+    assert_tree_no_escaping_symlinks(
+        init_real,
+        root=init_real,
+        label=f"{dir_name}.initial_state",
+        forbid_all_symlinks=False,
+        exclude_dir=seed_real if seed_in_init is not None else None,
+    )
 
     task_rel = validate_relpath(data["task"], label=f"{dir_name}.task", allow_trailing_slash=False)
     task_candidate = case_real / Path(*task_rel.parts)
@@ -1072,8 +1097,9 @@ def load_plan(plan_path: str | Path) -> PlanSpec:
         raise SchemaError("InvalidPlan", f"base_rev must be integer >= 0, got {base_rev!r}")
 
     plan_dir = resolved_plan.parent
-    baseline = _parse_arm_spec(data["baseline"], field="baseline", plan_dir=plan_dir)
-    candidate = _parse_arm_spec(data["candidate"], field="candidate", plan_dir=plan_dir)
+    logical_plan_dir = Path(os.path.abspath(os.fspath(raw_path))).parent
+    baseline = _parse_arm_spec(data["baseline"], field="baseline", plan_dir=logical_plan_dir)
+    candidate = _parse_arm_spec(data["candidate"], field="candidate", plan_dir=logical_plan_dir)
 
     suite = data["suite"]
     if not isinstance(suite, str) or not valid_id(suite):

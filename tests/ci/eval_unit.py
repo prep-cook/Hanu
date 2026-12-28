@@ -766,14 +766,59 @@ class SchemaAndSafetyTests(unittest.TestCase):
             secret_ov = _write_json(outside / "c.json", {"version": 1, "base_prompt_version": 1, "role": "agent", "rules": []})
             proj = root / "proj"
             proj.mkdir()
+            ok_in_proj = _write_json(proj / "ok.json", {"version": 1, "base_prompt_version": 1, "role": "agent", "rules": []})
             os.symlink(outside, proj / "escape")
             with self.assertRaises(schema.SafetyError):
                 schema.load_overlay("escape/c.json", base_dir=proj)
             with self.assertRaises(schema.SafetyError):
                 schema.load_overlay("../outside/c.json", base_dir=proj)
-            # External absolute regular file is permitted.
+            with self.assertRaises(schema.SafetyError):
+                schema.load_overlay(proj / "escape" / "c.json", base_dir=proj)
+
+            # Absolute path under a symlinked logical base_dir traversing an escaping symlink must be rejected.
+            link_proj = root / "link_proj"
+            os.symlink(proj, link_proj)
+            with self.assertRaises(schema.SafetyError):
+                schema.load_overlay(link_proj / "escape" / "c.json", base_dir=link_proj)
+            with self.assertRaises(schema.SafetyError):
+                schema.load_overlay(link_proj / "escape" / "c.json", base_dir=proj)
+            # Legitimate internal file under symlinked logical base_dir is accepted.
+            ok_loaded = schema.load_overlay(link_proj / "ok.json", base_dir=link_proj)
+            self.assertEqual(ok_loaded.resolved_path, ok_in_proj)
+
+            # Plan loaded via symlinked logical dir must also reject logical-path escaping overlay.
+            plan_escape = _write_json(
+                proj / "plan_esc.json",
+                {
+                    "experiment_id": "exp-esc",
+                    "target": "p1/r1/agent",
+                    "base_rev": 1,
+                    "baseline": "base",
+                    "candidate": {"label": "cand", "overlay": str(link_proj / "escape" / "c.json")},
+                    "suite": "s1",
+                    "model": "provider/model",
+                    "effort": "high",
+                    "mode": "headless",
+                    "primary": "task_pass",
+                    "target_cases": ["c1"],
+                    "regression_cases": [],
+                    "pairs_per_case": 1,
+                    "order": "alternate",
+                    "min_target_net_wins": 1,
+                    "max_regression_losses": 0,
+                    "max_turns_per_arm": 4,
+                    "timeout_per_arm": "1m",
+                    "max_total_cost_usd": "1.00",
+                },
+            )
+            with self.assertRaises(schema.SafetyError):
+                schema.load_plan(link_proj / plan_escape.name)
+
+            # External absolute regular file outside both canonical and logical base_dir is permitted.
             ext = schema.load_overlay(secret_ov, base_dir=proj)
             self.assertEqual(ext.role, "agent")
+            ext_via_link_base = schema.load_overlay(secret_ov, base_dir=link_proj)
+            self.assertEqual(ext_via_link_base.role, "agent")
 
             # FIFO rejected nonblocking (does not hang).
             fifo = root / "pipe.json"
@@ -810,6 +855,13 @@ class SchemaAndSafetyTests(unittest.TestCase):
             os.symlink(outside, esc_init / "initial-state" / "leak.txt")
             with self.assertRaises(schema.SafetyError):
                 schema.load_case(esc_init)
+
+            # Symlink inside initial_state targeting excluded nested seed_session rejected.
+            seed_link_case = _build_valid_case(cases, "case-seed-link", with_seed=True)
+            os.symlink("session/meta.json", seed_link_case / "initial-state" / "leak_seed.json")
+            with self.assertRaises(schema.SafetyError) as e_sl:
+                schema.load_case(seed_link_case)
+            self.assertEqual(e_sl.exception.code, "EscapingSymlink")
 
             # Escaping symlink in task.md rejected.
             esc_task = _build_valid_case(cases, "case-esc-task")
@@ -961,6 +1013,51 @@ class SandboxAndSeedSanitizationTests(unittest.TestCase):
             # Mutating one byte in worktree changes input_digest.
             (slot.worktree / "README.txt").write_text("tampered\n", encoding="utf-8")
             self.assertNotEqual(sandbox.compute_input_digest(slot, case), digest_arm1)
+
+    def test_initial_state_symlink_canonicalization_and_excluded_seed_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            cases = root / "cases"
+            cdir = _build_valid_case(cases, "sym-01", with_seed=True)
+            init_dir = cdir / "initial-state"
+            sub_dir = init_dir / "sub"
+            sub_dir.mkdir()
+            # Relative symlink that bounces above initial-state/ and back in.
+            os.symlink("../../initial-state/README.txt", sub_dir / "bounce.txt")
+            # Internal absolute symlink pointing to README.txt inside initial-state/.
+            os.symlink(os.path.realpath(init_dir / "README.txt"), sub_dir / "abs_link.txt")
+
+            case = schema.load_case(cdir)
+            slot = sandbox.NeutralSlot.under(root / "run")
+            slot.reset()
+            sandbox.materialize_initial_state(case, slot)
+            sandbox.materialize_seed_session(case.seed_session_dir, slot)
+
+            mat_bounce = slot.worktree / "sub" / "bounce.txt"
+            mat_abs = slot.worktree / "sub" / "abs_link.txt"
+            self.assertTrue(os.path.islink(mat_bounce))
+            self.assertTrue(os.path.islink(mat_abs))
+            self.assertEqual(os.readlink(mat_bounce), "../README.txt")
+            self.assertEqual(os.readlink(mat_abs), "../README.txt")
+            real_wt = Path(os.path.realpath(slot.worktree))
+            self.assertTrue(schema.is_path_inside(real_wt, Path(os.path.realpath(mat_bounce))))
+            self.assertTrue(schema.is_path_inside(real_wt, Path(os.path.realpath(mat_abs))))
+            self.assertEqual(mat_bounce.read_text(encoding="utf-8"), "hello world\n")
+            self.assertEqual(mat_abs.read_text(encoding="utf-8"), "hello world\n")
+
+            digest_1 = sandbox.compute_input_digest(slot, case)
+            slot.reset()
+            sandbox.materialize_initial_state(case, slot)
+            sandbox.materialize_seed_session(case.seed_session_dir, slot)
+            self.assertEqual(sandbox.compute_input_digest(slot, case), digest_1)
+
+            # Adding a symlink targeting the excluded nested seed_session after load_case
+            # must also be caught directly by materialize_initial_state.
+            os.symlink("../../initial-state/session/meta.json", sub_dir / "sneaky_seed.json")
+            slot.reset()
+            with self.assertRaises(schema.SafetyError) as e_mat:
+                sandbox.materialize_initial_state(case, slot)
+            self.assertEqual(e_mat.exception.code, "EscapingSymlink")
 
     def test_seed_rewriting_hashes_and_sanitization_rejections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

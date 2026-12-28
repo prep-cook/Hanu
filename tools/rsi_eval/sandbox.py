@@ -289,6 +289,11 @@ def materialize_initial_state(case: CaseSpec, slot: NeutralSlot) -> None:
     src_root = Path(os.path.realpath(case.initial_state_dir))
     dst_root = slot.worktree
     skip_rel = case.seed_session_rel_in_initial_state
+    skip_real = (
+        Path(os.path.realpath(src_root / Path(*skip_rel.parts)))
+        if skip_rel is not None
+        else None
+    )
 
     def _copy_dir(src_dir: Path, dst_dir: Path, rel_prefix: PurePosixPath) -> None:
         with os.scandir(src_dir) as it:
@@ -308,13 +313,15 @@ def materialize_initial_state(case: CaseSpec, slot: NeutralSlot) -> None:
                         "EscapingSymlink",
                         f"initial_state symlink {src_path} escapes {src_root}",
                     )
-                link_target = os.readlink(src_path)
-                if os.path.isabs(link_target):
-                    # Rewrite internal absolute symlink to relative target inside worktree.
-                    rel_target = os.path.relpath(target_real, src_path.parent)
-                    os.symlink(rel_target, dst_path)
-                else:
-                    os.symlink(link_target, dst_path)
+                if skip_real is not None and is_path_inside(skip_real, target_real):
+                    raise SafetyError(
+                        "EscapingSymlink",
+                        f"initial_state symlink {src_path} targets excluded seed_session {skip_real}",
+                    )
+                # Canonicalize every internal symlink (absolute or bounce-out relative)
+                # to a minimal relative path strictly contained inside `slot.worktree`.
+                rel_target = os.path.relpath(target_real, os.path.realpath(src_path.parent))
+                os.symlink(rel_target, dst_path)
             elif stat.S_ISDIR(mode):
                 dst_path.mkdir(mode=0o700)
                 os.chmod(dst_path, 0o700)
