@@ -378,8 +378,16 @@ const State = struct {
             .all => args.all = true,
             .since => args.since_s = try config.duration(v),
             .open => args.open_only = true,
-            .model, .effort, .base_url, .key_env, .headers, .value => {
-                if (opt == .model and !config.models.validId(v)) return error.InvalidConfig;
+            .include_implicit => args.include_implicit = true,
+            .model => {
+                if (!config.models.validId(v)) return error.InvalidConfig;
+                if (args.command == .feedback_mine) {
+                    args.fb_model = v;
+                } else {
+                    try st.flags.appendSlice(st.arena, &.{ arg, v });
+                }
+            },
+            .effort, .base_url, .key_env, .headers, .value => {
                 try st.flags.appendSlice(st.arena, &.{ arg, v });
             },
         }
@@ -455,7 +463,7 @@ const State = struct {
                     return error.MissingArgument;
                 }
             },
-            .feedback_list, .feedback_export => if (args.project and args.all) {
+            .feedback_list, .feedback_export, .feedback_mine => if (args.project and args.all) {
                 diag.arg = st.spelled.get(.project).?;
                 diag.other = st.spelled.get(.all).?;
                 return error.ConflictingOptions;

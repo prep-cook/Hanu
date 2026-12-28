@@ -43,7 +43,7 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
         .mcp_ls, .mcp_show, .mcp_call => mcpCommand(cx, args, c),
         .skill_list, .skill_show => skill(cx, args, c),
         .config_show, .config_get, .config_set => settings(cx, args, c),
-        .feedback_add, .feedback_list, .feedback_show, .feedback_resolve, .feedback_export => @import("feedback_cmd.zig").run(cx, args, c),
+        .feedback_add, .feedback_list, .feedback_show, .feedback_resolve, .feedback_export, .feedback_mine => @import("feedback_cmd.zig").run(cx, args, c),
     };
 }
 

@@ -337,6 +337,7 @@ test "parser carries every config flag spelling and keeps repeated options in ar
             .all,
             .since,
             .open,
+            .include_implicit,
             .status,
             .proposal,
             .ref,
@@ -964,18 +965,115 @@ test "Phase 1 feedback CLI grammar parses all actions and rejects Phase 2/3 flag
     try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "export", "-f", "json" }, false));
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "export", "-c", "id" }, false));
 
-    // Phase 2 and Phase 3 surfaces MUST remain absent in Phase 1.
-    try t.expectError(error.UnknownAction, testParse(a, &.{ "hanu", "feedback", "mine" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit" }, false));
+    // Phase 3 surface MUST remain absent in Phase 2.
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "--prompt-overlay", "overlay.md", "-p", "hi" }, false));
 
     // Help parity and 80-column fit for feedback object help.
-    for ([_]Text{ "", "add", "list", "show", "resolve", "export" }) |act| {
+    for ([_]Text{ "", "add", "list", "show", "resolve", "export", "mine" }) |act| {
         const x = try testStart(a, if (act.len == 0) &.{ "hanu", "help", "feedback" } else &.{ "hanu", "help", "feedback", act }, false);
         const y = try testStart(a, if (act.len == 0) &.{ "hanu", "feedback", "--help" } else &.{ "hanu", "feedback", act, "--help" }, false);
         try t.expectEqual(0, x.code);
         try t.expectEqualStrings(x.out, y.out);
         var lines = std.mem.splitScalar(u8, x.out, '\n');
         while (lines.next()) |line| try t.expect(output.width(line) <= 80);
+    }
+}
+
+test "Phase 2 feedback mine and export --include-implicit grammar and scope bounds" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    // Default `hanu feedback mine`.
+    const bare = try testParse(a, &.{ "hanu", "feedback", "mine" }, false);
+    try t.expectEqual(Command.feedback_mine, bare.command.?);
+    try t.expect(!bare.project and !bare.all and bare.since_s == null and bare.fb_model == null);
+    try t.expectEqual(@as(?Format, null), bare.format);
+    try t.expectEqual(@as(usize, 0), bare.columns.len);
+    try t.expectEqual(@as(usize, 0), bare.flags.len);
+    try t.expectEqual(@as(usize, 0), bare.carry.len);
+
+    // Full option set on `mine`; `--model` routes to `args.fb_model`, NOT `args.flags`.
+    const mined = try testParse(a, &.{
+        "hanu",    "feedback",   "mine", "--project", "--since", "7d",
+        "--model", "gpt-5.4",    "-f",   "json",      "-c",      "model",
+        "-c",      "drift_hint",
+    }, false);
+    try t.expectEqual(Command.feedback_mine, mined.command.?);
+    try t.expect(mined.project and !mined.all);
+    try t.expectEqual(@as(?u64, 7 * 86400), mined.since_s);
+    try t.expectEqualStrings("gpt-5.4", mined.fb_model.?);
+    try t.expectEqual(Format.json, mined.format.?);
+    try t.expectEqual(@as(usize, 2), mined.columns.len);
+    try t.expectEqualStrings("model", mined.columns[0]);
+    try t.expectEqualStrings("drift_hint", mined.columns[1]);
+    try t.expectEqual(@as(usize, 0), mined.flags.len);
+    try t.expectEqual(@as(usize, 0), mined.carry.len);
+
+    // `--model` accepts provider/model and 64-hex route_key; `-C` works before `feedback mine`.
+    const route_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const by_route = try testParse(a, &.{ "hanu", "-C", "/tmp/p", "feedback", "mine", "--all", "--model", route_key, "-f", "table" }, false);
+    try t.expectEqualStrings("/tmp/p", by_route.cwd.?);
+    try t.expect(by_route.all and !by_route.project);
+    try t.expectEqualStrings(route_key, by_route.fb_model.?);
+    try t.expectEqual(Format.table, by_route.format.?);
+    try t.expectEqual(@as(usize, 0), by_route.flags.len);
+
+    const by_prov = try testParse(a, &.{ "hanu", "feedback", "mine", "--model", "openai/gpt-5.4" }, false);
+    try t.expectEqualStrings("openai/gpt-5.4", by_prov.fb_model.?);
+
+    // `export --include-implicit` with jsonl and md.
+    const imp_md = try testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit", "--all", "--since", "24h", "--open", "-f", "md" }, false);
+    try t.expectEqual(Command.feedback_export, imp_md.command.?);
+    try t.expect(imp_md.include_implicit and imp_md.all and imp_md.open_only);
+    try t.expectEqual(@as(?u64, 24 * 3600), imp_md.since_s);
+    try t.expectEqual(Format.md, imp_md.format.?);
+
+    const imp_jsonl = try testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit", "-f", "jsonl" }, false);
+    try t.expect(imp_jsonl.include_implicit and imp_jsonl.format.? == .jsonl);
+
+    // Scope & validation boundaries.
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "feedback", "mine", "--project", "--all" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "mine", "--open" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "mine", "--include-implicit" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "list", "--include-implicit" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "up", "--include-implicit" }, false));
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit", "--include-implicit" }, false));
+    // `--model` MUST remain rejected on `model list` and non-`mine` feedback actions.
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "model", "list", "--model", "gpt-5.4" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "list", "--model", "gpt-5.4" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "export", "--model", "gpt-5.4" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "show", "fb-1", "--model", "gpt-5.4" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "up", "--model", "gpt-5.4" }, false));
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "feedback", "mine", "--model", "a", "--model", "b" }, false));
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "feedback", "mine", "--model" }, false));
+    try t.expectError(error.InvalidConfig, testParse(a, &.{ "hanu", "feedback", "mine", "--model", "" }, false));
+    try t.expectError(error.InvalidConfig, testParse(a, &.{ "hanu", "feedback", "mine", "--model", "bad model" }, false));
+    try t.expectError(error.InvalidConfig, testParse(a, &.{ "hanu", "feedback", "mine", "--model", ".." }, false));
+    try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "mine", "-f", "md" }, false));
+    try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "mine", "-f", "jsonl" }, false));
+    try t.expectError(error.UnknownColumn, testParse(a, &.{ "hanu", "feedback", "mine", "-c", "bogus" }, false));
+    try t.expectError(error.InvalidDuration, testParse(a, &.{ "hanu", "feedback", "mine", "--since", "0s" }, false));
+    try t.expectError(error.UnexpectedArgument, testParse(a, &.{ "hanu", "feedback", "mine", "extra" }, false));
+    try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "feedback", "mine", "-C", "/tmp" }, false));
+    // Phase 3 `--prompt-overlay` remains rejected.
+    const overlay_res = try testStart(a, &.{ "hanu", "--prompt-overlay", "rules.md", "-p", "hi" }, false);
+    try t.expectEqual(@as(?u8, 2), overlay_res.code);
+
+    // Help mentions Phase 2 surfaces and fits 80 columns.
+    try t.expect(std.mem.find(u8, help(.top), "export | mine") != null);
+    try t.expect(std.mem.find(u8, help(.{ .object = .feedback }), "mine") != null);
+    try t.expect(std.mem.find(u8, help(.{ .command = .feedback_export }), "--include-implicit") != null);
+    const mine_help = help(.{ .command = .feedback_mine });
+    for ([_]Text{ "--project", "--all", "--since", "--model", "MineReport" }) |needle| {
+        try t.expect(std.mem.find(u8, mine_help, needle) != null);
+    }
+    for (cli.feedback_mine_columns) |col| {
+        try t.expect(std.mem.find(u8, mine_help, col) != null);
+    }
+    var top_lines = std.mem.splitScalar(u8, help(.top), '\n');
+    while (top_lines.next()) |line| {
+        if (std.mem.find(u8, line, "feedback") != null) try t.expect(output.width(line) <= 80);
     }
 }

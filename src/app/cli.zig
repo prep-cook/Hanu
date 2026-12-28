@@ -28,6 +28,8 @@ pub const feedback_list_columns = [_]Text{ "id", "created", "rating", "kind", "s
 const feedback_list_defaults = [_]Text{ "id", "created", "rating", "kind", "binding", "open", "target", "note" };
 pub const feedback_show_columns = [_]Text{ "id", "project", "created", "source", "rating", "kind", "acceptance", "note", "binding", "status", "open", "target", "observed", "latest_bind", "model", "route_key", "served_model", "system_fingerprint", "effective_prompt_hash", "run_purpose", "effort", "mixed_models", "route", "resolutions" };
 pub const feedback_resolve_columns = [_]Text{ "id", "fb_id", "project", "status", "open", "saved", "proposal_id", "ref", "note" };
+pub const feedback_mine_columns = [_]Text{ "route_key", "model", "project_key", "effort", "run_purpose", "mixed_models", "episodes", "verified_pass", "verified_fail", "verified_unknown", "accepted", "rejected", "acceptance_mixed", "fb_up", "fb_down", "low_friction", "timed_out", "interrupted", "incomplete", "steers", "off_lineage", "cost_microusd", "missing_cost", "drift_hint" };
+const feedback_mine_defaults = [_]Text{ "model", "effort", "run_purpose", "episodes", "verified_pass", "verified_fail", "accepted", "rejected", "low_friction", "cost_microusd", "drift_hint" };
 const table_json = [_]Format{ .table, .json };
 const json_md = [_]Format{ .json, .md };
 const jsonl_md = [_]Format{ .jsonl, .md };
@@ -198,8 +200,16 @@ const commands = .{
         .formats = &jsonl_md,
         .project = true,
         .brief = "export redacted feedback as JSONL or Markdown",
-        .summary = "Export explicit feedback with active credentials, extra_headers and\nprivate_env redacted, excluding blobs/ and credentials. Bounded to the\nnewest 200 segments and 1 MiB JSONL, reporting truncation and coverage.",
+        .summary = "Export explicit feedback (and implicit episodes with --include-implicit)\nwith active credentials, extra_headers and private_env redacted,\nexcluding blobs/ and credentials. Bounded to 200 segments and 1 MiB JSONL.",
         .example = "hanu feedback export --all --since 30d -f md",
+    },
+    .feedback_mine = Spec{
+        .columns = &feedback_mine_columns,
+        .defaults = &feedback_mine_defaults,
+        .project = true,
+        .brief = "mine episodes, friction, cost and fingerprint drift",
+        .summary = "Mine published sessions and feedback read-only into stratified outcomes,\nfriction, spend and fingerprint drift without locking live sessions.\nJSON prints the full MineReport; -c trims to selected stratum columns.",
+        .example = "hanu feedback mine --all --since 30d -f json",
     },
 };
 
@@ -284,9 +294,11 @@ pub const Args = struct {
     fb_status: ?runtime.feedback.uf.ResolutionStatus = null,
     fb_proposal: ?Text = null,
     fb_ref: ?Text = null,
+    fb_model: ?Text = null,
     all: bool = false,
     since_s: ?u64 = null,
     open_only: bool = false,
+    include_implicit: bool = false,
 };
 
 /// Added by a relaunch alone, so neither listed nor suggested.
@@ -338,6 +350,7 @@ pub const Option = enum {
     all,
     since,
     open,
+    include_implicit,
     status,
     proposal,
     ref,
@@ -345,7 +358,7 @@ pub const Option = enum {
     version,
 };
 
-const Scope = enum { any, first, end, run, settings, selection, gateway, catalog, columns, formats, older, project, task, fb_add, fb_query, fb_resolve, fb_note };
+const Scope = enum { any, first, end, run, settings, selection, model_opt, gateway, catalog, columns, formats, older, project, task, fb_add, fb_scope, fb_open, fb_export, fb_resolve, fb_note };
 const Operand = enum { none, value, unsigned, budget, prompt, resume_id, task, internal };
 const Repeat = enum { single, many, outside_catalog };
 
@@ -368,6 +381,7 @@ pub const Rule = struct {
             .run => run,
             .settings => settings,
             .selection => selection,
+            .model_opt => selection or (topic == .command and topic.command == .feedback_mine),
             .gateway => selection or (s != null and s.?.catalog),
             .catalog => s != null and s.?.catalog,
             .columns => s != null and s.?.columns.len != 0,
@@ -376,7 +390,9 @@ pub const Rule = struct {
             .project => s != null and s.?.project,
             .task => verb == .task,
             .fb_add => topic == .command and topic.command == .feedback_add,
-            .fb_query => topic == .command and (topic.command == .feedback_list or topic.command == .feedback_export),
+            .fb_scope => topic == .command and (topic.command == .feedback_list or topic.command == .feedback_export or topic.command == .feedback_mine),
+            .fb_open => topic == .command and (topic.command == .feedback_list or topic.command == .feedback_export),
+            .fb_export => topic == .command and topic.command == .feedback_export,
             .fb_resolve => topic == .command and topic.command == .feedback_resolve,
             .fb_note => topic == .command and (topic.command == .feedback_add or topic.command == .feedback_resolve),
         };
@@ -423,7 +439,7 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--column", rule(.column, .columns, .value, .many) },
     .{ "--older", rule(.older, .older, .value, .single) },
     .{ "--project", rule(.project, .project, .none, .single) },
-    .{ "--model", rule(.model, .selection, .value, .single) },
+    .{ "--model", rule(.model, .model_opt, .value, .single) },
     .{ "--offline", rule(.offline, .catalog, .none, .single) },
     .{ "--refresh", rule(.refresh, .catalog, .none, .single) },
     .{ "--effort", rule(.effort, .selection, .value, .single) },
@@ -459,9 +475,10 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--kind", rule(.kind, .fb_add, .value, .single) },
     .{ "--note", rule(.note, .fb_note, .value, .single) },
     .{ "--acceptance", rule(.acceptance, .fb_add, .value, .single) },
-    .{ "--all", rule(.all, .fb_query, .none, .single) },
-    .{ "--since", rule(.since, .fb_query, .value, .single) },
-    .{ "--open", rule(.open, .fb_query, .none, .single) },
+    .{ "--all", rule(.all, .fb_scope, .none, .single) },
+    .{ "--since", rule(.since, .fb_scope, .value, .single) },
+    .{ "--open", rule(.open, .fb_open, .none, .single) },
+    .{ "--include-implicit", rule(.include_implicit, .fb_export, .none, .single) },
     .{ "--status", rule(.status, .fb_resolve, .value, .single) },
     .{ "--proposal", rule(.proposal, .fb_resolve, .value, .single) },
     .{ "--ref", rule(.ref, .fb_resolve, .value, .single) },

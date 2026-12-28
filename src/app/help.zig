@@ -76,7 +76,8 @@ fn usageLine(comptime c: Command) Text {
         .feedback_add => return u ++ " --rating up|down|note [options]",
         .feedback_list => return u ++ " [--project|--all] [--open] [options]",
         .feedback_resolve => return u ++ " --status STATUS [options]",
-        .feedback_export => return u ++ " [--project|--all] [--open] [-f jsonl|md]",
+        .feedback_export => return u ++ " [--project|--all] [--include-implicit] [options]",
+        .feedback_mine => return u ++ " [--project|--all] [--model ID] [options]",
         else => {},
     }
     if (s.older) u = u ++ " --older DURATION";
@@ -104,11 +105,22 @@ fn actionHelp(comptime c: Command) Text {
             pad("", 26) ++ "hanu_bug or other (default unknown)\n" ++
             pad("  --note TEXT", 26) ++ "note text (valid UTF-8, <= 1024 bytes)\n" ++
             pad("  --acceptance VALUE", 26) ++ "accepted or rejected (task/session only)\n",
-        .feedback_list, .feedback_export => opts = opts ++
+        .feedback_list => opts = opts ++
             pad("  --project", 26) ++ "limit to the current project (default)\n" ++
             pad("  --all", 26) ++ "include all projects and _global\n" ++
             pad("  --since DURATION", 26) ++ "records from the last DURATION, like 7d\n" ++
             pad("  --open", 26) ++ "only unresolved, triaged or reverted\n",
+        .feedback_export => opts = opts ++
+            pad("  --project", 26) ++ "limit to the current project (default)\n" ++
+            pad("  --all", 26) ++ "include all projects and _global\n" ++
+            pad("  --since DURATION", 26) ++ "records from the last DURATION, like 7d\n" ++
+            pad("  --open", 26) ++ "only unresolved, triaged or reverted\n" ++
+            pad("  --include-implicit", 26) ++ "include mined episodes and drift summaries\n",
+        .feedback_mine => opts = opts ++
+            pad("  --project", 26) ++ "limit to the current project (default)\n" ++
+            pad("  --all", 26) ++ "mine sessions across all projects\n" ++
+            pad("  --since DURATION", 26) ++ "episodes from the last DURATION, like 7d\n" ++
+            pad("  --model ID", 26) ++ "filter by model, wire model or route key\n",
         .feedback_resolve => opts = opts ++
             pad("  --status STATUS", 26) ++ "triaged, promoted, rejected, reverted\n" ++
             pad("", 26) ++ "or wontfix (required)\n" ++
@@ -180,7 +192,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  hanu session list | show SID | log SID | export SID
     \\  hanu session rm SID | prune --older 30d
     \\  hanu feedback add SID --rating up|down|note
-    \\  hanu feedback list | show FB_ID | resolve FB_ID | export
+    \\  hanu feedback list | show FB_ID | resolve FB_ID | export | mine
     \\  hanu usage --agents [SID]            worker usage and totals in micro-USD
     \\
     \\Models, skills, MCP and config

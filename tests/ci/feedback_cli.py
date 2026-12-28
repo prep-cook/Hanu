@@ -62,10 +62,8 @@ def main():
         pkey = hashlib.sha256(os.path.realpath(fx.project).encode()).hexdigest()
         data_root = root / 'XDG_DATA_HOME/hanu'
 
-        # 1. Phase 2/3 flags and invalid HANU_RUN_PURPOSE are rejected cleanly.
+        # 1. Phase 3 flags and invalid HANU_RUN_PURPOSE are rejected cleanly.
         for bad_args in (
-            ('feedback', 'mine'),
-            ('feedback', 'export', '--include-implicit'),
             ('--prompt-overlay', 'rules.txt'),
             ('--run-purpose', 'bogus'),
         ):
