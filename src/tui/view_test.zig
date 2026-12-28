@@ -1271,6 +1271,40 @@ test "working and retry steam in one cell and static states do not animate" {
     }
 }
 
+test "a retry wait counts whole seconds down to one" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const w = try testWindow(a, 110, 8);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .status = .{ .working = .{} } });
+    try projection.update(&view, .{ .retrying = .{ .epoch = .initial, .attempt = 9, .max_attempts = 11, .wait_ms = 1, .reason = "drop" } });
+    view.retry_at = 100_000;
+    for ([_]i64{ 64_539, 64_000, 99_999, 100_000, 100_500, 35_000 }, [_][]const u8{ "36s", "36s", "1s", "1s", "1s", "1m 5s" }) |tick, left| {
+        view.palette().canvas(w);
+        try chrome.statusLine(&view, a, w, 6, tick, .{}, .{});
+        try t.expect(mem.find(u8, try rowText(a, w, 6), try a.print(" retry 9/11 in {s} (", .{left})) != null);
+    }
+    view.lang = .@"zh-TW";
+    view.palette().canvas(w);
+    try chrome.statusLine(&view, a, w, 6, 64_539, .{}, .{});
+    try t.expect(mem.find(u8, try rowText(a, w, 6), "重試 9/11 再過 36 秒 (") != null);
+}
+
+test "a new provider connection adds no line to the chat" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var view: View = .{ .a = ar.allocator(), .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    try projection.update(&view, .{ .user = "hi" });
+    const before = view.blocks.items.len;
+    for (1..4) |seq| try projection.update(&view, .{ .link_state = .{ .name = "ws", .seq = seq } });
+    try t.expectEqual(before, view.blocks.items.len);
+    try t.expectEqualStrings("ws", view.wire); // `/context` still names the connection
+    try t.expectEqual(3, view.seq);
+}
+
 test "selection restores soft wraps and hard breaks, never rails, Markdown markup or Bash frames" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

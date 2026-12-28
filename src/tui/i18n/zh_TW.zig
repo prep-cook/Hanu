@@ -137,7 +137,6 @@ pub const strings: Strings = .{
         .unlocked = "已解鎖",
         .acknowledged = "已確認",
         .interrupted = "回合已中斷",
-        .segment = "區段",
         .branch = "分支",
         .unpublished = "未發布的紀錄未採用",
         .result_available = "已有結果",
