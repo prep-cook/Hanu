@@ -102,6 +102,7 @@ pub fn Turn(comptime Runtime: type) type {
                 turn.route_key = if (frozen) |p| &p.route_key else &r.route_key;
                 turn.effective_prompt_hash = if (frozen) |p| &p.effective_prompt_hash else &r.effective_prompt_hash;
                 turn.run_purpose = if (frozen) |p| p.run_purpose else r.opts.run_purpose;
+                turn.profile_hash = if (frozen) |p| (if (p.profile_hash) |*h| h else null) else if (r.profile_hash) |*h| h else null;
                 switch (out.*) {
                     .complete => |*v| {
                         turn.served_model = v.served_model.name();
@@ -455,6 +456,7 @@ pub fn Turn(comptime Runtime: type) type {
                 .run_purpose = turn.run_purpose,
                 .served_model = turn.served_model,
                 .system_fingerprint = turn.system_fingerprint,
+                .profile_hash = turn.profile_hash,
             };
         }
 

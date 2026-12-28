@@ -852,7 +852,7 @@ test "legacy ModelTurn reserializes byte-identically with unchanged checksum whe
     };
     for (legacies) |old| {
         const turn = try std.json.parseFromSliceLeaky(m.ModelTurn, a, old, .{});
-        try t.expect(turn.route_key == null and turn.effective_prompt_hash == null and turn.run_purpose == null and turn.served_model == null and turn.system_fingerprint == null);
+        try t.expect(turn.route_key == null and turn.effective_prompt_hash == null and turn.run_purpose == null and turn.served_model == null and turn.system_fingerprint == null and turn.profile_hash == null);
         const reserialized = try std.json.Stringify.valueAlloc(a, turn, .{});
         try t.expectEqualStrings(old, reserialized);
         try t.expect(m.BlobHash.of(old).eql(m.BlobHash.of(reserialized)));
@@ -867,8 +867,10 @@ test "legacy ModelTurn reserializes byte-identically with unchanged checksum whe
         .run_purpose = .eval,
         .served_model = "gpt-5.4-2026-01-01",
         .system_fingerprint = "fp_abc123",
+        .profile_hash = &m.BlobHash.of("profile").hex(),
     };
     const encoded = try std.json.Stringify.valueAlloc(a, with_provenance, .{});
+    try t.expect(std.mem.indexOf(u8, encoded, "\"profile_hash\":\"") != null);
     const decoded = try std.json.parseFromSliceLeaky(m.ModelTurn, a, encoded, .{});
     try t.expectEqualDeep(with_provenance, decoded);
 }

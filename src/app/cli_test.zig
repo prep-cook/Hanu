@@ -329,6 +329,7 @@ test "parser carries every config flag spelling and keeps repeated options in ar
             .offline,
             .refresh,
             .run_purpose,
+            .prompt_overlay,
             .node,
             .rating,
             .kind,
@@ -893,7 +894,7 @@ test "--run-purpose parses normal|eval|rsi, stays out of config flags, and rejec
     try t.expect(std.mem.find(u8, help(.top), "--run-purpose") != null);
 }
 
-test "Phase 1 feedback CLI grammar parses all actions and rejects Phase 2/3 flags" {
+test "Phase 1 feedback CLI grammar parses all actions and validates bounds" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -964,9 +965,6 @@ test "Phase 1 feedback CLI grammar parses all actions and rejects Phase 2/3 flag
     try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "export", "-f", "table" }, false));
     try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "export", "-f", "json" }, false));
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "export", "-c", "id" }, false));
-
-    // Phase 3 surface MUST remain absent in Phase 2.
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "--prompt-overlay", "overlay.md", "-p", "hi" }, false));
 
     // Help parity and 80-column fit for feedback object help.
     for ([_]Text{ "", "add", "list", "show", "resolve", "export", "mine" }) |act| {
@@ -1057,9 +1055,6 @@ test "Phase 2 feedback mine and export --include-implicit grammar and scope boun
     try t.expectError(error.InvalidDuration, testParse(a, &.{ "hanu", "feedback", "mine", "--since", "0s" }, false));
     try t.expectError(error.UnexpectedArgument, testParse(a, &.{ "hanu", "feedback", "mine", "extra" }, false));
     try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "feedback", "mine", "-C", "/tmp" }, false));
-    // Phase 3 `--prompt-overlay` remains rejected.
-    const overlay_res = try testStart(a, &.{ "hanu", "--prompt-overlay", "rules.md", "-p", "hi" }, false);
-    try t.expectEqual(@as(?u8, 2), overlay_res.code);
 
     // Help mentions Phase 2 surfaces and fits 80 columns.
     try t.expect(std.mem.find(u8, help(.top), "export | mine") != null);
@@ -1075,5 +1070,54 @@ test "Phase 2 feedback mine and export --include-implicit grammar and scope boun
     var top_lines = std.mem.splitScalar(u8, help(.top), '\n');
     while (top_lines.next()) |line| {
         if (std.mem.find(u8, line, "feedback") != null) try t.expect(output.width(line) <= 80);
+    }
+}
+
+test "--prompt-overlay parses for runs only, stays out of flags/carry/config.json, and has no env var" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const p = try testParse(a, &.{ "hanu", "--prompt-overlay", "cand.json", "-p", "hi" }, false);
+    try t.expectEqualStrings("cand.json", p.prompt_overlay.?);
+    try t.expectEqual(@as(usize, 0), p.flags.len);
+    try t.expectEqual(@as(usize, 0), p.carry.len);
+
+    const adv = try testParse(a, &.{ "hanu", "advisor", "--prompt-overlay", "/tmp/adv.json", "--theme", "dawn" }, true);
+    try t.expectEqualStrings("/tmp/adv.json", adv.prompt_overlay.?);
+    try t.expectEqualDeep(@as([]const Text, &.{ "--theme", "dawn" }), adv.flags);
+    try t.expectEqualDeep(@as([]const Text, &.{ "--theme", "dawn" }), adv.carry);
+
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "--prompt-overlay", "a.json", "--prompt-overlay", "b.json", "-p", "x" }, false));
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--prompt-overlay" }, true));
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--prompt-overlay", "-p", "x" }, false));
+
+    for ([_][]const Text{
+        &.{ "hanu", "probe", "--prompt-overlay", "a.json" },
+        &.{ "hanu", "status", "--prompt-overlay", "a.json" },
+        &.{ "hanu", "session", "list", "--prompt-overlay", "a.json" },
+        &.{ "hanu", "model", "list", "--prompt-overlay", "a.json" },
+        &.{ "hanu", "feedback", "list", "--prompt-overlay", "a.json" },
+        &.{ "hanu", "feedback", "mine", "--prompt-overlay", "a.json" },
+    }) |argv| {
+        const r = try testStart(a, argv, false);
+        try t.expectEqual(2, r.code);
+        try t.expect(std.mem.find(u8, r.err, "does not apply") != null);
+    }
+
+    // Never a config key, never an environment variable.
+    try t.expectError(error.UnknownKey, testParse(a, &.{ "hanu", "config", "set", "prompt_overlay", "a.json" }, false));
+    try t.expect(std.mem.find(u8, help(.top), "--prompt-overlay") != null);
+    try t.expect(std.mem.find(u8, help(.top), "HANU_PROMPT_OVERLAY") == null);
+    for ([_]cli.Topic{ .top, .{ .verb = .agent }, .{ .verb = .advisor } }) |topic| {
+        const page = help(topic);
+        try t.expect(std.mem.find(u8, page, "--prompt-overlay FILE") != null);
+        var lines = std.mem.splitScalar(u8, page, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "--prompt-overlay") != null or std.mem.find(u8, line, "<= 8 KiB") != null) {
+                try t.expect(output.width(line) <= 80);
+            }
+        }
     }
 }

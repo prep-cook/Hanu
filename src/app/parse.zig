@@ -356,6 +356,7 @@ const State = struct {
             },
             .older => args.older_s = try config.duration(v),
             .run_purpose => args.run_purpose = try config.parseRunPurpose(v),
+            .prompt_overlay => args.prompt_overlay = v,
             .node => args.fb_node = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue,
             .rating => args.fb_rating = std.meta.stringToEnum(runtime.feedback.uf.Rating, v) orelse return error.InvalidRating,
             .kind => args.fb_kind = std.meta.stringToEnum(runtime.feedback.uf.Kind, v) orelse return error.InvalidKind,

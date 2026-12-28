@@ -220,7 +220,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\  --extra-headers JSON  --theme NAME  --run-purpose normal|eval|rsi
-    \\  -C, --cwd DIR  -h, --help  -V, --version
+    \\  --prompt-overlay FILE  -C, --cwd DIR  -h, --help  -V, --version
     \\  Inside the TUI, /help lists keys and slash commands.
     \\
     \\
@@ -254,6 +254,8 @@ const chat_options =
     \\  --session-id ID        choose a new session's id (letters, digits, - and _)
     \\  --run-purpose PURPOSE  tag turns as normal (default), eval or rsi
     \\                         (or HANU_RUN_PURPOSE; never saved in config.json)
+    \\  --prompt-overlay FILE  temporary prompt rules JSON for this run only
+    \\                         (<= 8 KiB, never saved in config.json)
     \\  --model ID  --effort LEVEL (alias --reasoning-effort)
     \\  --base-url URL  --api-key-env NAME  --extra-headers JSON
     \\  --transport auto|ws|sse  --ws-soft-ttl-s S  --ws-idle-ttl-s S

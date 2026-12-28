@@ -6,6 +6,7 @@ pub const context = @import("context.zig");
 pub const episode = @import("episode.zig");
 pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
+pub const prompt_overlay = @import("prompt_overlay.zig");
 pub const Refusal = @import("refusal.zig").Refusal;
 pub const task = @import("task.zig");
 pub const user_feedback = @import("user_feedback.zig");
@@ -598,6 +599,7 @@ pub const ModelTurn = struct {
     run_purpose: ?RunPurpose = null,
     served_model: ?[]const u8 = null,
     system_fingerprint: ?[]const u8 = null,
+    profile_hash: ?[]const u8 = null,
 
     pub fn projectedText(turn: ModelTurn, a: std.mem.Allocator) ![]const u8 {
         const suffix = "\n\n[The user interrupted this response here.]";
@@ -812,10 +814,12 @@ pub const EventTree = struct {
 test {
     _ = context;
     _ = episode;
+    _ = prompt_overlay;
     _ = task;
     _ = user_feedback;
     _ = @import("episode_test.zig");
     _ = @import("model_test.zig");
+    _ = @import("prompt_overlay_test.zig");
     _ = @import("task_test.zig");
     _ = @import("user_feedback_test.zig");
 }

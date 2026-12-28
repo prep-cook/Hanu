@@ -9,7 +9,8 @@ const output = @import("output.zig");
 const agent = @import("launch.zig");
 const launch_model = @import("launch_model.zig");
 const app = @import("main.zig");
-const Held = @import("startup_log.zig").Held;
+const startup = @import("startup_log.zig");
+const Held = startup.Held;
 
 test "startup rejects incomplete pricing only for a hard cost cap" {
     const t = std.testing;
@@ -92,7 +93,7 @@ test "parsed launch flags reach /resume relaunch argv without the old session or
     const a = ar.allocator();
     var out: std.Io.Writer = .failing;
     var err: std.Io.Writer = .failing;
-    const args: []const []const u8 = &.{ "hanu", "-C", "rel", "--retry-max-delay-ms", "500", "--no-store", "--resume", "old", "--fork" };
+    const args: []const []const u8 = &.{ "hanu", "-C", "rel", "--retry-max-delay-ms", "500", "--no-store", "--prompt-overlay", "tmp.json", "--resume", "old", "--fork" };
     const parsed = switch (try @import("parse.zig").start(a, args, true, &out, &err)) {
         .run => |p| p,
         .exit => return error.TestUnexpectedResult,
@@ -406,4 +407,230 @@ test "launch wires data_root, project_key, base_url and run_purpose into Runtime
         try t.expectEqualStrings("responses", desc.api);
         try t.expectEqualStrings("m", desc.wire_model);
     }
+}
+
+fn serveCapturingBody(listener: *std.Io.net.Server, a: std.mem.Allocator, out_body: *?[]u8) !void {
+    const t = std.testing;
+    const stream = try listener.accept(t.io);
+    defer stream.close(t.io);
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+    var reader = stream.reader(t.io, &in_buf);
+    var writer = stream.writer(t.io, &out_buf);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try server.receiveHead();
+    out_body.* = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(256 * 1024));
+    try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"m-served\",\"system_fingerprint\":\"fp_ov_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n", .{
+        .keep_alive = false,
+        .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
+    });
+}
+
+test "launch validates --prompt-overlay before creating sessions and propagates profile_hash and effective_prompt_hash" {
+    if (@import("features").tui) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var outside = t.tmpDir(.{ .iterate = true });
+    defer outside.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const outside_real = try outside.dir.realPathFileAlloc(t.io, ".", a);
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const base_url = try a.print("http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("HANU_API_KEY", "fixture");
+    try env.put("HANU_MODEL", "m");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"api":"responses"}}}
+    });
+
+    const init: std.process.Init = .{
+        .minimal = .{ .environ = .empty, .args = .{ .vector = &.{} } },
+        .arena = &ar,
+        .gpa = t.allocator,
+        .io = t.io,
+        .environ_map = &env,
+        .preopens = .empty,
+    };
+
+    // Prepare invalid, incompatible, mismatched, symlink, and valid overlay fixtures.
+    const valid_json =
+        \\{"version":1,"base_prompt_version":1,"role":"agent","rules":[{"id":"r-keep","text":"Keep offline build constraints.","evidence_refs":["fb-19"]}]}
+    ;
+    const empty_json =
+        \\{"version":1,"base_prompt_version":1,"role":"agent","rules":[]}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "valid.json", .data = valid_json });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "empty.json", .data = empty_json });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "core_mode.json", .data = "{\"version\":1,\"base_prompt_version\":1,\"role\":\"agent\",\"core_mode\":\"replace\",\"rules\":[]}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "old_ver.json", .data = "{\"version\":1,\"base_prompt_version\":9,\"role\":\"agent\",\"rules\":[]}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "adv.json", .data = "{\"version\":1,\"base_prompt_version\":1,\"role\":\"advisor\",\"rules\":[]}" });
+    try tmp.dir.symLink(t.io, "valid.json", "leaf_link.json", .{});
+    try outside.dir.writeFile(t.io, .{ .sub_path = "ext.json", .data = valid_json });
+    try tmp.dir.symLink(t.io, outside_real, "escape", .{});
+    const big_bytes = try a.alloc(u8, config.prompt_overlay.max_bytes + 1);
+    @memset(big_bytes, ' ');
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "big.json", .data = big_bytes });
+
+    // Every invalid overlay fails with exit 1, exact JSON start_error code, zero session created, zero gateway requests.
+    const bad_cases = [_]struct { path: []const u8, sid: []const u8, code: []const u8 }{
+        .{ .path = "core_mode.json", .sid = "no-sess-1", .code = "InvalidOverlay" },
+        .{ .path = "old_ver.json", .sid = "no-sess-2", .code = "IncompatibleOverlayVersion" },
+        .{ .path = "adv.json", .sid = "no-sess-3", .code = "OverlayRoleMismatch" },
+        .{ .path = "leaf_link.json", .sid = "no-sess-4", .code = "UnsafeFile" },
+        .{ .path = "escape/ext.json", .sid = "no-sess-5", .code = "UnsafeFile" },
+        .{ .path = "../valid.json", .sid = "no-sess-6", .code = "UnsafePath" },
+        .{ .path = "big.json", .sid = "no-sess-7", .code = "OverlayTooLarge" },
+        .{ .path = "missing.json", .sid = "no-sess-8", .code = "FileNotFound" },
+    };
+    const sessions = (try config.sessionRoot(a, t.io, tmp.dir, &env)).?;
+    // Capture expected startup error/warning diagnostics through startup.held so std.testing does not fail on logged errors.
+    startup.held = .{ .on = true };
+    defer startup.held = .{};
+    for (bad_cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err_w: std.Io.Writer.Allocating = .init(a);
+        var launch: agent.Launch = .{};
+        var diag: ?config.models.CatalogDiagnostic = null;
+        const code = try agent.runAgent(init, tmp.dir, .{
+            .new_id = case.sid,
+            .prompt = "hello",
+            .print_once = true,
+            .json = true,
+            .prompt_overlay = case.path,
+            .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+        }, false, &out.writer, &err_w.writer, &launch, &diag);
+        try t.expectEqual(@as(u8, 1), code);
+        try t.expect(!launch.started);
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+        try t.expectEqualStrings(case.code, row.object.get("start_error").?.object.get("code").?.string);
+        try t.expectError(error.FileNotFound, std.Io.Dir.openDirAbsolute(t.io, try std.Io.Dir.path.join(a, &.{ sessions, case.sid }), .{}));
+    }
+    try t.expectEqual(bad_cases.len, startup.held.len);
+    startup.held = .{ .on = true };
+
+    // Create an Advisor session, then verify --resume with an Agent overlay fails with OverlayRoleMismatch.
+    {
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err_w: std.Io.Writer.Allocating = .init(a);
+        var launch: agent.Launch = .{};
+        var diag: ?config.models.CatalogDiagnostic = null;
+        try t.expectEqual(@as(u8, 0), try agent.runAgent(init, tmp.dir, .{ .role = .advisor, .new_id = "adv-sess" }, false, &out.writer, &err_w.writer, &launch, &diag));
+
+        out.clearRetainingCapacity();
+        var bad_launch: agent.Launch = .{};
+        const code = try agent.runAgent(init, tmp.dir, .{
+            .session = "adv-sess",
+            .prompt = "hi",
+            .print_once = true,
+            .json = true,
+            .prompt_overlay = "valid.json",
+            .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+        }, false, &out.writer, &err_w.writer, &bad_launch, &diag);
+        try t.expectEqual(@as(u8, 1), code);
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+        try t.expectEqualStrings("OverlayRoleMismatch", row.object.get("start_error").?.object.get("code").?.string);
+    }
+
+    // Advisory oversize (> 2048 B rule text) emits one warning without failing startup.
+    const adv_text = try a.alloc(u8, config.prompt_overlay.advisory_text_bytes + 1);
+    @memset(adv_text, 'z');
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "advisory_big.json",
+        .data = try a.print("{{\"version\":1,\"base_prompt_version\":1,\"role\":\"agent\",\"rules\":[{{\"id\":\"big\",\"text\":\"{s}\"}}]}}", .{adv_text}),
+    });
+    startup.held = .{ .on = true };
+    {
+        var req_body: ?[]u8 = null;
+        var peer = try t.io.concurrent(serveCapturingBody, .{ &listener, a, &req_body });
+        defer _ = peer.cancel(t.io) catch {};
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err_w: std.Io.Writer.Allocating = .init(a);
+        var launch: agent.Launch = .{};
+        var diag: ?config.models.CatalogDiagnostic = null;
+        const code = try agent.runAgent(init, tmp.dir, .{
+            .new_id = "ov-advisory",
+            .prompt = "hello",
+            .print_once = true,
+            .prompt_overlay = "advisory_big.json",
+            .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+        }, false, &out.writer, &err_w.writer, &launch, &diag);
+        try peer.await(t.io);
+        try t.expectEqual(@as(u8, 0), code);
+        var saw_advisory_warn = false;
+        for (startup.held.lines[0..startup.held.len]) |*line| {
+            if (line.level == .warn and std.mem.indexOf(u8, line.text[0..line.len], "advisory target <= 2048 bytes") != null) saw_advisory_warn = true;
+        }
+        try t.expect(saw_advisory_warn);
+    }
+    startup.held = .{};
+
+    // Run baseline, empty overlay, and active overlay against the local mock gateway.
+    var base_prompt_hash: []const u8 = "";
+    var empty_prompt_hash: []const u8 = "";
+    var active_prompt_hash: []const u8 = "";
+
+    const runs = [_]struct { sid: []const u8, overlay: ?[]const u8 }{
+        .{ .sid = "ov-base", .overlay = null },
+        .{ .sid = "ov-empty", .overlay = "empty.json" },
+        .{ .sid = "ov-active", .overlay = "valid.json" },
+    };
+    for (runs, 0..) |r, idx| {
+        var req_body: ?[]u8 = null;
+        var peer = try t.io.concurrent(serveCapturingBody, .{ &listener, a, &req_body });
+        defer _ = peer.cancel(t.io) catch {};
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err_w: std.Io.Writer.Allocating = .init(a);
+        var launch: agent.Launch = .{};
+        var diag: ?config.models.CatalogDiagnostic = null;
+        const code = try agent.runAgent(init, tmp.dir, .{
+            .new_id = r.sid,
+            .prompt = "hello",
+            .print_once = true,
+            .run_purpose = .eval,
+            .prompt_overlay = r.overlay,
+            .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+        }, false, &out.writer, &err_w.writer, &launch, &diag);
+        try peer.await(t.io);
+        try t.expectEqual(@as(u8, 0), code);
+        try t.expect(req_body != null);
+
+        const sess_dir = try std.Io.Dir.openDirAbsolute(t.io, try std.Io.Dir.path.join(a, &.{ sessions, r.sid }), .{});
+        defer sess_dir.close(t.io);
+        const sv = try runtime.inventory.peek(a, t.io, sess_dir);
+        var mt: ?@FieldType(@FieldType(@TypeOf(sv.lineage[0].node.kind), "model_turn"), "effective_prompt_hash") = null;
+        var ph: ?[]const u8 = null;
+        for (sv.lineage) |step| {
+            if (step.node.kind == .model_turn) {
+                mt = step.node.kind.model_turn.effective_prompt_hash;
+                ph = step.node.kind.model_turn.profile_hash;
+            }
+        }
+        try t.expect(mt != null and mt.? != null);
+        if (idx == 0) {
+            base_prompt_hash = mt.?.?;
+            try t.expectEqual(@as(?[]const u8, null), ph);
+            try t.expect(std.mem.indexOf(u8, req_body.?, "Keep offline build constraints.") == null);
+        } else if (idx == 1) {
+            empty_prompt_hash = mt.?.?;
+            try t.expect(ph != null and ph.?.len == 64);
+            try t.expect(std.mem.indexOf(u8, req_body.?, "Additional instructions:") == null);
+        } else {
+            active_prompt_hash = mt.?.?;
+            try t.expect(ph != null and ph.?.len == 64);
+            try t.expect(std.mem.indexOf(u8, req_body.?, "Keep offline build constraints.") != null);
+            try t.expect(std.mem.indexOf(u8, req_body.?, "fb-19") == null);
+        }
+    }
+    try t.expectEqualStrings(base_prompt_hash, empty_prompt_hash);
+    try t.expect(!std.mem.eql(u8, base_prompt_hash, active_prompt_hash));
 }

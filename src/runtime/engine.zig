@@ -97,6 +97,7 @@ pub const Options = struct {
     project_key: ?[]const u8 = null,
     base_url: []const u8 = "",
     run_purpose: m.RunPurpose = .normal,
+    prompt_overlay: ?m.prompt_overlay.Overlay = null,
 
     pub fn wireModel(o: *const Options) []const u8 {
         return m.wireModel(o.model, o.provider_name);
@@ -107,6 +108,11 @@ pub const Options = struct {
     }
 
     fn instructions(o: Options, a: A, io: Io, cwd: []const u8) ![]const u8 {
+        var overlay_rules: []const m.prompt_overlay.Rule = &.{};
+        if (o.prompt_overlay) |ov| {
+            try m.prompt_overlay.checkCompatibility(ov, o.identity.role);
+            overlay_rules = ov.rules;
+        }
         var buf: [project_instructions.limit]u8 = undefined;
         return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
             .mode = if (o.interactive) .interactive else if (o.live_steering) .steerable else .unattended,
@@ -116,6 +122,7 @@ pub const Options = struct {
             .auto_limit = o.background.auto_limit,
             .extra = o.advisor_text,
             .replace = o.replace_advisor,
+            .overlay_rules = overlay_rules,
         });
     }
 };
@@ -290,6 +297,7 @@ pub const FrozenProvenance = struct {
     route_key: [64]u8,
     effective_prompt_hash: [64]u8,
     run_purpose: m.RunPurpose,
+    profile_hash: ?[64]u8 = null,
 };
 
 io: Io,
@@ -346,6 +354,7 @@ unsent: Shell.Unsent,
 budget: m.Budget,
 route_key: [64]u8 = undefined,
 effective_prompt_hash: [64]u8 = undefined,
+profile_hash: ?[64]u8 = null,
 turn_seq: u64 = 0,
 active_turn: ?ActiveTurn = null,
 pending_feedback: std.ArrayList(PendingBind) = .empty,
@@ -384,11 +393,16 @@ pub fn currentPromptHash(r: *const Runtime) []const u8 {
     return &r.effective_prompt_hash;
 }
 
+pub fn currentProfileHash(r: *const Runtime) ?[]const u8 {
+    return if (r.profile_hash) |*h| h else null;
+}
+
 pub fn freezeProvenance(r: *const Runtime) FrozenProvenance {
     return .{
         .route_key = r.route_key,
         .effective_prompt_hash = r.effective_prompt_hash,
         .run_purpose = r.opts.run_purpose,
+        .profile_hash = r.profile_hash,
     };
 }
 
@@ -448,6 +462,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     session.auto_limit = opts.background.auto_limit;
     errdefer slots.deinit();
     const effective_prompt_hash = m.BlobHash.of(prompt).hex();
+    const profile_hash: ?[64]u8 = if (opts.prompt_overlay) |ov| try m.prompt_overlay.profileHash(ar.allocator(), ov) else null;
     const route_key = try m.user_feedback.routeKey(ar.allocator(), routeIdentity(opts));
     const link = try tr.Session.init(a, io, conn);
     ensureRouteBestEffort(a, io, opts, &route_key);
@@ -467,6 +482,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .budget = view.configured(opts.context_window, opts.context_budget),
         .route_key = route_key,
         .effective_prompt_hash = effective_prompt_hash,
+        .profile_hash = profile_hash,
         .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
         .run_id = run_id,
         .launch_path = cwd,
@@ -706,6 +722,7 @@ test {
     _ = @import("feedback_test.zig");
     _ = @import("handover_test.zig");
     _ = @import("image_test.zig");
+    _ = @import("overlay_test.zig");
     _ = bg;
     _ = @import("recovery_test.zig");
     _ = @import("shell_test.zig");

@@ -24,6 +24,7 @@ pub const Config = schema.Config;
 pub const ExplainOptions = schema.ExplainOptions;
 pub const Edit = @import("edit.zig").Edit(@This());
 pub const mcp = @import("mcp.zig");
+pub const prompt_overlay = @import("prompt_overlay.zig");
 pub const skills = @import("skills.zig");
 const m = @import("hanu_model");
 pub const Limits = m.Limits;
@@ -473,6 +474,7 @@ pub fn set(a: Allocator, io: Io, project: Io.Dir, env: *const Env, target: files
 test {
     _ = files;
     _ = credentials;
+    _ = prompt_overlay;
     _ = skills;
     _ = catalog;
     _ = @import("catalog_test.zig");

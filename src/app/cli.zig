@@ -285,6 +285,8 @@ pub const Args = struct {
     pick: bool = false,
     /// Per-run tag (`normal`, `eval`, or `rsi`); never saved in `config.json`.
     run_purpose: ?config.RunPurpose = null,
+    /// Temporary prompt overlay JSON file; never saved in `config.json` or carried on relaunch.
+    prompt_overlay: ?Text = null,
     /// Feedback command options.
     fb_node: ?u64 = null,
     fb_rating: ?runtime.feedback.uf.Rating = null,
@@ -342,6 +344,7 @@ pub const Option = enum {
     boolean,
     value,
     run_purpose,
+    prompt_overlay,
     node,
     rating,
     kind,
@@ -470,6 +473,7 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--no-handoff-note", rule(.no_handoff_note, .run, .none, .many) },
     .{ "--fork", rule(.fork, .run, .none, .single) },
     .{ "--run-purpose", rule(.run_purpose, .run, .value, .single) },
+    .{ "--prompt-overlay", rule(.prompt_overlay, .run, .value, .single) },
     .{ "--node", rule(.node, .fb_add, .unsigned, .single) },
     .{ "--rating", rule(.rating, .fb_add, .value, .single) },
     .{ "--kind", rule(.kind, .fb_add, .value, .single) },

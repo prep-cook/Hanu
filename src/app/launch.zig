@@ -155,6 +155,34 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const prior = if (resumed) |d| try runtime.inspectLaunch(init.gpa, arena, init.io, d, parsed.role) else null;
     const identity: runtime.Identity = if (prior) |r| r.identity else .{ .role = parsed.role orelse .agent };
     const last = if (prior) |r| r.last else null;
+    const prompt_overlay: ?config.prompt_overlay.Overlay = if (parsed.prompt_overlay) |overlay_path| blk: {
+        const ov = config.prompt_overlay.load(arena, init.io, project, overlay_path, identity.role) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const why = switch (err) {
+                error.UnsafePath => "unsafe path (empty, NUL, or '..' is forbidden)",
+                error.UnsafeFile => "not a safe regular file (symlinks, special files, and escaping paths are forbidden)",
+                error.FileNotFound => "file not found",
+                error.FileChanged => "file changed while being read",
+                error.OverlayTooLarge => "exceeds 8 KiB limit",
+                error.UnsupportedOverlayVersion => "unsupported overlay schema version (expected 1)",
+                error.IncompatibleOverlayVersion => "base_prompt_version does not match this Hanu build",
+                error.OverlayRoleMismatch => "overlay role does not match the active session role",
+                error.DuplicateOverlayRuleId => "duplicate rule id",
+                error.InvalidOverlay => "invalid prompt overlay JSON or schema",
+                else => @errorName(err),
+            };
+            const msg = try arena.print("prompt overlay '{f}': {s}", .{ output.safe(overlay_path), why });
+            return reportFailure(json, out, err, try sourceMessage(arena, parsed, session, msg));
+        };
+        if (ov.exceedsAdvisoryLimit()) {
+            startup.log(.warn, .default, "prompt overlay '{f}' rule text is {d} bytes (advisory target <= {d} bytes)", .{
+                output.safe(overlay_path),
+                ov.textBytes(),
+                config.prompt_overlay.advisory_text_bytes,
+            });
+        }
+        break :blk ov;
+    } else null;
     const gateway = config.gateway(arena, init.io, project, init.environ_map, parsed.flags, .{
         .purpose = .run,
         .diagnostic = config_diagnostic,
@@ -291,6 +319,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .project_key = project_key,
         .base_url = cfg.urls.base,
         .run_purpose = run_purpose,
+        .prompt_overlay = prompt_overlay,
     };
     if (has_tui and interactive) {
         const cache_dir = try cfg.openCacheDir(init.io);
@@ -403,7 +432,7 @@ pub fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out:
 }
 
 pub fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8) !u8 {
-    std.log.err("{s}", .{msg});
+    startup.log(.err, .default, "{s}", .{msg});
     if (json) try headless.writeStartMessage(out, err, msg);
     return headless.startCode(err);
 }
