@@ -883,6 +883,8 @@ test "navigation grammar does not conflate omitted head, explicit root or malfor
     try t.expectEqual(m.NodeId.root, (try control("/branch alt root")).?.branch.head.?);
     try t.expect((try control("/segment")).? == .segment);
     try t.expectError(error.TuiOnly, control("/rewind"));
+    try t.expectError(error.TuiOnly, control("/fb"));
+    try t.expectError(error.TuiOnly, control("/feedback"));
     for ([_][]const u8{ "/rewind -1", "/branch x nan", "/clear extra", "/branch x\x1b" }) |v| try t.expectError(error.InvalidCommand, control(v));
 }
 

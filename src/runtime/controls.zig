@@ -10,6 +10,7 @@ pub fn Controls(comptime Runtime: type) type {
     return struct {
         const Tasks = @import("tasks.zig").Tasks(Runtime);
         const Files = @import("files.zig").Files(Runtime);
+        const Feedback = @import("feedback.zig").Feedback(Runtime);
         const Command = Mail.Command;
 
         pub fn retryCommand(line: []const u8) !Command {
@@ -25,7 +26,7 @@ pub fn Controls(comptime Runtime: type) type {
             const verb = words.next() orelse return null;
             const eql = std.mem.eql;
             // App consumes these locally. Never promote a UI command to headless steering.
-            for ([_][]const u8{ "/model", "/effort", "/theme", "/context", "/copy", "/pager", "/logs", "/help", "/image" }) |local|
+            for ([_][]const u8{ "/model", "/effort", "/theme", "/context", "/copy", "/pager", "/logs", "/help", "/image", "/fb", "/feedback" }) |local|
                 if (eql(u8, verb, local)) return error.TuiOnly;
             const cmd: Command = if (eql(u8, verb, "/bg")) blk: {
                 const arg = words.next() orelse "ls";
@@ -159,6 +160,12 @@ pub fn Controls(comptime Runtime: type) type {
                     if (on) |v| r.link.opts.policy.enabled = v;
                     try r.report(.{ .retry_enabled = r.link.opts.policy.enabled });
                 },
+                .feedback => |input| try Feedback.submit(r, input),
+                .feedback_targets => if (r.observer.feedback_targets) |f| {
+                    var ar = std.heap.ArenaAllocator.init(r.gpa);
+                    defer ar.deinit();
+                    try f(r.observer.ptr.?, try Feedback.feedbackTargets(r, ar.allocator()));
+                },
                 inline .cancel, .clear, .segment, .rewind, .branch => |_, tag| {
                     if (r.session.unknown()) return error.EffectsUnknown;
                     const id = switch (c) {
@@ -227,6 +234,11 @@ pub fn Controls(comptime Runtime: type) type {
             }
             const moved = navigate and (target.head != r.session.meta.head or !std.mem.eql(u8, target.branch, r.session.meta.branch));
             const view = try r.session.selectHead(target.branch, target.head, joined);
+            if (r.active_turn) |at| {
+                r.emitTurnEnd(.cancelled);
+                r.active_turn = null;
+                Feedback.abandonPending(r, at.turn_seq, if (target.action == .cancel) "cancelled" else "reconciled");
+            }
             if (moved) r.unsent.clear();
             if (navigate) Files.clearTodo(r);
             r.link.reset();

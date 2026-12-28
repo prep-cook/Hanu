@@ -57,6 +57,7 @@ pub fn build(b: *Build) void {
             app.addImport("tui", tui);
             moduleTest(b, tests, compile_tests, tui);
             fuzz(b, "fuzz-overlay", tui, "fuzz overlay navigation");
+            forbidden(b, dag, tui, "src/tui/deny_store.zig", "no module named 'hanu_store' available within module 'root'");
         }
     }
 
@@ -80,6 +81,7 @@ pub fn build(b: *Build) void {
     forbidden(b, dag, mcp, "src/mcp/deny_provider.zig", "no module named 'hanu_provider' available within module 'root'");
     forbidden(b, dag, mcp, "src/mcp/deny_relative.zig", "import of file outside module path");
     forbidden(b, dag, headless, "src/headless/deny_vaxis.zig", "no module named 'vaxis' available within module 'root'");
+    forbidden(b, dag, headless, "src/headless/deny_store.zig", "no module named 'hanu_store' available within module 'root'");
 
     const exe = b.addExecutable(.{ .name = "hanu", .root_module = app });
     b.installArtifact(exe);

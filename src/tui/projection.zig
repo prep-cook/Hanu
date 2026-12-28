@@ -219,7 +219,7 @@ fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64, task_id:
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
         .inspect, .reconciled, .effects_resolved => {}, // owner-synchronous actions handled by App
-        .limit => {},
+        .limit, .feedback_ack => {},
         .published => |head| publish(s, head),
         .effects_unknown => |lost| {
             s.unknown_effects = lost.intents;

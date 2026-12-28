@@ -9,6 +9,7 @@ const provider = @import("hanu_provider");
 const exec = @import("hanu_exec");
 const bg = @import("background.zig");
 const Mail = @import("queue.zig");
+const FeedbackMod = @import("feedback.zig");
 const project_instructions = @import("project_instructions.zig");
 const tr = provider.transport;
 const Io = std.Io;
@@ -25,6 +26,13 @@ pub const Role = m.Role;
 pub const Image = m.Image;
 pub const isBlank = m.isBlank;
 pub const ServedModel = provider.codec.ServedModel;
+pub const SystemFingerprint = tr.SystemFingerprint;
+pub const FeedbackInput = FeedbackMod.FeedbackInput;
+pub const FeedbackAck = FeedbackMod.FeedbackAck;
+pub const FlushSummary = FeedbackMod.FlushSummary;
+pub const FeedbackTargetChoice = FeedbackMod.FeedbackTargetChoice;
+pub const ActiveTurn = FeedbackMod.ActiveTurn;
+pub const PendingBind = FeedbackMod.PendingBind;
 pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
 pub const openArchiveAt = Store.openArchiveAt;
@@ -85,6 +93,10 @@ pub const Options = struct {
     reasoning_effort: []const u8 = "medium",
     store: bool = false,
     skills: []const []const u8 = &.{},
+    data_root: ?[]const u8 = null,
+    project_key: ?[]const u8 = null,
+    base_url: []const u8 = "",
+    run_purpose: m.RunPurpose = .normal,
 
     pub fn wireModel(o: *const Options) []const u8 {
         return m.wireModel(o.model, o.provider_name);
@@ -170,6 +182,7 @@ pub const Report = union(enum) {
     },
     retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 },
     retry_enabled: bool,
+    feedback_ack: FeedbackAck,
     rollback,
     steering_full,
 
@@ -263,6 +276,7 @@ pub const Observer = struct {
     charged: ?*const fn (*anyopaque, m.MeterSnapshot, ?ServedModel) void = null,
     /// Borrowed original text; true acknowledges a completed, infallible copy.
     recall: ?*const fn (*anyopaque, u64, ?[]const u8) bool = null,
+    feedback_targets: ?*const fn (*anyopaque, []const FeedbackTargetChoice) anyerror!void = null,
     notifyIdle: ?*const fn (*anyopaque) void = null,
     ptr: ?*anyopaque = null,
     receive: ?*const fn (*anyopaque, Report) anyerror!void = null,
@@ -272,6 +286,11 @@ pub const Origin = Store.Origin;
 pub const WakeHint = struct { control: u64, head: m.NodeId, last_id: m.BlobHash };
 
 pub const Target = struct { head: m.NodeId, branch: []const u8, action: m.Action };
+pub const FrozenProvenance = struct {
+    route_key: [64]u8,
+    effective_prompt_hash: [64]u8,
+    run_purpose: m.RunPurpose,
+};
 
 io: Io,
 gpa: A,
@@ -325,6 +344,65 @@ retry_buf: [provider.segment.Failure.description_limit + 40]u8 = undefined,
 provider_error: ?[]const u8 = null,
 unsent: Shell.Unsent,
 budget: m.Budget,
+route_key: [64]u8 = undefined,
+effective_prompt_hash: [64]u8 = undefined,
+turn_seq: u64 = 0,
+active_turn: ?ActiveTurn = null,
+pending_feedback: std.ArrayList(PendingBind) = .empty,
+feedback_writer: FeedbackMod.Writer = .{},
+
+pub fn routeIdentity(opts: Options) m.user_feedback.RouteIdentity {
+    const raw_base = if (opts.base_url.len != 0) opts.base_url else opts.link.url;
+    const parts = opts.link.api.routeParts();
+    return .{
+        .version = m.user_feedback.schema_version,
+        .normalized_base_url = tr.baseUrl(raw_base),
+        .api = parts.api,
+        .profile = parts.profile,
+        .wire_model = opts.wireModel(),
+    };
+}
+
+fn ensureRouteBestEffort(gpa: A, io: Io, opts: Options, route_key: *const [64]u8) void {
+    const root_path = opts.data_root orelse return;
+    var root_dir = Store.feedback.openDataRoot(io, root_path, true) catch |err| {
+        std.log.warn("route.json open: {t}", .{err});
+        return;
+    };
+    defer root_dir.close(io);
+    const id = routeIdentity(opts);
+    Store.feedback.ensureRoute(gpa, io, root_dir, id.descriptor(route_key)) catch |err| {
+        std.log.warn("route.json: {t}", .{err});
+    };
+}
+
+pub fn currentRouteKey(r: *const Runtime) []const u8 {
+    return &r.route_key;
+}
+
+pub fn currentPromptHash(r: *const Runtime) []const u8 {
+    return &r.effective_prompt_hash;
+}
+
+pub fn freezeProvenance(r: *const Runtime) FrozenProvenance {
+    return .{
+        .route_key = r.route_key,
+        .effective_prompt_hash = r.effective_prompt_hash,
+        .run_purpose = r.opts.run_purpose,
+    };
+}
+
+pub fn emitTurnEnd(r: *Runtime, stop_reason: m.StopReason) void {
+    const at = if (r.active_turn) |*v| v else return;
+    const head = at.last_published_head orelse return;
+    at.last_published_head = null;
+    if (!r.session.usable or r.session.hasTurnEnd(head)) return;
+    r.session.appendTurnEnd(.{
+        .head = head,
+        .origin = at.origin,
+        .stop_reason = stop_reason,
+    }) catch |err| std.log.warn("turn end: {t}", .{err});
+}
 
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
     const hash = try exec.snapshot.fingerprint(a, base);
@@ -369,7 +447,10 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     slots.limit = opts.background.limit();
     session.auto_limit = opts.background.auto_limit;
     errdefer slots.deinit();
+    const effective_prompt_hash = m.BlobHash.of(prompt).hex();
+    const route_key = try m.user_feedback.routeKey(ar.allocator(), routeIdentity(opts));
     const link = try tr.Session.init(a, io, conn);
+    ensureRouteBestEffort(a, io, opts, &route_key);
     return .{
         .io = io,
         .gpa = a,
@@ -384,6 +465,8 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
         .unsent = .{ .mem = .init(a) },
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
+        .route_key = route_key,
+        .effective_prompt_hash = effective_prompt_hash,
         .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
         .run_id = run_id,
         .launch_path = cwd,
@@ -393,6 +476,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
 }
 
 pub fn deinit(r: *Runtime) void {
+    r.shutdownFeedback();
     r.shutdownFiles();
     r.shutdownBackground() catch {};
     r.activity.periods.deinit(r.gpa);
@@ -422,6 +506,12 @@ pub fn set(r: *Runtime, status: m.ProgramStatus) !void {
 pub const log = Store.writeLog;
 pub const inventory = Store.inventory;
 pub const stats = Store.stats;
+pub const feedback = Store.feedback;
+
+const Feedback = FeedbackMod.Feedback(Runtime);
+pub const flushFeedback = Feedback.flushFeedback;
+pub const shutdownFeedback = Feedback.shutdownFeedback;
+pub const feedbackTargets = Feedback.feedbackTargets;
 
 const Turn = @import("turn.zig").Turn(Runtime);
 pub const run = Turn.run;
@@ -523,6 +613,15 @@ pub fn install(r: *Runtime, choice: Selection) void {
     r.opts.context_budget = choice.context_budget;
     r.opts.max_tokens = choice.max_tokens;
     r.budget = r.budget.configured(choice.context_window, choice.context_budget);
+    r.effective_prompt_hash = m.BlobHash.of(r.prompt).hex();
+    var stack_buf: [16384]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const route_id = routeIdentity(r.opts);
+    r.route_key = m.user_feedback.routeKey(fba.allocator(), route_id) catch m.user_feedback.routeKey(r.gpa, route_id) catch |err| {
+        std.log.warn("route key: {t}", .{err});
+        return;
+    };
+    ensureRouteBestEffort(r.gpa, r.io, r.opts, &r.route_key);
 }
 
 /// The directory handle, unlike the journal view, is stable for the run.
@@ -603,6 +702,7 @@ pub const testWatches = if (builtin.is_test) @import("engine_test.zig").testWatc
 test {
     _ = @import("project_instructions_test.zig");
     _ = @import("engine_test.zig");
+    _ = @import("feedback_test.zig");
     _ = @import("handover_test.zig");
     _ = @import("image_test.zig");
     _ = bg;
