@@ -17,11 +17,14 @@ pub const Fence = Exchange.Fence;
 pub const Ticket = Exchange.Ticket;
 pub const Observer = Exchange.Observer;
 pub const Outcome = Exchange.Outcome;
+pub const ServedModel = common.ServedModel;
+pub const SystemFingerprint = common.SystemFingerprint;
 pub const Secrets = common.Secrets;
 pub const Profile = common.Profile;
 pub const Api = http.Api;
 pub const Endpoints = http.Endpoints;
 pub const endpoints = http.endpoints;
+pub const baseUrl = http.baseUrl;
 pub const validateHeader = http.validateHeader;
 
 pub const Options = struct {

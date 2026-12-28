@@ -53,7 +53,16 @@ pub const Observer = struct {
     }
 };
 
-pub const Outcome = union(enum) { complete: common.Complete, failed: struct { why: seg.Failure, partial: m.ModelTurn, usage: common.FailedUsage = null } };
+pub const Outcome = union(enum) {
+    complete: common.Complete,
+    failed: struct {
+        why: seg.Failure,
+        partial: m.ModelTurn,
+        usage: common.FailedUsage = null,
+        served_model: common.ServedModel = .{},
+        system_fingerprint: common.SystemFingerprint = .{},
+    },
+};
 
 pub const Stream = union(enum) { responses: codec.Stream, chat_completions: @import("chat.zig").Stream, messages: @import("messages.zig").Stream };
 
@@ -71,7 +80,13 @@ pub fn fail(x: *Exchange, f: seg.Failure) void {
             var why = f;
             const interrupted = x.phase == .sent and !stream.finished and f.kind != .http;
             why.partial = interrupted or stream.seen;
-            x.result = .{ .failed = .{ .why = why, .partial = stream.partial(), .usage = if (interrupted) null else stream.latest_usage } };
+            x.result = .{ .failed = .{
+                .why = why,
+                .partial = stream.partial(),
+                .usage = if (interrupted) null else stream.latest_usage,
+                .served_model = stream.served_model,
+                .system_fingerprint = stream.system_fingerprint,
+            } };
         },
     }
 }
