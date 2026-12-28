@@ -17,6 +17,7 @@ fn about(o: Object) Text {
         .mcp => "MCP servers come from mcp_servers in user config. Even ls runs local\nprograms as you, without a sandbox. No model key is needed.",
         .skill => "Skills come from skills_dirs (default ~/.agents/skills and .hanu/skills).",
         .config => "Precedence: CLI > HANU_* environment > .hanu/config.json > user config >\ndefaults. The user config is ~/.config/hanu/config.json.",
+        .feedback => "Feedback records live under <data_root>/feedback/<project_key>.jsonl\nand feedback/_global.jsonl. Queries default to the current project.",
     };
 }
 
@@ -71,6 +72,13 @@ fn usageLine(comptime c: Command) Text {
     const s = spec(c);
     var u: Text = "hanu " ++ @tagName(cli.path(c).object) ++ " " ++ cli.path(c).action;
     for (s.args) |arg| u = u ++ " " ++ arg;
+    switch (c) {
+        .feedback_add => return u ++ " --rating up|down|note [options]",
+        .feedback_list => return u ++ " [--project|--all] [--open] [options]",
+        .feedback_resolve => return u ++ " --status STATUS [options]",
+        .feedback_export => return u ++ " [--project|--all] [--open] [-f jsonl|md]",
+        else => {},
+    }
     if (s.older) u = u ++ " --older DURATION";
     if (s.formats.len != 0) u = u ++ " [-f " ++ join(s.formats, "|") ++ "]";
     if (s.columns.len != 0) u = u ++ " [-c COLUMN]...";
@@ -88,10 +96,31 @@ fn actionHelp(comptime c: Command) Text {
         if (s.defaults.len != 0) text = text ++ wrapList("Table default:", s.defaults);
     }
     var opts: Text = "";
+    switch (c) {
+        .feedback_add => opts = opts ++
+            pad("  --rating up|down|note", 26) ++ "feedback rating (required)\n" ++
+            pad("  --node ID", 26) ++ "published node ID (default: latest task)\n" ++
+            pad("  --kind KIND", 26) ++ "unknown, model, prompt, plugin, project,\n" ++
+            pad("", 26) ++ "hanu_bug or other (default unknown)\n" ++
+            pad("  --note TEXT", 26) ++ "note text (valid UTF-8, <= 1024 bytes)\n" ++
+            pad("  --acceptance VALUE", 26) ++ "accepted or rejected (task/session only)\n",
+        .feedback_list, .feedback_export => opts = opts ++
+            pad("  --project", 26) ++ "limit to the current project (default)\n" ++
+            pad("  --all", 26) ++ "include all projects and _global\n" ++
+            pad("  --since DURATION", 26) ++ "records from the last DURATION, like 7d\n" ++
+            pad("  --open", 26) ++ "only unresolved, triaged or reverted\n",
+        .feedback_resolve => opts = opts ++
+            pad("  --status STATUS", 26) ++ "triaged, promoted, rejected, reverted\n" ++
+            pad("", 26) ++ "or wontfix (required)\n" ++
+            pad("  --proposal ID", 26) ++ "linked proposal ID (1..128 safe chars)\n" ++
+            pad("  --ref REF", 26) ++ "reference text (<= 1024 bytes)\n" ++
+            pad("  --note TEXT", 26) ++ "resolution note (<= 1024 bytes)\n",
+        else => {},
+    }
     if (s.formats.len != 0) opts = opts ++ pad("  -f, --format " ++ join(s.formats, "|"), 26) ++ "output format (default " ++ @tagName(s.formats[0]) ++ ")\n";
     if (s.columns.len != 0) opts = opts ++ pad("  -c, --column COLUMN", 26) ++ "show this column; repeat to pick more\n";
     if (s.older) opts = opts ++ pad("  --older DURATION", 26) ++ "a whole number and s, m, h, d or w, like 30d\n";
-    if (s.project) opts = opts ++ pad("  --project", 26) ++ "write .hanu/config.json, not the user config\n";
+    if (s.project and cli.path(c).object != .feedback) opts = opts ++ pad("  --project", 26) ++ "write .hanu/config.json, not the user config\n";
     if (s.catalog) opts = opts ++ pad("  --offline", 26) ++ "read the cache only; send no request\n" ++
         pad("  --refresh", 26) ++ "query the gateway now and update the cache\n" ++
         "  --base-url URL  --api-key-env NAME  --extra-headers JSON\n";
@@ -114,13 +143,15 @@ fn objectHelp(comptime o: Object) Text {
 }
 
 fn environmentHelp() Text {
-    var names: [config.keys.len + 1]Text = undefined;
+    var names: [config.keys.len + 2]Text = undefined;
     names[0] = "HANU_API_KEY";
     var n = 1;
     for (config.keys) |key| if (key.env) |name| {
         names[n] = name;
         n += 1;
     };
+    names[n] = "HANU_RUN_PURPOSE";
+    n += 1;
     return wrapList("Environment:", names[0..n]);
 }
 
@@ -148,6 +179,8 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  hanu --resume SID -p '/rewind ID'    rewind without the TUI (also /branch, /clear)
     \\  hanu session list | show SID | log SID | export SID
     \\  hanu session rm SID | prune --older 30d
+    \\  hanu feedback add SID --rating up|down|note
+    \\  hanu feedback list | show FB_ID | resolve FB_ID | export
     \\  hanu usage --agents [SID]            worker usage and totals in micro-USD
     \\
     \\Models, skills, MCP and config
@@ -174,7 +207,8 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  --transport auto|ws|sse  --context-window N  --context-budget VALUE
     \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
-    \\  --extra-headers JSON  --theme NAME  -C, --cwd DIR  -h, --help  -V, --version
+    \\  --extra-headers JSON  --theme NAME  --run-purpose normal|eval|rsi
+    \\  -C, --cwd DIR  -h, --help  -V, --version
     \\  Inside the TUI, /help lists keys and slash commands.
     \\
     \\
@@ -206,6 +240,8 @@ const chat_options =
     \\                         Both sessions edit the same files.
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
     \\  --session-id ID        choose a new session's id (letters, digits, - and _)
+    \\  --run-purpose PURPOSE  tag turns as normal (default), eval or rsi
+    \\                         (or HANU_RUN_PURPOSE; never saved in config.json)
     \\  --model ID  --effort LEVEL (alias --reasoning-effort)
     \\  --base-url URL  --api-key-env NAME  --extra-headers JSON
     \\  --transport auto|ws|sse  --ws-soft-ttl-s S  --ws-idle-ttl-s S

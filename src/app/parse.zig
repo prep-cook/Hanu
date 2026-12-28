@@ -53,6 +53,14 @@ const Usage = error{
     UnknownTaskCommand,
     InvalidTaskRequest,
     MissingTimeout,
+    InvalidRunPurpose,
+    InvalidRating,
+    InvalidKind,
+    InvalidAcceptance,
+    InvalidResolutionStatus,
+    InvalidFeedbackId,
+    NoteTooLarge,
+    InvalidNote,
 };
 
 /// Where parsing stood when it failed; parse fills it before it returns an error.
@@ -347,6 +355,29 @@ const State = struct {
                 try st.columns.append(st.arena, v);
             },
             .older => args.older_s = try config.duration(v),
+            .run_purpose => args.run_purpose = try config.parseRunPurpose(v),
+            .node => args.fb_node = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue,
+            .rating => args.fb_rating = std.meta.stringToEnum(runtime.feedback.uf.Rating, v) orelse return error.InvalidRating,
+            .kind => args.fb_kind = std.meta.stringToEnum(runtime.feedback.uf.Kind, v) orelse return error.InvalidKind,
+            .acceptance => args.fb_acceptance = std.meta.stringToEnum(runtime.feedback.uf.Acceptance, v) orelse return error.InvalidAcceptance,
+            .status => args.fb_status = std.meta.stringToEnum(runtime.feedback.uf.ResolutionStatus, v) orelse return error.InvalidResolutionStatus,
+            .proposal => {
+                if (!runtime.feedback.uf.validId(v)) return error.InvalidFeedbackId;
+                args.fb_proposal = v;
+            },
+            .note, .ref => {
+                runtime.feedback.uf.validateNote(v) catch |err| {
+                    diag.arg = arg;
+                    return switch (err) {
+                        error.NoteTooLarge => error.NoteTooLarge,
+                        error.InvalidNote => error.InvalidNote,
+                    };
+                };
+                if (opt == .note) args.fb_note = v else args.fb_ref = v;
+            },
+            .all => args.all = true,
+            .since => args.since_s = try config.duration(v),
+            .open => args.open_only = true,
             .model, .effort, .base_url, .key_env, .headers, .value => {
                 if (opt == .model and !config.models.validId(v)) return error.InvalidConfig;
                 try st.flags.appendSlice(st.arena, &.{ arg, v });
@@ -416,6 +447,26 @@ const State = struct {
             .config_get, .config_set => {
                 const k = config.schema.findKey(args.targets[0]) orelse return error.UnknownKey;
                 if (args.project and k.user_only) return error.UserOnlyKey;
+            },
+            .feedback_add => {
+                _ = try sessionId(args.targets[0]);
+                if (args.fb_rating == null) {
+                    diag.arg = "--rating up|down|note";
+                    return error.MissingArgument;
+                }
+            },
+            .feedback_list, .feedback_export => if (args.project and args.all) {
+                diag.arg = st.spelled.get(.project).?;
+                diag.other = st.spelled.get(.all).?;
+                return error.ConflictingOptions;
+            },
+            .feedback_show => if (!runtime.feedback.uf.validId(args.targets[0])) return error.InvalidFeedbackId,
+            .feedback_resolve => {
+                if (!runtime.feedback.uf.validId(args.targets[0])) return error.InvalidFeedbackId;
+                if (args.fb_status == null) {
+                    diag.arg = "--status STATUS";
+                    return error.MissingArgument;
+                }
             },
             else => {},
         }
@@ -536,6 +587,14 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         },
         error.MissingTimeout => try w.writeAll("error: watch needs --timeout-s N (estimate the run time; 1..86400)\n"),
         error.InvalidTaskRequest => try w.print("error: invalid arguments for 'hanu task {s}'\n", .{d.arg}),
+        error.InvalidRunPurpose => try w.print("error: invalid run purpose '{f}': use normal, eval or rsi\n", .{output.safe(d.arg)}),
+        error.InvalidRating => try w.print("error: invalid rating '{f}': use up, down or note\n", .{output.safe(d.arg)}),
+        error.InvalidKind => try w.print("error: invalid kind '{f}': use unknown, model, prompt, plugin, project, hanu_bug or other\n", .{output.safe(d.arg)}),
+        error.InvalidAcceptance => try w.print("error: invalid acceptance '{f}': use accepted or rejected\n", .{output.safe(d.arg)}),
+        error.InvalidResolutionStatus => try w.print("error: invalid status '{f}': use triaged, promoted, rejected, reverted or wontfix\n", .{output.safe(d.arg)}),
+        error.InvalidFeedbackId => try w.print("error: invalid id '{f}'\n", .{output.safe(d.arg)}),
+        error.NoteTooLarge => try w.print("error: '{s}' exceeds 1024 bytes\n", .{d.arg}),
+        error.InvalidNote => try w.print("error: invalid value for '{s}': must be valid UTF-8 without NUL bytes\n", .{d.arg}),
     }
     if (near) |n| try w.print("Did you mean '{s}'?\n", .{n});
     if (columns.len != 0) {

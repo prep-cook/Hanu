@@ -43,6 +43,7 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
         .mcp_ls, .mcp_show, .mcp_call => mcpCommand(cx, args, c),
         .skill_list, .skill_show => skill(cx, args, c),
         .config_show, .config_get, .config_set => settings(cx, args, c),
+        .feedback_add, .feedback_list, .feedback_show, .feedback_resolve, .feedback_export => @import("feedback_cmd.zig").run(cx, args, c),
     };
 }
 
@@ -55,7 +56,7 @@ fn chosen(args: cli.Args, c: cli.Command) []const Text {
 }
 
 /// Print rows (or the one row of a show) in the chosen format and columns.
-fn emit(cx: Context, args: cli.Args, c: cli.Command, rows: []const []const Cell) !void {
+pub fn emit(cx: Context, args: cli.Args, c: cli.Command, rows: []const []const Cell) !void {
     const s = cli.spec(c);
     const columns = chosen(args, c);
     const picked = try cx.arena.alloc([]const Cell, rows.len);
@@ -68,11 +69,11 @@ fn emit(cx: Context, args: cli.Args, c: cli.Command, rows: []const []const Cell)
         .json => if (one) {
             for (picked) |row| try output.jsonObject(cx.out, columns, row);
         } else try output.jsonRows(cx.out, columns, picked),
-        .md => unreachable,
+        .jsonl, .md => unreachable,
     }
 }
 
-fn text(v: ?Text) Cell {
+pub fn text(v: ?Text) Cell {
     return if (v) |x| .{ .text = x } else .none;
 }
 

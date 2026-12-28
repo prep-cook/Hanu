@@ -13,7 +13,7 @@ pub const Format = output.Format;
 
 /// Bare verbs. Everything else that manages state is an object with actions.
 pub const Verb = enum { agent, advisor, task, setup, probe, status, help };
-pub const Object = enum { session, model, skill, mcp, config, usage };
+pub const Object = enum { session, model, skill, mcp, config, usage, feedback };
 pub const Command = std.meta.FieldEnum(@TypeOf(commands));
 pub const Action = enum { run, task, setup, probe, status, object, help, version };
 
@@ -23,8 +23,14 @@ pub const model_columns = [_]Text{ "id", "availability", "api", "profile", "wind
 const model_defaults = [_]Text{ "id", "availability", "api", "profile", "window", "efforts", "default", "aa" };
 pub const skill_columns = [_]Text{ "name", "description", "path" };
 pub const config_columns = [_]Text{ "key", "value", "source" };
+pub const feedback_add_columns = [_]Text{ "id", "saved", "binding", "target", "rating", "kind", "acceptance", "note" };
+pub const feedback_list_columns = [_]Text{ "id", "created", "rating", "kind", "source", "acceptance", "binding", "status", "open", "project", "session_id", "target", "model", "route_key", "run_purpose", "note" };
+const feedback_list_defaults = [_]Text{ "id", "created", "rating", "kind", "binding", "open", "target", "note" };
+pub const feedback_show_columns = [_]Text{ "id", "project", "created", "source", "rating", "kind", "acceptance", "note", "binding", "status", "open", "target", "observed", "latest_bind", "model", "route_key", "served_model", "system_fingerprint", "effective_prompt_hash", "run_purpose", "effort", "mixed_models", "route", "resolutions" };
+pub const feedback_resolve_columns = [_]Text{ "id", "fb_id", "project", "status", "open", "saved", "proposal_id", "ref", "note" };
 const table_json = [_]Format{ .table, .json };
 const json_md = [_]Format{ .json, .md };
+const jsonl_md = [_]Format{ .jsonl, .md };
 
 const Spec = struct {
     args: []const Text = &.{},
@@ -159,6 +165,42 @@ const commands = .{
         .summary = "List worker runs and totals. Costs are in micro-USD. Inside Hanu Bash,\nomit SID to read the current session's ledger.",
         .example = "hanu usage --agents SESSION -f json",
     },
+    .feedback_add = Spec{
+        .args = &.{"SID"},
+        .columns = &feedback_add_columns,
+        .brief = "record explicit feedback on a session or node",
+        .summary = "Record explicit feedback for a published session or node. Without --node,\ntargets the latest published user task in SID and fails if none exists.\n--acceptance applies only to task or session targets.",
+        .example = "hanu feedback add SID --rating down --kind prompt --note 'lost rule'",
+    },
+    .feedback_list = Spec{
+        .columns = &feedback_list_columns,
+        .defaults = &feedback_list_defaults,
+        .project = true,
+        .brief = "list recorded feedback (newest first)",
+        .summary = "List explicit feedback for this project, or all projects with --all.\nFolded resolutions set status and open; deleted targets show\nmissing_evidence.",
+        .example = "hanu feedback list --open --since 7d -f json",
+    },
+    .feedback_show = Spec{
+        .args = &.{"FB_ID"},
+        .columns = &feedback_show_columns,
+        .brief = "one feedback record with provenance and resolutions",
+        .summary = "Show one feedback record by ID (searching this project, _global, then other\nprojects), including target provenance, binding state and resolutions.",
+        .example = "hanu feedback show FB_ID -f json",
+    },
+    .feedback_resolve = Spec{
+        .args = &.{"FB_ID"},
+        .columns = &feedback_resolve_columns,
+        .brief = "append a resolution status to a feedback record",
+        .summary = "Append a resolution record to FB_ID without editing earlier ratings.\ntriaged and reverted remain open; promoted, rejected and wontfix close it.",
+        .example = "hanu feedback resolve FB_ID --status triaged --note 'investigating'",
+    },
+    .feedback_export = Spec{
+        .formats = &jsonl_md,
+        .project = true,
+        .brief = "export redacted feedback as JSONL or Markdown",
+        .summary = "Export explicit feedback with active credentials, extra_headers and\nprivate_env redacted, excluding blobs/ and credentials. Bounded to the\nnewest 200 segments and 1 MiB JSONL, reporting truncation and coverage.",
+        .example = "hanu feedback export --all --since 30d -f md",
+    },
 };
 
 pub fn spec(c: Command) Spec {
@@ -231,6 +273,20 @@ pub const Args = struct {
     resume_choice: config.Choice = .{},
     /// `--resume` without a session id: open the /resume picker at start.
     pick: bool = false,
+    /// Per-run tag (`normal`, `eval`, or `rsi`); never saved in `config.json`.
+    run_purpose: ?config.RunPurpose = null,
+    /// Feedback command options.
+    fb_node: ?u64 = null,
+    fb_rating: ?runtime.feedback.uf.Rating = null,
+    fb_kind: runtime.feedback.uf.Kind = .unknown,
+    fb_note: ?Text = null,
+    fb_acceptance: ?runtime.feedback.uf.Acceptance = null,
+    fb_status: ?runtime.feedback.uf.ResolutionStatus = null,
+    fb_proposal: ?Text = null,
+    fb_ref: ?Text = null,
+    all: bool = false,
+    since_s: ?u64 = null,
+    open_only: bool = false,
 };
 
 /// Added by a relaunch alone, so neither listed nor suggested.
@@ -273,11 +329,23 @@ pub const Option = enum {
     effort,
     boolean,
     value,
+    run_purpose,
+    node,
+    rating,
+    kind,
+    note,
+    acceptance,
+    all,
+    since,
+    open,
+    status,
+    proposal,
+    ref,
     help,
     version,
 };
 
-const Scope = enum { any, first, end, run, settings, selection, gateway, catalog, columns, formats, older, project, task };
+const Scope = enum { any, first, end, run, settings, selection, gateway, catalog, columns, formats, older, project, task, fb_add, fb_query, fb_resolve, fb_note };
 const Operand = enum { none, value, unsigned, budget, prompt, resume_id, task, internal };
 const Repeat = enum { single, many, outside_catalog };
 
@@ -307,6 +375,10 @@ pub const Rule = struct {
             .older => s != null and s.?.older,
             .project => s != null and s.?.project,
             .task => verb == .task,
+            .fb_add => topic == .command and topic.command == .feedback_add,
+            .fb_query => topic == .command and (topic.command == .feedback_list or topic.command == .feedback_export),
+            .fb_resolve => topic == .command and topic.command == .feedback_resolve,
+            .fb_note => topic == .command and (topic.command == .feedback_add or topic.command == .feedback_resolve),
         };
     }
 
@@ -381,6 +453,18 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--handoff-note", rule(.handoff_note, .run, .none, .many) },
     .{ "--no-handoff-note", rule(.no_handoff_note, .run, .none, .many) },
     .{ "--fork", rule(.fork, .run, .none, .single) },
+    .{ "--run-purpose", rule(.run_purpose, .run, .value, .single) },
+    .{ "--node", rule(.node, .fb_add, .unsigned, .single) },
+    .{ "--rating", rule(.rating, .fb_add, .value, .single) },
+    .{ "--kind", rule(.kind, .fb_add, .value, .single) },
+    .{ "--note", rule(.note, .fb_note, .value, .single) },
+    .{ "--acceptance", rule(.acceptance, .fb_add, .value, .single) },
+    .{ "--all", rule(.all, .fb_query, .none, .single) },
+    .{ "--since", rule(.since, .fb_query, .value, .single) },
+    .{ "--open", rule(.open, .fb_query, .none, .single) },
+    .{ "--status", rule(.status, .fb_resolve, .value, .single) },
+    .{ "--proposal", rule(.proposal, .fb_resolve, .value, .single) },
+    .{ "--ref", rule(.ref, .fb_resolve, .value, .single) },
     .{ resume_project, rule(.resume_project, .run, .internal, .single) },
     .{ resume_choice, rule(.resume_choice, .run, .internal, .single) },
     .{ "--cursor", rule(.task_value, .task, .task, .many) },

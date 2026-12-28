@@ -7,6 +7,7 @@
 | 模块 | 资源 | 上界 | 边界行为 |
 |---|---|---|---|
 | L0 `feedback` | 批末 `cwd`（含前导空格）/ 拒绝诊断正文 | 各 `256 B` | 转义后的路径超限时使用 `cwd=?`。诊断回退为短错误码。 |
+| L0 `user_feedback` | 反馈或处理 ID / 说明与引用 / 编码后的 JSONL 封装 | `1`–`128 B`（`[A-Za-z0-9_.-]`，非 `.`/`..`）/ `1,024 B` 有效 UTF-8 且无 NUL / `4 KiB` | 写入前拒绝无效 ID、超长说明或记录，以及在非任务目标上使用 `--acceptance`。 |
 | L2 `engine` | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 丢弃预览以预留空间给控制和 worker 退出事件。满时拒绝 Steering 并给出通知。 |
 | L2 `shell` | 用户命令的待发送结果 | `32` | 拒绝下一条命令，不丢弃已有结果。 |
 | Worker ledger | 每次父进程扫描的报告数 / 文件大小 | `256` / `4 KiB` | 读取普通文件，不跟随符号链接。无效、超大或不可读报告使合计未知。扫描溢出时发出警告，并在 limit 事件和交接记录中设置 `ledger_truncated:true`。软限制使用小计。硬限制将其视为未知。 |
@@ -48,12 +49,15 @@
 | L1 `mcp` | 参数 / 单行 / 命令 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页和 `256` 个工具 | 拒绝溢出、无效 UTF-8 和格式错误的 base64。绝不截断 JSON。 |
 | MCP | 单调期限 | `ls` 和 `show` 为 `30 s`，`call` 为 `60 s` | 各服务共享一个期限，包括启动和协商。进展绝不延长它。[取消并回收](3-dataplanes.md#34-mcp-over-stdio-hanu_mcp)。 |
 | L1 `provider` | 服务商返回的模型 ID | `256 B` | 保留响应中最后一个有效的 ID。含有 C0、DEL、C1 或 Unicode 双向控制字符的 ID 无效。忽略无效的 ID 以及包含请求密钥或非空额外请求头值的 ID，不截断 ID。 |
+| L1 `provider` | `system_fingerprint` | `128 B` 可打印 ASCII（`0x20`–`0x7E`），非空白 | 在完整、中断与未完成响应中保留最后一个有效观测值。忽略无效值以及包含活动密钥或非空额外请求头的值（记为 `null`），绝不截断。 |
 | L1 `provider` | 错误消息 | 转义控制字符后最多 `200 B` | JSON 响应只取 `error.message`，非 JSON 响应只取首行。处理 HTTP、SSE 和 WebSocket 错误时，先将请求使用的密钥（来自环境变量或凭据文件）和非空的额外请求头值替换为 `[redacted]`，再转义、截断。截断时保留完整的 UTF-8 字符、转义序列和脱敏标记。不得附加请求内容或请求头。连接错误中的网关 URL 也遵守相同的脱敏规则和字节上限。 |
 | L1 `provider` | Bash `description` | `160 B` | 将连续控制字符和空白合并为一个空格。去掉首尾空白并在 UTF-8 边界截断。省略空 description。 |
 | L1 `provider` | 提供方流 | 每行 SSE 和每个事件 payload `1 MiB`；每条流的 payload 共 `16 MiB`；`1,024` 个输出项。Kimi 的请求最多允许输出 `16,384` 个 token。Messages 使用模型的 `max_tokens` 设置，未设置时上限为 `16,384`。Messages 每个块最多嵌套 128 层。 | 溢出是协议错误。payload 大小计入 SSE `data` 字段之间的 LF 分隔符。 |
 | L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
 | L1 `store/stats` | 序列化后的 JSON 缓存（含元数据） | `16 MiB` | 解码前检查文件大小。按日志修改时间从早到晚淘汰整个会话的缓存记录。按保留记录序列化后的实际大小分配写入缓冲区。下次打开时重新校验这些日志。 |
 | L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
+| L1 `store/feedback` | 分段轮转 / `route.json` / `turn_end` 标注 / 显式导出 | 每个 `<stem>.jsonl` `16 MiB` / `16 KiB` / `1 KiB` / 最新 `200` 个分段且 JSONL 共 `1 MiB` | 在 `<stem>.lock` 下将活动日志轮转为 `<stem>.NNNNNN.jsonl`。导出按整段截断并报告 `truncated`、覆盖时间区间、省略计数和 `skipped_corrupt`。 |
+| L2 `runtime/feedback` | 异步 FIFO 写入队列 / 退出刷新 | `32` 条用户提交（环形缓冲 `64` 槽，含后续 `bind`）/ `2 s` | 队满时同步返回 `FeedbackQueueFull` 而不阻塞模型请求；取消、失败或退出时将未决绑定记为 `unbound`，绝不猜测 `head`。 |
 | L2 `turn` | 图片 | 每张 `10 MiB` / 选定历史与待发送输入合计 `16 MiB`，按 base64 编码前计算（编码后约 `21.4 MiB`） | 检查全部文件的大小后才读取内容。新图片超限时，在轮次开始前拒绝。每次请求前累加记录的字节数，读取 blob 时不超过其记录的大小。 |
 | L3 `config` | Skills 索引（不是扫描时间） | `64` 条 / 每条 `160` 个码点 | 排序去重。`hanu skill list` 对截断发出警告。 |
 
@@ -89,6 +93,8 @@
 - 使用顶层网关时，每条 Bash 命令都能读取已配置的 worker 密钥。环境变量过滤不是沙箱。Bash 子进程仍可在 Linux 通过 `/proc/<pid>/environ`、在 macOS 通过 `ps` 读取父进程环境。若模型把 worker 密钥复制到另一个导出变量，会话会将其记录在 `env_delta`。
 - 绝不重试丢失的 `tools/call` 回复。在命令诊断中标记 `effects_unknown`。在 stderr 按服务、方法和数字错误码报告 RPC 错误，绝不报告对端的消息或数据。
 - 预留描述符不能保证启动成功。只结算失败的任务。若进程已经启动但缺少终态证据，则保留 `EffectsUnknown`。
+- 以 `0700` 创建 `feedback/` 与 `models/<route_key>/` 目录，以 `0600` 创建所有反馈日志、锁文件、`route.json` 及导出文件，并通过 `hanu_ownership` 校验已打开描述符（有效用户所有、普通文件、单一硬链接、`O_NOFOLLOW`）。写入方只获取短时的按日志独立锁 `feedback/<stem>.lock`（绝不获取会话日志锁），在锁下修复残缺 EOF 尾部、遇内部损坏拒绝追加，且仅在 `sync()` 后报告 `saved`。读取方无锁扫描并忽略残缺尾部。
+- 反馈导出对 `private_env` 键名与值、活动凭据、worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，在取消、回退、失败或退出时写入 `unbound`，绝不猜测 `head`。
 
 | # | 故障 | 规则 |
 |---|---|---|

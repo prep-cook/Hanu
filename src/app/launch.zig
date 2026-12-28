@@ -171,6 +171,13 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         const msg = try arena.print("invalid value for {s}", .{@errorName(err)});
         return reportFailure(json, out, error.InvalidRunLimit, try sourceMessage(arena, parsed, session, msg));
     } else .{};
+    const run_purpose = config.runPurpose(init.environ_map, parsed.run_purpose) catch |err| {
+        const msg = "invalid value for HANU_RUN_PURPOSE: use normal, eval or rsi";
+        return reportFailure(json, out, err, try sourceMessage(arena, parsed, session, msg));
+    };
+    const data_root = try config.dataRoot(arena, init.environ_map);
+    const project_key_buf = try config.projectKey(arena, init.io, project);
+    const project_key = try arena.dupe(u8, &project_key_buf);
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
     const price = launch_model.startupPrice(cfg.api, entry.price, limits) catch |err| {
         const field = if (entry.price == null) "price" else "price.cache_write";
@@ -280,6 +287,10 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         },
         .advisor_text = advisor.text,
         .replace_advisor = advisor.replace,
+        .data_root = data_root,
+        .project_key = project_key,
+        .base_url = cfg.urls.base,
+        .run_purpose = run_purpose,
     };
     if (has_tui and interactive) {
         const cache_dir = try cfg.openCacheDir(init.io);

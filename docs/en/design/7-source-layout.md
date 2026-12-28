@@ -2,7 +2,7 @@
 
 See the [directory map](../../../AGENTS.md#layout) for source and test locations and [§1](1-layers.md) for module ownership and allowed imports.
 
-`src/model/types.zig` owns UTF-8 cleanup, including the end of a bounded read, and the exact `BashHandover` receipt marker used by the runtime, journal validation and TUI replay. `model_test.zig` covers public values and prompts; `task_test.zig` covers task parsing and folding. Tests that need private helpers stay with the implementation.
+`src/model/types.zig` owns UTF-8 cleanup, including the end of a bounded read, and the exact `BashHandover` receipt marker used by the runtime, journal validation and TUI replay. `src/model/user_feedback.zig` defines pure `std`-only user-feedback records, checksummed envelopes, folding, `RouteIdentity`/`RouteDescriptor` and `TurnEnd` (tested by `user_feedback_test.zig`). `model_test.zig` covers public values and prompts; `task_test.zig` covers task parsing and folding. Tests that need private helpers stay with the implementation.
 
 Inside `src/provider`:
 
@@ -16,8 +16,8 @@ Inside `src/app/`:
 - `connection.zig` borrows the launch directory, environment, flags and I/O through `Context`. It checks the catalog and credential binding for Config, prepares writes and reports the files replaced.
 - `launch_model.zig` supplies the provider label and startup pricing rules to both launch and live model selection without depending on a frontend. `output_test.zig` checks CLI output in both builds.
 - `setup.zig` decides whether a start opens setup, fills in its choices, requests the model list, checks the next launch and saves through `settings.zig`.
-- `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`.
-- `main.zig` dispatches commands. `launch.zig` checks the launch directory, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
+- `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`. `feedback_cmd.zig` implements `hanu feedback add|list|show|resolve|export` through `hanu_runtime` (never importing `hanu_store`) and supplies active redaction secrets from resolved config/credentials for export.
+- `main.zig` dispatches commands. `launch.zig` checks the launch directory, resolves `data_root`, `project_key`, `base_url` and `run_purpose`, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
 
 Inside `src/config/`:
 
@@ -31,9 +31,10 @@ Inside `src/config/`:
 In `src/store/`:
 
 - `session.zig` owns the writer, turn guards and commits. `metadata.zig` checks publication metadata and plans pending tasks. `background_history.zig` indexes their origins and settlements.
-- `journal.zig` frames JSONL records in 16 KiB chunks, verifies hashes and annotations, and replays the journal for recovery and hot forks. `files.zig` handles bounded reads, file identity and atomic replacement. `archives.zig` opens, creates, copies and collects archives. It renames pinned spills on adoption. `call_files.zig` isolates editable files per movable call.
+- `journal.zig` frames JSONL records in 16 KiB chunks, verifies hashes and annotations (`turn_files` and `turn_end`), and replays the journal for recovery and hot forks. `files.zig` handles bounded reads, file identity and atomic replacement. `archives.zig` opens, creates, copies and collects archives. It renames pinned spills on adoption. `call_files.zig` isolates editable files per movable call.
 - `scan.zig` walks sessions, streams verified batches and salvages damaged logs. `inventory.zig` handles names, listings and locked removal. `report.zig` builds exports, `/export` files and run handoffs; `handoff.zig` manages the separate live task exchange. `handoff_test.zig` checks paging and admission through the task CLI.
-- `stats.zig` owns the daily cache and range summaries. A clean zero-byte journal with no `meta.json` means the session has not started. After publication, a zero-byte journal is unreadable, including in a fork. `src/runtime/engine.zig` exposes inventory and Stats. L3 supplies the private cache directory and clock reading.
+- `feedback.zig` owns `0700`/`0600` ownership-verified append-only feedback logs (`feedback/<stem>.jsonl` with 16 MiB rotation and dedicated `<stem>.lock`), write-once `models/<route_key>/route.json`, lock-free queries with evidence verification and bounded redacted explicit export (tested by `feedback_test.zig`).
+- `stats.zig` owns the daily cache and range summaries. A clean zero-byte journal with no `meta.json` means the session has not started. After publication, a zero-byte journal is unreadable, including in a fork. `src/runtime/engine.zig` exposes inventory, Stats and feedback. L3 supplies the private cache directory and clock reading.
 
 Inside `src/runtime/`:
 
@@ -42,7 +43,7 @@ Inside `src/runtime/`:
 - `shell.zig` runs a command the user typed and holds its result until a message carries it. Only test builds load `shell_test.zig`.
 - `handover.zig` owns the Bash job and transfers the future at the publication boundary. `handover_test.zig` exercises that boundary without a terminal.
 - `tasks.zig` plans, activates and settles background work and checks auto-wake eligibility. `background.zig` manages slots, workers and archive verification.
-- `files.zig` reads the plan and captures turn files. `project_instructions.zig` locates project instructions. `project_instructions_test.zig` checks lookup boundaries and truncation. `accounting.zig` tracks limits, child budgets and run handoffs; `ledger.zig` reads and writes run reports.
+- `files.zig` reads the plan and captures turn files. `project_instructions.zig` locates project instructions. `project_instructions_test.zig` checks lookup boundaries and truncation. `accounting.zig` tracks limits, child budgets and run handoffs; `ledger.zig` reads and writes run reports. `feedback.zig` owns live feedback targeting, pending-bind tracking and the bounded async FIFO writer (tested by `feedback_test.zig`).
 
 Inside `src/headless/`:
 

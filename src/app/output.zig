@@ -7,7 +7,7 @@ const Text = []const u8;
 const Safe = @import("config").escape.Safe;
 pub const safe = @import("config").escape.safe;
 
-pub const Format = enum { table, json, md };
+pub const Format = enum { table, json, jsonl, md };
 
 pub const Cell = union(enum) {
     none,
@@ -22,7 +22,7 @@ pub const Cell = union(enum) {
 };
 
 /// Columns of prose that may be cut to fit a terminal; ids and times never are.
-const free_text = [_]Text{ "first_message", "description", "notes", "value", "launch_path", "path", "name" };
+const free_text = [_]Text{ "first_message", "description", "notes", "value", "launch_path", "path", "name", "note" };
 
 /// Rows of cells under `columns`, one header line, two spaces between columns.
 /// With `fit` (the terminal width) a row that would wrap cuts its last free-text

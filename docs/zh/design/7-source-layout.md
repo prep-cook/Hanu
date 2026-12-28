@@ -3,7 +3,7 @@
 
 源码和测试位置见[目录结构](../../../AGENTS.md#layout)，模块所有权和允许的导入见[§1](1-layers.md)。
 
-`src/model/types.zig` 负责 UTF-8 清洗和有界读取的末尾处理，并定义运行时、日志校验和 TUI 回放共用的 `BashHandover` 回执标记。`model_test.zig` 测试公开值和提示词，`task_test.zig` 测试任务解析和折叠。依赖私有辅助函数的测试保留在实现文件中。
+`src/model/types.zig` 负责 UTF-8 清洗和有界读取的末尾处理，并定义运行时、日志校验和 TUI 回放共用的 `BashHandover` 回执标记。`src/model/user_feedback.zig` 定义仅依赖 `std` 的用户反馈记录、带校验和的封装、折叠规约、`RouteIdentity`/`RouteDescriptor` 与 `TurnEnd`（由 `user_feedback_test.zig` 测试）。`model_test.zig` 测试公开值和提示词，`task_test.zig` 测试任务解析和折叠。依赖私有辅助函数的测试保留在实现文件中。
 
 `src/provider` 内部按职责拆分：
 
@@ -17,8 +17,8 @@
 - `connection.zig` 通过 `Context` 借用启动目录、环境变量、命令行参数和 I/O。它核对配置页的模型目录和凭据绑定，准备写入，并报告已替换的文件。
 - `launch_model.zig` 为启动和运行时的模型选择提供服务商显示名称和启动计价规则，不依赖前端。`output_test.zig` 在两种构建中测试 CLI 输出。
 - `setup.zig` 判断启动时是否打开设置向导，填入初始选项，请求模型列表，核对下次启动的配置，并通过 `settings.zig` 保存。
-- `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。
-- `main.zig` 分派命令。`launch.zig` 检查启动目录、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
+- `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。`feedback_cmd.zig` 通过 `hanu_runtime` 实现 `hanu feedback add|list|show|resolve|export`（不导入 `hanu_store`），并从解析出的配置与凭据提供导出脱敏密钥。
+- `main.zig` 分派命令。`launch.zig` 检查启动目录、解析 `data_root`、`project_key`、`base_url` 与 `run_purpose`、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
 
 `src/config/` 内部按职责拆分：
 
@@ -32,9 +32,10 @@
 `src/store/` 内的职责：
 
 - `session.zig` 管理写入方、轮次守卫和提交。`metadata.zig` 校验发布元数据并规划待处理任务。`background_history.zig` 索引任务来源与结算记录。
-- `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注，并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`call_files.zig` 为可转入后台的调用隔离编辑文件。`archives.zig` 打开、创建、复制和回收归档，交接时重命名已固定的溢出文件。
+- `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注（`turn_files` 与 `turn_end`），并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`call_files.zig` 为可转入后台的调用隔离编辑文件。`archives.zig` 打开、创建、复制和回收归档，交接时重命名已固定的溢出文件。
 - `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出、`/export` 文件和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。`handoff_test.zig` 通过任务 CLI 测试分页和准入限制。
-- `stats.zig` 管理每日缓存，按时间范围汇总用量。仅在没有 `meta.json` 时，合法的零字节日志才表示会话尚未开始。发布后日志被清空则计为不可读，分叉会话也一样。`src/runtime/engine.zig` 导出清单和统计接口。L3 提供私有缓存目录和当前时间。
+- `feedback.zig` 负责通过 `0700`/`0600` 权限与所有权校验的只追加反馈日志（`feedback/<stem>.jsonl`，16 MiB 轮转与独立 `<stem>.lock`）、一次写入的 `models/<route_key>/route.json`、带证据核验的无锁查询以及有界脱敏显式导出（由 `feedback_test.zig` 测试）。
+- `stats.zig` 管理每日缓存，按时间范围汇总用量。仅在没有 `meta.json` 时，合法的零字节日志才表示会话尚未开始。发布后日志被清空则计为不可读，分叉会话也一样。`src/runtime/engine.zig` 导出清单、统计与反馈接口。L3 提供私有缓存目录和当前时间。
 
 `src/runtime/` 内的职责：
 
@@ -43,7 +44,7 @@
 - `shell.zig` 执行用户输入的命令，并保存结果，直到有消息将其发送。`shell_test.zig` 仅在测试构建中加载。
 - `handover.zig` 管理 Bash 作业，在发布时移交 future。`handover_test.zig` 无需终端即可测试交接边界。
 - `tasks.zig` 规划、激活和结算后台任务，检查自动唤醒条件。`background.zig` 管理槽位、Worker 和归档核验。
-- `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`project_instructions_test.zig` 测试查找边界和截断行为。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。
+- `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`project_instructions_test.zig` 测试查找边界和截断行为。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。`feedback.zig` 负责实时反馈定位、待绑定跟踪和有界异步 FIFO 写入器（由 `feedback_test.zig` 测试）。
 
 `src/headless/` 内的职责：
 

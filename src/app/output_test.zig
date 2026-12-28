@@ -171,3 +171,18 @@ test "usage --agents reads the Bash ledger and ends table and JSON with totals" 
     const sum = try runtime.ledger.scan(a, t.io, dir, null);
     try t.expect(sum.invalid and sum.own == null);
 }
+
+test "feedback note column trims on narrow terminals while preserving id" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out: Writer.Allocating = .init(a);
+    const id = "fb-0123456789abcdef";
+    try output.table(&out.writer, a, &.{ "id", "rating", "note" }, &.{
+        &.{ .{ .text = id }, .{ .text = "down" }, .{ .text = "this is a long feedback note that must be trimmed on narrow terminals" } },
+    }, 40);
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    while (lines.next()) |line| try t.expect(output.width(line) <= 40);
+    try t.expect(std.mem.indexOf(u8, out.written(), id) != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "…") != null);
+}

@@ -300,3 +300,110 @@ test "NOFILE fallback preserves hard, never lowers soft and stops at the kernel 
         try std.testing.expectEqual(0, sim.calls);
     }
 }
+
+fn serveOneTurn(listener: *std.Io.net.Server) !void {
+    const t = std.testing;
+    const stream = try listener.accept(t.io);
+    defer stream.close(t.io);
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+    var reader = stream.reader(t.io, &in_buf);
+    var writer = stream.writer(t.io, &out_buf);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try server.receiveHead();
+    const body = try request.readerExpectNone(&.{}).allocRemaining(t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(body);
+    try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"m-served\",\"system_fingerprint\":\"fp_launch_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n", .{
+        .keep_alive = false,
+        .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
+    });
+}
+
+test "launch wires data_root, project_key, base_url and run_purpose into Runtime.Options" {
+    if (@import("features").tui) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const base_url = try a.print("http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("HANU_API_KEY", "fixture");
+    try env.put("HANU_MODEL", "m");
+    try env.put("HANU_RUN_PURPOSE", "bogus");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"api":"responses"}}}
+    });
+
+    const init: std.process.Init = .{
+        .minimal = .{ .environ = .empty, .args = .{ .vector = &.{} } },
+        .arena = &ar,
+        .gpa = t.allocator,
+        .io = t.io,
+        .environ_map = &env,
+        .preopens = .empty,
+    };
+
+    // Invalid HANU_RUN_PURPOSE is rejected by config.runPurpose.
+    try t.expectError(error.InvalidRunPurpose, config.runPurpose(&env, null));
+
+    // HANU_RUN_PURPOSE=rsi flows through launch into ModelTurn provenance, and CLI --run-purpose eval overrides it.
+    try env.put("HANU_RUN_PURPOSE", "rsi");
+    for ([_]struct { sid: []const u8, cli_purpose: ?config.RunPurpose, want: config.RunPurpose }{
+        .{ .sid = "prov-env", .cli_purpose = null, .want = .rsi },
+        .{ .sid = "prov-cli", .cli_purpose = .eval, .want = .eval },
+    }) |case| {
+        var peer = try t.io.concurrent(serveOneTurn, .{&listener});
+        defer _ = peer.cancel(t.io) catch {};
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err_w: std.Io.Writer.Allocating = .init(a);
+        var launch: agent.Launch = .{};
+        var diag: ?config.models.CatalogDiagnostic = null;
+        const args: cli.Args = .{
+            .new_id = case.sid,
+            .prompt = "hello",
+            .print_once = true,
+            .run_purpose = case.cli_purpose,
+            .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+        };
+        const code = try agent.runAgent(init, tmp.dir, args, false, &out.writer, &err_w.writer, &launch, &diag);
+        try peer.await(t.io);
+        try t.expectEqual(@as(u8, 0), code);
+
+        const sessions = (try config.sessionRoot(a, t.io, tmp.dir, &env)).?;
+        const sess_dir = try std.Io.Dir.openDirAbsolute(t.io, try std.Io.Dir.path.join(a, &.{ sessions, case.sid }), .{});
+        defer sess_dir.close(t.io);
+        const sv = try runtime.inventory.peek(a, t.io, sess_dir);
+        var saw_turn = false;
+        var route_key: ?[]const u8 = null;
+        for (sv.lineage) |step| {
+            if (step.node.kind == .model_turn) {
+                const mt = step.node.kind.model_turn;
+                saw_turn = true;
+                try t.expectEqual(case.want, mt.run_purpose.?);
+                try t.expectEqualStrings("m-served", mt.served_model.?);
+                try t.expectEqualStrings("fp_launch_1", mt.system_fingerprint.?);
+                try t.expectEqual(@as(usize, 64), mt.effective_prompt_hash.?.len);
+                route_key = mt.route_key.?;
+            }
+        }
+        try t.expect(saw_turn and route_key != null);
+
+        const data_root_path = (try config.dataRoot(a, &env)).?;
+        const dr = try runtime.feedback.openDataRoot(t.io, data_root_path, false);
+        defer dr.close(t.io);
+        const desc = (try runtime.feedback.readRoute(a, t.io, dr, route_key.?)).?;
+        try t.expectEqualStrings(base_url, desc.normalized_base_url);
+        try t.expectEqualStrings("responses", desc.api);
+        try t.expectEqualStrings("m", desc.wire_model);
+    }
+}
