@@ -8,6 +8,7 @@
 |---|---|---|---|
 | L0 `feedback` | 批末 `cwd`（含前导空格）/ 拒绝诊断正文 | 各 `256 B` | 转义后的路径超限时使用 `cwd=?`。诊断回退为短错误码。 |
 | L0 `user_feedback` | 反馈或处理 ID / 说明与引用 / 编码后的 JSONL 封装 | `1`–`128 B`（`[A-Za-z0-9_.-]`，非 `.`/`..`）/ `1,024 B` 有效 UTF-8 且无 NUL / `4 KiB` | 写入前拒绝无效 ID、超长说明或记录，以及在非任务目标上使用 `--acceptance`。 |
+| L0 `episode` | 规范化命令前缀（`repeated_prefix`）/ 每路由窗口的漂移提示 | `64 B` 有效 UTF-8（默认 `SignalParams`）/ 每路由每窗口最多 `1` 条 `drift_hint` | 去除首尾空白、折叠连续空白并在 UTF-8 码点边界截断且不留尾随空格；`null` 指纹绝不触发漂移；缺失指标保持 `null`；`low_friction_episode` 绝不蕴含 `pass` 或 `accepted`。 |
 | L2 `engine` | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 丢弃预览以预留空间给控制和 worker 退出事件。满时拒绝 Steering 并给出通知。 |
 | L2 `shell` | 用户命令的待发送结果 | `32` | 拒绝下一条命令，不丢弃已有结果。 |
 | Worker ledger | 每次父进程扫描的报告数 / 文件大小 | `256` / `4 KiB` | 读取普通文件，不跟随符号链接。无效、超大或不可读报告使合计未知。扫描溢出时发出警告，并在 limit 事件和交接记录中设置 `ledger_truncated:true`。软限制使用小计。硬限制将其视为未知。 |
@@ -57,6 +58,7 @@
 | L1 `store/stats` | 序列化后的 JSON 缓存（含元数据） | `16 MiB` | 解码前检查文件大小。按日志修改时间从早到晚淘汰整个会话的缓存记录。按保留记录序列化后的实际大小分配写入缓冲区。下次打开时重新校验这些日志。 |
 | L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
 | L1 `store/feedback` | 分段轮转 / `route.json` / `turn_end` 标注 / 显式导出 | 每个 `<stem>.jsonl` `16 MiB` / `16 KiB` / `1 KiB` / 最新 `200` 个分段且 JSONL 共 `1 MiB` | 在 `<stem>.lock` 下将活动日志轮转为 `<stem>.NNNNNN.jsonl`。导出按整段截断并报告 `truncated`、覆盖时间区间、省略计数和 `skipped_corrupt`。 |
+| L1 `store/signals` | 挖掘扫描的会话分段 / 保留的 `handoff/*.json` 读取 / `--include-implicit` 组合导出 | 最新 `200` 个会话分段 / 每个普通文件 `1 MiB`（`O_NOFOLLOW`）/ 最新 `200` 个分段且 JSONL 共 `1 MiB` | 严格只读且无锁运行（绝不获取 `session.jsonl` 锁或打开 `blobs/`、`credentials`）。按准确计数跳过损坏和未发布记录，按整段截断并报告覆盖区间元数据。 |
 | L2 `runtime/feedback` | 异步 FIFO 写入队列 / 退出刷新 | `32` 条用户提交（环形缓冲 `64` 槽，含后续 `bind`）/ `2 s` | 队满时同步返回 `FeedbackQueueFull` 而不阻塞模型请求；取消、失败或退出时将未决绑定记为 `unbound`，绝不猜测 `head`。 |
 | L2 `turn` | 图片 | 每张 `10 MiB` / 选定历史与待发送输入合计 `16 MiB`，按 base64 编码前计算（编码后约 `21.4 MiB`） | 检查全部文件的大小后才读取内容。新图片超限时，在轮次开始前拒绝。每次请求前累加记录的字节数，读取 blob 时不超过其记录的大小。 |
 | L3 `config` | Skills 索引（不是扫描时间） | `64` 条 / 每条 `160` 个码点 | 排序去重。`hanu skill list` 对截断发出警告。 |
@@ -95,6 +97,7 @@
 - 预留描述符不能保证启动成功。只结算失败的任务。若进程已经启动但缺少终态证据，则保留 `EffectsUnknown`。
 - 以 `0700` 创建 `feedback/` 与 `models/<route_key>/` 目录，以 `0600` 创建所有反馈日志、锁文件、`route.json` 及导出文件，并通过 `hanu_ownership` 校验已打开描述符（有效用户所有、普通文件、单一硬链接、`O_NOFOLLOW`）。写入方只获取短时的按日志独立锁 `feedback/<stem>.lock`（绝不获取会话日志锁），在锁下修复残缺 EOF 尾部、遇内部损坏拒绝追加，且仅在 `sync()` 后报告 `saved`。读取方无锁扫描并忽略残缺尾部。
 - 反馈导出对 `private_env` 键名与值、活动凭据、worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，在取消、回退、失败或退出时写入 `unbound`，绝不猜测 `head`。
+- 任务挖掘（`signals.mine`）与隐式组合导出（`signals.exportBundle`）严格以只读、无锁方式运行，绝不获取 `session.jsonl` 写锁，也绝不打开 `blobs/` 或 `credentials`。两者通过树祖先批次哈希链去重分叉与分支前缀，按准确计数排除损坏与未发布记录，将缺失的 token/费用/耗时及缺失或部分 `turn_files` 计数保持为 `null`（绝不填零），绝不从 `incomplete` 轮次推断 `verification` `pass`/`fail` 或 `EffectsUnknown`，并将 `eval`/`rsi` 流量排除在日常汇总与漂移提示之外。
 
 | # | 故障 | 规则 |
 |---|---|---|

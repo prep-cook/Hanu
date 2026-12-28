@@ -64,6 +64,16 @@
 - **加锁、恢复与轮转。** 按日志独立的短写锁覆盖追加、幂等去重（相同提交 ID 与语义负载返回原回执；冲突复用被拒绝）以及 `16 MiB` 分段轮转，从不占用任何会话写锁。读取方忽略末尾半行；写入方在锁内修复残缺尾部，并拒绝内部损坏。所引用的会话被删除后，折叠后的反馈标记为 `missing_evidence`。显式导出会脱敏 `private_env` 的键名与值、生效凭据和非空 `extra_headers`，排除 `blobs/` 与 `credentials`，并将输出限制在最新的 `200` 个分段和 `1 MiB` 以内。
 - **路由反向映射。** 首次使用请求前计算的 `route_key` 时，运行时尽力一次写入 `models/<route_key>/route.json`（`0700`/`0600` 并经 `hanu_ownership` 校验），记录 `{version, route_key, normalized_base_url, api, profile?, wire_model}`，不含任何凭据或请求头。`ModelTurn` 可选携带请求前冻结的 `route_key`、`effective_prompt_hash` 和 `run_purpose`，以及响应后观察到的 `served_model` 和 `system_fingerprint`；JSON 序列化省略 `null` 字段以保持旧日志校验和不变。
 
+<a id="read-only-episode-mining-and-implicit-bundle-export"></a>
+### 只读任务挖掘与隐式组合导出
+
+`src/store/signals.zig`（仅通过 `hanu_runtime.signals` 向 L3 暴露）以完全只读、无锁的方式重建任务片段、聚合分层质量/摩擦/成本/漂移摘要，并生成显式与隐式组合导出：
+
+- **无锁有界扫描与分叉去重。** 通过 `scan`（`follow_symlinks = false`）遍历 `<data_root>/sessions/<project_key>/<sid>`，绝不获取 `session.jsonl` 写锁，也绝不打开 `blobs/` 或 `credentials`。默认将扫描上限限制为最新的 `200` 个会话分段（按 `session.jsonl` 修改时间降序，并以 `project_key`、`sid` 打破平局），报告 `included_segments`、`omitted_segments`、`truncated`、`coverage_start_ms` 与 `coverage_end_ms`。按防环拓扑顺序先处理源会话再处理分叉会话（即使源会话落在最新 `200` 个之外，也仅遍历其祖先链以填充 `seen_batch_chains`）。每个已校验的已发布批次计算树祖先哈希链 `chain(root) = sha256(sha256(project_key) || B.hash)`、`chain(B) = sha256(chain(parent_batch(B)) || B.hash)`，确保复制的分叉前缀和片段内分支绝不重复统计片段、响应、token、费用或漂移。
+- **损坏与未发布排除。** `meta.json` 或 `session_init` 缺失或损坏时跳过整个会话（计入 `skipped_corrupt`）。静默忽略末尾残缺行，保证并发写入不导致扫描失败。内部损坏行及其依赖节点被排除（`skipped_corrupt`）；损坏的 `turn_end` 被排除，使片段回退为 `inferred`/`open`。超出 `meta.record_tip` 或位于 `meta.unpublished` 的未发布批次被排除（`skipped_unpublished`）。
+- **片段重建与分层聚合。** 标记 `meta.head` 的祖先为 `on_selected_lineage`，遍历所有已校验的已发布根到叶路径（`{leaves} ∪ {meta.head}`）。人类任务从已发布的 `user_message(source=.prompt, shell=null)` 开始；若某批以 `!` 命令回执开头并紧跟新提示，则先关闭前一个未闭合片段，且 `!` 回执绝不开启任务，也不计入模型 `tool_exec` 失败或震荡次数。`background_result` 节点按 `origin_head` 归属至来源片段而不并入下一任务（孤立来源计入 `exclusions.ambiguous_nodes`）。没有开放片段的独立前台 `model_turn` 若由 `turn_end(origin=.auto)` 闭合则记为 `origin=auto`，否则记为 `unknown`。`stream_dropped_after_tool` 仅读取自 `turn_end.stop_reason` 或有界只读的 `handoff/*.json`（`<= 1 MiB` 普通文件、`O_NOFOLLOW`），`effects_unknown_reported` 仅读取自匹配的保留 `handoff/*.json`（`effects_unknown == true`），绝不从 `incomplete` 或实时 `meta.intents` 推断。通过 `feedback.query` 无锁关联 `binding == .bound` 的显式反馈（`unbound`/`pending`/`missing_evidence` 计入 `exclusions`）。跨模型片段的逐条响应花费、token 与漂移分别计入各自响应的分层，而混合片段的结果与摩擦保留在专用 `mixed` 分层中。`everyday` 严格只汇总 `run_purpose == .normal and origin == .human`，`eval`/`rsi` 分层单独列于 `excluded_strata`，旧记录缺口报告在 `legacy_coverage`。
+- **隐式组合导出（`--include-implicit`）。** `signals.exportBundle` 将显式反馈分段（`feedback.collectExplicitSegments`，遵循 `--open` 与 `--since`）与按会话组织的隐式 JSONL 分段（`{"v":1,"type":"episode",...}`）及按路由生成的 `{"v":1,"type":"drift_summary",...}` 合并，使用统一的 `Redactor` 在 JSONL 和 `renderBundleMarkdown` 中对 `private_env` 键名与值、活动凭据、worker 密钥及非空 `extra_headers` 脱敏，按从新到旧整段选取不超过 `200` 个分段且不超过 `1 MiB` JSONL 的内容，并按由旧到新顺序输出完整截断与覆盖区间元数据。
+
 <a id="launch-environment-and-git"></a>
 ### 启动环境与 Git
 
