@@ -50,6 +50,7 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
     const old = try Signals.changeMask(posix.SIG.UNBLOCK, mask);
     defer Signals.restoreMask(&old);
     const r = c.r;
+    defer c.flushFeedback();
     defer c.shutdownFiles();
     defer if (c.handoff) |info| info.cancel(r.io);
     try c.v.start(r, launch.version, launch.resumed, launch.forked_from, c.handoff);
