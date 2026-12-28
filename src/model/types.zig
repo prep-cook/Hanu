@@ -3,6 +3,7 @@
 const std = @import("std");
 
 pub const context = @import("context.zig");
+pub const episode = @import("episode.zig");
 pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
 pub const Refusal = @import("refusal.zig").Refusal;
@@ -810,8 +811,10 @@ pub const EventTree = struct {
 
 test {
     _ = context;
+    _ = episode;
     _ = task;
     _ = user_feedback;
+    _ = @import("episode_test.zig");
     _ = @import("model_test.zig");
     _ = @import("task_test.zig");
     _ = @import("user_feedback_test.zig");
