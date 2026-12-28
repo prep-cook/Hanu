@@ -177,6 +177,7 @@ smoke "$tui"
 "$python" -IB tests/ci/doc_links.py
 "$python" -IB tests/ci/user_agent.py "$headless"
 "$python" -IB tests/ci/feedback_cli.py "$headless"
+"$python" -IB tests/ci/feedback_mine_cli.py "$headless"
 if [[ -e .git ]]; then
     ZIG_GLOBAL_CACHE_DIR=$H_OUT/global bash tests/ci/version.sh
 fi
