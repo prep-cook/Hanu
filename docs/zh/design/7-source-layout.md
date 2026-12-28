@@ -3,7 +3,7 @@
 
 源码和测试位置见[目录结构](../../../AGENTS.md#layout)，模块所有权和允许的导入见[§1](1-layers.md)。
 
-`src/model/types.zig` 负责 UTF-8 清洗和有界读取的末尾处理，并定义运行时、日志校验和 TUI 回放共用的 `BashHandover` 回执标记。`src/model/user_feedback.zig` 定义仅依赖 `std` 的用户反馈记录、带校验和的封装、折叠规约、`RouteIdentity`/`RouteDescriptor` 与 `TurnEnd`（由 `user_feedback_test.zig` 测试）。`src/model/episode.zig` 定义纯 L0 的 `Episode`、`OutcomeSummary`、`NodeFrictionFacts`、`DerivedSignals`、`EpisodeCost` 与 `DriftSummary` 类型及规约函数（由 `episode_test.zig` 测试）。`model_test.zig` 测试公开值和提示词，`task_test.zig` 测试任务解析和折叠。依赖私有辅助函数的测试保留在实现文件中。
+`src/model/types.zig` 负责 UTF-8 清洗和有界读取的末尾处理，并定义运行时、日志校验和 TUI 回放共用的 `BashHandover` 回执标记。`src/model/user_feedback.zig` 定义仅依赖 `std` 的用户反馈记录、带校验和的封装、折叠规约、`RouteIdentity`/`RouteDescriptor` 与 `TurnEnd`（由 `user_feedback_test.zig` 测试）。`src/model/episode.zig` 定义纯 L0 的 `Episode`、`OutcomeSummary`、`NodeFrictionFacts`、`DerivedSignals`、`EpisodeCost` 与 `DriftSummary` 类型及规约函数（由 `episode_test.zig` 测试）。`src/model/prompt_overlay.zig` 定义严格的第 1 版临时提示词覆盖 schema、兼容性校验与确定性 `profileHash`（由 `prompt_overlay_test.zig` 测试，`prompt.zig` 将覆盖规则插入到 `AGENTS.md` 与 Skills 之前）。`model_test.zig` 测试公开值和提示词，`task_test.zig` 测试任务解析和折叠。依赖私有辅助函数的测试保留在实现文件中。
 
 `src/provider` 内部按职责拆分：
 
@@ -18,12 +18,12 @@
 - `launch_model.zig` 为启动和运行时的模型选择提供服务商显示名称和启动计价规则，不依赖前端。`output_test.zig` 在两种构建中测试 CLI 输出。
 - `setup.zig` 判断启动时是否打开设置向导，填入初始选项，请求模型列表，核对下次启动的配置，并通过 `settings.zig` 保存。
 - `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。`feedback_cmd.zig` 通过 `hanu_runtime` 实现 `hanu feedback add|list|show|resolve|export|mine`（含 `export --include-implicit`，不导入 `hanu_store`），并从解析出的配置与凭据提供挖掘和导出脱敏密钥。
-- `main.zig` 分派命令。`launch.zig` 检查启动目录、解析 `data_root`、`project_key`、`base_url` 与 `run_purpose`、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
+- `main.zig` 分派命令。`launch.zig` 检查启动目录、解析 `data_root`、`project_key`、`base_url` 与 `run_purpose`、在角色解析之后与创建会话/分叉/请求网关之前加载并校验临时 `--prompt-overlay FILE`、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
 
 `src/config/` 内部按职责拆分：
 
 - `settings.zig` 定义配置键并读取单层配置。`config.zig` 合并各层并解释值的来源。`edit.zig` 暂存单层修改，并校验模型默认值的保存请求。配置页适配器校验合并预览后，`files.zig` 负责检查、读取、加锁和批量发布。`escape.zig` 转义要在终端显示的不可信文本。
-- `providers.zig` 保存命名服务商的连接信息并匹配模型前缀。`models.zig` 读取本地模型能力，在应用项目覆盖前记录可信 API。只有 `catalog.zig` 会合并远端观测和基准数据。所有网关请求均由 `config.gateway` 选择服务商，再由 `auth.zig` 检查环境变量，再通过 `credentials.zig` 直接读取保存的密钥。`catalog.zig` 也使用解析后的 `auth.Gateway`。
+- `providers.zig` 保存命名服务商的连接信息并匹配模型前缀。`models.zig` 读取本地模型能力，在应用项目覆盖前记录可信 API。只有 `catalog.zig` 会合并远端观测和基准数据。所有网关请求均由 `config.gateway` 选择服务商，再由 `auth.zig` 检查环境变量，再通过 `credentials.zig` 直接读取保存的密钥。`catalog.zig` 也使用解析后的 `auth.Gateway`。`prompt_overlay.zig` 负责 `--prompt-overlay FILE` 的非阻塞 `O_NOFOLLOW` 普通文件读取、路径约束检查以及角色与版本兼容性校验。
 
 `config`、`hanu_store` 和 `hanu_exec` 都通过 `src/ownership.zig` 核对已打开描述符的所有者。配置与存储还共用私有创建权限和目录同步。`src/ownership_test.zig` 测试描述符所有权。
 
@@ -40,7 +40,7 @@
 
 `src/runtime/` 内的职责：
 
-- `engine.zig` 管理运行时状态、初始化、关闭与前端查询，编译期将同级模块的实现绑定到 owner 类型。只有测试构建加载 `engine_test.zig`、`image_test.zig` 和 `recovery_test.zig`。
+- `engine.zig` 管理运行时状态、初始化、关闭与前端查询，编译期将同级模块的实现绑定到 owner 类型。只有测试构建加载 `engine_test.zig`、`image_test.zig`、`overlay_test.zig` 和 `recovery_test.zig`。
 - `controls.zig` 解析命令、管理 Steering 并协调导航。`turn.zig` 管理前台尝试、工具授权和发布。`queue.zig` 是唯一邮箱。
 - `shell.zig` 执行用户输入的命令，并保存结果，直到有消息将其发送。`shell_test.zig` 仅在测试构建中加载。
 - `handover.zig` 管理 Bash 作业，在发布时移交 future。`handover_test.zig` 无需终端即可测试交接边界。
@@ -71,3 +71,5 @@
 - `list_cursor.zig` 与 `line_input.zig` 提供不分配堆内存的视口和单行编辑状态。各语言共用 `i18n/strings.zig`。只有测试构建加载同级 `*_test.zig`，包括 `app_test.zig`、`view_test.zig`、`markdown_test.zig` 以及 `panel/` 下的测试。
 - `panel/status.zig` 定义设置页的显示输入，`panel/report.zig` 管理模型用量行。`region_test.zig` 保存测试终端和回滚历史检查。`panel/config_test.zig` 和 `panel/connection_test.zig` 通过公开接口测试表单。
 - `glyph_guard_test.zig` 检查界面字形和绘制调用。`overlay_guard_test.zig` 检查面板及隐藏输入的借用方式。`i18n.zig` 核对帮助分组的行数，并检查两种中文界面中时间、显示模式和日志来源的用词区别。
+
+在 Zig 核心之外，`tools/hanu-eval` 封装纯 Python 3 标准库包 `tools/rsi_eval/`（`schema.py`、`sandbox.py`、`runner.py`、`verdict.py`、`cli.py`），用于受控配对 A/B 评估与不可变 `0600` 回执生成，由 `tests/ci/eval_unit.py` 与 `tests/ci/eval_ab.py` 测试覆盖。

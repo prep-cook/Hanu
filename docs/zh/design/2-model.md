@@ -10,7 +10,7 @@
 |---|---|
 | `session_init` | 初始 `ShellSnapshot`、启动环境中稳定变量的指纹、排除的密钥变量名（仅新会话）、模型名和系统提示词哈希 |
 | `user_message` | 文本及来源 `prompt` 或 `steer`；有图片时另存 `images`，记录每张图片的 SHA-256、类型（`png` 或 `jpeg`）和字节数。[用户执行的命令](4-runtime.md#user-commands)没有文本，结果保存在 `shell` 中 |
-| `model_turn` | `model`（用于计费的模型全名）、`provider`（指定服务商时）、`effort`、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` / `interrupted` |
+| `model_turn` | `model`（用于计费的模型全名）、`provider`（指定服务商时）、`effort`、助手文本、公开推理摘要、工具调用、提供方私有重放 blob 的哈希、usage、`completed` / `incomplete` / `interrupted`，以及可选来源元数据（`route_key`、`effective_prompt_hash`、`run_purpose`、`served_model`、`system_fingerprint`、`profile_hash`；为 `null` 时省略） |
 | `bash_handover` | 不进入投影的闭合回执：调用 ID、任务 ID（含 epoch 和调用序号）、槽号、分支、命令哈希、超时、字节数、交接时的输出和 `handed_to_background` |
 | `tool_exec` | `call_id`、命令、可选 `description`、有效 cwd、退出、超时或取消状态，转入后台时改记 `task_id`、头尾文本、字节数、归档路径/完整性、归档不完整时的 `saved_bytes`、耗时、可选下一份 shell 快照 |
 | `context_edit` | `prev_hash` 与新基线 `snapshot_blob`（也是编辑后的哈希） |
@@ -80,6 +80,8 @@ Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。�
 模型可能给出计划、请求批准后就结束运行。此时调用方收到退出码 `0`，但模型没有做任何改动。项目负责人于 2026-12-20 决定，Hanu 只告知模型运行结束前无人回复，不检测审批请求，不阻止运行结束，也不改变退出码。
 
 在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录；不在任何 Git 工作树内时，只检查 `start_dir`。将找到的第一个真实路径严格位于该根目录内的普通文件 `AGENTS.md`（允许根内符号链接，忽略逃逸到根外的符号链接）追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
+
+`model/prompt.zig` 暴露 `base_prompt_version`（`1`）和 `Options.overlay_rules`。当临时选项 [`--prompt-overlay FILE`](5.1-config.md#command-contracts) 提供非空规则时，`prompt.build` 紧接在角色/Advisor 说明之后、`AGENTS.md`（`opts.project`）与 Skills 索引之前，按数组顺序插入 `\nAdditional instructions:\n` 与逐条 `- <rule.text>\n`。当 `overlay_rules` 为空（未传覆盖文件或 `rules: []`）时，`prompt.build` 完全跳过该区块，使 Agent 和 Advisor 的组装结果与基线逐字节一致。`src/model/prompt_overlay.zig` 严格校验第 1 版覆盖文件 schema（拒绝 `core_mode` 等未知键、重复键、重复规则 ID 及不兼容的 `base_prompt_version` 或 `role`），并将 `profile_hash` 计算为紧凑 JSON `[version, base_prompt_version, role, [[id, text], ...]]` 的小写 64 位十六进制 SHA-256，排除 `evidence_refs`、文件路径、时间戳和提案 ID。运行时在发送前将 `profile_hash` 与 `effective_prompt_hash` 一并冻结并写入已发布的完整、未完成及中断 `ModelTurn` 记录，恢复会话时不修改 `session_init.prompt_hash`。
 
 当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls [--cursor N]` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。每次请求都报告 `running: N`。用 `hanu task ls` 查看省略的通知。
 

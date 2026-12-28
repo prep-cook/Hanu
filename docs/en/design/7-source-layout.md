@@ -2,7 +2,7 @@
 
 See the [directory map](../../../AGENTS.md#layout) for source and test locations and [§1](1-layers.md) for module ownership and allowed imports.
 
-`src/model/types.zig` owns UTF-8 cleanup, including the end of a bounded read, and the exact `BashHandover` receipt marker used by the runtime, journal validation and TUI replay. `src/model/user_feedback.zig` defines pure `std`-only user-feedback records, checksummed envelopes, folding, `RouteIdentity`/`RouteDescriptor` and `TurnEnd` (tested by `user_feedback_test.zig`). `src/model/episode.zig` defines pure L0 `Episode`, `OutcomeSummary`, `NodeFrictionFacts`, `DerivedSignals`, `EpisodeCost` and `DriftSummary` types and reducers (tested by `episode_test.zig`). `model_test.zig` covers public values and prompts; `task_test.zig` covers task parsing and folding. Tests that need private helpers stay with the implementation.
+`src/model/types.zig` owns UTF-8 cleanup, including the end of a bounded read, and the exact `BashHandover` receipt marker used by the runtime, journal validation and TUI replay. `src/model/user_feedback.zig` defines pure `std`-only user-feedback records, checksummed envelopes, folding, `RouteIdentity`/`RouteDescriptor` and `TurnEnd` (tested by `user_feedback_test.zig`). `src/model/episode.zig` defines pure L0 `Episode`, `OutcomeSummary`, `NodeFrictionFacts`, `DerivedSignals`, `EpisodeCost` and `DriftSummary` types and reducers (tested by `episode_test.zig`). `src/model/prompt_overlay.zig` defines the strict version-1 temporary prompt overlay schema, compatibility checks and deterministic `profileHash` (tested by `prompt_overlay_test.zig`, with `prompt.zig` inserting overlay rules before `AGENTS.md` and Skills). `model_test.zig` covers public values and prompts; `task_test.zig` covers task parsing and folding. Tests that need private helpers stay with the implementation.
 
 Inside `src/provider`:
 
@@ -17,12 +17,12 @@ Inside `src/app/`:
 - `launch_model.zig` supplies the provider label and startup pricing rules to both launch and live model selection without depending on a frontend. `output_test.zig` checks CLI output in both builds.
 - `setup.zig` decides whether a start opens setup, fills in its choices, requests the model list, checks the next launch and saves through `settings.zig`.
 - `cli.zig` defines command names, output columns and option rules. `parse.zig` reads operands once, keeping the first usage error while checking for help, version and JSON events. `help.zig` builds help at compile time from the command specifications and `config.keys`. `feedback_cmd.zig` implements `hanu feedback add|list|show|resolve|export|mine` (including `export --include-implicit`) through `hanu_runtime` (never importing `hanu_store`) and supplies active redaction secrets from resolved config/credentials for mining and export.
-- `main.zig` dispatches commands. `launch.zig` checks the launch directory, resolves `data_root`, `project_key`, `base_url` and `run_purpose`, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
+- `main.zig` dispatches commands. `launch.zig` checks the launch directory, resolves `data_root`, `project_key`, `base_url` and `run_purpose`, loads and validates any temporary `--prompt-overlay FILE` after role resolution and before creating sessions, forking or contacting gateways, creates or resumes the session and starts the frontend. A new fork is removed on failure only until the frontend signals startup. `startup_log.zig` holds up to 16 warnings or errors of 4,224 bytes each for the TUI and counts dropped lines.
 
 Inside `src/config/`:
 
 - `settings.zig` defines keys and reads individual layers. `config.zig` resolves them and explains each value. `edit.zig` stages one layer and validates model default saves. The Config adapter checks the combined preview before `files.zig` checks, reads, locks and publishes the batch. `escape.zig` escapes untrusted text for the terminal.
-- `providers.zig` holds named connections and matches model prefixes. `models.zig` loads local capabilities and records the trusted API before applying project overrides. Only `catalog.zig` combines remote observations with benchmark data. All gateway requests use `config.gateway`. It selects the provider and calls `auth.zig`, which checks the environment before reading the saved key directly through `credentials.zig`. The resolved `auth.Gateway` is shared with `catalog.zig`.
+- `providers.zig` holds named connections and matches model prefixes. `models.zig` loads local capabilities and records the trusted API before applying project overrides. Only `catalog.zig` combines remote observations with benchmark data. All gateway requests use `config.gateway`. It selects the provider and calls `auth.zig`, which checks the environment before reading the saved key directly through `credentials.zig`. The resolved `auth.Gateway` is shared with `catalog.zig`. `prompt_overlay.zig` performs nonblocking `O_NOFOLLOW` regular-file loading, containment checks and role/version compatibility validation for `--prompt-overlay FILE`.
 
 `src/ownership.zig` checks open descriptors for `config`, `hanu_store` and `hanu_exec`. Config and Store also share private creation modes and directory sync. `src/ownership_test.zig` checks descriptor ownership.
 
@@ -39,7 +39,7 @@ In `src/store/`:
 
 Inside `src/runtime/`:
 
-- `engine.zig` owns runtime state, initialization, shutdown and frontend queries. It binds sibling implementations to the owner type at compile time. Only test builds load `engine_test.zig`, `image_test.zig` and `recovery_test.zig`.
+- `engine.zig` owns runtime state, initialization, shutdown and frontend queries. It binds sibling implementations to the owner type at compile time. Only test builds load `engine_test.zig`, `image_test.zig`, `overlay_test.zig` and `recovery_test.zig`.
 - `controls.zig` parses commands, manages steering and reconciles navigation. `turn.zig` owns foreground attempts, tool authorization and publication. `queue.zig` is the single mailbox.
 - `shell.zig` runs a command the user typed and holds its result until a message carries it. Only test builds load `shell_test.zig`.
 - `handover.zig` owns the Bash job and transfers the future at the publication boundary. `handover_test.zig` exercises that boundary without a terminal.
@@ -70,3 +70,5 @@ Inside `src/tui/`:
 - `list_cursor.zig` and `line_input.zig` provide allocation-free viewport and single-line editing state. Locales share `i18n/strings.zig`. Only tests load sibling `*_test.zig` files, including `app_test.zig`, `view_test.zig`, `markdown_test.zig` and those in `panel/`.
 - `panel/status.zig` defines the settings display input. `panel/report.zig` owns the model usage rows. `region_test.zig` keeps the test terminal and scrollback checks. `panel/config_test.zig` and `panel/connection_test.zig` exercise the forms through their public interfaces.
 - `glyph_guard_test.zig` checks surface literals and drawing calls. `overlay_guard_test.zig` checks how the overlay and hidden input are borrowed. `i18n.zig` checks help group sizes and distinguishes time, display mode and log source in both Chinese locales.
+
+Outside the Zig core, `tools/hanu-eval` wraps the pure Python 3 standard-library package `tools/rsi_eval/` (`schema.py`, `sandbox.py`, `runner.py`, `verdict.py`, `cli.py`) for controlled paired A/B evaluation and immutable `0600` receipt generation, covered by `tests/ci/eval_unit.py` and `tests/ci/eval_ab.py`.
