@@ -3618,3 +3618,182 @@ test "a saved conversation never replaces a file and leaves nothing behind on fa
     while (try names.next(t.io)) |_| count += 1;
     try t.expectEqual(5, count);
 }
+
+fn turnEndLine(a: std.mem.Allocator, te: S.TurnEnd) ![]const u8 {
+    const payload = try std.json.Stringify.valueAlloc(a, .{ .turn_end = te }, .{});
+    return a.print("{{\"hash\":\"{s}\",\"nodes\":[],{s}\n", .{ m.BlobHash.of(payload).hex(), payload[1..] });
+}
+
+test "turn_end annotates foreground heads, coexists with turn_files, preserves wire format and survives fork and recovery" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dst = try tmp.dir.createDirPathOpen(t.io, "forked", .{});
+    defer dst.close(t.io);
+
+    var first: m.NodeId = undefined;
+    var second: m.NodeId = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        first = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+        second = (try s.commit(try s.begin(a, .human), &turn, 2)).head;
+        const meta_before = try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited);
+
+        // Reject root and interior non-boundary node.
+        try t.expectError(error.InvalidTurnHead, s.appendTurnEnd(.{ .head = .root, .origin = .human, .stop_reason = .done }));
+        try t.expectError(error.InvalidTurnHead, s.appendTurnEnd(.{ .head = @fromBackingInt(1), .origin = .human, .stop_reason = .done }));
+
+        // Coexist with turn_files in both orders on different heads.
+        try s.appendTurnFiles(.{ .head = first });
+        try t.expect(!s.hasTurnEnd(first));
+        try s.appendTurnEnd(.{ .head = first, .origin = .human, .stop_reason = .done });
+        try t.expect(s.hasTurnEnd(first));
+        try t.expectEqualDeep(S.TurnEnd{ .head = first, .origin = .human, .stop_reason = .done }, s.turnEnd(first).?);
+
+        // Reverse order: turn_end first, then turn_files on second head.
+        try s.appendTurnEnd(.{ .head = second, .origin = .auto, .stop_reason = .turn_limit });
+        try s.appendTurnFiles(.{ .head = second });
+        try t.expect(s.hasTurnEnd(second));
+
+        // Duplicate turn_end rejected.
+        try t.expectError(error.DuplicateTurnEnd, s.appendTurnEnd(.{ .head = first, .origin = .human, .stop_reason = .cancelled }));
+        try t.expectError(error.DuplicateTurnFiles, s.appendTurnFiles(.{ .head = second }));
+
+        // Annotations never alter meta.json or add batch boundaries.
+        try t.expectEqualStrings(meta_before, try tmp.dir.readFileAlloc(t.io, "meta.json", a, .unlimited));
+        try t.expectEqual(@as(usize, 3), s.ends.items.len);
+
+        // Existing turn_files wire lines omit null turn_end (byte-identical to pre-turn_end schema).
+        const journal = try tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+        try t.expect(std.mem.find(u8, journal, "\"turn_end\":null") == null);
+        try t.expect(std.mem.find(u8, journal, "\"turn_files\":null") == null);
+
+        // Fork preserves both turn_files and turn_end (including trailing annotations after record_tip).
+        var failure: S.ForkFailure = .{};
+        try S.fork(t.allocator, t.io, tmp.dir, "source", dst, &failure);
+    }
+
+    for ([_]std.Io.Dir{ tmp.dir, dst }) |dir| {
+        try S.verify(t.allocator, t.io, dir);
+        var count: CountBatches = .{};
+        try t.expect(try S.inventory.stream(t.allocator, t.io, dir, &count));
+        try t.expectEqual(@as(usize, 3), count.count);
+
+        const sv = try S.inventory.read(a, t.io, dir);
+        try t.expect(sv.complete and sv.bad.len == 0);
+        try t.expectEqualDeep(S.TurnEnd{ .head = first, .origin = .human, .stop_reason = .done }, sv.batches[1].turn_end.?);
+        try t.expectEqualDeep(S.TurnEnd{ .head = second, .origin = .auto, .stop_reason = .turn_limit }, sv.batches[2].turn_end.?);
+
+        var r = try S.recover(t.allocator, t.io, dir, .{}, init().base_env_hash, .{});
+        defer r.close();
+        try t.expect(r.hasTurnEnd(first) and r.hasTurnEnd(second));
+        try t.expectEqual(m.StopReason.turn_limit, r.turnEnd(second).?.stop_reason);
+        try t.expect(try r.turnFiles(a, first) != null and try r.turnFiles(a, second) != null);
+    }
+}
+
+test "turn_end rejects mixed annotations, non-empty nodes, oversize lines, bad digests, duplicates and non-foreground heads" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    // Inventory issue mapping for turn_end errors.
+    try t.expectEqual(@as(?S.inventory.Issue, .damaged), S.inventory.Issue.from(error.InvalidTurnEnd));
+    try t.expectEqual(@as(?S.inventory.Issue, .damaged), S.inventory.Issue.from(error.DuplicateTurnEnd));
+
+    var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .advisor);
+    defer s.close();
+
+    // Register (foreground batch at epoch 2) then settle (background_result batch).
+    const token = try register(&s, a, null);
+    const fg_head = token.origin_head;
+    s.claim(token);
+    _ = try s.commit(try s.begin(a, .background), turn[1..], 2);
+    try settle(&s, token);
+    const bg_head = s.meta.head;
+    try t.expectError(error.InvalidTurnHead, s.appendTurnEnd(.{ .head = bg_head, .origin = .auto, .stop_reason = .done }));
+
+    const offset = try s.journal.length(t.io);
+    const te: S.TurnEnd = .{ .head = fg_head, .origin = .human, .stop_reason = .done };
+    const good = try turnEndLine(a, te);
+    const bad_hash = try std.mem.replaceOwned(u8, a, good, "\"done\"", "\"cancelled\"");
+    const pad: [1024]u8 = @splat(' ');
+    const oversize = try std.mem.concat(a, u8, &.{ &pad, good });
+    const both_fields = try a.print("{{\"hash\":\"{s}\",\"nodes\":[],\"turn_files\":{{\"head\":{d},\"state\":\"ok\",\"reason\":null,\"truncated\":false,\"files\":[]}},\"turn_end\":{{\"head\":{d},\"origin\":\"human\",\"stop_reason\":\"done\"}}}}\n", .{
+        m.BlobHash.of("x").hex(),
+        @backingInt(fg_head),
+        @backingInt(fg_head),
+    });
+    const with_nodes = try a.print("{{\"hash\":\"{s}\",\"nodes\":[{{\"id\":99,\"parent_id\":0,\"ts_ms\":0,\"kind\":{{\"model_turn\":{{\"assistant_text\":\"x\"}}}}}}],\"turn_end\":{{\"head\":{d},\"origin\":\"human\",\"stop_reason\":\"done\"}}}}\n", .{
+        m.BlobHash.of("x").hex(),
+        @backingInt(fg_head),
+    });
+
+    const cases = [_]struct { bytes: []const u8, err: anyerror }{
+        .{ .bytes = bad_hash, .err = error.RecordHashMismatch },
+        .{ .bytes = oversize, .err = error.RecordTooLarge },
+        .{ .bytes = both_fields, .err = error.InvalidTurnEnd },
+        .{ .bytes = with_nodes, .err = error.InvalidTurnEnd },
+        .{ .bytes = try std.mem.concat(a, u8, &.{ good, good }), .err = error.DuplicateTurnEnd },
+    };
+    for (cases) |case| {
+        try s.journal.setLength(t.io, offset);
+        try s.journal.writePositionalAll(t.io, case.bytes, offset);
+        try t.expectError(case.err, S.verify(t.allocator, t.io, tmp.dir));
+        var count: CountBatches = .{};
+        try t.expect(!try S.inventory.stream(t.allocator, t.io, tmp.dir, &count));
+        const sv = try S.inventory.peek(a, t.io, tmp.dir);
+        try t.expectEqual(@as(usize, 1), sv.bad.len);
+        try t.expectEqualStrings(@errorName(case.err), sv.bad[0].reason);
+        try t.expectEqual(if (case.err == error.RecordHashMismatch) S.inventory.Issue.checksum else S.inventory.Issue.damaged, S.inventory.problem(&sv).?);
+    }
+}
+
+test "turn_end rolls back a short write and requires recovery if truncation fails" {
+    const Io = std.Io;
+    const Fault = struct {
+        fn partial(_: ?*anyopaque, file: Io.File, _: []const u8, data: []const []const u8, _: usize, offset: u64) Io.File.WritePositionalError!usize {
+            if (data[0].len <= 1) return error.NoSpaceLeft;
+            return file.writePositional(t.io, &.{data[0][0 .. data[0].len - 1]}, offset);
+        }
+
+        fn fail(_: ?*anyopaque, _: Io.File, _: u64) Io.File.SetLengthError!void {
+            return error.InputOutput;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var end: u64 = undefined;
+    var head: m.NodeId = undefined;
+    {
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        var ops = t.io.vtable.*;
+        ops.fileWritePositional = Fault.partial;
+        for ([_]bool{ false, true }) |broken| {
+            head = (try s.commit(try s.begin(a, .human), &turn, 1)).head;
+            end = try s.journal.length(t.io);
+            if (broken) ops.fileSetLength = Fault.fail;
+            s.io.vtable = &ops;
+            try t.expectError(error.NoSpaceLeft, s.appendTurnEnd(.{ .head = head, .origin = .human, .stop_reason = .done }));
+            s.io = t.io;
+            try t.expectEqual(head, s.meta.head);
+            try t.expect(!s.hasTurnEnd(head));
+            try t.expectEqual(!broken, end == try s.journal.length(t.io));
+        }
+        try t.expectError(error.ReopenRequired, s.begin(a, .human));
+    }
+    var copy = try S.recover(t.allocator, t.io, tmp.dir, .{}, init().base_env_hash, .{});
+    defer copy.close();
+    try t.expectEqual(head, copy.meta.head);
+    try t.expectEqual(end, try copy.journal.length(t.io));
+    try t.expectEqual(@as(usize, 0), copy.turn_ends.count());
+}

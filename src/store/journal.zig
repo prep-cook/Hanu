@@ -12,6 +12,8 @@ const metadata = @import("metadata.zig");
 const Meta = metadata.Meta;
 
 pub const max_record = 64 * 1024 * 1024;
+pub const max_turn_end_bytes = 1024;
+pub const TurnEnd = m.user_feedback.TurnEnd;
 const zero_hash = m.BlobHash{ .digest = @splat(0) };
 
 /// The journal and JSON export share this header. Patch bytes never enter either.
@@ -84,21 +86,53 @@ pub fn digestOf(a: A, value: anytype) !m.BlobHash {
     return m.BlobHash.of(canon);
 }
 
+pub fn encodeTurnEnd(a: A, te: TurnEnd) ![]const u8 {
+    const h = try digestOf(a, .{ .turn_end = te });
+    const line = try std.json.Stringify.valueAlloc(a, Record{ .hash = &h.hex(), .nodes = &.{}, .turn_end = te }, .{});
+    errdefer a.free(line);
+    if (line.len > max_turn_end_bytes) return error.RecordTooLarge;
+    return line;
+}
+
 pub const Record = struct {
     hash: []const u8,
     nodes: []const m.EventNode,
     turn_files: ?TurnFiles = null,
+    turn_end: ?TurnEnd = null,
+
+    // Omit null annotation fields so existing `turn_files` and node records stay byte-identical.
+    pub fn jsonStringify(r: Record, j: *std.json.Stringify) !void {
+        try j.beginObject();
+        try j.objectField("hash");
+        try j.write(r.hash);
+        try j.objectField("nodes");
+        try j.write(r.nodes);
+        if (r.turn_files) |f| {
+            try j.objectField("turn_files");
+            try j.write(f);
+        }
+        if (r.turn_end) |te| {
+            try j.objectField("turn_end");
+            try j.write(te);
+        }
+        try j.endObject();
+    }
 
     pub fn parse(a: A, line: []const u8) !Record {
         return std.json.parseFromSliceLeaky(Record, a, line, .{ .allocate = .alloc_always });
     }
 
     pub fn verify(r: Record, a: A, bytes: usize, index: anytype) !void {
+        if (r.turn_files != null and r.turn_end != null) return error.InvalidTurnEnd;
         const digest = if (r.turn_files) |f| blk: {
             if (r.nodes.len != 0) return error.InvalidTurnFiles;
             if (bytes > TurnFiles.max_bytes) return error.RecordTooLarge;
             try f.validate();
             break :blk try digestOf(a, .{ .turn_files = f });
+        } else if (r.turn_end) |te| blk: {
+            if (r.nodes.len != 0) return error.InvalidTurnEnd;
+            if (bytes > max_turn_end_bytes) return error.RecordTooLarge;
+            break :blk try digestOf(a, .{ .turn_end = te });
         } else blk: {
             if (r.nodes.len == 0) return error.EmptyBatch;
             break :blk try digestOf(a, r.nodes);
@@ -114,6 +148,11 @@ pub const Record = struct {
             if (f.head == .root or !end.foreground) return error.InvalidTurnHead;
             if (end.annotated) return error.DuplicateTurnFiles;
         }
+        if (r.turn_end) |te| {
+            const end = try BatchEnd.published(index, te.head) orelse return error.InvalidTurnHead;
+            if (te.head == .root or !end.foreground) return error.InvalidTurnHead;
+            if (end.turn_ended) return error.DuplicateTurnEnd;
+        }
     }
 };
 
@@ -122,6 +161,7 @@ pub const BatchEnd = struct {
     parent: ?m.NodeId,
     foreground: bool,
     annotated: bool = false,
+    turn_ended: bool = false,
 
     pub fn init(nodes: []const m.EventNode) BatchEnd {
         const last = nodes[nodes.len - 1].kind;
@@ -465,6 +505,7 @@ pub fn Replay(comptime Session: type) type {
             const start = if (i == 0) 0 else @backingInt(s.ends.items[i - 1]) + 1;
             var end = BatchEnd.init(s.nodes.items[start .. @backingInt(id) + 1]);
             end.annotated = s.turn_files.contains(id);
+            end.turn_ended = s.turn_ends.contains(id);
             return end;
         }
 
@@ -594,9 +635,18 @@ pub fn Replay(comptime Session: type) type {
             return (try Record.parse(a, bytes)).turn_files.?;
         }
 
+        pub fn hasTurnEnd(s: *const Session, head: m.NodeId) bool {
+            return s.turn_ends.contains(head);
+        }
+
+        pub fn turnEnd(s: *const Session, head: m.NodeId) ?TurnEnd {
+            return s.turn_ends.get(head);
+        }
+
         pub fn ingest(s: *Session, record: *std.heap.ArenaAllocator, r: Record, line: []const u8, at: u64) !void {
             try r.verify(s.gpa, line.len, s);
             if (r.turn_files) |f| return s.turn_files.put(s.gpa, f.head, .{ .at = at, .len = @intCast(line.len), .digest = .of(line) });
+            if (r.turn_end) |te| return s.turn_ends.put(s.gpa, te.head, te);
             // Only node batches lend strings to the session tree.
             try s.resident.append(s.gpa, record.state);
             record.state = .init;
@@ -631,6 +681,28 @@ pub fn Replay(comptime Session: type) type {
                     if ((s.journal.length(s.io) catch return err) == offset + line.len + 1) return err;
                 };
                 _ = s.turn_files.remove(value.head);
+                return err;
+            };
+        }
+
+        /// Append one checksummed `turn_end` annotation for a published foreground head.
+        /// A failed annotation never rolls back the already published turn.
+        pub fn appendTurnEnd(s: *Session, value: TurnEnd) !void {
+            if (!s.usable) return error.ReopenRequired;
+            var ar = std.heap.ArenaAllocator.init(s.gpa);
+            defer ar.deinit();
+            const line = try encodeTurnEnd(ar.allocator(), value);
+            const lock = try lockAnnotations(s, .exclusive);
+            defer lock.unlock(s.io);
+            const offset = try s.journal.length(s.io);
+            try ingest(s, &ar, try Record.parse(ar.allocator(), line), line, offset);
+            writeLine(s, line, offset) catch |err| {
+                repairTail(s, offset) catch {
+                    s.usable = false;
+                    // A failed truncate can leave the entire line, including its newline.
+                    if ((s.journal.length(s.io) catch return err) == offset + line.len + 1) return err;
+                };
+                _ = s.turn_ends.remove(value.head);
                 return err;
             };
         }
