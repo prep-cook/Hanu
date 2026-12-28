@@ -374,7 +374,9 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
         break :blk try a.print("{s} {s}", .{ short, ack });
     } else if (s.retry_at != 0) blk: {
         accent = pal.warning;
-        const delay = try a.print("{d}ms", .{@max(0, s.retry_at - tick)});
+        // Round up so the count never shows zero before the request goes out.
+        const left: u64 = @intCast(@max(1, s.retry_at - tick));
+        const delay = try @import("turn_status.zig").duration(a, (left + 999) / 1000 * 1000, &i18n.of(s.lang).turn);
         break :blk try a.print("{s} {s} {d}/{d} {s} ({s})", .{ spinner, chat.retry, s.retry_n, s.retry_max, try @import("turn_status.zig").substitute(a, chat.retry_in, delay), try Doc.single(a, try @import("turn_status.zig").problem(a, s.lang, s.retry_reason.items)) });
     } else if (s.status == .@"error" or s.status == .blocked) blk: {
         accent = pal.@"error";

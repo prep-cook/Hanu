@@ -166,7 +166,6 @@ pub const Chat = struct {
     unlocked: []const u8,
     acknowledged: []const u8,
     interrupted: []const u8,
-    segment: []const u8,
     branch: []const u8,
     unpublished: []const u8,
     result_available: []const u8,

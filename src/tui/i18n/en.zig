@@ -137,7 +137,6 @@ pub const strings: Strings = .{
         .unlocked = "Unlocked",
         .acknowledged = "acknowledged",
         .interrupted = "Turn interrupted",
-        .segment = "segment",
         .branch = "branch",
         .unpublished = "Unpublished journal batches not adopted",
         .result_available = "Result available",

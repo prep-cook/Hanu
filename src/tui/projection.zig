@@ -454,11 +454,6 @@ pub fn update(s: *View, e: rt.Report) !void {
             if (s.seq == 0) s.wire = if (mem.eql(u8, name, "ws")) "ws?" else "sse?";
         },
         .link_state => |l| {
-            if (s.seq != 0 and (l.seq != s.seq or !mem.eql(u8, l.name, s.wire))) {
-                const msg = try s.a.print("{s} {s} #{d}", .{ l.name, s.words().segment, l.seq });
-                defer s.a.free(msg);
-                _ = try s.block(.divider, msg, false);
-            }
             s.wire = if (mem.eql(u8, l.name, "ws")) "ws" else "sse";
             s.seq = l.seq;
         },
