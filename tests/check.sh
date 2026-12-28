@@ -48,15 +48,16 @@ pinned=$(unset HANU_M3_IMAGE; tests/m3/container.sh --print-image)
 zig fmt --check build.zig build.zig.zon src tests/fixup
 "$python" -IB - <<'PY'
 import ast, pathlib, subprocess
-for root in ('src', 'tests'):
+for root in ('src', 'tests', 'tools'):
     for path in pathlib.Path(root).rglob('*'):
         if path.is_file() and chr(0x273b).encode() in path.read_bytes():
             raise SystemExit(f'{path}: forbidden glyph U+273B')
-for path in sorted(pathlib.Path('tests').rglob('*')):
-    if path.suffix == '.py':
-        ast.parse(path.read_bytes(), filename=str(path))
-    elif path.suffix == '.sh':
-        subprocess.run(['bash', '-n', path], check=True)
+for root in ('tests', 'tools'):
+    for path in sorted(pathlib.Path(root).rglob('*')):
+        if path.suffix == '.py':
+            ast.parse(path.read_bytes(), filename=str(path))
+        elif path.suffix == '.sh' or path == pathlib.Path('tools/hanu-eval'):
+            subprocess.run(['bash', '-n', path], check=True)
 PY
 # The PTY tests read frames through this VT model; check it without a PTY.
 "$python" -IB tests/m3/fixture.py selftest
@@ -178,6 +179,8 @@ smoke "$tui"
 "$python" -IB tests/ci/user_agent.py "$headless"
 "$python" -IB tests/ci/feedback_cli.py "$headless"
 "$python" -IB tests/ci/feedback_mine_cli.py "$headless"
+"$python" -IB tests/ci/eval_unit.py
+"$python" -IB tests/ci/eval_ab.py "$headless"
 if [[ -e .git ]]; then
     ZIG_GLOBAL_CACHE_DIR=$H_OUT/global bash tests/ci/version.sh
 fi
