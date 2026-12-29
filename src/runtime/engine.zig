@@ -97,6 +97,7 @@ pub const Options = struct {
     data_root: ?[]const u8 = null,
     project_key: ?[]const u8 = null,
     base_url: []const u8 = "",
+    rsi_enabled: bool = true,
     run_purpose: m.RunPurpose = .normal,
     prompt_overlay: ?m.prompt_overlay.Overlay = null,
 
@@ -106,25 +107,6 @@ pub const Options = struct {
 
     pub fn canTask(o: Options) bool {
         return o.interactive and o.identity.role == .advisor and o.link.supportsBackground();
-    }
-
-    fn instructions(o: Options, a: A, io: Io, cwd: []const u8) ![]const u8 {
-        var overlay_rules: []const m.prompt_overlay.Rule = &.{};
-        if (o.prompt_overlay) |ov| {
-            try m.prompt_overlay.checkCompatibility(ov, o.identity.role);
-            overlay_rules = ov.rules;
-        }
-        var buf: [project_instructions.limit]u8 = undefined;
-        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
-            .mode = if (o.interactive) .interactive else if (o.live_steering) .steerable else .unattended,
-            .project = if (o.identity.role == .advisor) null else project_instructions.load(io, cwd, &buf) catch null,
-            .role = o.identity.role,
-            .can_task = o.canTask(),
-            .auto_limit = o.background.auto_limit,
-            .extra = o.advisor_text,
-            .replace = o.replace_advisor,
-            .overlay_rules = overlay_rules,
-        });
     }
 };
 
@@ -307,6 +289,8 @@ base: *const std.process.Environ.Map,
 opts: Options,
 selected_id: [m.model_id_limit]u8 = undefined,
 levels: std.EnumSet(m.Effort) = .full,
+root_cwd: []const u8,
+project: ?m.prompt.ProjectInstructions,
 prompt: []const u8,
 session: Store,
 link: tr.Session,
@@ -373,6 +357,71 @@ pub fn routeIdentity(opts: Options) m.user_feedback.RouteIdentity {
     };
 }
 
+// A model switch changes the adaptation, not the run's AGENTS.md snapshot.
+fn loadProject(a: A, io: Io, cwd: []const u8, role: Role) !?m.prompt.ProjectInstructions {
+    if (role == .advisor) return null;
+    var buf: [project_instructions.limit]u8 = undefined;
+    var project = (project_instructions.load(io, cwd, &buf) catch null) orelse return null;
+    project.text = try a.dupe(u8, project.text);
+    return project;
+}
+
+const Instructions = struct {
+    route_key: [64]u8,
+    prompt: []const u8,
+    prompt_hash: m.BlobHash,
+    profile_hash: ?[64]u8,
+    warning: ?[]const u8,
+
+    fn finish(ins: *const Instructions, gpa: A, io: Io, opts: Options) void {
+        if (!opts.rsi_enabled) return;
+        if (ins.warning) |warning| std.log.warn("{s}", .{warning});
+        ensureRouteBestEffort(gpa, io, opts, &ins.route_key);
+    }
+};
+
+fn resolveOverlay(gpa: A, tmp: A, io: Io, opts: Options, route: []const u8) !profiles.ResolvedProfile {
+    if (!opts.rsi_enabled) return .{};
+    if (opts.prompt_overlay) |ov| {
+        try m.prompt_overlay.checkCompatibility(ov, opts.identity.role);
+        return .{ .overlay = ov };
+    }
+    const path = opts.data_root orelse return .{};
+    const root = Store.feedback.openDataRoot(io, path, false) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        error.Canceled => return err,
+        else => return .{ .warning = try tmp.print("Cannot read active model profile ({t}); using base prompt", .{err}) },
+    };
+    defer root.close(io);
+    return profiles.resolveActive(gpa, tmp, io, root, route, opts.project_key, opts.identity.role);
+}
+
+/// Only the rendered bytes escape into the runtime. The warning lives in tmp
+/// until publication; neither the binding nor its rules are consulted on send.
+fn resolveInstructions(gpa: A, tmp: A, io: Io, opts: Options, cwd: []const u8, project: ?m.prompt.ProjectInstructions) !Instructions {
+    const route_key = try m.user_feedback.routeKey(tmp, routeIdentity(opts));
+    const active = try resolveOverlay(gpa, tmp, io, opts, &route_key);
+    const overlay = if (active.warning == null) active.overlay else null;
+    const profile_hash = if (overlay) |ov| try m.prompt_overlay.profileHash(tmp, ov) else null;
+    const prompt = try m.prompt.build(gpa, cwd, host_os, "bash", opts.skills, .{
+        .mode = if (opts.interactive) .interactive else if (opts.live_steering) .steerable else .unattended,
+        .project = project,
+        .role = opts.identity.role,
+        .can_task = opts.canTask(),
+        .auto_limit = opts.background.auto_limit,
+        .extra = opts.advisor_text,
+        .replace = opts.replace_advisor,
+        .overlay_rules = if (overlay) |ov| ov.rules else &.{},
+    });
+    return .{
+        .route_key = route_key,
+        .prompt = prompt,
+        .prompt_hash = m.BlobHash.of(prompt),
+        .profile_hash = profile_hash,
+        .warning = active.warning,
+    };
+}
+
 fn ensureRouteBestEffort(gpa: A, io: Io, opts: Options, route_key: *const [64]u8) void {
     const root_path = opts.data_root orelse return;
     var root_dir = Store.feedback.openDataRoot(io, root_path, true) catch |err| {
@@ -408,6 +457,7 @@ pub fn freezeProvenance(r: *const Runtime) FrozenProvenance {
 }
 
 pub fn emitTurnEnd(r: *Runtime, stop_reason: m.StopReason) void {
+    if (!r.opts.rsi_enabled) return;
     const at = if (r.active_turn) |*v| v else return;
     const head = at.last_published_head orelse return;
     at.last_published_head = null;
@@ -420,31 +470,32 @@ pub fn emitTurnEnd(r: *Runtime, stop_reason: m.StopReason) void {
 }
 
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
+    if (!opts.rsi_enabled and opts.prompt_overlay != null) return error.RsiDisabled;
     const hash = try exec.snapshot.fingerprint(a, base);
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     exec.TurnDiff.sweep(io);
     const git = exec.gitLaunch(ar.allocator(), io, base, cwd) catch m.GitLaunch{};
-    var session: Store = undefined;
-    const prompt = if (resuming) recovered: {
-        session = try Store.recover(a, io, dir, .{ .git = git, .expected_head = opts.expected_head, .private_env = opts.private_env }, hash, opts.identity);
-        errdefer session.close();
-        const root = (try session.tree().get(.root)).kind.session_init;
-        break :recovered try opts.instructions(a, io, root.initial_shell.cwd);
-    } else created: {
-        const prompt = try opts.instructions(a, io, cwd);
-        errdefer a.free(prompt);
-        session = try Store.create(a, io, dir, git, .{
-            .initial_shell = .{ .cwd = cwd },
-            .base_env_hash = hash,
-            .key_names = opts.private_env,
-            .model = opts.model,
-            .prompt_hash = m.BlobHash.of(prompt),
-        }, opts.identity.role);
-        break :created prompt;
-    };
-    errdefer session.close();
-    errdefer a.free(prompt);
+    var opened: ?Store = if (resuming)
+        try Store.recover(a, io, dir, .{ .git = git, .expected_head = opts.expected_head, .private_env = opts.private_env }, hash, opts.identity)
+    else
+        null;
+    errdefer if (opened) |*s| s.close();
+    const start_dir = if (opened) |*s| (try s.tree().get(.root)).kind.session_init.initial_shell.cwd else cwd;
+    const root_cwd = try a.dupe(u8, start_dir);
+    errdefer a.free(root_cwd);
+    const project = try loadProject(a, io, root_cwd, opts.identity.role);
+    errdefer if (project) |v| a.free(v.text);
+    const ins = try resolveInstructions(a, ar.allocator(), io, opts, root_cwd, project);
+    errdefer a.free(ins.prompt);
+    if (!resuming) opened = try Store.create(a, io, dir, git, .{
+        .initial_shell = .{ .cwd = root_cwd },
+        .base_env_hash = hash,
+        .key_names = opts.private_env,
+        .model = opts.model,
+        .prompt_hash = ins.prompt_hash,
+    }, opts.identity.role);
+    const session = &opened.?;
     var conn = opts.link;
     conn.session_id = opts.session_id;
     const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
@@ -462,28 +513,27 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     slots.limit = opts.background.limit();
     session.auto_limit = opts.background.auto_limit;
     errdefer slots.deinit();
-    const effective_prompt_hash = m.BlobHash.of(prompt).hex();
-    const profile_hash: ?[64]u8 = if (opts.prompt_overlay) |ov| try m.prompt_overlay.profileHash(ar.allocator(), ov) else null;
-    const route_key = try m.user_feedback.routeKey(ar.allocator(), routeIdentity(opts));
     const link = try tr.Session.init(a, io, conn);
-    ensureRouteBestEffort(a, io, opts, &route_key);
+    ins.finish(a, io, opts);
     return .{
         .io = io,
         .gpa = a,
-        .session = session,
+        .session = session.*,
         .slots = slots,
         .activity = .{ .a = a },
         .link = link,
         .opts = opts,
-        .prompt = prompt,
+        .root_cwd = root_cwd,
+        .project = project,
+        .prompt = ins.prompt,
         .base = base,
         .observer = observer,
         .unsent = .{ .mem = .init(a) },
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
-        .route_key = route_key,
-        .effective_prompt_hash = effective_prompt_hash,
-        .profile_hash = profile_hash,
+        .route_key = ins.route_key,
+        .effective_prompt_hash = ins.prompt_hash.hex(),
+        .profile_hash = ins.profile_hash,
         .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
         .run_id = run_id,
         .launch_path = cwd,
@@ -508,6 +558,8 @@ pub fn deinit(r: *Runtime) void {
     r.unsent.mem.deinit();
     r.link.deinit();
     r.gpa.free(r.prompt);
+    if (r.project) |v| r.gpa.free(v.text);
+    r.gpa.free(r.root_cwd);
     r.session.close();
 }
 
@@ -618,10 +670,35 @@ pub fn selection(r: *const Runtime) Selection {
     };
 }
 
-/// Owner only, after checkSelection. The next request decides whether to replay.
-pub fn install(r: *Runtime, choice: Selection) void {
+pub const PreparedSelection = struct {
+    choice: Selection,
+    arena: std.heap.ArenaAllocator,
+    instructions: ?Instructions = null,
+};
+
+/// Owner only, after checkSelection. Do all fallible work before taking the
+/// view lock. Follow a successful prepare with installPrepared and finishSelection.
+pub fn prepareSelection(r: *const Runtime, choice: Selection) !PreparedSelection {
+    var prepared: PreparedSelection = .{ .choice = choice, .arena = .init(r.gpa) };
+    if (std.mem.eql(u8, r.opts.model, choice.model)) return prepared;
+    if (choice.model.len == 0 or choice.model.len > r.selected_id.len) return error.InvalidModel;
+    if (r.opts.provider_name) |name| {
+        if (choice.model.len <= name.len + 1 or !std.mem.startsWith(u8, choice.model, name) or choice.model[name.len] != '/') return error.InvalidModel;
+    }
+    errdefer prepared.arena.deinit();
+    const tmp = prepared.arena.allocator();
+    prepared.choice.model = try tmp.dupe(u8, choice.model);
+    var opts = r.opts;
+    opts.model = prepared.choice.model;
+    prepared.instructions = try resolveInstructions(r.gpa, tmp, r.io, opts, r.root_cwd, r.project);
+    return prepared;
+}
+
+/// Infallible publication. The next request, not selection, decides replay.
+pub fn installPrepared(r: *Runtime, prepared: *const PreparedSelection) void {
+    const choice = prepared.choice;
     r.opts.reasoning_effort = @tagName(choice.effort);
-    if (std.mem.eql(u8, r.opts.model, choice.model)) return;
+    const ins = prepared.instructions orelse return;
     const id = r.selected_id[0..choice.model.len];
     @memcpy(id, choice.model);
     r.opts.model = id;
@@ -631,15 +708,23 @@ pub fn install(r: *Runtime, choice: Selection) void {
     r.opts.context_budget = choice.context_budget;
     r.opts.max_tokens = choice.max_tokens;
     r.budget = r.budget.configured(choice.context_window, choice.context_budget);
-    r.effective_prompt_hash = m.BlobHash.of(r.prompt).hex();
-    var stack_buf: [16384]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
-    const route_id = routeIdentity(r.opts);
-    r.route_key = m.user_feedback.routeKey(fba.allocator(), route_id) catch m.user_feedback.routeKey(r.gpa, route_id) catch |err| {
-        std.log.warn("route key: {t}", .{err});
-        return;
-    };
-    ensureRouteBestEffort(r.gpa, r.io, r.opts, &r.route_key);
+    r.gpa.free(r.prompt);
+    r.prompt = ins.prompt;
+    r.effective_prompt_hash = ins.prompt_hash.hex();
+    r.profile_hash = ins.profile_hash;
+    r.route_key = ins.route_key;
+}
+
+/// Release scratch storage and perform best-effort I/O outside the view lock.
+pub fn finishSelection(r: *const Runtime, prepared: *PreparedSelection) void {
+    defer prepared.arena.deinit();
+    if (prepared.instructions) |*ins| ins.finish(r.gpa, r.io, r.opts);
+}
+
+pub fn install(r: *Runtime, choice: Selection) !void {
+    var prepared = try r.prepareSelection(choice);
+    r.installPrepared(&prepared);
+    r.finishSelection(&prepared);
 }
 
 /// The directory handle, unlike the journal view, is stable for the run.
@@ -724,6 +809,7 @@ test {
     _ = @import("handover_test.zig");
     _ = @import("image_test.zig");
     _ = @import("overlay_test.zig");
+    _ = @import("profile_lifecycle_test.zig");
     _ = bg;
     _ = @import("recovery_test.zig");
     _ = @import("shell_test.zig");

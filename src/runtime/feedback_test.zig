@@ -176,11 +176,11 @@ test "init and install write route.json best-effort and track route_key changes"
     try t.expectEqualStrings("gpt-test", desc1.wire_model);
 
     // Effort-only install leaves route_key unchanged.
-    r.install(.{ .model = "openai/gpt-test", .effort = .high });
+    try r.install(.{ .model = "openai/gpt-test", .effort = .high });
     try t.expectEqualStrings(rk1, r.currentRouteKey());
 
     // Model switch updates route_key and persists a new route.json.
-    r.install(.{ .model = "openai/gpt-next", .effort = .high });
+    try r.install(.{ .model = "openai/gpt-next", .effort = .high });
     const rk2 = r.currentRouteKey();
     try t.expect(!std.mem.eql(u8, rk1, rk2));
     const desc2 = (try Runtime.feedback.readRoute(a, t.io, data_dir, rk2)).?;

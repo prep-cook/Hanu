@@ -270,7 +270,7 @@ fn stalledExchange(wire: Wire, stall: Stall) !void {
     });
     defer s.deinit();
     if (stall == .refused) s.opts.open_timeout_ms = 400;
-    var budget = try s.budget(true, "test");
+    var budget = try s.budget(true, "test", "");
     try budget.issue(s.opts.policy);
     var fence: tr.Fence = .{};
     var ready: Io.Event = .unset;
@@ -406,7 +406,7 @@ fn unavailable(closes: usize) !void {
         .policy = .{ .max_attempts = if (closes == 0) 1 else 4 },
     });
     defer s.deinit();
-    var budget = try s.budget(true, "test");
+    var budget = try s.budget(true, "test", "");
     var fence: tr.Fence = .{};
     for (0..s.opts.policy.max_attempts) |i| {
         try budget.issue(s.opts.policy);
@@ -453,7 +453,7 @@ fn unavailable(closes: usize) !void {
         }
         try t.expectEqual(i + 1 < s.opts.policy.max_attempts, decision == .retry);
     }
-    try t.expectEqual(Wire.ws, (try s.budget(true, "test")).wire);
+    try t.expectEqual(Wire.ws, (try s.budget(true, "test", "")).wire);
 }
 
 test "auto reports HTTP 503 on a refused WS handshake" {
@@ -483,7 +483,7 @@ test "WS live exchange: numeric 503 error retries with Retry-After, idle frame r
 
     // 1. Live WS frame with numeric error.code + headers.Retry-After decodes as retryable HTTP 503.
     {
-        var budget = try s.budget(true, "test");
+        var budget = try s.budget(true, "test", "");
         try budget.issue(s.opts.policy);
         const req = try s.prepare(a, budget, .{ .model = "test" });
         var job = try io.concurrent(tr.Session.attempt, .{ &s, req, fence.issue(), tr.Observer{} });
@@ -514,7 +514,7 @@ test "WS live exchange: numeric 503 error retries with Retry-After, idle frame r
 
     // 2. Unsolicited text on an idle WS socket retires the socket as a retryable drop, never permanent protocol.
     {
-        var budget = try s.budget(true, "test");
+        var budget = try s.budget(true, "test", "");
         try budget.issue(s.opts.policy);
         const req1 = try s.prepare(a, budget, .{ .model = "test" });
         var job1 = try io.concurrent(tr.Session.attempt, .{ &s, req1, fence.issue(), tr.Observer{} });
@@ -537,7 +537,7 @@ test "WS live exchange: numeric 503 error retries with Retry-After, idle frame r
         try t.expect((try job1.await(io)) == .complete);
 
         // Prepare Turn 2 before the idle socket receives an unsolicited text frame (exact race window).
-        var budget2 = try s.budget(true, "test");
+        var budget2 = try s.budget(true, "test", "");
         try budget2.issue(s.opts.policy);
         const req2 = try s.prepare(a, budget2, .{ .model = "test" });
         try socket.writeMessage("{\"type\":\"keepalive_error\"}", .text);
@@ -551,7 +551,7 @@ test "WS live exchange: numeric 503 error retries with Retry-After, idle frame r
 
     // 3. Genuine codec protocol failure includes stage, Zig error name, and event type.
     {
-        var budget = try s.budget(true, "test");
+        var budget = try s.budget(true, "test", "");
         try budget.issue(s.opts.policy);
         const req = try s.prepare(a, budget, .{ .model = "test" });
         var job = try io.concurrent(tr.Session.attempt, .{ &s, req, fence.issue(), tr.Observer{} });
@@ -629,12 +629,12 @@ test "WebSocket age counts the time the machine sleeps" {
         var peer = try t.io.concurrent(Clock.serve, .{&listener});
         defer peer.cancel(t.io) catch {};
         var fence: tr.Fence = .{};
-        const budget = try s.budget(true, "test");
+        const budget = try s.budget(true, "test", "");
         try t.expect(try s.attempt(try s.prepare(a, budget, .{ .model = "test" }), fence.issue(), .{}) == .complete);
-        _ = try s.budget(case.user, "test");
+        _ = try s.budget(case.user, "test", "");
         try t.expect(s.link != null and s.previous != null);
         _ = Clock.slept.fetchAdd(case.sleep, .release);
-        _ = try s.budget(case.user, "test");
+        _ = try s.budget(case.user, "test", "");
         try t.expect(s.link == null and s.previous == null);
     }
 }
@@ -662,7 +662,7 @@ fn timedRequest(scenario: Timing) anyerror!void {
     });
     defer s.deinit();
     var fence: tr.Fence = .{};
-    var prepared = try s.prepare(a, try s.budget(true, "test"), .{ .model = "test" });
+    var prepared = try s.prepare(a, try s.budget(true, "test", ""), .{ .model = "test" });
     const mib = 1024 * 1024;
     if (upload) {
         const large = try a.alloc(u8, 20 * mib);
@@ -747,7 +747,7 @@ fn tlsGateway(stall: bool) !void {
     const base = try a.print("https://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
     var s = try tr.Session.init(t.allocator, io, .{ .url = try a.print("{s}/responses", .{base}), .key = "fixture", .mode = .ws, .open_timeout_ms = 700 });
     defer s.deinit();
-    var b = try s.budget(true, "test");
+    var b = try s.budget(true, "test", "");
     try b.issue(.{});
     const req = try s.prepare(a, b, .{ .model = "test" });
     var fence: tr.Fence = .{};

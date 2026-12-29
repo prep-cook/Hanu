@@ -227,9 +227,14 @@ pub fn confirmModel(s: *App, a: A, opening: u64, choice: ModelChoice.Choice) !Mo
         s.reopen(next.?);
         next = null;
     } else if (result.install) |selected| {
+        var prepared = s.engine.prepareSelection(selected) catch |err| {
+            std.log.warn("model switch: {t}; keeping current model", .{err});
+            return err;
+        };
+        defer s.engine.finishSelection(&prepared);
         s.view.mutex.lockUncancelable(s.io);
         defer s.view.mutex.unlock(s.io);
-        s.engine.install(selected);
+        s.engine.installPrepared(&prepared);
         s.view.model = s.engine.opts.model;
         s.view.effort = s.engine.opts.reasoning_effort;
         s.view.budget = s.engine.budget;

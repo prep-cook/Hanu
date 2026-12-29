@@ -41,7 +41,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Result {
     var buf: [2]Race = undefined;
     var race = std.Io.Select(Race).init(io, &buf);
     defer race.cancelDiscard();
-    const request = try s.prepare(ar.allocator(), try s.budget(true, opts.model), .{
+    const request = try s.prepare(ar.allocator(), try s.budget(true, opts.model, ""), .{
         .probe = true,
         .effort = opts.effort,
         .model = opts.model,

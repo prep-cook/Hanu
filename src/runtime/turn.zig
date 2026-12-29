@@ -99,22 +99,24 @@ pub fn Turn(comptime Runtime: type) type {
                 turn.model = r.opts.model;
                 turn.provider = r.opts.provider_name;
                 turn.effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?;
-                turn.route_key = if (frozen) |p| &p.route_key else &r.route_key;
-                turn.effective_prompt_hash = if (frozen) |p| &p.effective_prompt_hash else &r.effective_prompt_hash;
-                turn.run_purpose = if (frozen) |p| p.run_purpose else r.opts.run_purpose;
-                turn.profile_hash = if (frozen) |p| (if (p.profile_hash) |*h| h else null) else if (r.profile_hash) |*h| h else null;
+                if (r.opts.rsi_enabled) {
+                    turn.route_key = if (frozen) |p| &p.route_key else &r.route_key;
+                    turn.effective_prompt_hash = if (frozen) |p| &p.effective_prompt_hash else &r.effective_prompt_hash;
+                    turn.run_purpose = if (frozen) |p| p.run_purpose else r.opts.run_purpose;
+                    turn.profile_hash = if (frozen) |p| (if (p.profile_hash) |*h| h else null) else if (r.profile_hash) |*h| h else null;
+                    switch (out.*) {
+                        inline else => |*v| {
+                            turn.served_model = v.served_model.name();
+                            turn.system_fingerprint = v.system_fingerprint.name();
+                        },
+                    }
+                }
                 switch (out.*) {
                     .complete => |*v| {
-                        turn.served_model = v.served_model.name();
-                        turn.system_fingerprint = v.system_fingerprint.name();
                         turn.usage = usage.?;
                         break :blk v.served_model;
                     },
-                    .failed => |*f| {
-                        turn.served_model = f.served_model.name();
-                        turn.system_fingerprint = f.system_fingerprint.name();
-                        break :blk null;
-                    },
+                    .failed => break :blk null,
                 }
             } else |_| null;
             const u = usage orelse return;
@@ -566,7 +568,7 @@ pub fn Turn(comptime Runtime: type) type {
                 Controls.publishSteering(r, false);
                 try r.report(.{ .steering_count = 0 });
                 for (msgs.items[carried..]) |msg| try r.report(if (msg.images.len == 0) .{ .user = msg.text } else .{ .user_images = .{ .text = msg.text, .images = msg.images } });
-                var budget = try r.link.budget(msgs.items.len != 0, r.opts.wireModel());
+                var budget = try r.link.budget(msgs.items.len != 0, r.opts.wireModel(), r.currentPromptHash());
                 const live = try Tasks.archiveNotices(r, a);
                 const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else Tasks.backgroundFacts(r);
                 var ticket = r.fence.issue();

@@ -123,7 +123,7 @@ test "malformed and missing private refs reach the codec unresolved" {
     const env = std.process.Environ.Map.init(a);
     var r = try init(t.allocator, t.io, tmp.dir, &env, "/", ledgerOpts, false, .{});
     defer r.deinit();
-    const budget = try r.link.budget(true, ledgerOpts.model);
+    const budget = try r.link.budget(true, ledgerOpts.model, r.currentPromptHash());
     for ([_][]const u8{ "bad", &m.BlobHash.of("missing").hex() }) |ref| {
         const rows = [_]m.context.Row{.{ .kind = .assistant, .opaque_ref = ref }};
         const resolved = try Turn.loadBlobs(&r, a, &rows, &.{});
@@ -146,7 +146,7 @@ test "charge a drop and its retry once each but leave partial journal usage empt
     defer r.deinit();
     var job: ModelJob = undefined;
     job.sent = .init(true);
-    var budget = try r.link.budget(true, opts.model);
+    var budget = try r.link.budget(true, opts.model, r.currentPromptHash());
     try budget.issue(r.link.opts.policy);
     const usage: provider.Usage = .{ .input_tokens = 3, .output_tokens = 1 };
     var stream: provider.codec.Stream = .{ .arena = t.allocator };
@@ -688,7 +688,7 @@ test "retry wake delivered after Esc cannot emit another response.create" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var budget = try r.link.budget(true, r.opts.model);
+    var budget = try r.link.budget(true, r.opts.model, r.currentPromptHash());
     const epoch = r.epoch;
     try budget.issue(r.link.opts.policy);
     const body = try provider.codec.encode(a, .ws, .{ .model = "fixture", .messages = &.{.{ .text = "hello" }} }, null);
@@ -766,7 +766,7 @@ test "arguments ready then drop: zero Bash starts on failed attempt; one on comp
     defer r.deinit();
     const g = try r.session.begin(a, .human);
     var b: Batch = .{ .guard = g, .shell = .{ .cwd = cwd } };
-    var budget = try r.link.budget(true, r.opts.model);
+    var budget = try r.link.budget(true, r.opts.model, r.currentPromptHash());
     try budget.issue(r.link.opts.policy);
     const item = .{
         .type = "function_call",
@@ -2116,7 +2116,7 @@ test "task projection follows equal-count replacement, revocation and discarded 
     try r.checkSelection();
     const slot = r.slots.get(0).?;
     const prompt = try a.dupe(u8, r.prompt);
-    r.install(.{ .model = "B", .effort = .high });
+    try r.install(.{ .model = "B", .effort = .high });
     try t.expectEqualStrings(prompt, r.prompt);
     try t.expect(r.opts.canTask() and r.slots.get(0).? == slot and !slot.stop.load(.acquire));
     try t.expect(running.state == .running and running.start_ms == r.slots.get(0).?.start_ms);
@@ -3747,7 +3747,7 @@ test "effort byte oracle: only the quoted field changes on all four wires" {
         opts.reasoning_effort = "low";
         var r = try init(t.allocator, t.io, tmp.dir, &base, "/", opts, false, .{});
         defer r.deinit();
-        const budget = try r.link.budget(true, opts.model);
+        const budget = try r.link.budget(true, opts.model, r.currentPromptHash());
         if (mode == .ws) r.link.previous = try t.allocator.dupe(u8, "old");
         var snap = try r.committed(a);
         // A foreign replay blob authorizes the public tool call on Messages too.
@@ -3761,7 +3761,7 @@ test "effort byte oracle: only the quoted field changes on all four wires" {
         , "REF", &ref);
         const before = try frozenRequest(a, &r, budget, snap);
         try r.checkSelection();
-        r.install(.{ .model = opts.model, .effort = .high });
+        try r.install(.{ .model = opts.model, .effort = .high });
         const after = try frozenRequest(a, &r, budget, snap);
         const field: []const u8 = switch (api) {
             .responses => "\"reasoning\":{\"effort\":",
@@ -3841,18 +3841,18 @@ test "idle install keeps Agent prompt, charges and healthy WS prefix through A B
     const seq = r.link.segment_seq;
     try t.expectEqualStrings("old", r.link.previous.?);
     try r.checkSelection();
-    r.install(.{ .model = opts.model, .effort = .high });
+    try r.install(.{ .model = opts.model, .effort = .high });
     try t.expectEqualDeep(budget, r.budget);
     try t.expectEqualDeep(opts.price, r.opts.price);
     try t.expectEqualStrings("old", r.link.previous.?);
     for (0..3) |_| {
         var id = "other".*;
-        r.install(.{ .model = &id, .effort = .low, .context_window = 800, .context_budget = 200, .max_tokens = 73 });
+        try r.install(.{ .model = &id, .effort = .low, .context_window = 800, .context_budget = 200, .max_tokens = 73 });
         @memset(&id, '!');
         try t.expectEqualStrings("other", r.opts.model);
         try t.expectEqualDeep(budget.configured(800, 200), r.budget);
         try t.expect(r.opts.price == null and r.opts.max_tokens == 73);
-        r.install(.{ .model = opts.model, .effort = .high, .price = opts.price, .context_window = 1000, .context_budget = 300 });
+        try r.install(.{ .model = opts.model, .effort = .high, .price = opts.price, .context_window = 1000, .context_budget = 300 });
     }
     try t.expectEqualStrings(prompt, r.prompt);
     try t.expectEqualStrings(projection, (try r.committed(a)).bytes);
@@ -3918,7 +3918,7 @@ test "idle install prices only future turns, survives navigation but not resume"
         defer r.deinit();
         for ([_][]const u8{ "B", "C" }, 1..) |id, n| {
             try r.checkSelection();
-            r.install(.{ .model = id, .effort = .low, .context_window = 100, .context_budget = 33, .price = .{ .input = n * m.Price.scale, .output = 0 } });
+            try r.install(.{ .model = id, .effort = .low, .context_window = 100, .context_budget = 33, .price = .{ .input = n * m.Price.scale, .output = 0 } });
             var peer = try t.io.concurrent(TestPeer.receive, .{ &listener, a, "" });
             defer _ = peer.cancel(t.io) catch {};
             try r.run(.human, "go");

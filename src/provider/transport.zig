@@ -64,6 +64,7 @@ pub const Session = struct {
     segment_seq: u64 = 0,
     last_wire: ?seg.Wire = null,
     last_model: ?[]u8 = null,
+    last_prompt_hash: ?[64]u8 = null,
 
     pub fn init(a: A, io: Io, opts: Options) !Session {
         try opts.policy.validate();
@@ -96,12 +97,19 @@ pub const Session = struct {
         return if (b.wire == .ws) s.previous else null;
     }
 
-    pub fn budget(s: *Session, user: bool, model: []const u8) !seg.Budget {
-        if (s.last_model == null or !std.mem.eql(u8, s.last_model.?, model)) {
-            const name = try s.client.allocator.dupe(u8, model);
+    /// Compare only at the request boundary, never on an idle selection change.
+    pub fn budget(s: *Session, user: bool, model: []const u8, prompt_hash: []const u8) !seg.Budget {
+        const changed_model = s.last_model == null or !std.mem.eql(u8, s.last_model.?, model);
+        const changed_prompt = prompt_hash.len == 64 and
+            (s.last_prompt_hash == null or !std.mem.eql(u8, &s.last_prompt_hash.?, prompt_hash));
+        if (changed_model or changed_prompt) {
+            if (changed_model) {
+                const name = try s.client.allocator.dupe(u8, model);
+                if (s.last_model) |v| s.client.allocator.free(v);
+                s.last_model = name;
+            }
             s.reset();
-            if (s.last_model) |v| s.client.allocator.free(v);
-            s.last_model = name;
+            s.last_prompt_hash = if (prompt_hash.len == 64) prompt_hash[0..64].* else null;
         }
         if (s.link) |l| if (l.isBroken()) s.reset();
         if (s.preferred == .ws and s.clock.roll(Io.Clock.boot.now(s.client.io).toMilliseconds(), if (user) .user else .tools)) s.reset();

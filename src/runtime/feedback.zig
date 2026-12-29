@@ -353,6 +353,7 @@ pub fn Feedback(comptime Runtime: type) type {
         pub fn submit(r: *Runtime, input: FeedbackInput) !void {
             var gen_buf: [32]u8 = undefined;
             const fb_id = input.id orelse genId(r.io, "fb", &gen_buf);
+            if (!r.opts.rsi_enabled) return emitRefusal(r, fb_id, "RsiDisabled", false);
             if (!uf.validId(fb_id)) return emitRefusal(r, fb_id, "InvalidFeedbackId", false);
             if (input.note) |note| uf.validateNote(note) catch |err| {
                 return emitRefusal(r, fb_id, @errorName(err), false);

@@ -323,7 +323,7 @@ test "on every wire the result is a user message after unchanged history, and re
         const a = b.arena.allocator();
         const tool: m.ToolExec = .{ .call_id = "user-1-1", .command = "ls", .exit_code = 0, .head_tail_output = "a.txt\n" };
         const row = try m.context.userCommand(a, tool);
-        const budget = try b.r.link.budget(true, b.opts.model);
+        const budget = try b.r.link.budget(true, b.opts.model, b.r.currentPromptHash());
         const history: []const m.NodeKind = &.{ .{ .user_message = .{ .text = "history" } }, .{ .model_turn = .{ .assistant_text = "answer" } } };
         _ = try b.r.session.commit(try b.r.session.begin(a, .human), history, 1);
         const snap = try b.r.session.snapshot(a);
