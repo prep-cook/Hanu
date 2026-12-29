@@ -49,12 +49,24 @@ const Spec = struct {
     defaults_all: []const Text = &.{},
     older: bool = false,
     project: bool = false,
+    prompt: bool = false,
+    note: bool = false,
     /// --offline, --refresh and the gateway options.
     catalog: bool = false,
     brief: Text,
     summary: Text,
     example: Text,
 };
+
+fn modelSpec(group: enum { memory, prompt }, mode: enum { show, diff, edit }, action: Spec) Spec {
+    var s = action;
+    if (s.args.len == 0) s.args = &.{"MODEL"};
+    if (mode != .edit) s.formats = &table_json;
+    s.prompt = group == .prompt;
+    s.project = s.prompt and mode != .show;
+    s.note = s.prompt and mode == .edit;
+    return s;
+}
 
 // Field names are OBJECT_ACTION, in help and suggestion order.
 const commands = .{
@@ -113,67 +125,54 @@ const commands = .{
         .summary = "Show one model with its field sources and AA benchmark variants.",
         .example = "hanu model show gpt-5.4 -f json",
     },
-    .model_memory_show = Spec{
-        .args = &.{"MODEL"},
-        .formats = &table_json,
+    .model_memory_show = modelSpec(.memory, .show, .{
         .brief = "local hypotheses and observations",
         .summary = "Inspect this route's assessments and last observation snapshot offline.",
         .example = "hanu model memory show MODEL -f json",
-    },
-    .model_memory_add = Spec{
-        .args = &.{"MODEL"},
+    }),
+    .model_memory_add = modelSpec(.memory, .edit, .{
         .brief = "add or replace an assessment by ID",
         .summary = "Record advice, never prompt text. Global assessments need at least two\ndistinct supporting project keys.",
         .example = "hanu model memory add MODEL --id h1 --family tests \\\n      --hypothesis 'Run CI' --rationale 'Prior failure' --ref fb-1",
-    },
-    .model_memory_obsolete = Spec{
-        .args = &.{"MODEL"},
+    }),
+    .model_memory_obsolete = modelSpec(.memory, .edit, .{
         .brief = "retire an assessment by ID",
         .summary = "Mark an entry obsolete without deleting it.",
         .example = "hanu model memory obsolete MODEL --id h1",
-    },
-    .model_memory_rebuild = Spec{
-        .args = &.{"MODEL"},
+    }),
+    .model_memory_rebuild = modelSpec(.memory, .edit, .{
         .brief = "rebuild local observations",
         .summary = "Recompute observations from local sessions without editing assessments.",
         .example = "hanu model memory rebuild MODEL",
-    },
-    .model_prompt_show = Spec{
-        .args = &.{"MODEL"},
-        .formats = &table_json,
+    }),
+    .model_prompt_show = modelSpec(.prompt, .show, .{
         .brief = "effective binding and prompt rules",
         .summary = "Resolve project, then global, then base, without contacting a gateway.",
         .example = "hanu model prompt show MODEL --role advisor",
-    },
-    .model_prompt_diff = Spec{
+    }),
+    .model_prompt_diff = modelSpec(.prompt, .diff, .{
         .args = &.{ "MODEL", "REV_A", "REV_B" },
-        .formats = &table_json,
-        .project = true,
         .brief = "compare rule revisions",
         .summary = "Compare revisions within one scope and role. Revision 0 means base.",
         .example = "hanu model prompt diff MODEL 0 1 --global",
-    },
-    .model_prompt_promote = Spec{
+    }),
+    .model_prompt_promote = modelSpec(.prompt, .edit, .{
         .args = &.{ "MODEL", "FILE" },
-        .project = true,
         .brief = "activate a reviewed overlay",
         .summary = "Publish a compatible overlay and switch the binding if still current.",
         .example = "hanu model prompt promote MODEL rules.json --base-rev 0",
-    },
-    .model_prompt_pin_base = Spec{
-        .args = &.{"MODEL"},
-        .project = true,
+    }),
+    .model_prompt_pin_base = modelSpec(.prompt, .edit, .{
         .brief = "pin the unmodified base prompt",
         .summary = "Bind base explicitly, blocking inheritance of a global profile.",
         .example = "hanu model prompt pin-base MODEL --project",
-    },
-    .model_prompt_revert = Spec{
+    }),
+    .model_prompt_revert = modelSpec(.prompt, .edit, .{
         .args = &.{ "MODEL", "REV" },
-        .project = true,
         .brief = "restore a revision as a new revision",
         .summary = "Reactivate a prior revision in the selected scope without erasing history.",
         .example = "hanu model prompt revert MODEL 1",
-    },
+    }),
     .skill_list = Spec{
         .columns = &skill_columns,
         .defaults = skill_columns[0..2],
@@ -235,6 +234,7 @@ const commands = .{
         .example = "hanu usage --agents SESSION -f json",
     },
     .feedback_add = Spec{
+        .note = true,
         .args = &.{"SID"},
         .columns = &feedback_add_columns,
         .brief = "record explicit feedback on a session or node",
@@ -258,6 +258,7 @@ const commands = .{
         .example = "hanu feedback show FB_ID -f json",
     },
     .feedback_resolve = Spec{
+        .note = true,
         .args = &.{"FB_ID"},
         .columns = &feedback_resolve_columns,
         .brief = "append a resolution status to a feedback record",
@@ -324,10 +325,6 @@ pub fn supportsRsi(c: Command) bool {
         .feedback => true,
         else => false,
     };
-}
-
-pub fn isPrompt(c: Command) bool {
-    return std.mem.startsWith(u8, path(c).action, "prompt ");
 }
 
 pub const Topic = union(enum) { top, verb: Verb, object: Object, command: Command };
@@ -463,6 +460,7 @@ pub const Option = enum {
     rationale,
     scope,
     samples,
+    support,
     contrary,
     project_ref,
     node,
@@ -481,7 +479,7 @@ pub const Option = enum {
     version,
 };
 
-const Scope = enum { any, first, end, run, settings, selection, model_opt, gateway, catalog, columns, formats, older, project, task, fb_add, fb_scope, fb_open, fb_export, fb_resolve, note, ref, rsi, model_list, memory_id, memory_add, prompt, binding, promote };
+const Scope = enum { any, first, end, run, settings, selection, model_opt, gateway, catalog, columns, formats, older, project, task, fb_add, fb_scope, fb_open, fb_export, fb_resolve, note, rsi, model_list, memory_id, memory_add, prompt, binding, promote };
 const Operand = enum { none, value, unsigned, budget, prompt, resume_id, task, internal };
 const Repeat = enum { single, many, outside_catalog };
 
@@ -498,7 +496,6 @@ pub const Rule = struct {
         const selection = settings or verb == .probe;
         const c = if (topic == .command) topic.command else null;
         const s = if (c) |cmd| spec(cmd) else null;
-        const prompt = c != null and isPrompt(c.?);
         return switch (r.scope) {
             .any => true,
             .first => false,
@@ -523,11 +520,18 @@ pub const Rule = struct {
             .model_list => c == .model_list,
             .memory_id => c == .model_memory_add or c == .model_memory_obsolete,
             .memory_add => c == .model_memory_add,
-            .prompt => prompt,
-            .binding => prompt and s.?.project,
+            .prompt => s != null and s.?.prompt,
+            .binding => s != null and s.?.prompt and s.?.project,
             .promote => c == .model_prompt_promote,
-            .note => c == .feedback_add or c == .feedback_resolve or (prompt and s.?.project and c != .model_prompt_diff),
-            .ref => c == .feedback_resolve or c == .model_memory_add,
+            .note => s != null and s.?.note,
+        };
+    }
+
+    pub fn repeatable(r: Rule, c: ?Command) bool {
+        return switch (r.repeat) {
+            .single => false,
+            .many => true,
+            .outside_catalog => c == null or !spec(c.?).catalog,
         };
     }
 
@@ -629,7 +633,7 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--include-implicit", rule(.include_implicit, .fb_export, .none, .single) },
     .{ "--status", rule(.status, .fb_resolve, .value, .single) },
     .{ "--proposal", rule(.proposal, .fb_resolve, .value, .single) },
-    .{ "--ref", rule(.ref, .ref, .value, .single) },
+    .{ "--ref", rule(.ref, .fb_resolve, .value, .single) },
     .{ resume_project, rule(.resume_project, .run, .internal, .single) },
     .{ resume_choice, rule(.resume_choice, .run, .internal, .single) },
     .{ "--cursor", rule(.task_value, .task, .task, .many) },
@@ -637,8 +641,13 @@ pub const option_list = [_]struct { Text, Rule }{
 };
 const options = std.StaticStringMap(Rule).initComptime(option_list);
 
-pub fn lookup(word: Text, object: bool) ?Rule {
-    return options.get(if (object and eq(u8, word, "-c")) "--column" else word);
+pub fn lookup(word: Text, topic: Topic) ?Rule {
+    const object = topic == .object or topic == .command;
+    const r = options.get(if (object and eq(u8, word, "-c")) "--column" else word) orelse return null;
+    // A resolution has one text reference; a memory entry has a list of evidence IDs.
+    if (r.kind == .ref and topic == .command and topic.command == .model_memory_add)
+        return rule(.support, .memory_add, .value, .many);
+    return r;
 }
 
 // Ordinary values may be -h or -V. Internal relaunch and task spellings

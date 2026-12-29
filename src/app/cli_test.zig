@@ -90,7 +90,7 @@ test "usage requires --agents and validates its optional session" {
     try t.expectEqualStrings("sid", args.targets[0]);
 }
 
-fn testParse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
+pub fn testParse(a: std.mem.Allocator, argv: []const Text, tty: bool) !Args {
     var diag: Diag = .{};
     return parse(a, argv, tty, &diag);
 }
@@ -342,6 +342,7 @@ test "parser carries every config flag spelling and keeps repeated options in ar
             .rationale,
             .scope,
             .samples,
+            .support,
             .contrary,
             .project_ref,
             .node,
@@ -467,6 +468,23 @@ test "object usage errors name the problem and the command" {
     }
 }
 
+fn expectHelpWidth(topic: cli.Topic) !void {
+    var lines = std.mem.splitScalar(u8, help(topic), '\n');
+    while (lines.next()) |line| {
+        if (output.width(line) > 80) {
+            std.debug.print("Help exceeds 80 columns: {s}\n", .{line});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "every help page fits an 80-column terminal" {
+    try expectHelpWidth(.top);
+    for (std.meta.tags(cli.Verb)) |v| try expectHelpWidth(.{ .verb = v });
+    for (std.meta.tags(cli.Object)) |o| try expectHelpWidth(.{ .object = o });
+    for (std.meta.tags(Command)) |c| try expectHelpWidth(.{ .command = c });
+}
+
 test "help OBJECT [ACTION] prints the same page as --help" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -496,11 +514,12 @@ test "help OBJECT [ACTION] prints the same page as --help" {
         try t.expect(std.mem.startsWith(u8, page, "Usage: hanu "));
         try t.expect(std.mem.indexOf(u8, page, spec(c).example) != null);
         try t.expect(std.mem.indexOf(u8, help(.{ .object = cli.path(c).object }), spec(c).brief) != null);
-        // Pages fit an 80-column terminal.
-        var lines = std.mem.splitScalar(u8, page, '\n');
-        while (lines.next()) |line| try t.expect(output.width(line) <= 80);
     }
     try t.expect(std.mem.indexOf(u8, help(.{ .command = .session_export }), "usage_by_model") != null);
+    const models = help(.{ .command = .model_list });
+    const synopsis = "Usage: hanu model list [-f table|json] [-c COLUMN]... [options]\n" ++
+        "       hanu model list --memory [-f table|json] [--rsi-mode off|manual]\n";
+    try t.expect(std.mem.startsWith(u8, models, synopsis));
     const list = help(.{ .command = .session_list });
     try t.expect(std.mem.indexOf(u8, list, "Usage: hanu session list [-f table|json] [-c COLUMN]...\n") != null);
     try t.expect(std.mem.indexOf(u8, list, "Table default: id, name, last_activity, role, model, first_message\n") != null);
@@ -715,7 +734,7 @@ test "diagnostics escape control bytes in quoted arguments" {
 
 test "help lists every HANU_* setting and the user-only keys" {
     const t = std.testing;
-    for ([_]Text{ "HANU_STORE", "HANU_WS_SOFT_TTL_S", "HANU_WS_IDLE_TTL_S", "HANU_EXTRA_HEADERS", "User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env" }) |want|
+    for ([_]Text{ "HANU_STORE", "HANU_WS_SOFT_TTL_S", "HANU_WS_IDLE_TTL_S", "HANU_EXTRA_HEADERS", "User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env,\n  worker_api_key_env" }) |want|
         try t.expect(std.mem.indexOf(u8, help(.top), want) != null);
     try t.expect(std.mem.indexOf(u8, help(.{ .verb = .probe }), "--reasoning-effort") != null);
     try t.expect(std.mem.indexOf(u8, help(.{ .verb = .agent }), "themes/<name>.json") == null);
@@ -980,14 +999,12 @@ test "Phase 1 feedback CLI grammar parses all actions and validates bounds" {
     try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "export", "-f", "json" }, false));
     try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "export", "-c", "id" }, false));
 
-    // Help parity and 80-column fit for feedback object help.
+    // Help parity for feedback object help.
     for ([_]Text{ "", "add", "list", "show", "resolve", "export", "mine" }) |act| {
         const x = try testStart(a, if (act.len == 0) &.{ "hanu", "help", "feedback" } else &.{ "hanu", "help", "feedback", act }, false);
         const y = try testStart(a, if (act.len == 0) &.{ "hanu", "feedback", "--help" } else &.{ "hanu", "feedback", act, "--help" }, false);
         try t.expectEqual(0, x.code);
         try t.expectEqualStrings(x.out, y.out);
-        var lines = std.mem.splitScalar(u8, x.out, '\n');
-        while (lines.next()) |line| try t.expect(output.width(line) <= 80);
     }
 }
 
@@ -1070,7 +1087,7 @@ test "Phase 2 feedback mine and export --include-implicit grammar and scope boun
     try t.expectError(error.UnexpectedArgument, testParse(a, &.{ "hanu", "feedback", "mine", "extra" }, false));
     try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "feedback", "mine", "-C", "/tmp" }, false));
 
-    // Help mentions Phase 2 surfaces and fits 80 columns.
+    // Help mentions Phase 2 surfaces.
     try t.expect(std.mem.find(u8, help(.top), "export | mine") != null);
     try t.expect(std.mem.find(u8, help(.{ .object = .feedback }), "mine") != null);
     try t.expect(std.mem.find(u8, help(.{ .command = .feedback_export }), "--include-implicit") != null);
@@ -1080,10 +1097,6 @@ test "Phase 2 feedback mine and export --include-implicit grammar and scope boun
     }
     for (cli.feedback_mine_columns) |col| {
         try t.expect(std.mem.find(u8, mine_help, col) != null);
-    }
-    var top_lines = std.mem.splitScalar(u8, help(.top), '\n');
-    while (top_lines.next()) |line| {
-        if (std.mem.find(u8, line, "feedback") != null) try t.expect(output.width(line) <= 80);
     }
 }
 
@@ -1127,12 +1140,37 @@ test "--prompt-overlay parses for runs only, stays out of flags/carry/config.jso
     for ([_]cli.Topic{ .top, .{ .verb = .agent }, .{ .verb = .advisor } }) |topic| {
         const page = help(topic);
         try t.expect(std.mem.find(u8, page, "--prompt-overlay FILE") != null);
-        var lines = std.mem.splitScalar(u8, page, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.find(u8, line, "--prompt-overlay") != null or std.mem.find(u8, line, "<= 8 KiB") != null) {
-                try t.expect(output.width(line) <= 80);
-            }
-        }
+    }
+}
+
+test "model actions share help and parser paths; only memory add accepts repeated evidence" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const add = try testParse(a, &.{ "hanu", "model", "memory", "add", "demo", "--id", "m", "--family", "build", "--hypothesis", "use CI", "--rationale", "logs", "--ref", "a", "--contrary", "x", "--ref", "b", "--project-ref", "key", "--rsi-mode", "manual" }, false);
+    try t.expectEqual(.model_memory_add, add.command.?);
+    try t.expectEqualDeep(@as([]const Text, &.{ "a", "b" }), add.refs);
+    try t.expectEqualStrings("x", add.contrary[0]);
+    try t.expectEqualStrings("key", add.project_refs[0]);
+    try t.expectEqualDeep(@as([]const Text, &.{ "--rsi-mode", "manual" }), add.flags);
+    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "feedback", "resolve", "fb", "--status", "triaged", "--ref", "a", "--ref", "b" }, false));
+    try t.expectError(error.MissingArgument, testParse(a, &.{ "hanu", "model", "memory", "add", "m", "--id", "a" }, false));
+    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "model", "prompt", "pin-base", "m", "--global", "--project" }, false));
+    try t.expectError(error.InvalidOptionValue, testParse(a, &.{ "hanu", "model", "prompt", "diff", "m", "0", "bad" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "model", "prompt", "show", "m", "--receipt", "r" }, false));
+    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "model", "prompt", "diff", "m", "0", "1", "--note", "n" }, false));
+    for ([_][]const Text{
+        &.{ "hanu", "model", "prompt", "pin-base", "m", "--note", "n" },
+        &.{ "hanu", "model", "prompt", "revert", "m", "1", "--note", "n" },
+        &.{ "hanu", "model", "prompt", "promote", "m", "rules.json", "--note", "n" },
+    }) |argv| {
+        const edit = try testParse(a, argv, false);
+        try t.expectEqualStrings("n", edit.fb_note.?);
+    }
+    for ([_][]const Text{ &.{ "hanu", "help", "model", "prompt", "pin-base" }, &.{ "hanu", "model", "prompt", "pin-base", "--help" } }) |argv| {
+        const page = try testParse(a, argv, false);
+        try t.expectEqual(.model_prompt_pin_base, page.topic.command);
     }
 }
 

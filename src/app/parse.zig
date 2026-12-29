@@ -130,7 +130,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
     var rest = argv[1..];
     var failure: ?Usage = null;
     // -C precedes even help. A bad operand still allows JSON error reporting.
-    const first = if (rest.len != 0) cli.lookup(rest[0], false) else null;
+    const first = if (rest.len != 0) cli.lookup(rest[0], .top) else null;
     if (first != null and first.?.kind == .cwd) {
         diag.arg = rest[0];
         rest = rest[1..];
@@ -204,7 +204,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             };
             continue;
         }
-        const r = cli.lookup(arg, object) orelse {
+        const r = cli.lookup(arg, diag.topic) orelse {
             if (!task and failure == null) failure = error.UnknownOption;
             continue;
         };
@@ -246,7 +246,7 @@ pub fn choose(a: std.mem.Allocator, flags: []const Text, choice: config.Choice) 
     var out: std.ArrayList(Text) = .empty;
     var i: usize = 0;
     while (i < flags.len) {
-        const r = cli.lookup(flags[i], false).?;
+        const r = cli.lookup(flags[i], .top).?;
         const end = i + @as(usize, if (r.operand == .none) 1 else 2);
         const replaced = switch (r.kind) {
             .model => choice.model != null,
@@ -291,9 +291,7 @@ const State = struct {
         const args = &st.args;
         const diag = st.diag;
         const opt = r.kind;
-        const single = r.repeat == .single or (r.repeat == .outside_catalog and args.command != null);
-        const repeated_ref = opt == .ref and args.command == .model_memory_add;
-        if (single and !repeated_ref and st.spelled.get(opt) != null) return error.DuplicateOption;
+        if (!r.repeatable(args.command) and st.spelled.get(opt) != null) return error.DuplicateOption;
         st.spelled.set(opt, arg);
         if (opt == .resume_id and value == null) {
             if (!st.tty) return error.ResumeNeedsId;
@@ -371,6 +369,7 @@ const State = struct {
                 args.samples = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue;
                 if (args.samples == 0) return error.InvalidOptionValue;
             },
+            .support => try st.refs.append(st.arena, v),
             .contrary => try st.contrary.append(st.arena, v),
             .project_ref => try st.project_refs.append(st.arena, v),
             .format => {
@@ -397,7 +396,6 @@ const State = struct {
                 args.fb_proposal = v;
             },
             .note, .ref => {
-                if (repeated_ref) return st.refs.append(st.arena, v);
                 runtime.feedback.uf.validateNote(v) catch |err| {
                     diag.arg = arg;
                     return switch (err) {
@@ -583,7 +581,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         } else {
             try w.print("error: unknown option '{f}'\n", .{output.safe(d.arg)});
             for (cli.option_list) |entry| {
-                const r = cli.lookup(entry[0], d.topic == .command).?;
+                const r = cli.lookup(entry[0], d.topic).?;
                 if (r.kind == .literal or !cli.reserved(entry[0], true) or !r.allows(d.topic)) continue;
                 near = closer(d.arg, entry[0], near);
             }

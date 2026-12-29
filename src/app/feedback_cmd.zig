@@ -19,14 +19,8 @@ const Text = []const u8;
 const Cell = output.Cell;
 const Context = objects.Context;
 
-pub fn rsiEnabled(cx: Context, args: cli.Args) !bool {
-    if (try config.rsiMode(cx.arena, cx.io, cx.project, cx.env, args.flags) != .off) return true;
-    try cx.err.writeAll("error: RsiDisabled: RSI is disabled (rsi.mode = off); set 'hanu config set rsi.mode manual' or HANU_RSI_MODE=manual to enable\n");
-    return false;
-}
-
 pub fn run(cx: Context, args: cli.Args, c: cli.Command) !u8 {
-    if (!try rsiEnabled(cx, args)) return 1;
+    if (!try objects.rsiEnabled(cx, args)) return 1;
     return switch (c) {
         .feedback_add => add(cx, args),
         .feedback_list => list(cx, args),
@@ -43,14 +37,6 @@ fn genId(a: A, io: Io, prefix: Text) !Text {
     io.random(&nonce);
     const hex = std.fmt.bytesToHex(nonce, .lower);
     return std.fmt.allocPrint(a, "{s}-{s}", .{ prefix, &hex });
-}
-
-pub fn openDataRootOptional(cx: Context) !?Io.Dir {
-    const path = try config.dataRoot(cx.arena, cx.env) orelse return error.MissingDataHome;
-    return fb.openDataRoot(cx.io, path, false) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => err,
-    };
 }
 
 fn feedbackScope(a: A, cx: Context, args: cli.Args) !fb.Scope {
@@ -213,7 +199,7 @@ fn add(cx: Context, args: cli.Args) !u8 {
 
 fn list(cx: Context, args: cli.Args) !u8 {
     const a = cx.arena;
-    const data_root = (try openDataRootOptional(cx)) orelse {
+    const data_root = (try objects.openDataRootOptional(cx)) orelse {
         try objects.emit(cx, args, .feedback_list, &.{});
         return 0;
     };
@@ -261,7 +247,7 @@ fn list(cx: Context, args: cli.Args) !u8 {
 fn show(cx: Context, args: cli.Args) !u8 {
     const a = cx.arena;
     const fb_id = args.targets[0];
-    const data_root = (try openDataRootOptional(cx)) orelse {
+    const data_root = (try objects.openDataRootOptional(cx)) orelse {
         try cx.err.print("error: no feedback record '{f}' found\n", .{output.safe(fb_id)});
         return 1;
     };
@@ -315,7 +301,7 @@ fn resolve(cx: Context, args: cli.Args) !u8 {
     const fb_id = args.targets[0];
     const status = args.fb_status.?;
 
-    const data_root = (try openDataRootOptional(cx)) orelse {
+    const data_root = (try objects.openDataRootOptional(cx)) orelse {
         try cx.err.print("error: no feedback record '{f}' found\n", .{output.safe(fb_id)});
         return 1;
     };
@@ -356,48 +342,6 @@ fn resolve(cx: Context, args: cli.Args) !u8 {
     return 0;
 }
 
-fn collectSettingsSecrets(a: A, settings: *const config.schema.Settings, secrets: *fb.RedactSecrets) !void {
-    var headers: std.ArrayList(Text) = .empty;
-    for (settings.extra_headers) |h| {
-        if (h.value.len != 0) try headers.append(a, h.value);
-    }
-    for (settings.providers.entries.values()) |provider| {
-        for (provider.extra_headers) |h| {
-            if (h.value.len != 0) try headers.append(a, h.value);
-        }
-    }
-    secrets.extra_header_values = headers.items;
-    // Includes every provider's api_key_env; the redactor resolves values via secrets.env.
-    secrets.private_env_names = try settings.credentialNames(a, secrets.private_env_names);
-}
-
-pub fn collectRedactSecrets(a: A, cx: Context) !fb.RedactSecrets {
-    var names: std.ArrayList(Text) = .empty;
-    try names.appendSlice(a, &.{ "HANU_API_KEY", "HANU_WORKER_KEY", "HANU_EXTRA_HEADERS", config.schema.default_aa_env });
-    for ([_]Text{ "HANU_API_KEY_ENV", "HANU_WORKER_API_KEY_ENV", "HANU_AA_API_KEY_ENV" }) |indirect| {
-        if (cx.env.get(indirect)) |name| if (name.len != 0) try names.append(a, name);
-    }
-    var secrets: fb.RedactSecrets = .{ .private_env_names = names.items, .env = cx.env };
-
-    // Resolve offline. A missing credential or unrelated invalid setting must not prevent export.
-    const resolved_gw = config.gateway(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .run }, true) catch
-        config.gateway(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models }, true) catch null;
-    if (resolved_gw) |*gw| {
-        var values: std.ArrayList(Text) = .empty;
-        if (gw.credential.key.len != 0) try values.append(a, gw.credential.key);
-        if (gw.aa_key.len != 0) try values.append(a, gw.aa_key);
-        if (gw.worker) |w| switch (w) {
-            .delegated => |k| if (k.len != 0) try values.append(a, k),
-            else => {},
-        } else |_| {}
-        secrets.secret_values = values.items;
-        try collectSettingsSecrets(a, &gw.cfg.settings, &secrets);
-    } else if (config.resolve(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models }) catch null) |cfg| {
-        try collectSettingsSecrets(a, &cfg.settings, &secrets);
-    }
-    return secrets;
-}
-
 fn writeExportMeta(w: *Io.Writer, all: bool, res: anytype) !void {
     const bundle = @TypeOf(res) == sig.BundleExportResult;
     var j: std.json.Stringify = .{ .writer = w };
@@ -431,10 +375,10 @@ fn writeExportMeta(w: *Io.Writer, all: bool, res: anytype) !void {
 
 fn exportFeedback(cx: Context, args: cli.Args, comptime bundle: bool) !u8 {
     const a = cx.arena;
-    const secrets = try collectRedactSecrets(a, cx);
+    const secrets = try objects.collectRedactSecrets(cx);
     const Result = if (bundle) sig.BundleExportResult else fb.ExportResult;
     const exportRecords = if (bundle) sig.exportBundle else fb.exportExplicit;
-    const res: Result = if (try openDataRootOptional(cx)) |data_root| blk: {
+    const res: Result = if (try objects.openDataRootOptional(cx)) |data_root| blk: {
         defer data_root.close(cx.io);
         break :blk exportRecords(cx.gpa, a, cx.io, data_root, .{
             .scope = try feedbackScope(a, cx, args),
@@ -563,9 +507,9 @@ fn mine(cx: Context, args: cli.Args) !u8 {
     const a = cx.arena;
     const scope = try feedbackScope(a, cx, args);
     const since_ms = sinceMs(cx.io, args.since_s);
-    const secrets = try collectRedactSecrets(a, cx);
+    const secrets = try objects.collectRedactSecrets(cx);
 
-    const report: sig.MineReport = if (try openDataRootOptional(cx)) |data_root| blk: {
+    const report: sig.MineReport = if (try objects.openDataRootOptional(cx)) |data_root| blk: {
         defer data_root.close(cx.io);
         break :blk sig.mine(cx.gpa, a, cx.io, data_root, .{
             .scope = scope,

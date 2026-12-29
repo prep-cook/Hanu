@@ -10,6 +10,8 @@ The TTY must join the worker before confirming `/model` or `/effort`. A turn-end
 
 At creation or resume, resolve a single prompt snapshot for the route and role: temporary `--prompt-overlay` → project binding → global binding → base. Never merge profiles. A base pin stops inheritance; a broken active binding warns and falls back to base, not global. An invalid explicit overlay fails launch. `rsi.mode=off` bypasses binding reads and rejects the explicit override. A running turn, its retries and tool follow-ups do not reread bindings.
 
+Launch passes the resolved mode as `Options.rsi_mode` (default `manual`). When `rsiEnabled()` is false, the TUI immediately refuses `/fb` with a localized notice, before opening the picker or queuing a target request. `feedbackTargets` returns an empty list even for direct callers.
+
 On an ID change the owner runs `prepareSelection` **outside the view lock**, reusing the run's `AGENTS.md` snapshot and resolving the new instructions and hashes. Failure leaves the live selection intact. Under the lock `installPrepared` publishes ID, effort, price, window, soft budget, output limit and prompt snapshot together without I/O. After unlocking, `finishSelection` releases scratch storage and handles warnings and best-effort route publication. `Budget.configured` retains measured counts. For the same ID only effort changes; edits on disk do not hot-reload. Confirmation sends no request and adds no journal record. It leaves session ID, head, tasks, retry policy and past charges intact. Navigation retains the choice but resets the link. [WS replay](3-dataplanes.md#replay-and-segment-boundaries) is decided at send time.
 
 ## Headless turns

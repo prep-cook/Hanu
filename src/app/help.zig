@@ -75,7 +75,6 @@ fn usageLine(comptime c: Command) Text {
     switch (c) {
         .model_memory_add => return u ++ " --id ID --family FAMILY\n       --hypothesis TEXT --rationale TEXT [options]",
         .model_memory_obsolete => return u ++ " --id ID [options]",
-        .model_list => u = u ++ " [--memory]",
         .feedback_add => return u ++ " --rating up|down|note [options]",
         .feedback_list => return u ++ " [--project|--all] [--open] [options]",
         .feedback_resolve => return u ++ " --status STATUS [options]",
@@ -86,10 +85,10 @@ fn usageLine(comptime c: Command) Text {
     if (s.older) u = u ++ " --older DURATION";
     if (s.formats.len != 0) u = u ++ " [-f " ++ join(s.formats, "|") ++ "]";
     if (s.columns.len != 0) u = u ++ " [-c COLUMN]...";
-    if (cli.isPrompt(c)) u = u ++ "\n       [--role agent|advisor]";
-    if (s.project) u = u ++ (if (cli.isPrompt(c)) " [--project|--global]" else " [--project]");
-    if (cli.isPrompt(c) and s.formats.len == 0) u = u ++ " [options]";
-    if (s.catalog) u = u ++ " [options]";
+    if (s.prompt) u = u ++ "\n       [--role agent|advisor]";
+    if (s.project) u = u ++ (if (s.prompt) " [--project|--global]" else " [--project]");
+    if (s.catalog or (s.prompt and s.note)) u = u ++ " [options]";
+    if (c == .model_list) u = u ++ "\n       hanu model list --memory [-f " ++ join(s.formats, "|") ++ "] [--rsi-mode off|manual]";
     return u;
 }
 
@@ -147,10 +146,10 @@ fn actionHelp(comptime c: Command) Text {
     }
     if (cli.supportsRsi(c)) opts = opts ++ pad("  --rsi-mode off|manual", 26) ++ "override user RSI mode for this command\n";
     if (cli.path(c).object == .model and !s.catalog) text = text ++ "MODEL is a model ID or a 64-hex route key. No gateway request is sent.\n";
-    if (cli.isPrompt(c)) {
+    if (s.prompt) {
         opts = opts ++ pad("  --role agent|advisor", 26) ++ "prompt role (default agent)\n";
         if (s.project) opts = opts ++ pad("  --project | --global", 26) ++ "binding scope (default project)\n";
-        if (s.formats.len == 0) opts = opts ++ pad("  --note TEXT", 26) ++ "record a note on the new revision\n";
+        if (s.note) opts = opts ++ pad("  --note TEXT", 26) ++ "record a note on the new revision\n";
     }
     if (s.formats.len != 0) opts = opts ++ pad("  -f, --format " ++ join(s.formats, "|"), 26) ++ "output format (default " ++ @tagName(s.formats[0]) ++ ")\n";
     if (s.columns.len != 0) opts = opts ++ pad("  -c, --column COLUMN", 26) ++ "show this column; repeat to pick more\n";
@@ -199,19 +198,19 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\Start
     \\  hanu                                 interactive TUI (agent role)
     \\  hanu 'fix the failing test'          TUI with a first message
-    \\  hanu -- session                      first message that looks like a command or option
-    \\  hanu advisor                         TUI as the Advisor (+ ~/.config/hanu/advisor.md)
+    \\  hanu -- session                      treat a command or flag as a message
+    \\  hanu advisor                         Advisor TUI + ~/.config/hanu/advisor.md
     \\  hanu -n NAME | --session-id ID       name a new session or choose its id
     \\
     \\Headless
     \\  hanu -p 'explain how tests run'      print only the final answer to stdout
-    \\  hanu --json-events                   read JSONL from stdin and write JSONL events
+    \\  hanu --json-events                   read JSONL on stdin, emit JSONL events
     \\
     \\Sessions (kept per launch directory; -C DIR picks another)
     \\  hanu -c                              continue the newest session here
     \\  hanu --resume SID                    resume a session
-    \\  hanu --resume SID --fork             copy history into a new session; files stay shared
-    \\  hanu --resume SID -p '/rewind ID'    rewind without the TUI (also /branch, /clear)
+    \\  hanu --resume SID --fork             copy history; files stay shared
+    \\  hanu --resume SID -p '/rewind ID'    headless rewind (also /branch, /clear)
     \\  hanu session list | show SID | log SID | export SID
     \\  hanu session rm SID | prune --older 30d
     \\  hanu feedback add SID --rating up|down|note
@@ -233,7 +232,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\
     \\Setup and checks
     \\  hanu setup                           choose the look, provider, key and model
-    \\  hanu status                          show the next launch and key source offline
+    \\  hanu status                          preview launch and key source offline
     \\  hanu probe [--transport ws|sse]      test the gateway; exit 77 without a key
     \\
     \\Background tasks (inside the Advisor's bash tool)
@@ -252,9 +251,10 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\
     \\
 ++ environmentHelp() ++
-    \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
-    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env,
-    \\  providers, mcp_servers, store, tui, symbols, notify, rsi.mode (not in .hanu/config.json)
+    \\Precedence: CLI > HANU_* > .hanu/config.json > ~/.config/hanu/config.json
+    \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env,
+    \\  worker_api_key_env, providers, mcp_servers, store, tui, symbols, notify,
+    \\  rsi.mode (not in .hanu/config.json)
     \\Exit codes: 0 ok, 1 failure, 2 usage error, 3 hard limit, 4 unknown effects,
     \\  77 no API key, 124 hard timeout, 130 cancelled
     \\
@@ -264,18 +264,18 @@ const chat_options =
     \\Options
     \\  -p PROMPT              run one plain turn or start the first JSONL turn
     \\  --image PATH           send this PNG or JPEG with -p; repeat for more
-    \\  --json-events          read JSONL from non-terminal stdin; emit JSONL without OSC
+    \\  --json-events          read JSONL from a pipe or file; emit JSONL without OSC
     \\  --max-turns N          completed responses, 1..10000 (-p or --json-events)
-    \\  --max-cost USD         positive decimal, up to six fractional digits (headless)
+    \\  --max-cost USD         positive decimal, up to 6 fractional digits (headless)
     \\  --timeout DURATION     process time including idle, e.g. 30s or 5m (headless)
     \\  --hard-limits          stop before the next send; cancel on timeout (headless)
     \\  --heartbeat DURATION   report quiet active turns (1s to 1h, headless)
     \\  --handoff DIR          export stopped turns here (default: session's handoff/)
     \\  --no-handoff           disable automatic headless exports
-    \\  --handoff-note | --no-handoff-note  request a note at a soft limit (default off)
+    \\  --handoff-note | --no-handoff-note  ask for a note at a soft limit (off)
     \\  --resume [SESSION]     resume a session; without one, pick it from a list
     \\  -c, --continue         resume the newest session of this directory
-    \\  --fork                 with --resume SID or -c, copy history into a new session
+    \\  --fork                 with --resume SID or -c, copy history to a new session
     \\                         Both sessions edit the same files.
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
     \\  --session-id ID        choose a new session's id (letters, digits, - and _)
@@ -288,11 +288,11 @@ const chat_options =
     \\  --base-url URL  --api-key-env NAME  --extra-headers JSON
     \\  --transport auto|ws|sse  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\  --store | --no-store  --context-window N
-    \\  --context-budget VALUE soft budget: 0 disables it, a token count, or a fraction
+    \\  --context-budget VALUE soft budget: 0 (off), a token count, or a fraction
     \\                         like 0.5 (a fraction needs a known window; a token
     \\                         count cannot exceed it)
     \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
-    \\  --theme NAME           TUI theme: auto (default; main or dawn after the terminal's
+    \\  --theme NAME           TUI theme: auto (default; main or dawn based on the
     \\                         background), main, moon, dawn, mist, or a user theme
     \\                         saved as ~/.config/hanu/themes/NAME.json
     \\
@@ -354,7 +354,8 @@ const status_help =
     \\Options
     \\  --model ID  --effort LEVEL (alias --reasoning-effort)  --api-key-env NAME
     \\  --base-url URL  --transport auto|ws|sse  --extra-headers JSON
-    \\  --context-window N  --context-budget VALUE  --theme NAME  --rsi-mode off|manual
+    \\  --context-window N  --context-budget VALUE  --theme NAME
+    \\  --rsi-mode off|manual
     \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\

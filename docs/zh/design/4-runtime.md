@@ -12,6 +12,8 @@ Worker 向 `Mail`（`runtime/queue.zig`）投递事件。只有运行时 owner �
 
 创建或恢复会话时，按路由和角色只解析一份提示词快照，优先级为临时 `--prompt-overlay` → 项目绑定 → 全局绑定 → 基线，不叠加。固定基线会阻断继承；生效绑定损坏时警告并回退至基线，不再尝试全局绑定。显式指定的规则无效则启动失败。`rsi.mode=off` 时跳过绑定读取，拒绝显式覆盖。运行中的轮次、重试及工具调用后的续发都不重读绑定。
 
+启动时通过 `Options.rsi_mode` 传入解析后的模式（默认 `manual`）。若 `rsiEnabled()` 为假，TUI 立即拒绝 `/fb` 并显示本地化提示，不打开选择器，也不将目标请求入队。即使直接调用 `feedbackTargets`，也只返回空列表。
+
 模型 ID 改变时，owner 在**视图锁外**调用 `prepareSelection`，复用本次运行的 `AGENTS.md` 快照并解析新指令与哈希。失败时保留当前选择。锁内由 `installPrepared` 一次性发布 ID、推理强度、价格、窗口、软预算、输出上限及提示词快照，不做 I/O。解锁后 `finishSelection` 释放临时存储、输出警告并尽力写入路由信息。`Budget.configured` 保留实测计数。ID 不变时只更新推理强度，不热加载磁盘修改。确认选择不发送请求，不追加日志记录，也不改变会话 ID、head、任务、重试策略或历史费用。导航时保留选择，照常重置连接。[WS 重放](3-dataplanes.md#replay-and-segment-boundaries)在发送时决定。
 
 <a id="headless-turns"></a>

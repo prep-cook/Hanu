@@ -12,7 +12,7 @@
 | L0 `prompt_overlay` / L3 `config/prompt_overlay` | 临时 `--prompt-overlay FILE` / 规则数 / 规则正文 / `evidence_refs` | 原始文件 `<= 8 KiB`（`8,192 B`）、规则正文硬上限 `<= 8 KiB`（超过 `2 KiB` 发出建议警告）、最多 `64` 条规则（`id` `1`–`128 B` 唯一）、最多 `64` 条 `evidence_refs`（每条 `<= 128 B`） | 以 `O_NOFOLLOW \| O_NONBLOCK` 打开，拒绝 `..`、末端及逃逸符号链接、非普通文件、大小或 ctime 竞争、未知或重复键（如 `core_mode`）、控制字节以及版本或角色不匹配；以 `start_error` 明确中止启动，绝不回退到基线。 |
 | L0/L1 `model_profile` | `memory.json` | 编码后 `256 KiB`，`256` 条 | 替换前校验，ID 唯一且有序。全局作用域需要两个不同的支持项目键。 |
 | L1 `store/model_profile` | `history.jsonl` 分段 / 带校验和的记录 | `16 MiB` / `8 KiB` | 持历史锁轮转。切换绑定前拒绝过大事件。 |
-| L3 `model_rsi_cmd` | 发布规则文件 / 评估回执 | `8 KiB` / `1 MiB` | 非阻塞打开普通文件，使用 `O_NOFOLLOW`；拒绝读取期间变化的文件、角色或候选哈希不符以及结论非 `pass` 的回执。 |
+| L3 `model_rsi_cmd` | 发布规则文件 / 评估回执 | `8 KiB` / `1 MiB` | 以 `O_NOFOLLOW` 非阻塞打开普通文件，拒绝读取期间变化的文件。若提供回执，必须[评估通过且证据一致](5.1-config.md#model-memory-and-prompt-profiles)。 |
 | 外部 `tools/rsi_eval` | 用例 `task.md` / 检查超时 / 中性槽位与回执 | `task` `<= 64 KiB` UTF-8 / 检查 `timeout_s` `1`–`600 s`（默认 `30 s`）/ `0700` 槽位与 `0600` 不可变回执 | 拒绝 `..`、逃逸符号链接及未清洗的 `seed_session` 夹具（`credentials`、未结算 `intents`/`pending_bg`、`opaque_blobs`、`private_env` 泄漏）。通过 `0600` 临时文件 + `fsync` + `os.link` 发布回执（冲突时拒绝覆盖）。 |
 | L2 `engine` | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 丢弃预览以预留空间给控制和 worker 退出事件。满时拒绝 Steering 并给出通知。 |
 | L2 `shell` | 用户命令的待发送结果 | `32` | 拒绝下一条命令，不丢弃已有结果。 |
@@ -103,8 +103,10 @@
 - 以 `0700` 创建 `feedback/` 与 `models/<route_key>/` 目录，以 `0600` 创建所有反馈日志、锁文件、`route.json` 及导出文件，并通过 `hanu_ownership` 校验已打开描述符（有效用户所有、普通文件、单一硬链接、`O_NOFOLLOW`）。写入方只获取短时的按日志独立锁 `feedback/<stem>.lock`（绝不获取会话日志锁），在锁下修复残缺 EOF 尾部、遇内部损坏拒绝追加，且仅在 `sync()` 后报告 `saved`。读取方无锁扫描并忽略残缺尾部。
 - 反馈导出对 `private_env` 键名与值、活动凭据、worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，在取消、回退、失败或退出时写入 `unbound`，绝不猜测 `head`。
 - 任务挖掘（`signals.mine`）与隐式组合导出（`signals.exportBundle`）严格以只读、无锁方式运行，绝不获取 `session.jsonl` 写锁，也绝不打开 `blobs/` 或 `credentials`。两者通过树祖先批次哈希链去重分叉与分支前缀，按准确计数排除损坏与未发布记录，将缺失的 token/费用/耗时及缺失或部分 `turn_files` 计数保持为 `null`（绝不填零），绝不从 `incomplete` 轮次推断 `verification` `pass`/`fail` 或 `EffectsUnknown`，并将 `eval`/`rsi` 流量排除在日常汇总与漂移提示之外。
-- [绑定文件的原子重命名](3-dataplanes.md#model-profiles-and-bindings)是唯一生效点。意图恢复不能激活未发布的候选，也不能重复写入已提交事件。固定基线或项目绑定损坏均阻断全局继承。仅改变记忆和观测数据绝不影响提示词或 WS 前缀。
-- `rsi.mode=off` 停止新增反馈、路由映射、轮次结束注解和模型来源元数据，不删除旧数据。显式 `hanu-eval` 在隔离环境中给基线和候选进程传入 `--rsi-mode manual`。
+- `store/private.zig` 仅在读取时重试原子替换引起的 `nlink == 0`，绝不接受多重硬链接文件。无锁扫描 `history.jsonl` 遇轮转时重试，不返回不完整的修订列表。两者各最多尝试四次（耗尽时分别返回 `FileReplaced` / `HistoryChanged`）。
+- [绑定文件的原子重命名](3-dataplanes.md#model-profiles-and-bindings)是唯一生效点。`resolveActive` 加载全局绑定后复查项目。固定基线或项目绑定损坏均阻断继承。恢复时不能激活待发布的候选或重复写入已提交事件。`memory.intent.json` 只能为匹配的已提交快照补写历史，绝不能替换快照。记忆与观测数据不影响提示词或 WS 前缀。
+- 发布时先拒绝过期的 `--base-rev`，再读取两个输入文件，并在锁内复核修订号、来源作用域与哈希。`--receipt` 要求结论为 `pass`、ID 有效、角色匹配。逐一检查所有提供的路由和两侧哈希，包括每个配对中的观测值和预期值。必须提供候选哈希；缺少基线哈希不同于显式 `null`（仅匹配基线）。
+- `rsi.mode=off` 停止新增反馈、路由映射、轮次结束注解和模型来源元数据，不删除旧数据。`/fb` 立即拒绝操作，`feedbackTargets` 返回空列表。显式 `hanu-eval` 在隔离环境中给基线和候选进程传入 `--rsi-mode manual`。
 - 第 3 阶段配对评估将 `--prompt-overlay FILE` 严格限定在单次运行内，绝不改写 `config.json` 或日常绑定。首对评估开始前，`tools/hanu-eval` 冻结计划、叠加规则、任务、选定的配置与模型目录、用例摘要和可执行文件身份。每次运行基线或候选前，若二进制或用例摘要不符，就以 `IncomparableEnvironment` 停止后续评估。可选产物按 `experiment_id` 隔离，绝不复用已有实验目录。
 - 在每次重建的 `0700` 中性槽位与隔离的临时 `XDG_DATA_HOME` 中顺序交替运行基线与候选。通过 `hanu session show seed -f json`（要求 `complete == true`）预校验脱敏 `seed_session` 夹具，核对 `input_digest` 等价性与 `run_purpose == "eval"` / `profile_hash` 来源元数据。若无新发布的模型轮次或缺少 `route_key`，即使运行正常结束也判为 `invalid`（`MissingJournalEvidence`），而非通过。按可比性 → 回归与预算 → 主指标的优先级裁定结果。通过 `os.link` 发布不可变 `0600` 回执，绝不触碰用户会话、`Stats`、工作区或冻结用例目录。
 

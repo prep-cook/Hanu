@@ -5,7 +5,7 @@
 
 `src/model/model_profile.zig` 定义规则清单、绑定、切换意图、记忆与观测快照、带校验和的历史及规则差异（由 `model_profile_test.zig` 测试）。
 
-`src/model/types.zig` 负责 UTF-8 清洗和有界读取的末尾处理，并定义运行时、日志校验和 TUI 回放共用的 `BashHandover` 回执标记。`src/model/user_feedback.zig` 定义仅依赖 `std` 的用户反馈记录、带校验和的封装、折叠规约、`RouteIdentity`/`RouteDescriptor` 与 `TurnEnd`（由 `user_feedback_test.zig` 测试）。`src/model/episode.zig` 定义纯 L0 的 `Episode`、`OutcomeSummary`、`NodeFrictionFacts`、`DerivedSignals`、`EpisodeCost` 与 `DriftSummary` 类型及规约函数（由 `episode_test.zig` 测试）。`src/model/prompt_overlay.zig` 定义严格的第 1 版临时提示词覆盖 schema、兼容性校验与确定性 `profileHash`（由 `prompt_overlay_test.zig` 测试，`prompt.zig` 将覆盖规则插入到 `AGENTS.md` 与 Skills 之前）。`model_test.zig` 测试公开值和提示词，`task_test.zig` 测试任务解析和折叠。依赖私有辅助函数的测试保留在实现文件中。
+`src/model/types.zig` 定义项目键、路由键与规则哈希共用的 64 位小写十六进制检查 `BlobHash.validHex`，负责 UTF-8 清洗和有界读取的末尾处理，并定义运行时、日志校验和 TUI 回放共用的 `BashHandover` 回执标记。`src/model/user_feedback.zig` 定义仅依赖 `std` 的用户反馈记录、带校验和的封装、折叠规约、`RouteIdentity`/`RouteDescriptor` 与 `TurnEnd`（由 `user_feedback_test.zig` 测试）。`src/model/episode.zig` 定义纯 L0 的 `Episode`、`OutcomeSummary`、`NodeFrictionFacts`、`DerivedSignals`、`EpisodeCost` 与 `DriftSummary` 类型及规约函数（由 `episode_test.zig` 测试）。`src/model/prompt_overlay.zig` 定义严格的第 1 版临时提示词覆盖 schema、兼容性校验与确定性 `profileHash`（由 `prompt_overlay_test.zig` 测试，`prompt.zig` 将覆盖规则插入到 `AGENTS.md` 与 Skills 之前）。`model_test.zig` 测试公开值和提示词，`task_test.zig` 测试任务解析和折叠。依赖私有辅助函数的测试保留在实现文件中。
 
 `src/provider` 内部按职责拆分：
 
@@ -19,8 +19,9 @@
 - `connection.zig` 通过 `Context` 借用启动目录、环境变量、命令行参数和 I/O。它核对配置页的模型目录和凭据绑定，准备写入，并报告已替换的文件。
 - `launch_model.zig` 为启动和运行时的模型选择提供服务商显示名称和启动计价规则，不依赖前端。`output_test.zig` 在两种构建中测试 CLI 输出。
 - `setup.zig` 判断启动时是否打开设置向导，填入初始选项，请求模型列表，核对下次启动的配置，并通过 `settings.zig` 保存。
-- `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。`feedback_cmd.zig` 通过 `hanu_runtime` 实现 `hanu feedback add|list|show|resolve|export|mine`（含 `export --include-implicit`，不导入 `hanu_store`），并从解析出的配置与凭据提供挖掘和导出脱敏密钥。`feedback_cmd_test.zig` 通过 CLI 解析器与运行时测试这些命令。
-- `objects.zig` 将双词模型操作分派给 `model_rsi_cmd.zig`，后者通过 `hanu_runtime.profiles` 读写。`feedback_cmd.zig` 共享 RSI 开关检查和脱敏输入。`model_rsi_cmd_test.zig`、`cli_test.zig` 和 `main_test.zig` 覆盖解析、离线访问与启动拦截。
+- `cli.zig` 定义命令名、输出列、`--note` 的适用范围以及各命令的选项重复规则（仅 `model memory add` 可重复 `--ref`）。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。`cli_test.zig` 校验语法与每页的 80 列上限。
+- `objects.zig` 分派对象命令，为 `feedback_cmd.zig` 和 `model_rsi_cmd.zig` 提供共用的 `rsiEnabled`、`openDataRootOptional` 与 `collectRedactSecrets`。两个模块都通过 `hanu_runtime` 访问存储，不导入 `hanu_store`。
+- `feedback_cmd.zig` 实现 `hanu feedback add|list|show|resolve|export|mine`（含 `export --include-implicit`）。`model_rsi_cmd.zig` 通过 `hanu_runtime.profiles` 处理离线记忆与提示词操作，在打开输入文件前检查 `--base-rev`，并核对回执中的所有副本。`feedback_cmd_test.zig`、`model_rsi_cmd_test.zig` 和 `main_test.zig` 覆盖命令处理、离线访问与启动拦截。
 - `main.zig` 分派命令。`launch.zig` 检查启动目录、解析 `data_root`、`project_key`、`base_url` 与 `run_purpose`、在角色和 `rsi.mode` 解析之后与创建会话/分叉/请求网关之前加载并校验临时 `--prompt-overlay FILE`、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
 
 `src/config/` 内部按职责拆分：
@@ -37,14 +38,15 @@
 - `session.zig` 管理写入方、轮次守卫和提交。`metadata.zig` 校验发布元数据并规划待处理任务。`background_history.zig` 索引任务来源与结算记录。
 - `journal.zig` 按 16 KiB 分块读取 JSONL，校验哈希与标注（`turn_files` 与 `turn_end`），并为恢复和热分叉重放日志。`files.zig` 负责有界读取、文件身份和原子替换。`call_files.zig` 为可转入后台的调用隔离编辑文件。`archives.zig` 打开、创建、复制和回收归档，交接时重命名已固定的溢出文件。
 - `scan.zig` 遍历会话、流式校验批次并抢救损坏日志。`inventory.zig` 管理会话名、列表和加锁删除。`report.zig` 生成导出、`/export` 文件和运行交接报告；`handoff.zig` 单独负责运行中的任务交接。`handoff_test.zig` 通过任务 CLI 测试分页和准入限制。
-- `model_profile.zig` 负责私有快照、不可变规则目录、原子绑定切换、意图恢复和历史日志。`model_profile_test.zig` 覆盖存储与并发编辑。
+- `private.zig` 为反馈和模型存储提供共用的所有权校验与打开操作、原子替换后的读取重试、锁、分段枚举、轮转和追加。
+- `model_profile.zig` 负责快照、不可变规则目录、原子绑定切换、绑定意图和 `memory.intent.json` 恢复、`resolveActive` 项目复查及历史扫描重试。`model_profile_test.zig` 覆盖存储与并发编辑。
 - `feedback.zig` 负责通过 `0700`/`0600` 权限与所有权校验的只追加反馈日志（`feedback/<stem>.jsonl`，16 MiB 轮转与独立 `<stem>.lock`）、一次写入的 `models/<route_key>/route.json`、带证据核验的无锁查询以及有界脱敏显式导出（由 `feedback_test.zig` 测试）。
 - `signals.zig` 负责无锁只读的任务片段重建、树祖先分叉去重、分层挖掘、按路由的指纹漂移汇总以及脱敏的 `--include-implicit` 组合导出（由 `signals_test.zig` 测试）。
 - `stats.zig` 管理每日缓存，按时间范围汇总用量。仅在没有 `meta.json` 时，合法的零字节日志才表示会话尚未开始。发布后日志被清空则计为不可读，分叉会话也一样。`src/runtime/engine.zig` 导出清单、统计、反馈与信号接口。L3 提供私有缓存目录和当前时间。
 
 `src/runtime/` 内的职责：
 
-- `engine.zig` 导出 `profiles`，准备并安装提示词快照。`profile_lifecycle_test.zig` 覆盖创建、恢复、空闲切换、关闭 RSI 和前缀重放。
+- `engine.zig` 导出 `profiles`，通过 `Options.rsi_mode` 控制 RSI，准备并安装提示词快照。禁用时 `feedback.zig` 的 `feedbackTargets` 返回空列表。`profile_lifecycle_test.zig` 覆盖创建、恢复、空闲切换、关闭 RSI 和前缀重放。
 - `engine.zig` 管理运行时状态、初始化、关闭与前端查询，编译期将同级模块的实现绑定到 owner 类型。只有测试构建加载 `engine_test.zig`、`image_test.zig`、`overlay_test.zig` 和 `recovery_test.zig`。
 - `controls.zig` 解析命令、管理 Steering 并协调导航。`turn.zig` 管理前台尝试、工具授权和发布。`queue.zig` 是唯一邮箱。
 - `shell.zig` 执行用户输入的命令，并保存结果，直到有消息将其发送。`shell_test.zig` 仅在测试构建中加载。
@@ -69,7 +71,7 @@
 - `markdown.zig` 在折行时保留回答中的完整路径。`panel_io.zig` 处理点击路径和 `/open` 请求。`panel/reader.zig` 保存文件快照，核对新增行，在 `panel/text_viewer.zig` 可搜索的正文旁绘制行号和标记。`app.zig` 在全窗口面板与 `View.ui.pane` 之间移动阅读器。`frame.zig` 绘制两个子窗口时共用一张点击映射表。`opener.zig` 把鼠标坐标换算成窗格内的坐标。
 - `media.zig` 为预览和图片页解码图片。`picture.zig` 按窗口大小缩放图片，绘制半块字符或 Unicode 占位符，并封装 Kitty 命令。`previews.zig` 上传和删除全屏聊天中的图片。`app.zig` 每轮输入循环发送一个数据块。`term.zig` 在交还终端前删除图片。
 - `panel_io.zig` 负责读取会话、预览、用量快照、代理账本和计划。`panel/overlays.zig` 用标签联合体分派面板。`panel/picker.zig` 绘制回退和日志列表。`panel/text_viewer.zig` 和对话记录查看器用 `panel/find.zig` 搜索，`text_viewer.zig` 用 `panel/pager.zig` 读取归档窗口。
-- `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/context.zig` 和 `panel/help.zig` 绘制上下文和帮助面板。`panel/feedback_picker.zig` 绘制 `/fb` 目标选择器与单行说明表单，不导入 `config` 或 `hanu_store`。
+- `panel/sessions_scan.zig` 扫描和过滤会话，不依赖 libvaxis。`panel/sessions.zig` 处理按键、预览和绘制。`panel/progress.zig` 按 ID 跟踪任务。`panel/context.zig` 和 `panel/help.zig` 绘制上下文和帮助面板。RSI 关闭时 `panel_io.zig` 立即拒绝 `/fb`。否则 `panel/feedback_picker.zig` 绘制 `/fb` 目标选择器与单行说明表单，不导入 `config` 或 `hanu_store`。
 - `panel/model.zig` 绘制模型和推理强度表单，处理按键。`panel_io.zig` 在视图锁外读取目录并提交选择的副本。
 - `panel/connection.zig` 把模型选择器和隐藏输入字段用于配置页。`panel/connection_view.zig` 绘制表单、确认页和重启选项。
 - `panel/settings.zig` 负责切换和滚动标签页。`panel/status.zig` 显示当前会话。`panel/config.zig` 管理草稿和预览。`panel/hidden.zig` 隐藏输入并清除缓冲区。`panel/config_view.zig` 绘制列表、表单和确认页。`panel/usage.zig` 和 `panel/stats.zig` 共用 `panel/report.zig` 中的表格布局。`panel/stats.zig` 绘制概览和模型视图，并生成当前视图的文本报告。
@@ -77,6 +79,6 @@
 - `panel/status.zig` 定义设置页的显示输入，`panel/report.zig` 管理模型用量行。`region_test.zig` 保存测试终端和回滚历史检查。`panel/config_test.zig` 和 `panel/connection_test.zig` 通过公开接口测试表单。
 - `glyph_guard_test.zig` 检查界面字形和绘制调用。`overlay_guard_test.zig` 检查面板及隐藏输入的借用方式。`i18n.zig` 核对帮助分组的行数，并检查两种中文界面中时间、显示模式和日志来源的用词区别。
 
-`tests/check.sh` 在 `tests/ci/feedback_mine_cli.py` 后运行 `tests/ci/model_profile_cli.py`，通过真实二进制和回环网关验证关闭效果、回执、修订和记忆不改变提示词。`tools/rsi_eval/runner.py` 为评估进程显式开启手动模式（由 `tests/ci/eval_unit.py` 测试）。
+`tests/check.sh` 在 `tests/ci/feedback_mine_cli.py` 后运行 `tests/ci/model_profile_cli.py`，验证关闭效果、修订、记忆不改变提示词及回执矛盾检查，再用 `tools/hanu-eval` 访问回环 SSE 网关生成的不可变 `0600` 回执发布规则。`tools/rsi_eval/runner.py` 为评估进程显式开启手动模式（由 `tests/ci/eval_unit.py` 测试）。
 
 在 Zig 核心之外，`tools/hanu-eval` 封装纯 Python 3 标准库包 `tools/rsi_eval/`（`schema.py`、`sandbox.py`、`runner.py`、`verdict.py`、`cli.py`），用于受控配对 A/B 评估与不可变 `0600` 回执生成，由 `tests/ci/eval_unit.py` 与 `tests/ci/eval_ab.py` 测试覆盖。`tools/rsi_eval/_fs.py` 创建私有目录，并在不跟随符号链接的前提下计算文件与目录树的哈希。

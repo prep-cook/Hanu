@@ -12,6 +12,7 @@
 ├── models/<route_key>/
 │   ├── route.json                 # Immutable write-once reverse map for route_key (no credentials/headers)
 │   ├── memory.json
+│   ├── memory.intent.json
 │   ├── observations.json
 │   ├── history.jsonl
 │   ├── profiles/<profile_hash>/{manifest.json,profile.json}
@@ -67,9 +68,15 @@ The store syncs the final foreground batch and publishes its head in `meta.json`
 
 ### Model profiles and bindings
 
-Under `models/<route_key>/`, keep private directories (`0700`) and files (`0600`). Memory updates atomically replace `memory.json` and log a snapshot digest. `observations.json` is replaceable, derived from local signals. Neither file activates rules. `profiles/<profile_hash>/` is published as an immutable pair: verify manifest, hash, role and base version on load. Each `bindings/<scope>/<role>.json` selects a profile or pins base; scope is the project key or `global`.
+`src/store/private.zig` shares descriptor checks, locks and segmented append between feedback and model storage. Under `models/<route_key>/`, create private directories (`0700`) and regular files (`0600`), check ownership and do not follow symlinks. Multiple hard links are unsafe. An atomic replacement can unlink a file between open and stat (`nlink == 0`): only readers reopen by name, with at most four attempts. A missing path remains `FileNotFound`.
+
+`profiles/<profile_hash>/` is published as an immutable pair: verify manifest, hash, role and base version on load. Each `bindings/<scope>/<role>.json` selects a profile or pins base; scope is the project key or `global`. Only absence allows inheritance. After loading a global binding, `resolveActive` checks the project again and retries if a local binding appeared, so it cannot skip a concurrent base pin. A broken binding or repeated churn yields base with a warning, not global.
 
 Writers lock the target, then any inherited global source, then history, never a session. Promotion checks the effective revision, scope and hash under lock. Persist the switch intent, atomically rename the binding **to activate**, append the checksummed event to `history.jsonl`, then clear the intent. Readers use only the binding. On the next write, discard an uncommitted intent; if the binding matches its `op_id` and contents, complete the history append idempotently before clearing it. Revert creates a new local revision rather than truncating history.
+
+Lock-free history readers compare the number and highest sequence of sealed segments before and after scanning. If either changes, or the listed active `history.jsonl` disappears during rotation, restart the scan (four attempts, then `HistoryChanged`). Creating the active file alone is not a rotation.
+
+Under `memory.lock`, write `memory.intent.json` with the new snapshot digest, atomically replace `memory.json` **to commit**, append the history event and clear the intent. Before the next edit, finish the append idempotently only if the on-disk bytes match the digest. Discard an intent for a missing or different snapshot; never replay it into `memory.json`. `observations.json` is replaceable, derived from local signals. Neither snapshot activates rules.
 
 ### Read-only episode mining and implicit bundle export
 

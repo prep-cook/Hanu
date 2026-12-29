@@ -3,9 +3,9 @@ const std = @import("std");
 const config = @import("config");
 const runtime = @import("hanu_runtime");
 const cli = @import("cli.zig");
-const feedback = @import("feedback_cmd.zig");
+const objects = @import("objects.zig");
 const output = @import("output.zig");
-const Context = @import("objects.zig").Context;
+const Context = objects.Context;
 const profiles = runtime.profiles;
 const schema = profiles.schema;
 const uf = runtime.feedback.uf;
@@ -35,7 +35,7 @@ fn routeKey(cx: Context, args: cli.Args) !Text {
 }
 
 pub fn run(cx: Context, args: cli.Args, c: cli.Command) !u8 {
-    if (!try feedback.rsiEnabled(cx, args)) return 1;
+    if (!try objects.rsiEnabled(cx, args)) return 1;
     const a = cx.arena;
     const io = cx.io;
     const project = try config.projectKey(a, io, cx.project);
@@ -45,7 +45,7 @@ pub fn run(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const route = if (c == .model_list) "" else try routeKey(cx, args);
     // Inspection of a fresh installation must not create the data root.
     const root = switch (c) {
-        .model_list, .model_memory_show, .model_prompt_show, .model_prompt_diff => try feedback.openDataRootOptional(cx),
+        .model_list, .model_memory_show, .model_prompt_show, .model_prompt_diff => try objects.openDataRootOptional(cx),
         else => try runtime.feedback.openDataRoot(io, try config.dataRoot(a, cx.env) orelse return error.MissingDataHome, true),
     };
     defer if (root) |dir| dir.close(io);
@@ -72,7 +72,7 @@ pub fn run(cx: Context, args: cli.Args, c: cli.Command) !u8 {
             try cx.out.print("{s}: {s} ({d} entries)\n", .{ id, if (c == .model_memory_obsolete) "obsolete" else "active", memory.entries.len });
         },
         .model_memory_rebuild => {
-            const obs = try profiles.rebuildObservations(cx.gpa, a, io, root.?, route, try feedback.collectRedactSecrets(a, cx));
+            const obs = try profiles.rebuildObservations(cx.gpa, a, io, root.?, route, try objects.collectRedactSecrets(cx));
             try writeJson(cx, obs);
         },
         .model_prompt_show => {
@@ -107,41 +107,50 @@ pub fn run(cx: Context, args: cli.Args, c: cli.Command) !u8 {
                 }
             }
         },
-        .model_prompt_promote => {
-            // Freeze the effective baseline before reading any candidate files.
-            // The store rechecks it under both target and inherited-source locks.
-            const active = try profiles.resolveActive(cx.gpa, a, io, root.?, route, if (args.global) null else &project, role);
-            if (active.warning != null) return error.InvalidBinding;
-            const ov = try config.prompt_overlay.load(a, io, cx.project, args.targets[1], role);
-            const binding = try profiles.promote(cx.gpa, a, io, root.?, .{
-                .route_key = route,
-                .scope = scope,
-                .role = role,
-                .overlay = ov,
-                .expected_rev = args.base_rev orelse if (active.binding) |b| b.rev else 0,
-                .expected_scope = if (active.binding) |b| b.scope else null,
-                .expected_profile_hash = if (active.binding) |b| b.profile_hash else null,
-                .receipt_id = if (args.receipt) |path| try receiptId(cx, path, route, if (active.binding) |b| b.profile_hash else null, ov) else null,
-                .note = args.fb_note,
-            });
+        .model_prompt_promote, .model_prompt_pin_base, .model_prompt_revert => {
+            const binding = try mutatePrompt(cx, root.?, args, .{ .route_key = route, .scope = scope, .role = role, .note = args.fb_note });
             try writeJson(cx, binding);
         },
-        .model_prompt_pin_base => try writeJson(cx, try profiles.pinBase(cx.gpa, a, io, root.?, .{
-            .route_key = route,
-            .scope = scope,
-            .role = role,
-            .note = args.fb_note,
-        })),
-        .model_prompt_revert => try writeJson(cx, try profiles.revert(cx.gpa, a, io, root.?, .{
-            .route_key = route,
-            .scope = scope,
-            .role = role,
-            .target_rev = args.revisions[0],
-            .note = args.fb_note,
-        })),
         else => unreachable,
     }
     return 0;
+}
+
+fn mutatePrompt(cx: Context, root: Io.Dir, args: cli.Args, target: profiles.PinBaseRequest) !profiles.SwitchReceipt {
+    const a = cx.arena;
+    const io = cx.io;
+    switch (args.command.?) {
+        .model_prompt_pin_base => return profiles.pinBase(cx.gpa, a, io, root, target),
+        .model_prompt_revert => return profiles.revert(cx.gpa, a, io, root, .{
+            .route_key = target.route_key,
+            .scope = target.scope,
+            .role = target.role,
+            .note = target.note,
+            .target_rev = args.revisions[0],
+        }),
+        .model_prompt_promote => {},
+        else => unreachable,
+    }
+
+    // Freeze one effective baseline before opening either input. The store
+    // rechecks all three coordinates under the target and source locks.
+    const active = try profiles.resolveActive(cx.gpa, a, io, root, target.route_key, if (args.global) null else target.scope, target.role);
+    if (active.warning != null) return error.InvalidBinding;
+    const observed_rev = if (active.binding) |b| b.rev else 0;
+    if (args.base_rev) |rev| if (rev != observed_rev) return error.StaleBaseline;
+    const baseline_hash = if (active.binding) |b| b.profile_hash else null;
+    const ov = try config.prompt_overlay.load(a, io, cx.project, args.targets[1], target.role);
+    return profiles.promote(cx.gpa, a, io, root, .{
+        .route_key = target.route_key,
+        .scope = target.scope,
+        .role = target.role,
+        .note = target.note,
+        .overlay = ov,
+        .expected_rev = observed_rev,
+        .expected_scope = if (active.binding) |b| b.scope else null,
+        .expected_profile_hash = baseline_hash,
+        .receipt_id = if (args.receipt) |path| try receiptId(cx, path, target.route_key, baseline_hash, ov) else null,
+    });
 }
 
 fn writeJson(cx: Context, value: anytype) !void {
@@ -255,38 +264,56 @@ fn receiptId(cx: Context, path: Text, route: Text, expected_baseline_hash: ?Text
     if (try receiptField(doc, &.{"route_key"})) |rk| {
         if (!eql(u8, rk, route)) return error.InvalidReceipt;
     }
+    const hash = try config.prompt_overlay.profileHash(cx.arena, ov);
+    var baseline: ReceiptHash = .{ .expected = expected_baseline_hash };
+    var candidate: ReceiptHash = .{ .expected = &hash };
+    try baseline.checkSummary(doc, "baseline");
+    try candidate.checkSummary(doc, "candidate");
     if (try receiptValue(doc, &.{"pairs"})) |pairs| {
         if (pairs != .array) return error.InvalidReceipt;
         for (pairs.array.items) |pair| {
-            for ([_]Text{ "baseline", "candidate" }) |arm| {
-                if (try receiptField(pair, &.{ arm, "route_key" })) |rk| {
-                    if (!eql(u8, rk, route)) return error.InvalidReceipt;
-                }
-            }
+            try baseline.checkPair(pair, "baseline", route);
+            try candidate.checkPair(pair, "candidate", route);
         }
     }
-    for ([_][]const Text{ &.{ "digests", "baseline_profile_hash" }, &.{ "plan", "baseline", "profile_hash" } }) |keys| {
-        if (try receiptValue(doc, keys)) |val| {
-            switch (val) {
-                .null => if (expected_baseline_hash != null) return error.InvalidReceipt,
-                .string => |s| if (!eql(u8, s, expected_baseline_hash orelse return error.InvalidReceipt)) return error.InvalidReceipt,
-                else => return error.InvalidReceipt,
-            }
-        }
-    }
-    // A full hanu-eval receipt carries two copies. Never accept disagreement.
-    const hash = try config.prompt_overlay.profileHash(cx.arena, ov);
-    var matched = false;
-    for ([_][]const Text{ &.{ "digests", "candidate_profile_hash" }, &.{ "plan", "candidate", "profile_hash" }, &.{"candidate_profile_hash"}, &.{ "candidate", "profile_hash" } }) |keys| {
-        if (try receiptField(doc, keys)) |value| {
-            if (!eql(u8, value, &hash)) return error.InvalidReceipt;
-            matched = true;
-        }
-    }
-    const id = try receiptField(doc, &.{"receipt_id"}) orelse try receiptField(doc, &.{"experiment_id"}) orelse return error.InvalidReceipt;
-    if (!matched or !uf.validId(id)) return error.InvalidReceipt;
-    return id;
+    if (!candidate.present) return error.InvalidReceipt;
+    const receipt = try receiptField(doc, &.{"receipt_id"});
+    const experiment = try receiptField(doc, &.{"experiment_id"});
+    if (receipt) |id| if (!uf.validId(id)) return error.InvalidReceipt;
+    if (experiment) |id| if (!uf.validId(id)) return error.InvalidReceipt;
+    return receipt orelse experiment orelse error.InvalidReceipt;
 }
+
+// Compact receipts may omit copies. An explicit JSON null is a claim that
+// the arm used base, not an absent key. Never stop at the first match.
+const ReceiptHash = struct {
+    expected: ?Text,
+    present: bool = false,
+
+    fn check(self: *ReceiptHash, doc: std.json.Value, keys: []const Text) !void {
+        const value = try receiptValue(doc, keys) orelse return;
+        if (self.expected) |hash| {
+            if (value != .string or !eql(u8, value.string, hash)) return error.InvalidReceipt;
+        } else if (value != .null) return error.InvalidReceipt;
+        self.present = true;
+    }
+
+    fn checkSummary(self: *ReceiptHash, doc: std.json.Value, comptime arm: Text) !void {
+        const key = arm ++ "_profile_hash";
+        try self.check(doc, &.{ "digests", key });
+        try self.check(doc, &.{ "plan", arm, "profile_hash" });
+        try self.check(doc, &.{key});
+        try self.check(doc, &.{ arm, "profile_hash" });
+    }
+
+    fn checkPair(self: *ReceiptHash, pair: std.json.Value, arm: Text, route: Text) !void {
+        if (try receiptField(pair, &.{ arm, "route_key" })) |rk| {
+            if (!eql(u8, rk, route)) return error.InvalidReceipt;
+        }
+        try self.check(pair, &.{ arm, "profile_hash" });
+        try self.check(pair, &.{ arm, "expected_profile_hash" });
+    }
+};
 
 fn receiptValue(doc: std.json.Value, keys: []const Text) !?std.json.Value {
     var value = doc;

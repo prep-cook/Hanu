@@ -58,6 +58,63 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
     };
 }
 
+pub fn rsiEnabled(cx: Context, args: cli.Args) !bool {
+    if (try config.rsiMode(cx.arena, cx.io, cx.project, cx.env, args.flags) != .off) return true;
+    try cx.err.writeAll("error: RsiDisabled: RSI is disabled (rsi.mode = off); pass --rsi-mode manual, set HANU_RSI_MODE=manual, or run 'hanu config set rsi.mode manual'\n");
+    return false;
+}
+
+pub fn openDataRootOptional(cx: Context) !?Io.Dir {
+    const path = try config.dataRoot(cx.arena, cx.env) orelse return error.MissingDataHome;
+    return runtime.feedback.openDataRoot(cx.io, path, false) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
+}
+
+fn collectSettingsSecrets(a: A, cfg: *const config.schema.Settings, secrets: *runtime.feedback.RedactSecrets) !void {
+    var headers: std.ArrayList(Text) = .empty;
+    for (cfg.extra_headers) |h| {
+        if (h.value.len != 0) try headers.append(a, h.value);
+    }
+    for (cfg.providers.entries.values()) |provider| {
+        for (provider.extra_headers) |h| {
+            if (h.value.len != 0) try headers.append(a, h.value);
+        }
+    }
+    secrets.extra_header_values = headers.items;
+    // Includes every provider's api_key_env; the redactor resolves values via secrets.env.
+    secrets.private_env_names = try cfg.credentialNames(a, secrets.private_env_names);
+}
+
+pub fn collectRedactSecrets(cx: Context) !runtime.feedback.RedactSecrets {
+    const a = cx.arena;
+    var names: std.ArrayList(Text) = .empty;
+    try names.appendSlice(a, &.{ "HANU_API_KEY", "HANU_WORKER_KEY", "HANU_EXTRA_HEADERS", config.schema.default_aa_env });
+    for ([_]Text{ "HANU_API_KEY_ENV", "HANU_WORKER_API_KEY_ENV", "HANU_AA_API_KEY_ENV" }) |indirect| {
+        if (cx.env.get(indirect)) |name| if (name.len != 0) try names.append(a, name);
+    }
+    var secrets: runtime.feedback.RedactSecrets = .{ .private_env_names = names.items, .env = cx.env };
+
+    // Resolve offline. A missing credential or unrelated invalid setting must not prevent export.
+    const resolved_gw = config.gateway(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .run }, true) catch
+        config.gateway(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models }, true) catch null;
+    if (resolved_gw) |*gw| {
+        var values: std.ArrayList(Text) = .empty;
+        if (gw.credential.key.len != 0) try values.append(a, gw.credential.key);
+        if (gw.aa_key.len != 0) try values.append(a, gw.aa_key);
+        if (gw.worker) |w| switch (w) {
+            .delegated => |k| if (k.len != 0) try values.append(a, k),
+            else => {},
+        } else |_| {}
+        secrets.secret_values = values.items;
+        try collectSettingsSecrets(a, &gw.cfg.settings, &secrets);
+    } else if (config.resolve(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models }) catch null) |cfg| {
+        try collectSettingsSecrets(a, &cfg.settings, &secrets);
+    }
+    return secrets;
+}
+
 /// Column names for this output: -c, else the table defaults, else every column.
 fn chosen(args: cli.Args, c: cli.Command) []const Text {
     const s = cli.spec(c);

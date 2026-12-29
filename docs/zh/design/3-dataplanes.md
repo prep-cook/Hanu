@@ -14,6 +14,7 @@
 ├── models/<route_key>/
 │   ├── route.json                 # 一次写入的 route_key 可读反向映射（不含凭据和请求头）
 │   ├── memory.json
+│   ├── memory.intent.json
 │   ├── observations.json
 │   ├── history.jsonl
 │   ├── profiles/<profile_hash>/{manifest.json,profile.json}
@@ -73,9 +74,15 @@
 <a id="model-profiles-and-bindings"></a>
 ### 模型规则与绑定
 
-`models/<route_key>/` 下使用私有目录（`0700`）和文件（`0600`）。编辑记忆时原子替换 `memory.json` 并记录快照摘要。`observations.json` 由本地信号推导，可重新生成。两者都不会激活规则。`profiles/<profile_hash>/` 中的两个文件作为不可变整体发布，加载时校验清单、哈希、角色和基线版本。每个 `bindings/<scope>/<role>.json` 选用一份规则或固定基线；作用域为项目键或 `global`。
+反馈和模型存储共用 `src/store/private.zig` 的描述符校验、锁和分段追加逻辑。`models/<route_key>/` 下创建私有目录（`0700`）和普通文件（`0600`），校验所有权，不跟随符号链接。拒绝多重硬链接。若原子替换在打开和取文件状态之间移除了旧文件的链接（`nlink == 0`），仅允许读取方按原名重开，总共最多尝试四次。路径确实不存在时仍返回 `FileNotFound`。
+
+`profiles/<profile_hash>/` 中的两个文件作为不可变整体发布，加载时校验清单、哈希、角色和基线版本。每个 `bindings/<scope>/<role>.json` 选用一份规则或固定基线；作用域为项目键或 `global`。仅当项目绑定不存在时才允许继承。`resolveActive` 加载全局绑定后再次检查项目，若已有本地绑定则重试，避免漏掉并发写入的基线固定操作。绑定损坏或持续变动时警告并使用基线，不选用全局规则。
 
 写入方按目标绑定、继承的全局来源（如有）、历史日志的顺序加锁，不锁会话。发布时在锁内复核实际生效的修订号、作用域和哈希。先持久化切换意图，再**原子重命名绑定文件使其生效**，向 `history.jsonl` 追加带校验和的事件，最后清除意图。读取方只看绑定。下次写入时丢弃未提交的意图；若当前绑定的 `op_id` 和内容与意图一致，则幂等补写历史后再清除意图。回退分配新的本地修订号，不截断历史。
+
+无锁读取历史时，扫描前后比较已封存分段的数量和最大序号。若任一值发生变化，或已列出的活动文件 `history.jsonl` 在轮转时消失，则重新扫描（总共最多尝试四次，之后返回 `HistoryChanged`）。仅创建活动文件不算轮转。
+
+持有 `memory.lock` 时，先将新快照摘要写入 `memory.intent.json`，再**原子替换 `memory.json` 以提交**，随后追加历史事件并清除意图。下次编辑前，仅在磁盘字节与摘要相符时幂等补写历史。快照缺失或不同则丢弃意图，绝不将其重放到 `memory.json`。`observations.json` 由本地信号推导，可重新生成。两种快照都不会激活规则。
 
 <a id="read-only-episode-mining-and-implicit-bundle-export"></a>
 ### 只读任务挖掘与隐式组合导出

@@ -78,6 +78,8 @@ At agent start or resume, search upward from `start_dir` through the nearest dir
 
 Phase 4 separates three identities. `profile_hash` names immutable rules; `effective_prompt_hash` covers the actual assembled instructions; `rev` orders activations within one `(route_key, scope, role)`. A new revision may reuse old content. An empty profile has an identity but produces the same bytes as base. `model_profile.diffOverlays` compares IDs, text and relative order, not evidence.
 
+`BlobHash.validHex` accepts exactly 64 lowercase hexadecimal characters. `model_profile.validHash` and the feedback store’s project and route key validators share this check. A base binding has no `profile_hash`; it is distinct from an empty profile.
+
 `MemorySnapshot` holds scoped hypotheses and supporting or contrary evidence. `ObservationsSnapshot` holds rebuildable counts and coverage. Neither is prompt input or routing policy. Only an explicit binding selects a stored profile; [RSI off](5.1-config.md#model-memory-and-prompt-profiles) ignores all bindings and omits new turn provenance.
 
 When [background tasks](5.1-config.md#background-commands) are available, Advisor advertises `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`, `hanu task ls [--cursor N]` and `hanu task cancel ID` as staging commands in Bash. Background notices, archives and tool outputs never grant user authorization. Each request reports `running: N`. Use `hanu task ls` for omitted notices.

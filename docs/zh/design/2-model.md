@@ -85,6 +85,8 @@ Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。�
 
 第 4 阶段区分三种标识：`profile_hash` 标识不可变的规则内容，`effective_prompt_hash` 覆盖实际组装的指令，`rev` 记录每个 `(route_key, scope, role)` 的激活顺序。新修订可以复用旧内容。空规则配置有自己的标识，但生成的字节与基线相同。`model_profile.diffOverlays` 比较 ID、正文及相对顺序，不比较证据。
 
+`BlobHash.validHex` 只接受恰好 64 个小写十六进制字符。`model_profile.validHash` 与反馈存储的项目键、路由键校验共用此检查。基线绑定没有 `profile_hash`，与空规则配置不同。
+
 `MemorySnapshot` 保存带作用域的假设、支持证据与反例；`ObservationsSnapshot` 保存可重建的计数与覆盖范围。两者都不参与提示词构建或路由决策。只有显式绑定才能选用已存规则；[关闭 RSI](5.1-config.md#model-memory-and-prompt-profiles) 后忽略所有绑定，不再为新轮次记录来源元数据。
 
 当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls [--cursor N]` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。每次请求都报告 `running: N`。用 `hanu task ls` 查看省略的通知。
