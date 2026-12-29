@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -279,342 +280,94 @@ def _build_valid_case(
 
 
 class VerdictPrecedenceTests(unittest.TestCase):
-    def test_rfc_v2_illustrative_pass(self) -> None:
-        # Target: 3 wins, 1 loss, 2 both_pass -> net_wins = 2; Regression: 6 both_pass -> 0 losses.
-        pairs = [
-            _make_pair(0, "ctx-01", "target", "fail", "pass"),
-            _make_pair(1, "ctx-01", "target", "fail", "pass"),
-            _make_pair(2, "ctx-01", "target", "pass", "pass"),
+    def test_compute_verdict(self) -> None:
+        default = verdict.VerdictPolicy(
+            target_cases=("ctx-01",), regression_cases=(), pairs_per_case=1, primary="task_pass",
+            min_target_net_wins=1, max_regression_losses=0, max_total_cost_usd=None, max_total_cost_microusd=None,
+        )
+        gated = replace(default, max_total_cost_usd="1.00", max_total_cost_microusd=1_000_000)
+        regression = replace(default, regression_cases=("keep-01",))
+        prune = replace(regression, primary="prune_prompt_bytes", min_target_net_wins=0, baseline_prompt_bytes=200)
+        across = replace(default, pairs_per_case=2, min_target_net_wins=2)
+        rfc = replace(
+            gated, target_cases=("ctx-01", "ctx-02"), regression_cases=("keep-01", "keep-02"),
+            pairs_per_case=3, min_target_net_wins=2, max_total_cost_usd="2.00", max_total_cost_microusd=2_000_000,
+        )
+        win = _make_pair(0, "ctx-01", "target", "fail", "pass")
+        second_win = _make_pair(1, "ctx-01", "target", "fail", "pass")
+        tie = _make_pair(1, "ctx-01", "target", "pass", "pass")
+        rfc_pairs = [
+            win, second_win, _make_pair(2, "ctx-01", "target", "pass", "pass"),
             _make_pair(3, "ctx-02", "target", "fail", "pass"),
             _make_pair(4, "ctx-02", "target", "pass", "fail"),
             _make_pair(5, "ctx-02", "target", "pass", "pass"),
-            _make_pair(6, "keep-01", "regression", "pass", "pass"),
-            _make_pair(7, "keep-01", "regression", "pass", "pass"),
-            _make_pair(8, "keep-01", "regression", "pass", "pass"),
-            _make_pair(9, "keep-02", "regression", "pass", "pass"),
-            _make_pair(10, "keep-02", "regression", "pass", "pass"),
-            _make_pair(11, "keep-02", "regression", "pass", "pass"),
+            *[_make_pair(i, "keep-01" if i < 9 else "keep-02", "regression", "pass", "pass") for i in range(6, 12)],
         ]
-        res = verdict.compute_verdict(
-            pairs=pairs,
-            target_cases=("ctx-01", "ctx-02"),
-            regression_cases=("keep-01", "keep-02"),
-            pairs_per_case=3,
-            primary="task_pass",
-            min_target_net_wins=2,
-            max_regression_losses=0,
-            max_total_cost_usd="2.00",
-            max_total_cost_microusd=2_000_000,
-        )
-        self.assertEqual(res["verdict"], "pass")
-        self.assertEqual(res["reasons"], ["PrimaryTargetMet"])
-        self.assertEqual(res["aggregates"]["target"]["net_wins"], 2)
-        self.assertEqual(res["aggregates"]["regression"]["loss"], 0)
-        self.assertFalse(res["drift"]["common_backend_unproven"])
-        self.assertEqual(res["costs"]["total_cost_microusd"], 24_000)
-
-    def test_stage2_regression_loss_fails_despite_target_wins(self) -> None:
-        pairs = [
-            _make_pair(0, "ctx-01", "target", "fail", "pass"),
-            _make_pair(1, "ctx-01", "target", "fail", "pass"),
-            _make_pair(2, "keep-01", "regression", "pass", "fail"),
-            _make_pair(3, "keep-01", "regression", "pass", "pass"),
-        ]
-        res = verdict.compute_verdict(
-            pairs=pairs,
-            target_cases=("ctx-01",),
-            regression_cases=("keep-01",),
-            pairs_per_case=2,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd="1.00",
-            max_total_cost_microusd=1_000_000,
-        )
-        self.assertEqual(res["verdict"], "fail")
-        self.assertEqual(res["reasons"], ["RegressionLossThresholdExceeded"])
-
-    def test_stage2_total_cost_budget_exceeded_fails(self) -> None:
-        pairs = [
-            _make_pair(
-                0,
-                "ctx-01",
-                "target",
-                "fail",
-                "pass",
-                base_kw={"cost_total_microusd": 600_000},
-                cand_kw={"cost_total_microusd": 600_000},
-            ),
-        ]
-        res = verdict.compute_verdict(
-            pairs=pairs,
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=1,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd="1.00",
-            max_total_cost_microusd=1_000_000,
-        )
-        self.assertEqual(res["verdict"], "fail")
-        self.assertEqual(res["reasons"], ["TotalCostBudgetExceeded"])
-
-    def test_stage3_missed_primary_target_fails(self) -> None:
-        pairs = [
-            _make_pair(0, "ctx-01", "target", "fail", "pass"),
-            _make_pair(1, "ctx-01", "target", "pass", "pass"),
-        ]
-        res = verdict.compute_verdict(
-            pairs=pairs,
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=2,
-            primary="task_pass",
-            min_target_net_wins=2,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-        )
-        self.assertEqual(res["verdict"], "fail")
-        self.assertEqual(res["reasons"], ["PrimaryTargetMissed"])
-
-    def test_prune_prompt_bytes_pass_and_fail(self) -> None:
-        pairs = [
-            _make_pair(0, "ctx-01", "target", "pass", "pass"),
-            _make_pair(1, "keep-01", "regression", "pass", "pass"),
-        ]
-        ok = verdict.compute_verdict(
-            pairs=pairs,
-            target_cases=("ctx-01",),
-            regression_cases=("keep-01",),
-            pairs_per_case=1,
-            primary="prune_prompt_bytes",
-            min_target_net_wins=0,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-            baseline_prompt_bytes=200,
-            candidate_prompt_bytes=80,
-        )
-        self.assertEqual(ok["verdict"], "pass")
-        self.assertEqual(ok["reasons"], ["PrimaryTargetMet", "PromptBytesReduced"])
-
-        not_smaller = verdict.compute_verdict(
-            pairs=pairs,
-            target_cases=("ctx-01",),
-            regression_cases=("keep-01",),
-            pairs_per_case=1,
-            primary="prune_prompt_bytes",
-            min_target_net_wins=0,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-            baseline_prompt_bytes=200,
-            candidate_prompt_bytes=200,
-        )
-        self.assertEqual(not_smaller["verdict"], "fail")
-        self.assertEqual(not_smaller["reasons"], ["PromptBytesNotReduced"])
-
-    def test_stage1_comparability_preempts_regression_and_primary(self) -> None:
-        # Missing planned pairs (1 of 2 completed) must be inconclusive even with a regression loss.
-        missing_res = verdict.compute_verdict(
-            pairs=[_make_pair(0, "keep-01", "regression", "pass", "fail")],
-            target_cases=("ctx-01",),
-            regression_cases=("keep-01",),
-            pairs_per_case=1,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd="1.00",
-            max_total_cost_microusd=1_000_000,
-        )
-        self.assertEqual(missing_res["verdict"], "inconclusive")
-        self.assertEqual(missing_res["reasons"], ["MissingPlannedPairs"])
-
-        # Invalid pair must preempt regression loss.
+        reg_pairs = [win, second_win, _make_pair(2, "keep-01", "regression", "pass", "fail"),
+                     _make_pair(3, "keep-01", "regression", "pass", "pass")]
+        prune_pairs = [_make_pair(0, "ctx-01", "target", "pass", "pass"),
+                       _make_pair(1, "keep-01", "regression", "pass", "pass")]
         invalid_pairs = [
             _make_pair(0, "ctx-01", "target", "invalid", "pass", base_kw={"invalid_reasons": ["BrokenChecker"]}),
             _make_pair(1, "keep-01", "regression", "pass", "fail"),
         ]
-        inv_res = verdict.compute_verdict(
-            pairs=invalid_pairs,
-            target_cases=("ctx-01",),
-            regression_cases=("keep-01",),
-            pairs_per_case=1,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-        )
-        self.assertEqual(inv_res["verdict"], "inconclusive")
-        self.assertEqual(inv_res["reasons"], ["InvalidPairsPresent"])
+        expensive = {"cost_total_microusd": 600_000}
+        over = _make_pair(0, "ctx-01", "target", "fail", "pass", base_kw=expensive, cand_kw=expensive)
+        unknown = _make_pair(0, "ctx-01", "target", "fail", "pass",
+                             base_kw={"cost_total_microusd": None, "cost_unknown": True})
+        truncated = _make_pair(0, "ctx-01", "target", "fail", "pass", cand_kw={"ledger_truncated": True})
+        fp_b = {"system_fingerprints": ["fp_b"]}
+        missing = {"system_fingerprints": [None]}
+        mixed = _make_pair(0, "ctx-01", "target", "fail", "pass", cand_kw=fp_b)
+        across_pairs = [win, _make_pair(1, "ctx-01", "target", "fail", "pass", base_kw=fp_b, cand_kw=fp_b)]
+        null = _make_pair(0, "ctx-01", "target", "fail", "pass", base_kw=missing, cand_kw=missing)
 
-        # Unknown cost with monetary budget -> UnverifiableMonetaryBudget.
-        unknown_cost_pairs = [
-            _make_pair(
-                0,
-                "ctx-01",
-                "target",
-                "fail",
-                "pass",
-                base_kw={"cost_total_microusd": None, "cost_unknown": True},
-            ),
+        scenarios = [
+            ("rfc_v2_illustrative_pass", rfc, rfc_pairs, "pass", ["PrimaryTargetMet"]),
+            ("regression_despite_target_wins", replace(gated, regression_cases=("keep-01",), pairs_per_case=2),
+             reg_pairs, "fail", ["RegressionLossThresholdExceeded"]),
+            ("total_cost_budget_exceeded", gated, [over], "fail", ["TotalCostBudgetExceeded"]),
+            ("missed_primary_target", across, [win, tie], "fail", ["PrimaryTargetMissed"]),
+            ("prune_prompt_bytes_reduced", replace(prune, candidate_prompt_bytes=80),
+             prune_pairs, "pass", ["PrimaryTargetMet", "PromptBytesReduced"]),
+            ("prune_prompt_bytes_equal", replace(prune, candidate_prompt_bytes=200),
+             prune_pairs, "fail", ["PromptBytesNotReduced"]),
+            ("missing_pair_preempts_regression", replace(gated, regression_cases=("keep-01",)),
+             [_make_pair(0, "keep-01", "regression", "pass", "fail")], "inconclusive", ["MissingPlannedPairs"]),
+            ("invalid_pair_preempts_regression", regression, invalid_pairs, "inconclusive", ["InvalidPairsPresent"]),
+            ("unknown_cost_with_budget", gated, [unknown], "inconclusive", ["UnverifiableMonetaryBudget"]),
+            ("unknown_cost_no_budget", default, [unknown], "pass", ["PrimaryTargetMet"]),
+            ("truncated_ledger", gated, [truncated], "inconclusive", ["UnverifiableMonetaryBudget"]),
+            ("within_pair_drift", default, [mixed], "inconclusive", ["InvalidPairsPresent", "WithinPairProviderDrift"]),
+            ("across_pair_stratify", across, across_pairs, "pass", ["PrimaryTargetMet"]),
+            ("across_pair_strict", replace(across, drift_policy="strict"),
+             across_pairs, "inconclusive", ["IncomparableEnvironment"]),
+            ("null_fingerprints", default, [null], "pass", ["PrimaryTargetMet"]),
         ]
-        uc_res = verdict.compute_verdict(
-            pairs=unknown_cost_pairs,
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=1,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd="1.00",
-            max_total_cost_microusd=1_000_000,
-        )
-        self.assertEqual(uc_res["verdict"], "inconclusive")
-        self.assertEqual(uc_res["reasons"], ["UnverifiableMonetaryBudget"])
-        self.assertIsNone(uc_res["costs"]["total_cost_microusd"])
-
-        # Same unknown cost WITHOUT monetary gate -> allowed to pass.
-        no_gate_res = verdict.compute_verdict(
-            pairs=unknown_cost_pairs,
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=1,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-        )
-        self.assertEqual(no_gate_res["verdict"], "pass")
-
-        # Ledger truncation with monetary gate -> UnverifiableMonetaryBudget.
-        trunc_pairs = [
-            _make_pair(0, "ctx-01", "target", "fail", "pass", cand_kw={"ledger_truncated": True}),
-        ]
-        tr_res = verdict.compute_verdict(
-            pairs=trunc_pairs,
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=1,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd="1.00",
-            max_total_cost_microusd=1_000_000,
-        )
-        self.assertEqual(tr_res["verdict"], "inconclusive")
-        self.assertEqual(tr_res["reasons"], ["UnverifiableMonetaryBudget"])
-
-    def test_drift_within_pair_across_pair_and_null_fingerprints(self) -> None:
-        # Within-pair fingerprint mismatch -> invalid pair + inconclusive WithinPairProviderDrift.
-        drift_pair = _make_pair(
-            0,
-            "ctx-01",
-            "target",
-            "fail",
-            "pass",
-            base_kw={"system_fingerprints": ["fp_a"]},
-            cand_kw={"system_fingerprints": ["fp_b"]},
-        )
-        self.assertEqual(drift_pair["outcome"], "invalid")
-        self.assertTrue(drift_pair["within_pair_drift"])
-        res_wp = verdict.compute_verdict(
-            pairs=[drift_pair],
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=1,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-        )
-        self.assertEqual(res_wp["verdict"], "inconclusive")
-        self.assertIn("WithinPairProviderDrift", res_wp["reasons"])
-        self.assertEqual(res_wp["drift"]["within_pair_drift_pairs"], 1)
-
-        # Across-pair drift: stratify allows pass and reports strata; strict marks inconclusive.
-        across_pairs = [
-            _make_pair(
-                0,
-                "ctx-01",
-                "target",
-                "fail",
-                "pass",
-                base_kw={"system_fingerprints": ["fp_a"]},
-                cand_kw={"system_fingerprints": ["fp_a"]},
-            ),
-            _make_pair(
-                1,
-                "ctx-01",
-                "target",
-                "fail",
-                "pass",
-                base_kw={"system_fingerprints": ["fp_b"]},
-                cand_kw={"system_fingerprints": ["fp_b"]},
-            ),
-        ]
-        res_strat = verdict.compute_verdict(
-            pairs=across_pairs,
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=2,
-            primary="task_pass",
-            min_target_net_wins=2,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-            drift_policy="stratify",
-        )
-        self.assertEqual(res_strat["verdict"], "pass")
-        self.assertTrue(res_strat["drift"]["across_pair_drift"])
-        self.assertEqual(len(res_strat["drift"]["strata"]), 2)
-
-        res_strict = verdict.compute_verdict(
-            pairs=across_pairs,
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=2,
-            primary="task_pass",
-            min_target_net_wins=2,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-            drift_policy="strict",
-        )
-        self.assertEqual(res_strict["verdict"], "inconclusive")
-        self.assertEqual(res_strict["reasons"], ["IncomparableEnvironment"])
-
-        # Null fingerprints on both arms -> common_backend_unproven=True, no false drift.
-        null_fp_pair = _make_pair(
-            0,
-            "ctx-01",
-            "target",
-            "fail",
-            "pass",
-            base_kw={"system_fingerprints": [None]},
-            cand_kw={"system_fingerprints": [None]},
-        )
-        self.assertEqual(null_fp_pair["outcome"], "win")
-        self.assertFalse(null_fp_pair["within_pair_drift"])
-        res_null = verdict.compute_verdict(
-            pairs=[null_fp_pair],
-            target_cases=("ctx-01",),
-            regression_cases=(),
-            pairs_per_case=1,
-            primary="task_pass",
-            min_target_net_wins=1,
-            max_regression_losses=0,
-            max_total_cost_usd=None,
-            max_total_cost_microusd=None,
-        )
-        self.assertEqual(res_null["verdict"], "pass")
-        self.assertTrue(res_null["drift"]["common_backend_unproven"])
-        self.assertEqual(res_null["drift"]["fingerprint_missing_turns"], 2)
+        for name, policy, pairs, expected, reasons in scenarios:
+            with self.subTest(name=name):
+                res = verdict.compute_verdict(pairs=pairs, policy=policy)
+                self.assertEqual(res["verdict"], expected)
+                self.assertEqual(res["reasons"], reasons)
+                if name == "rfc_v2_illustrative_pass":
+                    self.assertEqual(res["aggregates"]["target"]["net_wins"], 2)
+                    self.assertEqual(res["aggregates"]["regression"]["loss"], 0)
+                    self.assertFalse(res["drift"]["common_backend_unproven"])
+                    self.assertEqual(res["costs"]["total_cost_microusd"], 24_000)
+                elif name == "unknown_cost_with_budget":
+                    self.assertIsNone(res["costs"]["total_cost_microusd"])
+                elif name == "within_pair_drift":
+                    self.assertEqual(mixed["outcome"], "invalid")
+                    self.assertTrue(mixed["within_pair_drift"])
+                    self.assertEqual(res["drift"]["within_pair_drift_pairs"], 1)
+                elif name == "across_pair_stratify":
+                    self.assertTrue(res["drift"]["across_pair_drift"])
+                    self.assertEqual(len(res["drift"]["strata"]), 2)
+                elif name == "null_fingerprints":
+                    self.assertEqual(null["outcome"], "win")
+                    self.assertFalse(null["within_pair_drift"])
+                    self.assertTrue(res["drift"]["common_backend_unproven"])
+                    self.assertEqual(res["drift"]["fingerprint_missing_turns"], 2)
 
     def test_classify_pair_input_and_route_key_mismatch(self) -> None:
         bad_input = _make_pair(
@@ -967,7 +720,9 @@ class SandboxAndSeedSanitizationTests(unittest.TestCase):
 
             slot = sandbox.NeutralSlot.under(root / "run")
             slot.reset()
-            key_names = sandbox.stage_slot_config(slot, config_dir=cfg_dir)
+            config = sandbox.freeze_config(cfg_dir, None)
+            sandbox.stage_slot_config(slot, config)
+            key_names = config.key_env_names
             self.assertIn("CUSTOM_KEY", key_names)
             self.assertFalse((slot.xdg_config / "hanu" / "credentials").exists())
             self.assertTrue((slot.xdg_config / "hanu" / "config.json").is_file())
@@ -1227,8 +982,19 @@ def _write_fake_hanu(path: Path, *, mode: str = "fix") -> Path:
             seed_meta = json.loads((seed_journal.parent / "meta.json").read_text())
             start_head = seed_meta["head"]
 
+        if MODE == "observe_inputs":
+            cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "hanu"
+            seen = {{"task": argv[argv.index("-p") + 1]}}
+            for filename in ("config.json", "models.json"):
+                seen[filename] = hashlib.sha256((cfg / filename).read_bytes()).hexdigest()
+            if overlay is not None:
+                seen["overlay"] = hashlib.sha256(Path(overlay).read_bytes()).hexdigest()
+            Path("observed.json").write_text(json.dumps(seen))
+
         profile_hash = None
         if overlay is not None:
+            assert Path(overlay).parent == Path(os.environ["TMPDIR"])
+            assert Path(overlay).stat().st_mode & 0o777 == 0o600
             ov = json.loads(Path(overlay).read_text())
             canon = json.dumps([ov["version"], ov["base_prompt_version"], ov["role"], [[r["id"], r["text"]] for r in ov["rules"]]], separators=(",", ":"), ensure_ascii=False).encode()
             profile_hash = hashlib.sha256(canon).hexdigest()
@@ -1261,21 +1027,34 @@ def _write_fake_hanu(path: Path, *, mode: str = "fix") -> Path:
         }}
         if profile_hash is not None:
             mt["profile_hash"] = profile_hash
+        if MODE == "no_route":
+            mt["route_key"] = ""
         nodes = [{{"id": new_id, "parent_id": start_head, "kind": {{"model_turn": mt}}, "ts_ms": 2000}}]
+        if MODE == "mixed_profile" and overlay is not None:
+            new_id += 1
+            nodes.append({{"id": new_id, "kind": {{"model_turn": dict(mt, profile_hash=None)}}}})
         rec_hash = hashlib.sha256(json.dumps(nodes, separators=(",", ":")).encode()).hexdigest()
         lines.append(json.dumps({{"hash": rec_hash, "nodes": nodes}}, separators=(",", ":")))
         (sdir / "session.jsonl").write_text("\\n".join(lines) + "\\n", encoding="utf-8")
         (sdir / "meta.json").write_text(json.dumps({{"head": new_id, "record_tip": new_id, "unpublished": []}}), encoding="utf-8")
 
-        if MODE == "timeout":
+        journal = sdir / "session.jsonl"
+        if MODE in ("missing_journal", "timeout", "turn_limit", "cost_limit"):
+            journal.unlink()
+        elif MODE == "empty_journal":
+            journal.write_bytes(b"")
+        elif MODE == "seed_only":
+            journal.write_bytes(seed_journal.read_bytes())
+
+        if MODE in ("timeout", "turn_limit", "cost_limit"):
             print(json.dumps({{
                 "result": {{
-                    "schema": 2, "turn": 1, "status": "cancelled", "stop_reason": "timeout",
+                    "schema": 2, "turn": 1, "status": "cancelled", "stop_reason": MODE,
                     "effects_unknown": False, "cost_own": 1000, "cost_children": 0, "cost_total": 1000,
                     "input_tokens": 10, "output_tokens": 5, "cached_tokens": 0, "duration_ms": 100,
                 }}
             }}), flush=True)
-            sys.exit(124)
+            sys.exit(124 if MODE == "timeout" else 3)
 
         cost = 600000 if MODE == "expensive" else 1000
         print(json.dumps({{
@@ -1385,6 +1164,110 @@ class RunnerAndCliTests(unittest.TestCase):
             },
         )
         return fake_hanu, plan_file, cases_dir
+
+    def test_frozen_sources_and_receipt_digests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Change all prompt/config sources after the baseline. No subsequent arm
+            # should use these replacements or derive a receipt from them.
+            checker = textwrap.dedent("""\
+                from pathlib import Path
+                case = Path(__file__).parents[1]
+                root = case.parents[1]
+                for path in (root / 'cfg/config.json', root / 'catalog.json', root / 'cand.json', case / 'task.md'):
+                    path.write_text('changed')
+                raise SystemExit(0 if Path('result.txt').read_text().strip() == 'FIXED' else 1)
+            """)
+            hanu, plan, cases = self._setup_fixture(
+                root, mode="observe_inputs", pairs_per_case=1, include_regression=False, check_code=checker,
+            )
+            cfg = root / "cfg"
+            config = _write_json(cfg / "config.json", {"extra_headers": {"Authorization": "test-secret"}})
+            _write_json(cfg / "models.json", {"ignored": True})
+            models = _write_json(root / "catalog.json", {"version": 1, "models": {}})
+            overlay = schema.load_overlay(root / "cand.json")
+            expected = {
+                "config.json": hashlib.sha256(config.read_bytes()).hexdigest(),
+                "models.json": hashlib.sha256(models.read_bytes()).hexdigest(),
+                "task": (cases / "ctx-01/task.md").read_text(),
+            }
+            out = root / "receipt.json"
+            receipt = runner.run_experiment(plan_path=plan, hanu_bin=hanu, out_path=out, config_dir=cfg,
+                                            models_json=models, artifacts_dir=root / "artifacts")
+            self.assertEqual(receipt["verdict"], "pass")
+            self.assertEqual(config.read_text(), "changed")
+            self.assertNotIn("test-secret", out.read_text())
+            redacted = b'{"extra_headers":{"Authorization":"[REDACTED]"}}'
+            self.assertEqual(receipt["environment"]["config_json_digest"], hashlib.sha256(redacted).hexdigest())
+            self.assertEqual(receipt["environment"]["models_json_digest"], expected["models.json"])
+            self.assertEqual(receipt["digests"]["candidate"], overlay.raw_sha256)
+            self.assertEqual(receipt["digests"]["candidate_profile_hash"], overlay.profile_hash)
+            for arm in ("baseline", "candidate"):
+                art = Path(receipt["pairs"][0][arm]["artifact_dir"])
+                seen = json.loads((art / "worktree/observed.json").read_bytes())
+                self.assertEqual(seen, expected if arm == "baseline" else dict(expected, overlay=overlay.raw_sha256))
+                self.assertFalse((art / "tmp").exists())
+
+    def test_drift_stops_before_next_arm_and_keeps_cost(self) -> None:
+        for target in ("fake-hanu", "cases/ctx-01/checks/verify.py", "cases/ctx-01/initial-state/README.txt"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                checker = f"from pathlib import Path\nPath({str(root / target)!r}).write_bytes(b'changed')\n"
+                hanu, plan, _ = self._setup_fixture(root, pairs_per_case=1, include_regression=False, check_code=checker)
+                original = hashlib.sha256(hanu.read_bytes()).hexdigest()
+                receipt = runner.run_experiment(plan_path=plan, hanu_bin=hanu, out_path=root / "r.json")
+                self.assertEqual(receipt["environment"]["hanu_binary_sha256"], original)
+                self.assertEqual(receipt["verdict"], "inconclusive")
+                self.assertIn("IncomparableEnvironment", receipt["reasons"])
+                self.assertEqual(receipt["pairs"], [])
+                self.assertEqual(receipt["incomplete_attempts"][0]["arm"]["arm"], "baseline")
+                self.assertEqual(receipt["costs"]["known_cost_microusd"], 1000)
+
+    def test_artifact_isolation_and_refusal_to_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hanu, plan, _ = self._setup_fixture(root, pairs_per_case=1, include_regression=False)
+            artifacts = root / "artifacts"
+            args = dict(plan_path=plan, hanu_bin=hanu, artifacts_dir=artifacts)
+            for exp in ("first", "second"):
+                _write_json(plan, dict(json.loads(plan.read_bytes()), experiment_id=exp))
+                rec = runner.run_experiment(**args, out_path=root / f"{exp}.json")
+                dest = artifacts / exp / "ctx-01/pair-00-baseline"
+                self.assertEqual(Path(rec["pairs"][0]["baseline"]["artifact_dir"]), dest)
+                (dest / "sentinel").write_text(exp)
+            before = _tree_sha256(artifacts)
+            with self.assertRaises(FileExistsError):
+                runner.run_experiment(**args, out_path=root / "third.json")
+            self.assertEqual(_tree_sha256(artifacts), before)
+            self.assertFalse((root / "third.json").exists())
+
+    def test_journal_evidence_and_limits(self) -> None:
+        modes = ("missing_journal", "empty_journal", "seed_only", "no_route", "mixed_profile",
+                 "timeout", "turn_limit", "cost_limit")
+        for mode in modes:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                hanu, plan, _ = self._setup_fixture(
+                    root, mode=mode, pairs_per_case=1, include_regression=False, check_code="raise SystemExit(0)",
+                )
+                rec = runner.run_experiment(plan_path=plan, hanu_bin=hanu, out_path=root / "r.json")
+                arm = rec["pairs"][0]["candidate"]
+                self.assertEqual(arm["checks"][0]["status"], "pass")
+                if mode in ("timeout", "turn_limit", "cost_limit"):
+                    self.assertEqual(arm["status"], "fail")
+                    self.assertEqual(arm["failure_reasons"], [f"LimitViolation:{mode}"])
+                    self.assertEqual(arm["invalid_reasons"], [])
+                    self.assertEqual(rec["verdict"], "fail")
+                    continue
+                self.assertEqual(rec["verdict"], "inconclusive")
+                self.assertEqual(arm["status"], "invalid")
+                if mode == "mixed_profile":
+                    self.assertIsNone(arm["profile_hash"])
+                    self.assertIn("MixedProfileHash", arm["invalid_reasons"])
+                    self.assertIn("ProfileHashMismatch", arm["invalid_reasons"])
+                else:
+                    self.assertEqual(arm["published_turns"], 1 if mode == "no_route" else 0)
+                    self.assertIn("MissingJournalEvidence", arm["invalid_reasons"])
 
     def test_paired_pass_alternation_artifacts_and_cli_exits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

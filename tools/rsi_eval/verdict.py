@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import secrets
-from typing import Any
+from typing import Any, Sequence
 
-from .schema import ReceiptExistsError
+from ._fs import mkdir_0700
+from .schema import PlanSpec, ReceiptExistsError
 
 RECEIPT_SCHEMA_VERSION = 1
 
 
-def _unique_non_null(values: list[str | None]) -> set[str]:
-    return {v for v in values if isinstance(v, str) and len(v) > 0}
+def _stratum(baseline: dict[str, Any], candidate: dict[str, Any], field: str) -> tuple[str | None, bool]:
+    observations = {v for arm in (baseline, candidate) for v in arm.get(field) or () if isinstance(v, str) and v}
+    if len(observations) > 1:
+        return "<mixed>", True
+    return next(iter(observations), None), False
 
 
 def classify_pair(
@@ -48,24 +53,9 @@ def classify_pair(
     if base_rk is not None and cand_rk is not None and base_rk != cand_rk:
         invalid_reasons.append("RouteKeyMismatch")
 
-    # Within-pair provider drift:
-    # Flag if either arm observed multiple distinct non-null fingerprints/served models internally,
-    # OR if baseline and candidate both observed non-null differing fingerprints or served models.
-    base_fps = _unique_non_null(list(baseline.get("system_fingerprints") or []))
-    cand_fps = _unique_non_null(list(candidate.get("system_fingerprints") or []))
-    base_models = _unique_non_null(list(baseline.get("served_models") or []))
-    cand_models = _unique_non_null(list(candidate.get("served_models") or []))
-
-    within_pair_drift = False
-    if len(base_fps) > 1 or len(cand_fps) > 1:
-        within_pair_drift = True
-    if base_fps and cand_fps and base_fps != cand_fps:
-        within_pair_drift = True
-    if len(base_models) > 1 or len(cand_models) > 1:
-        within_pair_drift = True
-    if base_models and cand_models and base_models != cand_models:
-        within_pair_drift = True
-
+    stratum_model, model_drift = _stratum(baseline, candidate, "served_models")
+    stratum_fp, fp_drift = _stratum(baseline, candidate, "system_fingerprints")
+    within_pair_drift = model_drift or fp_drift
     if within_pair_drift:
         invalid_reasons.append("WithinPairProviderDrift")
 
@@ -82,16 +72,6 @@ def classify_pair(
             outcome = "both_pass"
         else:
             outcome = "both_fail"
-
-    # Representative stratum key for this pair.
-    all_models = base_models | cand_models
-    all_fps = base_fps | cand_fps
-    if within_pair_drift:
-        stratum_model = "<mixed>" if len(all_models) > 1 else (next(iter(all_models)) if all_models else None)
-        stratum_fp = "<mixed>" if len(all_fps) > 1 else (next(iter(all_fps)) if all_fps else None)
-    else:
-        stratum_model = next(iter(all_models)) if len(all_models) == 1 else None
-        stratum_fp = next(iter(all_fps)) if len(all_fps) == 1 else None
 
     return {
         "pair_index": pair_index,
@@ -131,36 +111,60 @@ def _add_outcome(bucket: dict[str, int], outcome: str) -> None:
     bucket["net_wins"] = bucket["win"] - bucket["loss"]
 
 
+@dataclass(frozen=True)
+class VerdictPolicy:
+    """Only predeclared thresholds, populations and prompt sizes; no paths or raw inputs."""
+
+    target_cases: tuple[str, ...]
+    regression_cases: tuple[str, ...]
+    pairs_per_case: int
+    primary: str
+    min_target_net_wins: int
+    max_regression_losses: int
+    max_total_cost_usd: str | None
+    max_total_cost_microusd: int | None
+    drift_policy: str = "stratify"
+    baseline_prompt_bytes: int | None = None
+    candidate_prompt_bytes: int | None = None
+    baseline_rule_text_bytes: int | None = None
+    candidate_rule_text_bytes: int | None = None
+
+    @classmethod
+    def from_plan(cls, plan: PlanSpec) -> VerdictPolicy:
+        base, cand = plan.baseline.overlay_spec, plan.candidate.overlay_spec
+        return cls(
+            target_cases=plan.target_cases,
+            regression_cases=plan.regression_cases,
+            pairs_per_case=plan.pairs_per_case,
+            primary=plan.primary,
+            min_target_net_wins=plan.min_target_net_wins,
+            max_regression_losses=plan.max_regression_losses,
+            max_total_cost_usd=plan.max_total_cost_usd,
+            max_total_cost_microusd=plan.max_total_cost_microusd,
+            drift_policy=plan.drift_policy,
+            baseline_prompt_bytes=base.prompt_bytes if base else 0,
+            candidate_prompt_bytes=cand.prompt_bytes if cand else 0,
+            baseline_rule_text_bytes=base.rule_text_bytes if base else 0,
+            candidate_rule_text_bytes=cand.rule_text_bytes if cand else 0,
+        )
+
+
 def compute_verdict(
     *,
-    pairs: list[dict[str, Any]],
-    target_cases: tuple[str, ...] | list[str],
-    regression_cases: tuple[str, ...] | list[str],
-    pairs_per_case: int,
-    primary: str,
-    min_target_net_wins: int,
-    max_regression_losses: int,
-    max_total_cost_usd: str | None,
-    max_total_cost_microusd: int | None,
-    drift_policy: str = "stratify",
-    baseline_prompt_bytes: int | None = None,
-    candidate_prompt_bytes: int | None = None,
-    baseline_rule_text_bytes: int | None = None,
-    candidate_rule_text_bytes: int | None = None,
+    policy: VerdictPolicy,
+    pairs: Sequence[dict[str, Any]],
+    incomplete_attempts: Sequence[dict[str, Any]] = (),
     environment_comparable: bool = True,
-    extra_unknown_cost_arms: int = 0,
-    extra_ledger_truncated: bool = False,
-    extra_known_cost_microusd: int = 0,
 ) -> dict[str, Any]:
     """Compute aggregates, costs, drift strata, verdict, and reasons with exact RFC v2 §5.3 precedence."""
-    target_planned = len(target_cases) * pairs_per_case
-    reg_planned = len(regression_cases) * pairs_per_case
+    target_planned = len(policy.target_cases) * policy.pairs_per_case
+    reg_planned = len(policy.regression_cases) * policy.pairs_per_case
     planned_pairs = target_planned + reg_planned
 
     target_agg = _empty_counts(target_planned)
-    target_by_case = {cid: _empty_counts(pairs_per_case) for cid in target_cases}
+    target_by_case = {cid: _empty_counts(policy.pairs_per_case) for cid in policy.target_cases}
     reg_agg = _empty_counts(reg_planned)
-    reg_by_case = {cid: _empty_counts(pairs_per_case) for cid in regression_cases}
+    reg_by_case = {cid: _empty_counts(policy.pairs_per_case) for cid in policy.regression_cases}
 
     served_model_counts: Counter[str] = Counter()
     system_fp_counts: Counter[str] = Counter()
@@ -174,9 +178,17 @@ def compute_verdict(
     non_drift_pair_models: set[str] = set()
     strata_map: dict[tuple[str | None, str | None], dict[str, Any]] = {}
 
-    unknown_cost_arms = extra_unknown_cost_arms
-    ledger_truncated = extra_ledger_truncated
-    known_cost_microusd = extra_known_cost_microusd
+    # Incomplete attempts count towards the global budget, not pair/arm comparisons.
+    unknown_cost_arms = known_cost_microusd = 0
+    ledger_truncated = False
+    for attempt in incomplete_attempts:
+        arm = attempt["arm"]
+        ledger_truncated |= bool(arm.get("ledger_truncated"))
+        if arm.get("cost_unknown") or arm.get("cost_total_microusd") is None:
+            unknown_cost_arms += 1
+        else:
+            known_cost_microusd += int(arm["cost_total_microusd"])
+
     base_cost_sum = 0
     base_cost_unknown = False
     cand_cost_sum = 0
@@ -196,16 +208,11 @@ def compute_verdict(
         if pair.get("within_pair_drift"):
             within_pair_drift_pairs += 1
 
-        if role_set == "target":
-            _add_outcome(target_agg, outcome)
-            if case_id not in target_by_case:
-                target_by_case[case_id] = _empty_counts(pairs_per_case)
-            _add_outcome(target_by_case[case_id], outcome)
-        else:
-            _add_outcome(reg_agg, outcome)
-            if case_id not in reg_by_case:
-                reg_by_case[case_id] = _empty_counts(pairs_per_case)
-            _add_outcome(reg_by_case[case_id], outcome)
+        agg, by_case = (target_agg, target_by_case) if role_set == "target" else (reg_agg, reg_by_case)
+        _add_outcome(agg, outcome)
+        if case_id not in by_case:
+            by_case[case_id] = _empty_counts(policy.pairs_per_case)
+        _add_outcome(by_case[case_id], outcome)
 
         st = pair.get("stratum") or {}
         skey = (st.get("served_model"), st.get("system_fingerprint"))
@@ -286,55 +293,42 @@ def compute_verdict(
         comparability_reasons.append("MissingPlannedPairs")
     if invalid_pairs > 0:
         comparability_reasons.append("InvalidPairsPresent")
-    if max_total_cost_microusd is not None and (unknown_cost_arms > 0 or ledger_truncated):
+    if policy.max_total_cost_microusd is not None and (unknown_cost_arms > 0 or ledger_truncated):
         comparability_reasons.append("UnverifiableMonetaryBudget")
     if within_pair_drift_pairs > 0:
         comparability_reasons.append("WithinPairProviderDrift")
-    if (drift_policy == "strict" and across_pair_drift) or not environment_comparable:
+    if (policy.drift_policy == "strict" and across_pair_drift) or not environment_comparable:
         comparability_reasons.append("IncomparableEnvironment")
 
     if comparability_reasons:
         verdict = "inconclusive"
         reasons = comparability_reasons
     else:
-        # Precedence Stage 2: Regression & Budget -> fail.
-        stage2_reasons: list[str] = []
-        if reg_agg["loss"] > max_regression_losses:
-            stage2_reasons.append("RegressionLossThresholdExceeded")
-        if max_total_cost_microusd is not None and total_cost_microusd is not None and total_cost_microusd > max_total_cost_microusd:
-            stage2_reasons.append("TotalCostBudgetExceeded")
+        # Stage 2: regression and cost failures preempt the primary metric.
+        reasons = []
+        if reg_agg["loss"] > policy.max_regression_losses:
+            reasons.append("RegressionLossThresholdExceeded")
+        if policy.max_total_cost_microusd is not None and known_cost_microusd > policy.max_total_cost_microusd:
+            reasons.append("TotalCostBudgetExceeded")
 
-        if stage2_reasons:
+        if reasons:
             verdict = "fail"
-            reasons = stage2_reasons
+        elif policy.primary not in ("task_pass", "prune_prompt_bytes"):
+            verdict, reasons = "inconclusive", ["UnsupportedPrimaryMetric"]
         else:
-            # Precedence Stage 3: Primary Metric -> pass vs fail.
-            if primary == "task_pass":
-                if target_agg["net_wins"] >= min_target_net_wins:
-                    verdict = "pass"
-                    reasons = ["PrimaryTargetMet"]
-                else:
-                    verdict = "fail"
-                    reasons = ["PrimaryTargetMissed"]
-            elif primary == "prune_prompt_bytes":
-                stage3_fail: list[str] = []
-                if target_agg["net_wins"] < min_target_net_wins:
-                    stage3_fail.append("PrimaryTargetMissed")
-                if (
-                    baseline_prompt_bytes is None
-                    or candidate_prompt_bytes is None
-                    or not (candidate_prompt_bytes < baseline_prompt_bytes)
-                ):
-                    stage3_fail.append("PromptBytesNotReduced")
-                if stage3_fail:
-                    verdict = "fail"
-                    reasons = stage3_fail
-                else:
-                    verdict = "pass"
-                    reasons = ["PrimaryTargetMet", "PromptBytesReduced"]
-            else:
-                verdict = "inconclusive"
-                reasons = ["UnsupportedPrimaryMetric"]
+            # Stage 3: pruning requires both the target threshold and a strict reduction.
+            prune = policy.primary == "prune_prompt_bytes"
+            if target_agg["net_wins"] < policy.min_target_net_wins:
+                reasons.append("PrimaryTargetMissed")
+            if prune and (
+                policy.baseline_prompt_bytes is None
+                or policy.candidate_prompt_bytes is None
+                or policy.candidate_prompt_bytes >= policy.baseline_prompt_bytes
+            ):
+                reasons.append("PromptBytesNotReduced")
+            verdict = "fail" if reasons else "pass"
+            if not reasons:
+                reasons = ["PrimaryTargetMet"] + (["PromptBytesReduced"] if prune else [])
 
     strata_list = [
         strata_map[k]
@@ -350,25 +344,25 @@ def compute_verdict(
             "regression": {**reg_agg, "by_case": reg_by_case},
         },
         "costs": {
-            "max_total_cost_usd": max_total_cost_usd,
-            "max_total_cost_microusd": max_total_cost_microusd,
+            "max_total_cost_usd": policy.max_total_cost_usd,
+            "max_total_cost_microusd": policy.max_total_cost_microusd,
             "total_cost_microusd": total_cost_microusd,
             "known_cost_microusd": known_cost_microusd,
             "baseline_cost_microusd": baseline_cost_microusd,
             "candidate_cost_microusd": candidate_cost_microusd,
             "unknown_cost_arms": unknown_cost_arms,
             "ledger_truncated": ledger_truncated,
-            "baseline_prompt_bytes": baseline_prompt_bytes,
-            "candidate_prompt_bytes": candidate_prompt_bytes,
-            "baseline_rule_text_bytes": baseline_rule_text_bytes,
-            "candidate_rule_text_bytes": candidate_rule_text_bytes,
+            "baseline_prompt_bytes": policy.baseline_prompt_bytes,
+            "candidate_prompt_bytes": policy.candidate_prompt_bytes,
+            "baseline_rule_text_bytes": policy.baseline_rule_text_bytes,
+            "candidate_rule_text_bytes": policy.candidate_rule_text_bytes,
             "total_input_tokens": total_input_tokens,
             "total_cached_tokens": total_cached_tokens,
             "total_output_tokens": total_output_tokens,
             "total_duration_ms": total_duration_ms,
         },
         "drift": {
-            "policy": drift_policy,
+            "policy": policy.drift_policy,
             "observed_turns": observed_turns,
             "served_models": dict(sorted(served_model_counts.items())),
             "system_fingerprints": dict(sorted(system_fp_counts.items())),
@@ -382,20 +376,6 @@ def compute_verdict(
         "verdict": verdict,
         "reasons": reasons,
     }
-
-
-def _mkdir_parents_0700(parent: Path) -> None:
-    missing: list[Path] = []
-    cur = parent
-    while not cur.exists():
-        missing.append(cur)
-        nxt = cur.parent
-        if nxt == cur:
-            break
-        cur = nxt
-    for d in reversed(missing):
-        d.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(d, 0o700)
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -425,7 +405,7 @@ def write_immutable_receipt(dest_path: str | Path, receipt: dict[str, Any]) -> P
     if os.path.lexists(dest):
         raise ReceiptExistsError(dest)
 
-    _mkdir_parents_0700(dest.parent)
+    mkdir_0700(dest.parent)
     payload = (json.dumps(receipt, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
     nonce = secrets.token_hex(8)

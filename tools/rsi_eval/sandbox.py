@@ -13,6 +13,7 @@ import stat
 import subprocess
 from typing import Any, Iterable
 
+from ._fs import hash_tree, mkdir_0700, sha256_file, walk_tree
 from .schema import (
     CaseSpec,
     SafetyError,
@@ -39,23 +40,8 @@ _RESERVED_SECRET_ENV_NAMES = frozenset(
 )
 
 
-def _mkdir_0700(path: Path) -> None:
-    """Create `path` and any missing parents with mode 0700 (leaving pre-existing parents untouched)."""
-    missing: list[Path] = []
-    cur = path
-    while not cur.exists():
-        missing.append(cur)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    for d in reversed(missing):
-        d.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(d, 0o700)
-
-
 def _write_0600(path: Path, data: bytes) -> None:
-    _mkdir_0700(path.parent)
+    mkdir_0700(path.parent)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -132,7 +118,7 @@ class NeutralSlot:
     def reset(self) -> None:
         """Wipe any previous arm state and recreate the empty 0700 neutral slot."""
         _rmtree_force(self.root)
-        _mkdir_0700(self.root)
+        mkdir_0700(self.root)
         for sub in (self.worktree, self.xdg_data, self.xdg_config, self.xdg_cache, self.home, self.tmp):
             sub.mkdir(mode=0o700)
             os.chmod(sub, 0o700)
@@ -154,55 +140,46 @@ class NeutralSlot:
         return self.sessions_root() / "seed"
 
 
-def stage_slot_config(
-    slot: NeutralSlot,
-    *,
-    config_dir: Path | None = None,
-    models_json: Path | None = None,
-) -> tuple[str, ...]:
-    """Copy safe config.json / models.json into slot/xdg_config/hanu (0700/0600), NEVER credentials.
+@dataclass(frozen=True, repr=False)
+class FrozenConfig:
+    config_json: bytes | None
+    models_json: bytes | None
+    key_env_names: tuple[str, ...]
 
-    Returns any configured API key environment variable names referenced by config.json.
-    """
-    hanu_cfg_dir = slot.xdg_config / "hanu"
-    _mkdir_0700(hanu_cfg_dir)
-    key_env_names: list[str] = []
 
-    if config_dir is not None:
-        cfg_real = Path(os.path.realpath(config_dir))
-        if not cfg_real.is_dir():
-            raise SchemaError("ConfigDirNotFound", f"config dir not found: {config_dir}")
-        for filename in ("config.json", "models.json"):
-            src = cfg_real / filename
-            if not os.path.lexists(src):
-                continue
-            raw, _ = read_regular_file_safe(
-                src,
-                label=f"config_dir/{filename}",
-                max_bytes=MAX_CONFIG_BYTES,
-                root=cfg_real,
-                nofollow_leaf=True,
-            )
-            _write_0600(hanu_cfg_dir / filename, raw)
-            if filename == "config.json":
-                key_env_names.extend(_extract_config_key_env_names(raw))
+def freeze_config(config_dir: str | Path | None, models_json: str | Path | None) -> FrozenConfig:
+    """Read only the selected config and catalog; never load credentials."""
+    root = Path(os.path.realpath(config_dir)) if config_dir is not None else None
+    if root is not None and not root.is_dir():
+        raise SchemaError("ConfigDirNotFound", f"config dir not found: {config_dir}")
 
-    if models_json is not None:
-        raw_models, _ = read_regular_file_safe(
-            models_json,
-            label="models_json",
-            max_bytes=MAX_CONFIG_BYTES,
-            root=None,
-            nofollow_leaf=True,
-        )
-        _write_0600(hanu_cfg_dir / "models.json", raw_models)
+    def read_optional(name: str) -> bytes | None:
+        if root is None or not os.path.lexists(root / name):
+            return None
+        return read_regular_file_safe(root / name, label=name, max_bytes=MAX_CONFIG_BYTES, root=root)[0]
 
-    # Guarantee credentials never exist in the staged slot config.
-    cred_path = hanu_cfg_dir / "credentials"
-    if os.path.lexists(cred_path):
-        os.unlink(cred_path)
+    config = read_optional("config.json")
+    if models_json is None:
+        models = read_optional("models.json")
+    else:
+        models, _ = read_regular_file_safe(Path(models_json), label="models_json", max_bytes=MAX_CONFIG_BYTES)
+    names = _extract_config_key_env_names(config) if config is not None else ()
+    return FrozenConfig(config, models, tuple(dict.fromkeys(names)))
 
-    return tuple(dict.fromkeys(key_env_names))
+
+def stage_slot_config(slot: NeutralSlot, config: FrozenConfig) -> None:
+    dest = slot.xdg_config / "hanu"
+    mkdir_0700(dest)
+    for name, data in (("config.json", config.config_json), ("models.json", config.models_json)):
+        if data is not None:
+            _write_0600(dest / name, data)
+    (dest / "credentials").unlink(missing_ok=True)
+
+
+def stage_overlay(slot: NeutralSlot, raw: bytes) -> Path:
+    path = slot.tmp / "prompt-overlay.json"
+    _write_0600(path, raw)
+    return path
 
 
 def _extract_config_key_env_names(raw: bytes) -> list[str]:
@@ -413,6 +390,12 @@ def _rewrite_cwd_value(value: str, orig_root: str, target_workdir: str) -> str:
     return value
 
 
+def _shell_command(kind: dict[str, Any]) -> dict[str, Any] | None:
+    user = kind.get("user_message")
+    cmd = user.get("shell") if isinstance(user, dict) else kind.get("tool_exec")
+    return cmd if isinstance(cmd, dict) else None
+
+
 def materialize_seed_session(
     seed_src: Path,
     slot: NeutralSlot,
@@ -425,9 +408,8 @@ def materialize_seed_session(
     seed_real = Path(os.path.realpath(seed_src))
 
     # 1. Tree-wide safety check: no symlinks, no `credentials`, no special files.
-    for root_str, dirs, files in os.walk(seed_real, topdown=True, followlinks=False):
-        root_p = Path(root_str)
-        for name in list(dirs) + list(files):
+    for root_p, dirs, files in walk_tree(seed_real):
+        for name in dirs + files:
             entry = root_p / name
             st = os.lstat(entry)
             if stat.S_ISLNK(st.st_mode):
@@ -456,18 +438,9 @@ def materialize_seed_session(
     if not isinstance(meta, dict):
         raise SeedSessionError("SeedSessionInvalid", "seed meta.json must be a JSON object")
 
-    intents = meta.get("intents")
-    if intents is not None:
-        if not isinstance(intents, list) or len(intents) != 0:
-            raise SeedSessionError("SeedUnsettledMeta", "seed meta.json must have empty intents")
-    intent_details = meta.get("intent_details")
-    if intent_details is not None:
-        if not isinstance(intent_details, list) or len(intent_details) != 0:
-            raise SeedSessionError("SeedUnsettledMeta", "seed meta.json must have empty intent_details")
-    pending_bg = meta.get("pending_bg")
-    if pending_bg is not None:
-        if not isinstance(pending_bg, list) or len(pending_bg) != 0:
-            raise SeedSessionError("SeedUnsettledMeta", "seed meta.json must have empty pending_bg")
+    for field in ("intents", "intent_details", "pending_bg"):
+        if meta.get(field) not in (None, []):
+            raise SeedSessionError("SeedUnsettledMeta", f"seed meta.json must have empty {field}")
 
     private_names: set[str] = set(_RESERVED_SECRET_ENV_NAMES)
     raw_private_env = meta.get("private_env", [])
@@ -505,6 +478,7 @@ def materialize_seed_session(
     parsed_lines: list[tuple[str, dict[str, Any]]] = []
     allowed_blobs: set[str] = set()
     referenced_archives: set[str] = set()
+    shells: list[tuple[str, dict[str, Any]]] = []
     orig_root: str | None = None
 
     for line_no, raw_line in enumerate(raw_lines, start=1):
@@ -535,11 +509,7 @@ def materialize_seed_session(
                     if not isinstance(kn, str) or "=" in kn or not _ENV_NAME_RE.match(kn):
                         raise SeedSessionError("SeedPrivateEnvLeak", f"session_init.key_names has unsafe entry {kn!r}")
                     private_names.add(kn)
-                _check_env_delta_no_secrets(
-                    init["initial_shell"].get("env_delta", []),
-                    private_names,
-                    label=f"session.jsonl:{line_no}:session_init",
-                )
+                shells.append((f"session.jsonl:{line_no}:session_init", init["initial_shell"]))
             elif "model_turn" in kind:
                 mt = kind["model_turn"]
                 if isinstance(mt, dict):
@@ -560,31 +530,6 @@ def materialize_seed_session(
                     for img in um.get("images", []):
                         if isinstance(img, dict) and "blob" in img:
                             allowed_blobs.add(_blob_hash_hex(img["blob"], label=f"line {line_no} user_message.images"))
-                    shell_cmd = um.get("shell")
-                    if isinstance(shell_cmd, dict):
-                        ns = shell_cmd.get("next_shell")
-                        if isinstance(ns, dict):
-                            _check_env_delta_no_secrets(
-                                ns.get("env_delta", []),
-                                private_names,
-                                label=f"session.jsonl:{line_no}:user_message.shell",
-                            )
-                        sp = shell_cmd.get("spill_path")
-                        if isinstance(sp, str) and sp:
-                            referenced_archives.add(sp)
-            elif "tool_exec" in kind:
-                te = kind["tool_exec"]
-                if isinstance(te, dict):
-                    ns = te.get("next_shell")
-                    if isinstance(ns, dict):
-                        _check_env_delta_no_secrets(
-                            ns.get("env_delta", []),
-                            private_names,
-                            label=f"session.jsonl:{line_no}:tool_exec",
-                        )
-                    sp = te.get("spill_path")
-                    if isinstance(sp, str) and sp:
-                        referenced_archives.add(sp)
             elif "background_result" in kind:
                 bg = kind["background_result"]
                 if isinstance(bg, dict):
@@ -592,35 +537,24 @@ def materialize_seed_session(
                     if isinstance(arc, str) and arc:
                         referenced_archives.add(arc)
 
+            cmd = _shell_command(kind)
+            if cmd is not None:
+                shell = cmd.get("next_shell")
+                if isinstance(shell, dict):
+                    label = "tool_exec" if "tool_exec" in kind else "user_message.shell"
+                    shells.append((f"session.jsonl:{line_no}:{label}", shell))
+                spill = cmd.get("spill_path")
+                if isinstance(spill, str) and spill:
+                    referenced_archives.add(spill)
+
         parsed_lines.append((raw_line, rec))
 
     if orig_root is None:
         raise SeedSessionError("SeedSessionInvalid", "seed session.jsonl missing session_init")
 
-    # Re-scan env_delta once `private_names` is complete across all lines.
-    for line_no, (_, rec) in enumerate(parsed_lines, start=1):
-        for node in rec["nodes"]:
-            kind = node["kind"]
-            if "session_init" in kind:
-                _check_env_delta_no_secrets(
-                    kind["session_init"]["initial_shell"].get("env_delta", []),
-                    private_names,
-                    label=f"session.jsonl:{line_no}:session_init",
-                )
-            elif "tool_exec" in kind and isinstance(kind["tool_exec"].get("next_shell"), dict):
-                _check_env_delta_no_secrets(
-                    kind["tool_exec"]["next_shell"].get("env_delta", []),
-                    private_names,
-                    label=f"session.jsonl:{line_no}:tool_exec",
-                )
-            elif "user_message" in kind and isinstance(kind["user_message"].get("shell"), dict):
-                ns = kind["user_message"]["shell"].get("next_shell")
-                if isinstance(ns, dict):
-                    _check_env_delta_no_secrets(
-                        ns.get("env_delta", []),
-                        private_names,
-                        label=f"session.jsonl:{line_no}:user_message.shell",
-                    )
+    # A later session_init may declare keys used in an earlier shell.
+    for label, shell in shells:
+        _check_env_delta_no_secrets(shell.get("env_delta"), private_names, label=label)
 
     # Check raw text of meta.json and session.jsonl for secret leaks.
     _check_text_no_secret_leaks(
@@ -687,32 +621,15 @@ def materialize_seed_session(
                 if init_shell["cwd"] != target_workdir:
                     init_shell["cwd"] = target_workdir
                     modified = True
-            elif "tool_exec" in kind:
-                te = kind["tool_exec"]
-                if isinstance(te.get("effective_cwd"), str):
-                    new_cwd = _rewrite_cwd_value(te["effective_cwd"], orig_root, target_workdir)
-                    if new_cwd != te["effective_cwd"]:
-                        te["effective_cwd"] = new_cwd
-                        modified = True
-                ns = te.get("next_shell")
-                if isinstance(ns, dict) and isinstance(ns.get("cwd"), str):
-                    new_ns_cwd = _rewrite_cwd_value(ns["cwd"], orig_root, target_workdir)
-                    if new_ns_cwd != ns["cwd"]:
-                        ns["cwd"] = new_ns_cwd
-                        modified = True
-            elif "user_message" in kind and isinstance(kind["user_message"].get("shell"), dict):
-                te = kind["user_message"]["shell"]
-                if isinstance(te.get("effective_cwd"), str):
-                    new_cwd = _rewrite_cwd_value(te["effective_cwd"], orig_root, target_workdir)
-                    if new_cwd != te["effective_cwd"]:
-                        te["effective_cwd"] = new_cwd
-                        modified = True
-                ns = te.get("next_shell")
-                if isinstance(ns, dict) and isinstance(ns.get("cwd"), str):
-                    new_ns_cwd = _rewrite_cwd_value(ns["cwd"], orig_root, target_workdir)
-                    if new_ns_cwd != ns["cwd"]:
-                        ns["cwd"] = new_ns_cwd
-                        modified = True
+                continue
+            cmd = _shell_command(kind)
+            if cmd is not None:
+                for obj, key in ((cmd, "effective_cwd"), (cmd.get("next_shell"), "cwd")):
+                    if isinstance(obj, dict) and isinstance(obj.get(key), str):
+                        new_cwd = _rewrite_cwd_value(obj[key], orig_root, target_workdir)
+                        if new_cwd != obj[key]:
+                            obj[key] = new_cwd
+                            modified = True
 
         if modified:
             canon_nodes = json.dumps(rec["nodes"], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -731,9 +648,9 @@ def materialize_seed_session(
     # 7. Install into slot/xdg_data/hanu/sessions/<project_key>/seed/ with 0700/0600 permissions.
     dest_dir = slot.seed_session_dir()
     _rmtree_force(dest_dir)
-    _mkdir_0700(dest_dir)
-    _mkdir_0700(dest_dir / "blobs")
-    _mkdir_0700(dest_dir / "working")
+    mkdir_0700(dest_dir)
+    mkdir_0700(dest_dir / "blobs")
+    mkdir_0700(dest_dir / "working")
 
     meta_out = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     journal_out = ("\n".join(rewritten_lines) + "\n").encode("utf-8")
@@ -806,47 +723,14 @@ def verify_seed_session(
     return info
 
 
-def _hash_tree(hasher: hashlib._Hash, root: Path, *, tag: str) -> None:
-    hasher.update(f"TREE:{tag}\n".encode("utf-8"))
-    if not root.exists():
-        hasher.update(b"ABSENT\n")
-        return
-    root_real = Path(os.path.realpath(root))
-    for cur_str, dirs, files in os.walk(root_real, topdown=True, followlinks=False):
-        dirs.sort()
-        files.sort()
-        cur_p = Path(cur_str)
-        rel_dir = cur_p.relative_to(root_real).as_posix()
-        hasher.update(f"D:{rel_dir}\n".encode("utf-8"))
-        for name in dirs:
-            dp = cur_p / name
-            if os.path.islink(dp):
-                rel = dp.relative_to(root_real).as_posix()
-                hasher.update(f"L:{rel}->{os.readlink(dp)}\n".encode("utf-8"))
-        for name in files:
-            fp = cur_p / name
-            rel = fp.relative_to(root_real).as_posix()
-            st = os.lstat(fp)
-            if stat.S_ISLNK(st.st_mode):
-                hasher.update(f"L:{rel}->{os.readlink(fp)}\n".encode("utf-8"))
-            else:
-                exec_flag = "x" if (st.st_mode & 0o100) else "-"
-                fh = hashlib.sha256()
-                with open(fp, "rb") as f:
-                    while True:
-                        chunk = f.read(65536)
-                        if not chunk:
-                            break
-                        fh.update(chunk)
-                hasher.update(f"F:{rel}:{exec_flag}:{st.st_size}:{fh.hexdigest()}\n".encode("utf-8"))
-
-
 def compute_input_digest(slot: NeutralSlot, case: CaseSpec) -> str:
     """Compute deterministic SHA-256 over materialized slot/worktree + seed_session + task.md + checks/."""
     h = hashlib.sha256()
-    _hash_tree(h, slot.worktree, tag="worktree")
+    h.update(b"TREE:worktree\n")
+    hash_tree(h, slot.worktree)
     if case.seed_session_dir is not None:
-        _hash_tree(h, slot.seed_session_dir(), tag="seed_session")
+        h.update(b"TREE:seed_session\n")
+        hash_tree(h, slot.seed_session_dir())
     else:
         h.update(b"TREE:seed_session\nNONE\n")
     h.update(f"TASK:{len(case.task_bytes)}:{hashlib.sha256(case.task_bytes).hexdigest()}\n".encode("utf-8"))
@@ -854,7 +738,7 @@ def compute_input_digest(slot: NeutralSlot, case: CaseSpec) -> str:
     for chk in case.checks:
         chk_hash = "NONE"
         if chk.resolved_path is not None and chk.resolved_path.is_file():
-            chk_hash = hashlib.sha256(chk.resolved_path.read_bytes()).hexdigest()
+            chk_hash = sha256_file(chk.resolved_path)
         line = json.dumps(
             [chk.id, chk.rel_path, chk.runner_kind, chk.timeout_s, chk.broken_reason, chk_hash],
             separators=(",", ":"),
@@ -866,15 +750,11 @@ def compute_input_digest(slot: NeutralSlot, case: CaseSpec) -> str:
 
 def _copy_tree_private(src: Path, dst: Path) -> None:
     """Copy a post-run tree into an archive directory with owner-only 0700/0600 permissions."""
-    _mkdir_0700(dst)
+    mkdir_0700(dst)
     src_real = Path(os.path.realpath(src))
-    for cur_str, dirs, files in os.walk(src_real, topdown=True, followlinks=False):
-        dirs.sort()
-        files.sort()
-        cur_p = Path(cur_str)
-        rel = cur_p.relative_to(src_real)
-        dst_cur = dst if rel == Path(".") else (dst / rel)
-        _mkdir_0700(dst_cur)
+    for cur_p, dirs, files in walk_tree(src_real):
+        dst_cur = dst / cur_p.relative_to(src_real)
+        mkdir_0700(dst_cur)
         for name in dirs:
             dp = cur_p / name
             if os.path.islink(dp):
@@ -904,9 +784,10 @@ def archive_arm_slot(
     checks_report: list[dict[str, Any]],
     arm_summary: dict[str, Any],
 ) -> Path:
-    """Archive slot artifacts to `<artifacts_dir>/<case_id>/pair-<i:02d>-<arm>/` (0700/0600)."""
-    _rmtree_force(dest_dir)
-    _mkdir_0700(dest_dir)
+    """Atomically claim an unused arm directory; never replace an existing archive."""
+    mkdir_0700(dest_dir.parent)
+    dest_dir.mkdir(mode=0o700)
+    dest_dir.chmod(0o700)
 
     if slot.worktree.is_dir():
         _copy_tree_private(slot.worktree, dest_dir / "worktree")

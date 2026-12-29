@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -99,12 +99,16 @@ class OverlaySpec:
     base_prompt_version: int
     role: str
     rules: tuple[OverlayRule, ...]
-    raw_sha256: str
+    raw_bytes: bytes = field(repr=False)
     profile_hash: str
     rule_text_bytes: int
     prompt_bytes: int
     advisory_oversize: bool
     resolved_path: Path | None = None
+
+    @property
+    def raw_sha256(self) -> str:
+        return hashlib.sha256(self.raw_bytes).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -578,7 +582,7 @@ def parse_overlay_bytes(raw: bytes, *, label: str = "overlay", resolved_path: Pa
         base_prompt_version=bpv,
         role=role,
         rules=rules_tuple,
-        raw_sha256=hashlib.sha256(raw).hexdigest(),
+        raw_bytes=raw,
         profile_hash=compute_profile_hash(version, bpv, role, rules_tuple),
         rule_text_bytes=text_bytes,
         prompt_bytes=compute_overlay_prompt_bytes(rules_tuple),
@@ -658,152 +662,56 @@ def _runner_kind_for_check(path: Path) -> str:
     return "exec"
 
 
-def _resolve_check_entry(entry: Any, idx: int, *, case_real: Path, checks_dir_real: Path | None) -> CheckSpec:
+def _resolve_check_entry(entry: Any, idx: int, *, checks_dir_real: Path | None) -> CheckSpec:
+    label = f"checks[{idx}]"
+    timeout_s = DEFAULT_CHECK_TIMEOUT_S
+    explicit_path = None
     if isinstance(entry, str):
-        if not valid_id(entry):
-            raise SchemaError("InvalidCase", f"checks[{idx}]: invalid check id {entry!r}")
         check_id = entry
-        if checks_dir_real is None:
-            return CheckSpec(id=check_id, rel_path=None, resolved_path=None, runner_kind=None, broken_reason="missing_checks_dir")
-
-        candidates: list[tuple[str, Path, str]] = []
-        for suffix, kind in (("", "exec"), (".py", "python"), (".sh", "bash")):
-            cand_name = f"{check_id}{suffix}"
-            cand = checks_dir_real / cand_name
-            try:
-                st = os.lstat(cand)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                resolved = Path(os.path.realpath(cand))
-                if not is_path_inside(checks_dir_real, resolved):
-                    raise SafetyError("EscapingSymlink", f"checks[{idx}]: symlink {cand} escapes checks/")
-                try:
-                    st = os.stat(resolved)
-                except FileNotFoundError:
-                    continue
-                cand_resolved = resolved
-            else:
-                cand_resolved = cand
-            if not stat.S_ISREG(st.st_mode):
-                raise SafetyError("UnsafeFile", f"checks[{idx}]: {cand} is not a regular file")
-            if kind == "exec":
-                # Only count bare `checks/<id>` as a matching executable candidate; if it exists
-                # non-executable and no .py/.sh exists, we still detect it below as not_executable.
-                candidates.append((f"checks/{cand_name}", cand_resolved, kind))
-            else:
-                candidates.append((f"checks/{cand_name}", cand_resolved, kind))
-
-        if len(candidates) == 0:
-            return CheckSpec(id=check_id, rel_path=None, resolved_path=None, runner_kind=None, broken_reason="missing")
-        if len(candidates) > 1:
-            return CheckSpec(id=check_id, rel_path=None, resolved_path=None, runner_kind=None, broken_reason="ambiguous")
-
-        rel_path, resolved_path, kind = candidates[0]
-        if kind == "exec" and not os.access(resolved_path, os.X_OK):
-            return CheckSpec(
-                id=check_id,
-                rel_path=rel_path,
-                resolved_path=resolved_path,
-                runner_kind=kind,
-                broken_reason="not_executable",
-            )
-        return CheckSpec(
-            id=check_id,
-            rel_path=rel_path,
-            resolved_path=resolved_path,
-            runner_kind=kind,
-            timeout_s=DEFAULT_CHECK_TIMEOUT_S,
-            broken_reason=None,
-        )
-
-    if isinstance(entry, dict):
-        bad_keys = set(entry.keys()) - {"id", "path", "timeout_s"}
+        if not valid_id(check_id):
+            raise SchemaError("InvalidCase", f"{label}: invalid check id {check_id!r}")
+        # Bare names are executables even when the id itself ends in .py or .sh.
+        choices = [(check_id, "exec"), (check_id + ".py", "python"), (check_id + ".sh", "bash")]
+    elif isinstance(entry, dict):
+        bad_keys = set(entry) - {"id", "path", "timeout_s"}
         if bad_keys:
-            raise SchemaError("InvalidCase", f"checks[{idx}]: unknown keys {sorted(bad_keys)}")
+            raise SchemaError("InvalidCase", f"{label}: unknown keys {sorted(bad_keys)}")
         if "id" not in entry or "path" not in entry:
-            raise SchemaError("InvalidCase", f"checks[{idx}]: object check requires 'id' and 'path'")
+            raise SchemaError("InvalidCase", f"{label}: object check requires 'id' and 'path'")
         check_id = entry["id"]
-        if not isinstance(check_id, str) or not valid_id(check_id):
-            raise SchemaError("InvalidCase", f"checks[{idx}].id is invalid: {check_id!r}")
-        rel_posix = validate_relpath(entry["path"], label=f"checks[{idx}].path", allow_trailing_slash=False)
-        if len(rel_posix.parts) < 2 or rel_posix.parts[0] != "checks":
-            raise SafetyError("UnsafePath", f"checks[{idx}].path must be confined under 'checks/', got {entry['path']!r}")
-        timeout_s = DEFAULT_CHECK_TIMEOUT_S
-        if "timeout_s" in entry:
-            raw_t = entry["timeout_s"]
-            if not is_native_int(raw_t) or raw_t < 1 or raw_t > MAX_CHECK_TIMEOUT_S:
-                raise SchemaError(
-                    "InvalidCase",
-                    f"checks[{idx}].timeout_s must be integer 1..{MAX_CHECK_TIMEOUT_S}, got {raw_t!r}",
-                )
-            timeout_s = raw_t
+        if not valid_id(check_id):
+            raise SchemaError("InvalidCase", f"{label}.id is invalid: {check_id!r}")
+        rel = validate_relpath(entry["path"], label=f"{label}.path")
+        if len(rel.parts) < 2 or rel.parts[0] != "checks":
+            raise SafetyError("UnsafePath", f"{label}.path must be confined under 'checks/', got {entry['path']!r}")
+        timeout_s = entry.get("timeout_s", DEFAULT_CHECK_TIMEOUT_S)
+        if not is_native_int(timeout_s) or not 1 <= timeout_s <= MAX_CHECK_TIMEOUT_S:
+            raise SchemaError("InvalidCase", f"{label}.timeout_s must be integer 1..{MAX_CHECK_TIMEOUT_S}, got {timeout_s!r}")
+        explicit_path = str(rel)
+        choices = [(str(rel.relative_to("checks")), None)]
+    else:
+        raise SchemaError("InvalidCase", f"{label}: expected string or object, got {type(entry).__name__}")
 
-        if checks_dir_real is None:
-            return CheckSpec(
-                id=check_id,
-                rel_path=str(rel_posix),
-                resolved_path=None,
-                runner_kind=None,
-                timeout_s=timeout_s,
-                broken_reason="missing_checks_dir",
-            )
-
-        cand = case_real / Path(*rel_posix.parts)
+    if checks_dir_real is None:
+        return CheckSpec(check_id, explicit_path, None, None, timeout_s, "missing_checks_dir")
+    matches = []
+    for name, kind in choices:
+        path = checks_dir_real / name
+        resolved = Path(os.path.realpath(path))
+        if not is_path_inside(checks_dir_real, resolved):
+            raise SafetyError("EscapingSymlink", f"{label}: path escapes checks/: {path}")
         try:
-            st = os.lstat(cand)
+            st = resolved.stat()
         except FileNotFoundError:
-            return CheckSpec(
-                id=check_id,
-                rel_path=str(rel_posix),
-                resolved_path=None,
-                runner_kind=None,
-                timeout_s=timeout_s,
-                broken_reason="missing",
-            )
-        if stat.S_ISLNK(st.st_mode):
-            resolved = Path(os.path.realpath(cand))
-            if not is_path_inside(checks_dir_real, resolved):
-                raise SafetyError("EscapingSymlink", f"checks[{idx}].path symlink escapes checks/: {cand}")
-            try:
-                st = os.stat(resolved)
-            except FileNotFoundError:
-                return CheckSpec(
-                    id=check_id,
-                    rel_path=str(rel_posix),
-                    resolved_path=None,
-                    runner_kind=None,
-                    timeout_s=timeout_s,
-                    broken_reason="missing",
-                )
-            resolved_path = resolved
-        else:
-            resolved_path = Path(os.path.realpath(cand))
-            if not is_path_inside(checks_dir_real, resolved_path):
-                raise SafetyError("EscapingSymlink", f"checks[{idx}].path escapes checks/: {cand}")
+            continue
         if not stat.S_ISREG(st.st_mode):
-            raise SafetyError("UnsafeFile", f"checks[{idx}].path is not a regular file: {cand}")
-
-        kind = _runner_kind_for_check(resolved_path)
-        if kind == "exec" and not os.access(resolved_path, os.X_OK):
-            return CheckSpec(
-                id=check_id,
-                rel_path=str(rel_posix),
-                resolved_path=resolved_path,
-                runner_kind=kind,
-                timeout_s=timeout_s,
-                broken_reason="not_executable",
-            )
-        return CheckSpec(
-            id=check_id,
-            rel_path=str(rel_posix),
-            resolved_path=resolved_path,
-            runner_kind=kind,
-            timeout_s=timeout_s,
-            broken_reason=None,
-        )
-
-    raise SchemaError("InvalidCase", f"checks[{idx}]: expected string or object, got {type(entry).__name__}")
+            raise SafetyError("UnsafeFile", f"{label}: {path} is not a regular file")
+        runner = kind or _runner_kind_for_check(resolved)
+        broken = "not_executable" if runner == "exec" and not os.access(resolved, os.X_OK) else None
+        matches.append(CheckSpec(check_id, f"checks/{name}", resolved, runner, timeout_s, broken))
+    if len(matches) == 1:
+        return matches[0]
+    return CheckSpec(check_id, explicit_path, None, None, timeout_s, "ambiguous" if matches else "missing")
 
 
 def load_case(case_dir: str | Path) -> CaseSpec:
@@ -964,7 +872,7 @@ def load_case(case_dir: str | Path) -> CaseSpec:
     seen_check_ids: set[str] = set()
     parsed_checks: list[CheckSpec] = []
     for idx, entry in enumerate(raw_checks):
-        chk = _resolve_check_entry(entry, idx, case_real=case_real, checks_dir_real=checks_dir_real)
+        chk = _resolve_check_entry(entry, idx, checks_dir_real=checks_dir_real)
         if chk.id in seen_check_ids:
             raise SchemaError("DuplicateCheckId", f"{dir_name}: duplicate check id {chk.id!r}")
         seen_check_ids.add(chk.id)
@@ -992,7 +900,7 @@ def load_case(case_dir: str | Path) -> CaseSpec:
     )
 
 
-def _parse_arm_spec(raw: Any, *, field: str, plan_dir: Path) -> ArmSpec:
+def _parse_arm_spec(raw: Any, *, field: str, plan_dir: Path, overlays: dict[str, OverlaySpec]) -> ArmSpec:
     if raw == "base":
         return ArmSpec(label="base", overlay=None, resolved_overlay_path=None, overlay_spec=None)
     if not isinstance(raw, dict):
@@ -1010,13 +918,29 @@ def _parse_arm_spec(raw: Any, *, field: str, plan_dir: Path) -> ArmSpec:
         return ArmSpec(label=label, overlay=None, resolved_overlay_path=None, overlay_spec=None)
     if not isinstance(overlay, str) or len(overlay) == 0:
         raise SchemaError("InvalidPlan", f"{field}.overlay must be a non-empty path string or null")
-    spec = load_overlay(overlay, base_dir=plan_dir)
+    if overlay not in overlays:
+        overlays[overlay] = load_overlay(overlay, base_dir=plan_dir)
+    spec = overlays[overlay]
     return ArmSpec(
         label=label,
         overlay=overlay,
         resolved_overlay_path=spec.resolved_path,
         overlay_spec=spec,
     )
+
+
+def _case_ids(data: dict[str, Any], field: str, *, required: bool = False) -> tuple[str, ...]:
+    ids = data[field]
+    if not isinstance(ids, list) or (required and not ids):
+        raise SchemaError("InvalidPlan", f"{field} must be a {'non-empty ' if required else ''}list")
+    seen: set[str] = set()
+    for idx, cid in enumerate(ids):
+        if not valid_id(cid):
+            raise SchemaError("InvalidPlan", f"{field}[{idx}] is invalid: {cid!r}")
+        if cid in seen:
+            raise SchemaError("InvalidPlan", f"duplicate case id in {field}: {cid!r}")
+        seen.add(cid)
+    return tuple(ids)
 
 
 def load_plan(plan_path: str | Path) -> PlanSpec:
@@ -1098,8 +1022,9 @@ def load_plan(plan_path: str | Path) -> PlanSpec:
 
     plan_dir = resolved_plan.parent
     logical_plan_dir = Path(os.path.abspath(os.fspath(raw_path))).parent
-    baseline = _parse_arm_spec(data["baseline"], field="baseline", plan_dir=logical_plan_dir)
-    candidate = _parse_arm_spec(data["candidate"], field="candidate", plan_dir=logical_plan_dir)
+    overlays: dict[str, OverlaySpec] = {}
+    baseline = _parse_arm_spec(data["baseline"], field="baseline", plan_dir=logical_plan_dir, overlays=overlays)
+    candidate = _parse_arm_spec(data["candidate"], field="candidate", plan_dir=logical_plan_dir, overlays=overlays)
 
     suite = data["suite"]
     if not isinstance(suite, str) or not valid_id(suite):
@@ -1121,33 +1046,11 @@ def load_plan(plan_path: str | Path) -> PlanSpec:
     if not isinstance(primary, str) or primary not in VALID_PRIMARIES:
         raise SchemaError("InvalidPlan", f"primary must be one of {VALID_PRIMARIES}, got {primary!r}")
 
-    raw_target_cases = data["target_cases"]
-    if not isinstance(raw_target_cases, list) or len(raw_target_cases) == 0:
-        raise SchemaError("InvalidPlan", "target_cases must be a non-empty list")
-    target_cases: list[str] = []
-    seen_target: set[str] = set()
-    for idx, cid in enumerate(raw_target_cases):
-        if not isinstance(cid, str) or not valid_id(cid):
-            raise SchemaError("InvalidPlan", f"target_cases[{idx}] is invalid: {cid!r}")
-        if cid in seen_target:
-            raise SchemaError("InvalidPlan", f"duplicate case id in target_cases: {cid!r}")
-        seen_target.add(cid)
-        target_cases.append(cid)
-
-    raw_reg_cases = data["regression_cases"]
-    if not isinstance(raw_reg_cases, list):
-        raise SchemaError("InvalidPlan", "regression_cases must be a list")
-    regression_cases: list[str] = []
-    seen_reg: set[str] = set()
-    for idx, cid in enumerate(raw_reg_cases):
-        if not isinstance(cid, str) or not valid_id(cid):
-            raise SchemaError("InvalidPlan", f"regression_cases[{idx}] is invalid: {cid!r}")
-        if cid in seen_reg:
-            raise SchemaError("InvalidPlan", f"duplicate case id in regression_cases: {cid!r}")
-        if cid in seen_target:
-            raise SchemaError("InvalidPlan", f"case id {cid!r} appears in both target_cases and regression_cases")
-        seen_reg.add(cid)
-        regression_cases.append(cid)
+    target_cases = _case_ids(data, "target_cases", required=True)
+    regression_cases = _case_ids(data, "regression_cases")
+    overlap = set(target_cases).intersection(regression_cases)
+    if overlap:
+        raise SchemaError("InvalidPlan", f"case id {min(overlap)!r} appears in both target_cases and regression_cases")
 
     pairs_per_case = data["pairs_per_case"]
     if not is_native_int(pairs_per_case) or pairs_per_case < 1:
@@ -1207,8 +1110,8 @@ def load_plan(plan_path: str | Path) -> PlanSpec:
         effort=effort,
         mode=mode,
         primary=primary,
-        target_cases=tuple(target_cases),
-        regression_cases=tuple(regression_cases),
+        target_cases=target_cases,
+        regression_cases=regression_cases,
         pairs_per_case=pairs_per_case,
         order=order,
         min_target_net_wins=min_target_net_wins,

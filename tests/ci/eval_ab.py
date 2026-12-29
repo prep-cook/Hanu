@@ -492,10 +492,10 @@ def _base_plan(
     exp_id: str,
     cases_dir: Path,
     candidate_overlay: str | None,
-    target_cases: list[str],
-    regression_cases: list[str],
-    pairs_per_case: int = 2,
-    min_target_net_wins: int = 2,
+    target_case: str = "ctx-01",
+    regression_cases: tuple[str, ...] = (),
+    pairs_per_case: int = 1,
+    min_target_net_wins: int = 1,
     max_regression_losses: int = 0,
     model: str = "eval-priced",
     max_total_cost_usd: str | None = "2.00",
@@ -512,7 +512,7 @@ def _base_plan(
         "effort": "high",
         "mode": "headless",
         "primary": "task_pass",
-        "target_cases": target_cases,
+        "target_cases": [target_case],
         "regression_cases": regression_cases,
         "pairs_per_case": pairs_per_case,
         "order": "alternate",
@@ -613,9 +613,9 @@ def _check_live_cli_rejections(hanu_bin: Path, root: Path, models_json: Path, en
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: eval_ab.py HANU_BINARY")
-    hanu_bin = Path(os.path.realpath(sys.argv[1]))
+    if len(sys.argv) > 2:
+        raise SystemExit("usage: eval_ab.py [HANU_BINARY]")
+    hanu_bin = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else REPO_ROOT / "zig-out/bin/hanu"
     assert hanu_bin.is_file() and os.access(hanu_bin, os.X_OK), f"missing executable hanu binary: {hanu_bin}"
 
     with tempfile.TemporaryDirectory(prefix="hanu-eval-ab-") as tmp:
@@ -716,51 +716,37 @@ def main() -> None:
         runs_dir = root / "runs"
         runs_dir.mkdir()
 
-        # ------------------------------------------------------------------
-        # Scenario 1: Known fix -> pass (seeded ctx-01 + keep-01, alternating,
-        # immutable 0600 receipt, profile_hash on candidate ModelTurn only).
-        # ------------------------------------------------------------------
-        plan_pass = _write_json(
-            runs_dir / "plan-pass.json",
-            _base_plan(
-                exp_id="exp-pass",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["ctx-01"],
-                regression_cases=["keep-01"],
-                pairs_per_case=2,
-                min_target_net_wins=2,
-            ),
-        )
-        receipt_pass_path = runs_dir / "receipts" / "exp-pass.json"
-        artifacts_pass = runs_dir / "artifacts-pass"
-        with MockGateway(_make_gateway_reply(fix_candidate=True)) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_pass,
-                out_file=receipt_pass_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-                artifacts_dir=artifacts_pass,
-                expect_rc=0,
-            )
-            # Refuses overwrite on rerun to same receipt path.
-            before_bytes = receipt_pass_path.read_bytes()
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_pass,
-                out_file=receipt_pass_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-                expect_rc=1,
-            )
-            assert receipt_pass_path.read_bytes() == before_bytes
+        def scenario(
+            name: str,
+            *,
+            overlay: Path = cand_ov,
+            artifacts: Path | None = None,
+            verify_immutable: bool = False,
+            reply: dict[str, Any] | None = None,
+            **plan_options: Any,
+        ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            exp_id = f"exp-{name}"
+            plan = _base_plan(exp_id=exp_id, cases_dir=cases_dir, candidate_overlay=str(overlay), **plan_options)
+            plan_file = _write_json(runs_dir / f"plan-{name}.json", plan)
+            out = runs_dir / "receipts" / f"{exp_id}.json"
+            with MockGateway(_make_gateway_reply(**(reply or {}))) as gw:
+                args = dict(hanu_bin=hanu_bin, plan_file=plan_file, out_file=out,
+                            base_url=gw.base_url, models_json=models_json, env=env)
+                _run_hanu_eval(**args, artifacts_dir=artifacts)
+                if verify_immutable:
+                    before = out.read_bytes()
+                    _run_hanu_eval(**args, expect_rc=1)
+                    assert out.read_bytes() == before
+            assert stat.S_IMODE(out.stat().st_mode) == 0o600
+            assert stat.S_IMODE(out.parent.stat().st_mode) == 0o700
+            return json.loads(out.read_bytes()), gw.requests
 
-        assert stat.S_IMODE(receipt_pass_path.stat().st_mode) == 0o600
-        assert stat.S_IMODE(receipt_pass_path.parent.stat().st_mode) == 0o700
-        rec_pass = json.loads(receipt_pass_path.read_text(encoding="utf-8"))
+        # 1. Known fix, seed isolation, alternation, immutable receipt and observed profiles.
+        artifacts_pass = runs_dir / "artifacts-pass"
+        rec_pass, _ = scenario(
+            "pass", regression_cases=("keep-01",), pairs_per_case=2, min_target_net_wins=2,
+            artifacts=artifacts_pass, verify_immutable=True,
+        )
         assert rec_pass["verdict"] == "pass", rec_pass
         assert rec_pass["aggregates"]["target"]["net_wins"] == 2, rec_pass["aggregates"]
         assert rec_pass["aggregates"]["regression"]["loss"] == 0, rec_pass["aggregates"]
@@ -774,307 +760,68 @@ def main() -> None:
             assert pair["baseline"]["input_digest"] == pair["candidate"]["input_digest"]
             assert pair["baseline"]["profile_hash"] is None
             assert pair["candidate"]["profile_hash"] == expected_cand_ph
+            for arm in pair["order"]:
+                archive = artifacts_pass / "exp-pass" / pair["case_id"] / f"pair-{pair['case_pair_index']:02d}-{arm}"
+                assert Path(pair[arm]["artifact_dir"]) == archive and archive.is_dir()
             # Verify archived ctx-01 worktree excluded seed_session subpath.
             if pair["case_id"] == "ctx-01":
                 art_wt = Path(pair["candidate"]["artifact_dir"]) / "worktree"
                 assert not (art_wt / "session").exists(), "seed_session subpath leaked into worktree"
 
-        # ------------------------------------------------------------------
-        # Scenario 2: Known failures -> fail
-        # (2a) regression loss, (2b) missed primary, (2c) complete cost overrun.
-        # ------------------------------------------------------------------
-        plan_reg = _write_json(
-            runs_dir / "plan-reg.json",
-            _base_plan(
-                exp_id="exp-reg",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["ctx-01"],
-                regression_cases=["keep-01"],
-                pairs_per_case=1,
-                min_target_net_wins=1,
-                max_regression_losses=0,
-            ),
-        )
-        rec_reg_path = runs_dir / "receipts" / "exp-reg.json"
-        with MockGateway(_make_gateway_reply(fix_candidate=True, break_keep_on_candidate=True)) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_reg,
-                out_file=rec_reg_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-        rec_reg = json.loads(rec_reg_path.read_text(encoding="utf-8"))
+        # 2. Complete experiments that fail regression, primary or monetary thresholds.
+        rec_reg, _ = scenario("reg", regression_cases=("keep-01",), reply={"break_keep_on_candidate": True})
         assert rec_reg["verdict"] == "fail" and rec_reg["reasons"] == ["RegressionLossThresholdExceeded"], rec_reg
-
-        plan_miss = _write_json(
-            runs_dir / "plan-miss.json",
-            _base_plan(
-                exp_id="exp-miss",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["ctx-01"],
-                regression_cases=[],
-                pairs_per_case=1,
-                min_target_net_wins=1,
-            ),
-        )
-        rec_miss_path = runs_dir / "receipts" / "exp-miss.json"
-        with MockGateway(_make_gateway_reply(fix_candidate=False)) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_miss,
-                out_file=rec_miss_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-        rec_miss = json.loads(rec_miss_path.read_text(encoding="utf-8"))
+        rec_miss, _ = scenario("miss", reply={"fix_candidate": False})
         assert rec_miss["verdict"] == "fail" and rec_miss["reasons"] == ["PrimaryTargetMissed"], rec_miss
 
-        # 2c: Complete run exceeding max_total_cost_usd ($1.00/arm * 2 = $2.00 > $1.50).
-        plan_cost_over = _write_json(
-            runs_dir / "plan-cost-over.json",
-            _base_plan(
-                exp_id="exp-cost-over",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["keep-01"],
-                regression_cases=[],
-                pairs_per_case=1,
-                min_target_net_wins=0,
-                max_total_cost_usd="1.50",
-            ),
+        keep = dict(target_case="keep-01", min_target_net_wins=0)
+        # $1.00/arm * 2 = $2.00 > $1.50, but both arms started within budget.
+        rec_cost_over, _ = scenario(
+            "cost-over", **keep, max_total_cost_usd="1.50",
+            reply=dict(direct_answer_only=True, input_tokens=50_000, output_tokens=50_000),
         )
-        rec_cost_over_path = runs_dir / "receipts" / "exp-cost-over.json"
-        with MockGateway(
-            _make_gateway_reply(direct_answer_only=True, input_tokens=50_000, output_tokens=50_000)
-        ) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_cost_over,
-                out_file=rec_cost_over_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-        rec_cost_over = json.loads(rec_cost_over_path.read_text(encoding="utf-8"))
         assert rec_cost_over["verdict"] == "fail", rec_cost_over
         assert "TotalCostBudgetExceeded" in rec_cost_over["reasons"], rec_cost_over["reasons"]
 
-        # ------------------------------------------------------------------
-        # Scenario 3: Inconclusive comparability checks
-        # (3a) MissingPlannedPairs, (3b) BrokenChecker, (3c) IncompatibleOverlayVersion,
-        # (3d) UnverifiableMonetaryBudget, (3e) WithinPairProviderDrift, (3f) null fp flag.
-        # ------------------------------------------------------------------
-        # 3a: Tight budget exhausts before Pair 1 (each arm $0.60, cap $1.00, 2 planned pairs).
-        plan_missing = _write_json(
-            runs_dir / "plan-missing.json",
-            _base_plan(
-                exp_id="exp-missing",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["keep-01"],
-                regression_cases=[],
-                pairs_per_case=2,
-                min_target_net_wins=0,
-                max_total_cost_usd="1.00",
-            ),
+        # 3a. Budget exhausts before Pair 1 ($0.60/arm, $1.00 cap, two planned pairs).
+        rec_missing, _ = scenario(
+            "missing", **keep, pairs_per_case=2, max_total_cost_usd="1.00",
+            reply=dict(direct_answer_only=True, input_tokens=30_000, output_tokens=30_000),
         )
-        rec_missing_path = runs_dir / "receipts" / "exp-missing.json"
-        with MockGateway(
-            _make_gateway_reply(direct_answer_only=True, input_tokens=30_000, output_tokens=30_000)
-        ) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_missing,
-                out_file=rec_missing_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-        rec_missing = json.loads(rec_missing_path.read_text(encoding="utf-8"))
         assert rec_missing["verdict"] == "inconclusive", rec_missing
         assert rec_missing["reasons"] == ["MissingPlannedPairs"], rec_missing["reasons"]
         assert rec_missing["aggregates"]["completed_pairs"] < rec_missing["aggregates"]["planned_pairs"]
 
-        # 3b: Broken checker exit 2 -> InvalidPairsPresent.
-        plan_broken = _write_json(
-            runs_dir / "plan-broken.json",
-            _base_plan(
-                exp_id="exp-broken",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["broken-01"],
-                regression_cases=[],
-                pairs_per_case=1,
-                min_target_net_wins=0,
-            ),
-        )
-        rec_broken_path = runs_dir / "receipts" / "exp-broken.json"
-        with MockGateway(_make_gateway_reply(direct_answer_only=True)) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_broken,
-                out_file=rec_broken_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-        rec_broken = json.loads(rec_broken_path.read_text(encoding="utf-8"))
+        # 3b-d. Broken checks, incompatible overlay and unavailable pricing.
+        rec_broken, _ = scenario("broken", target_case="broken-01", min_target_net_wins=0,
+                                 reply={"direct_answer_only": True})
         assert rec_broken["verdict"] == "inconclusive" and rec_broken["reasons"] == ["InvalidPairsPresent"], rec_broken
-
-        # 3c: Incompatible overlay base_prompt_version -> InvalidPairsPresent (zero candidate gateway requests).
-        plan_incompat = _write_json(
-            runs_dir / "plan-incompat.json",
-            _base_plan(
-                exp_id="exp-incompat",
-                cases_dir=cases_dir,
-                candidate_overlay=str(incompat_ov),
-                target_cases=["keep-01"],
-                regression_cases=[],
-                pairs_per_case=1,
-                min_target_net_wins=0,
-            ),
-        )
-        rec_incompat_path = runs_dir / "receipts" / "exp-incompat.json"
-        with MockGateway(_make_gateway_reply()) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_incompat,
-                out_file=rec_incompat_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-            # Only baseline arm should have hit gateway (2 turns for keep-01); candidate failed at startup before any request.
-            assert len(gw.requests) == 2, f"expected only 2 baseline requests, got {len(gw.requests)}"
-        rec_incompat = json.loads(rec_incompat_path.read_text(encoding="utf-8"))
+        rec_incompat, requests = scenario("incompat", **keep, overlay=incompat_ov)
+        assert len(requests) == 2, f"expected only 2 baseline requests, got {len(requests)}"
         assert rec_incompat["verdict"] == "inconclusive", rec_incompat
         assert rec_incompat["reasons"] == ["InvalidPairsPresent"], rec_incompat["reasons"]
         assert "StartError:IncompatibleOverlayVersion" in rec_incompat["pairs"][0]["candidate"]["invalid_reasons"]
-
-        # 3d: max_total_cost_usd + unpriced model -> UnverifiableMonetaryBudget.
-        plan_unpriced = _write_json(
-            runs_dir / "plan-unpriced.json",
-            _base_plan(
-                exp_id="exp-unpriced",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["keep-01"],
-                regression_cases=[],
-                pairs_per_case=1,
-                min_target_net_wins=0,
-                model="eval-unpriced",
-                max_total_cost_usd="2.00",
-            ),
-        )
-        rec_unpriced_path = runs_dir / "receipts" / "exp-unpriced.json"
-        with MockGateway(_make_gateway_reply()) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_unpriced,
-                out_file=rec_unpriced_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-        rec_unpriced = json.loads(rec_unpriced_path.read_text(encoding="utf-8"))
+        rec_unpriced, _ = scenario("unpriced", **keep, model="eval-unpriced")
         assert rec_unpriced["verdict"] == "inconclusive", rec_unpriced
         assert "UnverifiableMonetaryBudget" in rec_unpriced["reasons"], rec_unpriced["reasons"]
 
-        # 3e: Within-pair system_fingerprint mismatch -> WithinPairProviderDrift.
-        plan_drift = _write_json(
-            runs_dir / "plan-drift.json",
-            _base_plan(
-                exp_id="exp-drift",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["ctx-01"],
-                regression_cases=[],
-                pairs_per_case=1,
-                min_target_net_wins=1,
-            ),
-        )
-        rec_drift_path = runs_dir / "receipts" / "exp-drift.json"
-        with MockGateway(_make_gateway_reply(fix_candidate=True, fp_mode="within_pair_drift")) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_drift,
-                out_file=rec_drift_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-        rec_drift = json.loads(rec_drift_path.read_text(encoding="utf-8"))
+        # 3e-f. Missing fingerprints do not establish a common backend or prove drift.
+        rec_drift, _ = scenario("drift", reply={"fp_mode": "within_pair_drift"})
         assert rec_drift["verdict"] == "inconclusive", rec_drift
         assert "WithinPairProviderDrift" in rec_drift["reasons"], rec_drift["reasons"]
         assert rec_drift["drift"]["within_pair_drift_pairs"] == 1
-
-        # 3f: Null fingerprints -> common_backend_unproven: true (without spurious failure).
-        plan_null_fp = _write_json(
-            runs_dir / "plan-null-fp.json",
-            _base_plan(
-                exp_id="exp-null-fp",
-                cases_dir=cases_dir,
-                candidate_overlay=str(cand_ov),
-                target_cases=["ctx-01"],
-                regression_cases=[],
-                pairs_per_case=1,
-                min_target_net_wins=1,
-            ),
-        )
-        rec_null_fp_path = runs_dir / "receipts" / "exp-null-fp.json"
-        with MockGateway(_make_gateway_reply(fix_candidate=True, fp_mode="null")) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_null_fp,
-                out_file=rec_null_fp_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-        rec_null_fp = json.loads(rec_null_fp_path.read_text(encoding="utf-8"))
+        rec_null_fp, _ = scenario("null-fp", reply={"fp_mode": "null"})
         assert rec_null_fp["verdict"] == "pass", rec_null_fp
         assert rec_null_fp["drift"]["common_backend_unproven"] is True
         assert rec_null_fp["drift"]["fingerprint_missing_turns"] > 0
 
-        # ------------------------------------------------------------------
-        # Scenario 4: Live CLI invalid overlays & symlink rejections.
-        # ------------------------------------------------------------------
+        # 4. Live CLI invalid overlays and symlink rejections.
         _check_live_cli_rejections(hanu_bin, root, models_json, env)
 
-        # ------------------------------------------------------------------
-        # Scenario 5: Empty overlay (`rules: []`) yields byte-identical prompt
-        # and identical `effective_prompt_hash` while recording non-null `profile_hash`.
-        # ------------------------------------------------------------------
-        plan_empty = _write_json(
-            runs_dir / "plan-empty.json",
-            _base_plan(
-                exp_id="exp-empty",
-                cases_dir=cases_dir,
-                candidate_overlay=str(empty_ov),
-                target_cases=["keep-01"],
-                regression_cases=[],
-                pairs_per_case=1,
-                min_target_net_wins=0,
-            ),
-        )
-        rec_empty_path = runs_dir / "receipts" / "exp-empty.json"
-        with MockGateway(_make_gateway_reply()) as gw:
-            _run_hanu_eval(
-                hanu_bin=hanu_bin,
-                plan_file=plan_empty,
-                out_file=rec_empty_path,
-                base_url=gw.base_url,
-                models_json=models_json,
-                env=env,
-            )
-            seen_instructions = {r["instructions"] for r in gw.requests}
-            assert len(seen_instructions) == 1, "empty overlay must produce byte-identical instructions to baseline"
-        rec_empty = json.loads(rec_empty_path.read_text(encoding="utf-8"))
+        # 5. Empty overlay yields an identical prompt but still has a profile hash.
+        rec_empty, requests = scenario("empty", **keep, overlay=empty_ov)
+        seen_instructions = {r["instructions"] for r in requests}
+        assert len(seen_instructions) == 1, "empty overlay must produce byte-identical instructions to baseline"
         assert rec_empty["verdict"] == "pass", rec_empty
         pair0 = rec_empty["pairs"][0]
         assert pair0["baseline"]["effective_prompt_hash"] == pair0["candidate"]["effective_prompt_hash"]

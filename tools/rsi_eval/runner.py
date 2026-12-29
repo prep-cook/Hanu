@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -14,14 +15,18 @@ import tempfile
 import time
 from typing import Any
 
+from ._fs import hash_tree, sha256_file
 from .sandbox import (
+    FrozenConfig,
     NeutralSlot,
     archive_arm_slot,
     build_arm_env,
     collect_active_secrets,
     compute_input_digest,
+    freeze_config,
     materialize_initial_state,
     materialize_seed_session,
+    stage_overlay,
     stage_slot_config,
     verify_seed_session,
 )
@@ -29,35 +34,21 @@ from .schema import (
     ArmSpec,
     CaseSpec,
     CheckSpec,
-    EvalError,
     PlanSpec,
     ReceiptExistsError,
     SafetyError,
-    SchemaError,
     SeedSessionError,
     UsageError,
     format_microusd,
     is_native_int,
     load_case,
     load_plan,
-    read_regular_file_safe,
 )
-from .verdict import RECEIPT_SCHEMA_VERSION, classify_pair, compute_verdict, write_immutable_receipt
+from .verdict import RECEIPT_SCHEMA_VERSION, VerdictPolicy, classify_pair, compute_verdict, write_immutable_receipt
 
 ARM_NEUTRAL_SESSION_ID = "eval-arm"
 MAX_CHECK_SNIPPET_BYTES = 4096
 OUTER_TIMEOUT_GRACE_S = 60
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _probe_hanu_binary(hanu_bin: Path, parent_env: dict[str, str] | None = None) -> tuple[Path, str, str]:
@@ -68,7 +59,7 @@ def _probe_hanu_binary(hanu_bin: Path, parent_env: dict[str, str] | None = None)
     st = os.stat(resolved)
     if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
         raise UsageError("HanuBinaryNotExecutable", f"hanu binary is not an executable regular file: {resolved}")
-    bin_sha = _sha256_file(resolved)
+    bin_sha = sha256_file(resolved)
     src = os.environ if parent_env is None else parent_env
     clean_env = {"PATH": src.get("PATH", "/usr/bin:/bin"), "LANG": "en_US.UTF-8"}
     try:
@@ -120,26 +111,56 @@ def _freeze_case_digest(case: CaseSpec) -> str:
     h = hashlib.sha256()
     h.update(f"CASE:{case.id}:{case.case_json_sha256}\n".encode("utf-8"))
     h.update(f"TASK:{hashlib.sha256(case.task_bytes).hexdigest()}\n".encode("utf-8"))
-    root = case.case_dir
-    for cur_str, dirs, files in os.walk(root, topdown=True, followlinks=False):
-        dirs.sort()
-        files.sort()
-        cur_p = Path(cur_str)
-        rel_d = cur_p.relative_to(root).as_posix()
-        h.update(f"D:{rel_d}\n".encode("utf-8"))
-        for name in dirs:
-            dp = cur_p / name
-            if os.path.islink(dp):
-                h.update(f"L:{dp.relative_to(root).as_posix()}->{os.readlink(dp)}\n".encode("utf-8"))
-        for name in files:
-            fp = cur_p / name
-            rel_f = fp.relative_to(root).as_posix()
-            st = os.lstat(fp)
-            if stat.S_ISLNK(st.st_mode):
-                h.update(f"L:{rel_f}->{os.readlink(fp)}\n".encode("utf-8"))
-            else:
-                h.update(f"F:{rel_f}:{st.st_size}:{_sha256_file(fp)}\n".encode("utf-8"))
+    # The prompt is consumed from memory. Recheck everything still used on disk,
+    # including case.json, initial state, seed session and the entire checks tree.
+    hash_tree(h, case.case_dir, frozen={case.task_path: case.task_bytes})
     return h.hexdigest()
+
+
+@dataclass(frozen=True)
+class FrozenCase:
+    role_set: str
+    case: CaseSpec
+    digest: str
+
+
+@dataclass(frozen=True)
+class FrozenInputs:
+    plan: PlanSpec  # Includes both validated overlays and their original bytes.
+    config: FrozenConfig
+    cases: tuple[FrozenCase, ...]
+    hanu_bin: Path
+    hanu_sha: str
+    hanu_version: str
+
+    def matches_disk(self, entry: FrozenCase) -> bool:
+        """Never execute a changed binary or trust checks from a different case."""
+        try:
+            return (
+                os.access(self.hanu_bin, os.X_OK)
+                and sha256_file(self.hanu_bin) == self.hanu_sha
+                and _freeze_case_digest(entry.case) == entry.digest
+            )
+        except (OSError, SafetyError):
+            return False
+
+
+def _freeze_inputs(
+    plan_path: str | Path,
+    hanu_bin: str | Path,
+    config_dir: str | Path | None,
+    models_json: str | Path | None,
+    parent_env: dict[str, str] | None,
+) -> FrozenInputs:
+    resolved, sha, version = _probe_hanu_binary(Path(hanu_bin), parent_env=parent_env)
+    plan = load_plan(plan_path)
+    config = freeze_config(config_dir, models_json)
+    cases = []
+    for role_set, ids in (("target", plan.target_cases), ("regression", plan.regression_cases)):
+        for cid in ids:
+            case = load_case(plan.cases_dir / cid)
+            cases.append(FrozenCase(role_set, case, _freeze_case_digest(case)))
+    return FrozenInputs(plan, config, tuple(cases), resolved, sha, version)
 
 
 def _arm_content_digest(arm: ArmSpec) -> str:
@@ -186,15 +207,8 @@ def _parse_events_jsonl(raw_bytes: bytes) -> dict[str, Any]:
     }
 
 
-def _inspect_arm_journal(
-    session_dir: Path,
-    *,
-    start_head: int,
-    expected_profile_hash: str | None,
-) -> dict[str, Any]:
-    """Read newly published `model_turn` nodes (`id > start_head`) and verify eval provenance."""
-    journal_path = session_dir / "session.jsonl"
-    out: dict[str, Any] = {
+def _empty_journal() -> dict[str, Any]:
+    return {
         "published_turns": 0,
         "route_key": None,
         "effective_prompt_hash": None,
@@ -205,6 +219,17 @@ def _inspect_arm_journal(
         "system_fingerprints": [],
         "invalid_reasons": [],
     }
+
+
+def _inspect_arm_journal(
+    session_dir: Path,
+    *,
+    start_head: int,
+    expected_profile_hash: str | None,
+) -> dict[str, Any]:
+    """Read newly published `model_turn` nodes (`id > start_head`) and verify eval provenance."""
+    journal_path = session_dir / "session.jsonl"
+    out = _empty_journal()
     if not journal_path.is_file():
         return out
 
@@ -241,6 +266,9 @@ def _inspect_arm_journal(
         except json.JSONDecodeError:
             invalid_reasons.append(f"CorruptJournalLine:{line_no}")
             continue
+        if not isinstance(rec, dict):
+            invalid_reasons.append(f"CorruptJournalLine:{line_no}")
+            continue
         nodes = rec.get("nodes")
         if not isinstance(nodes, list) or len(nodes) == 0:
             continue
@@ -270,6 +298,9 @@ def _inspect_arm_journal(
                 invalid_reasons.append(f"InvalidRunPurpose:{rp!r}")
 
             ph = mt.get("profile_hash")
+            if ph is not None and not isinstance(ph, str):
+                invalid_reasons.append("InvalidProfileHash")
+                ph = None
             profile_hashes.append(ph)
             if expected_profile_hash is None:
                 if ph is not None:
@@ -279,7 +310,7 @@ def _inspect_arm_journal(
                     invalid_reasons.append("ProfileHashMismatch")
 
             rk = mt.get("route_key")
-            if isinstance(rk, str) and rk:
+            if isinstance(rk, str) and rk.strip():
                 route_keys.append(rk)
             eph = mt.get("effective_prompt_hash")
             if isinstance(eph, str) and eph:
@@ -301,7 +332,9 @@ def _inspect_arm_journal(
     out["effective_prompt_hashes"] = unique_phs
     out["effective_prompt_hash"] = unique_phs[0] if unique_phs else None
     out["profile_hashes"] = unique_prof
-    out["profile_hash"] = unique_prof[0] if len(unique_prof) == 1 else (unique_prof[0] if unique_prof else None)
+    if len(unique_prof) > 1:
+        invalid_reasons.append("MixedProfileHash")
+    out["profile_hash"] = unique_prof[0] if len(unique_prof) == 1 else None
     out["served_models"] = served_models
     out["system_fingerprints"] = fingerprints
     out["invalid_reasons"] = list(dict.fromkeys(invalid_reasons))
@@ -313,6 +346,48 @@ def _truncate_snippet(data: bytes) -> str:
     if len(data) > MAX_CHECK_SNIPPET_BYTES:
         text += "\n...[truncated]"
     return text
+
+
+def _run_check(chk: CheckSpec, env: dict[str, str]) -> dict[str, Any]:
+    start = time.monotonic()
+    code = None
+    status = "invalid"
+    stdout = stderr = b""
+    if chk.broken_reason or chk.resolved_path is None:
+        reason = f"BrokenChecker:{chk.broken_reason or 'missing'}"
+    else:
+        prefix = {"python": [sys.executable, "-IB"], "bash": ["bash"]}.get(chk.runner_kind, [])
+        try:
+            proc = subprocess.run(
+                [*prefix, os.fspath(chk.resolved_path)],
+                cwd=env["HANU_EVAL_WORKDIR"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=chk.timeout_s,
+            )
+            code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+            if code == 0:
+                status, reason = "pass", None
+            elif code == 1:
+                status, reason = "fail", "CheckFailed"
+            else:
+                reason = f"BrokenChecker:exit_{code}"
+        except subprocess.TimeoutExpired as exc:
+            reason = "BrokenChecker:timeout"
+            stdout, stderr = exc.stdout or b"", exc.stderr or b""
+        except OSError as exc:
+            reason = f"BrokenChecker:{type(exc).__name__}"
+            stderr = str(exc).encode("utf-8", errors="replace")
+    return {
+        "id": chk.id,
+        "status": status,
+        "exit_code": code,
+        "reason": reason,
+        "duration_ms": int((time.monotonic() - start) * 1000),
+        "stdout": _truncate_snippet(stdout),
+        "stderr": _truncate_snippet(stderr),
+    }
 
 
 def _run_independent_checks(
@@ -340,109 +415,26 @@ def _run_independent_checks(
         "HANU_EVAL_CASE_DIR": os.path.realpath(case.case_dir),
     }
 
-    results: list[dict[str, Any]] = []
-    for chk in case.checks:
-        if chk.broken_reason is not None or chk.resolved_path is None:
-            results.append(
-                {
-                    "id": chk.id,
-                    "status": "invalid",
-                    "exit_code": None,
-                    "reason": f"BrokenChecker:{chk.broken_reason or 'missing'}",
-                    "duration_ms": 0,
-                    "stdout": "",
-                    "stderr": "",
-                }
-            )
-            continue
-
-        if chk.runner_kind == "python":
-            argv = [sys.executable, "-IB", os.fspath(chk.resolved_path)]
-        elif chk.runner_kind == "bash":
-            argv = ["bash", os.fspath(chk.resolved_path)]
-        else:
-            argv = [os.fspath(chk.resolved_path)]
-
-        t0 = time.monotonic()
-        try:
-            proc = subprocess.run(
-                argv,
-                cwd=slot.real_worktree(),
-                env=check_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=chk.timeout_s,
-            )
-            dur_ms = int((time.monotonic() - t0) * 1000)
-            if proc.returncode == 0:
-                status = "pass"
-                reason = None
-            elif proc.returncode == 1:
-                status = "fail"
-                reason = "CheckFailed"
-            else:
-                status = "invalid"
-                reason = f"BrokenChecker:exit_{proc.returncode}"
-            results.append(
-                {
-                    "id": chk.id,
-                    "status": status,
-                    "exit_code": proc.returncode,
-                    "reason": reason,
-                    "duration_ms": dur_ms,
-                    "stdout": _truncate_snippet(proc.stdout),
-                    "stderr": _truncate_snippet(proc.stderr),
-                }
-            )
-        except subprocess.TimeoutExpired as exc:
-            dur_ms = int((time.monotonic() - t0) * 1000)
-            results.append(
-                {
-                    "id": chk.id,
-                    "status": "invalid",
-                    "exit_code": None,
-                    "reason": "BrokenChecker:timeout",
-                    "duration_ms": dur_ms,
-                    "stdout": _truncate_snippet(exc.stdout or b""),
-                    "stderr": _truncate_snippet(exc.stderr or b""),
-                }
-            )
-        except OSError as exc:
-            dur_ms = int((time.monotonic() - t0) * 1000)
-            results.append(
-                {
-                    "id": chk.id,
-                    "status": "invalid",
-                    "exit_code": None,
-                    "reason": f"BrokenChecker:{type(exc).__name__}",
-                    "duration_ms": dur_ms,
-                    "stdout": "",
-                    "stderr": str(exc)[:MAX_CHECK_SNIPPET_BYTES],
-                }
-            )
-    return results
+    return [_run_check(chk, check_env) for chk in case.checks]
 
 
 def _run_single_arm(
     *,
     arm_name: str,
-    arm_spec: ArmSpec,
-    plan: PlanSpec,
+    inputs: FrozenInputs,
     case: CaseSpec,
     case_pair_index: int,
     slot: NeutralSlot,
-    hanu_bin: Path,
     remaining_microusd: int | None,
     artifacts_dir: Path | None,
-    config_dir: Path | None,
-    models_json: Path | None,
     base_url: str | None,
     transport: str | None,
     parent_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute one completely isolated arm inside the neutral slot, check it, archive, and wipe."""
-    slot.reset()
-    extra_key_vars = stage_slot_config(slot, config_dir=config_dir, models_json=models_json)
+    plan, hanu_bin = inputs.plan, inputs.hanu_bin
+    arm_spec = plan.baseline if arm_name == "baseline" else plan.candidate
+    extra_key_vars = inputs.config.key_env_names
     arm_env = build_arm_env(slot, parent_env=parent_env, extra_key_env_names=extra_key_vars)
     active_secrets = collect_active_secrets(parent_env=parent_env, extra_key_env_names=extra_key_vars)
 
@@ -469,21 +461,13 @@ def _run_single_arm(
     input_tokens = 0
     cached_tokens = 0
     output_tokens = 0
-    journal_info: dict[str, Any] = {
-        "published_turns": 0,
-        "route_key": None,
-        "effective_prompt_hash": None,
-        "effective_prompt_hashes": [],
-        "profile_hash": None,
-        "profile_hashes": [],
-        "served_models": [],
-        "system_fingerprints": [],
-        "invalid_reasons": [],
-    }
+    journal_info = _empty_journal()
     start_error_obj: dict[str, Any] | None = None
     seeded_ok = True
 
+    slot.reset()
     try:
+        stage_slot_config(slot, inputs.config)
         materialize_initial_state(case, slot)
         if case.seed_session_dir is not None:
             try:
@@ -527,8 +511,9 @@ def _run_single_arm(
                 argv.extend(["--base-url", base_url])
             if transport is not None:
                 argv.extend(["--transport", transport])
-            if arm_spec.resolved_overlay_path is not None:
-                argv.extend(["--prompt-overlay", os.fspath(arm_spec.resolved_overlay_path)])
+            if arm_spec.overlay_spec is not None:
+                overlay_path = stage_overlay(slot, arm_spec.overlay_spec.raw_bytes)
+                argv.extend(["--prompt-overlay", os.fspath(overlay_path)])
 
             outer_timeout = max(30, plan.timeout_per_arm_s + OUTER_TIMEOUT_GRACE_S)
             t0 = time.monotonic()
@@ -654,6 +639,9 @@ def _run_single_arm(
                         f"RuntimeError:{result_obj.get('error') if result_obj and result_obj.get('error') else (stop_reason or f'exit_{exit_code}')}"
                     )
 
+                elif journal_info["published_turns"] < 1 or not journal_info["route_key"]:
+                    invalid_reasons.append("MissingJournalEvidence")
+
         invalid_reasons = list(dict.fromkeys(invalid_reasons))
         failure_reasons = list(dict.fromkeys(failure_reasons))
 
@@ -706,7 +694,7 @@ def _run_single_arm(
         }
 
         if artifacts_dir is not None:
-            dest = Path(artifacts_dir) / case.id / f"pair-{case_pair_index:02d}-{arm_name}"
+            dest = Path(artifacts_dir) / plan.experiment_id / case.id / f"pair-{case_pair_index:02d}-{arm_name}"
             archived = archive_arm_slot(
                 slot,
                 dest,
@@ -741,44 +729,13 @@ def run_experiment(
     if os.path.lexists(dest):
         raise ReceiptExistsError(dest)
 
-    hanu_resolved, hanu_sha, hanu_version = _probe_hanu_binary(Path(hanu_bin), parent_env=parent_env)
-    plan = load_plan(plan_path)
-
-    cfg_dir_path: Path | None = None
-    config_json_digest: str | None = None
-    models_json_digest: str | None = None
-    if config_dir is not None:
-        cfg_dir_path = Path(os.path.realpath(config_dir))
-        if not cfg_dir_path.is_dir():
-            raise UsageError("ConfigDirNotFound", f"config dir not found: {config_dir}")
-        cfg_file = cfg_dir_path / "config.json"
-        if os.path.lexists(cfg_file):
-            raw_cfg, _ = read_regular_file_safe(cfg_file, label="config.json", root=cfg_dir_path, nofollow_leaf=True)
-            config_json_digest = _sanitize_config_for_digest(raw_cfg)
-        cfg_models = cfg_dir_path / "models.json"
-        if os.path.lexists(cfg_models):
-            raw_m, _ = read_regular_file_safe(cfg_models, label="models.json", root=cfg_dir_path, nofollow_leaf=True)
-            models_json_digest = hashlib.sha256(raw_m).hexdigest()
-
-    models_json_path: Path | None = None
-    if models_json is not None:
-        raw_m, resolved_m = read_regular_file_safe(Path(models_json), label="models_json", nofollow_leaf=True)
-        models_json_path = resolved_m
-        models_json_digest = hashlib.sha256(raw_m).hexdigest()
-
-    # Freeze and validate every declared case before Pair 0.
-    all_case_ids = list(plan.target_cases) + list(plan.regression_cases)
-    cases: dict[str, CaseSpec] = {}
-    suite_entries: list[list[str]] = []
-    for role_set, cid_list in (("target", plan.target_cases), ("regression", plan.regression_cases)):
-        for cid in cid_list:
-            case_spec = load_case(plan.cases_dir / cid)
-            cases[cid] = case_spec
-            suite_entries.append([cid, role_set, _freeze_case_digest(case_spec)])
-
+    inputs = _freeze_inputs(plan_path, hanu_bin, config_dir, models_json, parent_env)
+    plan, config = inputs.plan, inputs.config
+    policy = VerdictPolicy.from_plan(plan)
+    suite_entries = [[entry.case.id, entry.role_set, entry.digest] for entry in inputs.cases]
     environment_obj: dict[str, Any] = {
-        "hanu_version": hanu_version,
-        "hanu_binary_sha256": hanu_sha,
+        "hanu_version": inputs.hanu_version,
+        "hanu_binary_sha256": inputs.hanu_sha,
         "os": platform.system(),
         "arch": platform.machine(),
         "model": plan.model,
@@ -787,8 +744,8 @@ def run_experiment(
         "mode": plan.mode,
         "transport": transport,
         "base_url": base_url,
-        "config_json_digest": config_json_digest,
-        "models_json_digest": models_json_digest,
+        "config_json_digest": _sanitize_config_for_digest(config.config_json) if config.config_json is not None else None,
+        "models_json_digest": hashlib.sha256(config.models_json).hexdigest() if config.models_json is not None else None,
     }
     env_digest = hashlib.sha256(
         json.dumps(environment_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -808,119 +765,66 @@ def run_experiment(
     }
 
     artifacts_path = Path(artifacts_dir) if artifacts_dir is not None else None
+    if artifacts_path is not None and os.path.lexists(artifacts_path / plan.experiment_id):
+        raise FileExistsError(
+            f"artifact directory already exists for experiment {plan.experiment_id!r}: {artifacts_path / plan.experiment_id}"
+        )
     pairs: list[dict[str, Any]] = []
     incomplete_attempts: list[dict[str, Any]] = []
     known_spent_microusd = 0
-    extra_unknown_cost_arms = 0
-    extra_ledger_truncated = False
-    extra_known_cost_microusd = 0
-
-    schedule: list[tuple[int, int, str, str]] = []
-    pair_idx = 0
-    for role_set, cid_list in (("target", plan.target_cases), ("regression", plan.regression_cases)):
-        for cid in cid_list:
-            for rep in range(plan.pairs_per_case):
-                schedule.append((pair_idx, rep, cid, role_set))
-                pair_idx += 1
+    budget = plan.max_total_cost_microusd
+    environment_comparable = True
+    schedule = ((entry, rep) for entry in inputs.cases for rep in range(plan.pairs_per_case))
 
     with tempfile.TemporaryDirectory(prefix="hanu-eval-") as run_tmp_str:
         run_tmp = Path(os.path.realpath(run_tmp_str))
         os.chmod(run_tmp, 0o700)
         slot = NeutralSlot.under(run_tmp)
 
-        for p_idx, case_rep, cid, role_set in schedule:
-            if plan.max_total_cost_microusd is not None and known_spent_microusd >= plan.max_total_cost_microusd:
-                break
-
-            order = ["baseline", "candidate"] if (p_idx % 2 == 0) else ["candidate", "baseline"]
+        for p_idx, (entry, case_rep) in enumerate(schedule):
+            order = ["baseline", "candidate"] if p_idx % 2 == 0 else ["candidate", "baseline"]
             arms_by_name: dict[str, dict[str, Any]] = {}
-            aborted_mid_pair = False
-
-            for pos, arm_name in enumerate(order):
-                if pos > 0 and plan.max_total_cost_microusd is not None and known_spent_microusd >= plan.max_total_cost_microusd:
-                    aborted_mid_pair = True
+            pair_info = {
+                "pair_index": p_idx,
+                "case_pair_index": case_rep,
+                "case_id": entry.case.id,
+                "role_set": entry.role_set,
+            }
+            for arm_name in order:
+                remaining = budget - known_spent_microusd if budget is not None else None
+                if remaining is not None and remaining <= 0:
                     break
-
-                rem: int | None = None
-                if plan.max_total_cost_microusd is not None:
-                    rem = max(1, plan.max_total_cost_microusd - known_spent_microusd)
-
-                arm_spec = plan.baseline if arm_name == "baseline" else plan.candidate
-                arm_res = _run_single_arm(
+                if not inputs.matches_disk(entry):
+                    environment_comparable = False
+                    break
+                arm = _run_single_arm(
                     arm_name=arm_name,
-                    arm_spec=arm_spec,
-                    plan=plan,
-                    case=cases[cid],
+                    inputs=inputs,
+                    case=entry.case,
                     case_pair_index=case_rep,
                     slot=slot,
-                    hanu_bin=hanu_resolved,
-                    remaining_microusd=rem,
+                    remaining_microusd=remaining,
                     artifacts_dir=artifacts_path,
-                    config_dir=cfg_dir_path,
-                    models_json=models_json_path,
                     base_url=base_url,
                     transport=transport,
                     parent_env=parent_env,
                 )
-                arms_by_name[arm_name] = arm_res
-                if arm_res["cost_total_microusd"] is not None:
-                    known_spent_microusd += int(arm_res["cost_total_microusd"])
+                arms_by_name[arm_name] = arm
+                if arm["cost_total_microusd"] is not None:
+                    known_spent_microusd += arm["cost_total_microusd"]
 
-            if aborted_mid_pair:
-                for executed_arm in arms_by_name.values():
-                    incomplete_attempts.append(
-                        {
-                            "pair_index": p_idx,
-                            "case_pair_index": case_rep,
-                            "case_id": cid,
-                            "role_set": role_set,
-                            "reason": "BudgetExhaustedMidPair",
-                            "arm": executed_arm,
-                        }
-                    )
-                    if executed_arm.get("ledger_truncated"):
-                        extra_ledger_truncated = True
-                    if executed_arm.get("cost_unknown") or executed_arm.get("cost_total_microusd") is None:
-                        extra_unknown_cost_arms += 1
-                    else:
-                        extra_known_cost_microusd += int(executed_arm["cost_total_microusd"])
+            if len(arms_by_name) != 2:
+                reason = "BudgetExhaustedMidPair" if environment_comparable else "IncomparableEnvironment"
+                for arm in arms_by_name.values():
+                    incomplete_attempts.append({**pair_info, "reason": reason, "arm": arm})
                 break
-
-            pair_record = classify_pair(
-                pair_index=p_idx,
-                case_pair_index=case_rep,
-                case_id=cid,
-                role_set=role_set,
-                order=order,
-                baseline=arms_by_name["baseline"],
-                candidate=arms_by_name["candidate"],
-            )
-            pairs.append(pair_record)
-
-    base_prompt_bytes = plan.baseline.overlay_spec.prompt_bytes if plan.baseline.overlay_spec else 0
-    cand_prompt_bytes = plan.candidate.overlay_spec.prompt_bytes if plan.candidate.overlay_spec else 0
-    base_rule_text_bytes = plan.baseline.overlay_spec.rule_text_bytes if plan.baseline.overlay_spec else 0
-    cand_rule_text_bytes = plan.candidate.overlay_spec.rule_text_bytes if plan.candidate.overlay_spec else 0
+            pairs.append(classify_pair(**pair_info, order=order, **arms_by_name))
 
     summary = compute_verdict(
+        policy=policy,
         pairs=pairs,
-        target_cases=plan.target_cases,
-        regression_cases=plan.regression_cases,
-        pairs_per_case=plan.pairs_per_case,
-        primary=plan.primary,
-        min_target_net_wins=plan.min_target_net_wins,
-        max_regression_losses=plan.max_regression_losses,
-        max_total_cost_usd=plan.max_total_cost_usd,
-        max_total_cost_microusd=plan.max_total_cost_microusd,
-        drift_policy=plan.drift_policy,
-        baseline_prompt_bytes=base_prompt_bytes,
-        candidate_prompt_bytes=cand_prompt_bytes,
-        baseline_rule_text_bytes=base_rule_text_bytes,
-        candidate_rule_text_bytes=cand_rule_text_bytes,
-        environment_comparable=True,
-        extra_unknown_cost_arms=extra_unknown_cost_arms,
-        extra_ledger_truncated=extra_ledger_truncated,
-        extra_known_cost_microusd=extra_known_cost_microusd,
+        incomplete_attempts=incomplete_attempts,
+        environment_comparable=environment_comparable,
     )
 
     receipt: dict[str, Any] = {
@@ -942,13 +846,13 @@ def run_experiment(
                 "label": plan.baseline.label,
                 "overlay": plan.baseline.overlay,
                 "profile_hash": digests["baseline_profile_hash"],
-                "prompt_bytes": base_prompt_bytes,
+                "prompt_bytes": policy.baseline_prompt_bytes,
             },
             "candidate": {
                 "label": plan.candidate.label,
                 "overlay": plan.candidate.overlay,
                 "profile_hash": digests["candidate_profile_hash"],
-                "prompt_bytes": cand_prompt_bytes,
+                "prompt_bytes": policy.candidate_prompt_bytes,
             },
             "suite": plan.suite,
             "model": plan.model,
@@ -968,11 +872,7 @@ def run_experiment(
         },
         "pairs": pairs,
         "incomplete_attempts": incomplete_attempts,
-        "aggregates": summary["aggregates"],
-        "costs": summary["costs"],
-        "drift": summary["drift"],
-        "verdict": summary["verdict"],
-        "reasons": summary["reasons"],
+        **summary,
     }
 
     write_immutable_receipt(dest, receipt)
