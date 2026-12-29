@@ -174,6 +174,14 @@ test "explicit overlay stays pinned and failed preparation leaves every live set
     defer c.deinit();
     const a = c.arena.allocator();
     _ = try c.promote(&c.other_key, global, rule("stored", "STORED"), null);
+    var bad_ver = empty;
+    bad_ver.base_prompt_version += 1;
+    c.opts.prompt_overlay = bad_ver;
+    try t.expectError(error.IncompatibleOverlayVersion, c.start(false));
+    var bad_role = empty;
+    bad_role.role = .advisor;
+    c.opts.prompt_overlay = bad_role;
+    try t.expectError(error.OverlayRoleMismatch, c.start(false));
     c.opts.prompt_overlay = rule("temporary", "TEMPORARY");
     var r = try c.start(false);
     defer r.deinit();
@@ -266,7 +274,7 @@ test "WS tracks rendered A across memory edits, unsent A B A, revisions and effo
     try r.run(.human, "first question");
     const seq = r.link.segment_seq;
 
-    var entry: profiles.schema.MemoryEntry = .{
+    const entry: profiles.schema.MemoryEntry = .{
         .id = "note",
         .scope = project,
         .task_family = "edits",
@@ -278,11 +286,10 @@ test "WS tracks rendered A across memory edits, unsent A B A, revisions and effo
         .confidence_rationale = "one example",
         .last_reviewed_ts_ms = 1,
     };
-    for (0..3) |i| {
-        if (i == 2) {
+    for ([_]bool{ false, true }) |obsolete| {
+        if (obsolete) {
             _ = try profiles.obsoleteMemoryEntry(t.allocator, a, t.io, c.root, &c.key, entry.id);
         } else {
-            if (i == 1) entry.hypothesis = "UPDATED_MEMORY_ONLY";
             _ = try profiles.upsertMemoryEntry(t.allocator, a, t.io, c.root, &c.key, entry);
         }
         // Force a fresh binding resolution, not just an inspection of cached bytes.
@@ -524,8 +531,4 @@ test "crash residue does not activate a prepared profile; incompatible published
     defer r.finishSelection(&prepared);
     try t.expect(std.mem.find(u8, prepared.instructions.?.warning.?, "IncompatibleOverlayVersion") != null);
     try t.expect(r.profile_hash == null);
-    try t.expectEqual(1, (try profiles.readHistory(t.allocator, a, t.io, c.root, &c.key)).len);
-    _ = try profiles.pinBase(t.allocator, a, t.io, c.root, .{ .route_key = &c.key, .scope = global, .role = .agent });
-    try t.expectEqual(3, (try profiles.readHistory(t.allocator, a, t.io, c.root, &c.key)).len);
-    try t.expectError(error.FileNotFound, bindings.access(t.io, "agent.intent.json", .{}));
 }

@@ -47,12 +47,12 @@
 `src/runtime/` 内的职责：
 
 - `engine.zig` 导出 `profiles`，通过 `Options.rsi_mode` 控制 RSI，准备并安装提示词快照。禁用时 `feedback.zig` 的 `feedbackTargets` 返回空列表。`profile_lifecycle_test.zig` 覆盖创建、恢复、空闲切换、关闭 RSI 和前缀重放。
-- `engine.zig` 管理运行时状态、初始化、关闭与前端查询，编译期将同级模块的实现绑定到 owner 类型。只有测试构建加载 `engine_test.zig`、`image_test.zig`、`overlay_test.zig` 和 `recovery_test.zig`。
+- `engine.zig` 管理运行时状态、初始化、关闭与前端查询，编译期将同级模块的实现绑定到 owner 类型。只有测试构建加载 `engine_test.zig`、`image_test.zig` 和 `recovery_test.zig`。
 - `controls.zig` 解析命令、管理 Steering 并协调导航。`turn.zig` 管理前台尝试、工具授权和发布。`queue.zig` 是唯一邮箱。
 - `shell.zig` 执行用户输入的命令，并保存结果，直到有消息将其发送。`shell_test.zig` 仅在测试构建中加载。
 - `handover.zig` 管理 Bash 作业，在发布时移交 future。`handover_test.zig` 无需终端即可测试交接边界。
 - `tasks.zig` 规划、激活和结算后台任务，检查自动唤醒条件。`background.zig` 管理槽位、Worker 和归档核验。
-- `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`project_instructions_test.zig` 测试查找边界和截断行为。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。`feedback.zig` 负责实时反馈定位、待绑定跟踪和有界异步 FIFO 写入器（由 `feedback_test.zig` 测试）。仅 `feedback_test.zig` 与 `overlay_test.zig` 导入测试专用的 `test_fixture.zig`，共用会话环境和按脚本响应的 SSE 服务端。
+- `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`project_instructions_test.zig` 测试查找边界和截断行为。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。`feedback.zig` 负责实时反馈定位、待绑定跟踪和有界异步 FIFO 写入器（由 `feedback_test.zig` 测试）。`feedback_test.zig` 导入测试专用的 `test_fixture.zig`，提供会话环境和按脚本响应的 SSE 服务端。
 
 `src/headless/` 内的职责：
 

@@ -518,197 +518,65 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const headers = [_]std.http.Header{
-        .{ .name = "X-Empty", .value = "" },
-        .{ .name = "X-Proxy", .value = "proxy-secret" },
+    const headers = [_]std.http.Header{ .{ .name = "X-Empty", .value = "" }, .{ .name = "X-Proxy", .value = "proxy-secret" } };
+    const Frame = struct { event: ?[]const u8 = null, data: []const u8 };
+    const Case = struct {
+        api: Api,
+        both_modes: bool = false,
+        frames: []const Frame,
+        fail: ?seg.Failure = null,
+        complete: bool = false,
+        why: ?seg.Failure.Kind = null,
+        text: ?[]const u8 = null,
+        model: ?[]const u8,
+        fp: ?[]const u8,
     };
-
-    // 1. Responses (SSE and WS): complete, remote incomplete/failed, and mid-stream cancel/drop.
-    for ([_]seg.Mode{ .sse, .ws }) |mode| {
-        var session = try Session.init(t.allocator, t.io, .{
-            .url = "https://example.com/v1/responses",
-            .key = "api-secret",
-            .headers = &headers,
-            .api = .responses,
-            .mode = mode,
-        });
-        defer session.deinit();
-
-        const feedResp = struct {
-            fn feed(x: *Exchange, is_ws: bool, raw: []const u8) !void {
-                if (is_ws) try x.feedResponses(raw) else try x.feedSse(.{ .event = null, .data = raw });
-            }
-        }.feed;
-
-        // Complete
-        {
+    const resp_created = "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-live\",\"system_fingerprint\":\"fp_resp\"}}";
+    const msg_start = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"system_fingerprint\":\"fp_msg\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}";
+    for ([_]Case{
+        // Responses (SSE & WS): complete, incomplete with reflected secret (does not clobber), canceled, drop.
+        .{ .api = .responses, .both_modes = true, .complete = true, .model = "gpt-live", .fp = "fp_resp", .frames = &.{ .{ .data = resp_created }, .{ .data = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}" } } },
+        .{ .api = .responses, .both_modes = true, .why = .incomplete, .text = "partial", .model = "gpt-live", .fp = "fp_resp", .frames = &.{ .{ .data = resp_created }, .{ .data = "{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}" }, .{ .data = "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-api-secret\",\"system_fingerprint\":\"fp-proxy-secret\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}" } } },
+        .{ .api = .responses, .both_modes = true, .fail = .{ .kind = .canceled }, .text = "cut", .model = "gpt-live", .fp = "fp_resp", .frames = &.{ .{ .data = resp_created }, .{ .data = "{\"type\":\"response.output_text.delta\",\"delta\":\"cut\"}" } } },
+        .{ .api = .responses, .both_modes = true, .fail = .{ .kind = .drop }, .text = "cut", .model = "gpt-live", .fp = "fp_resp", .frames = &.{ .{ .data = resp_created }, .{ .data = "{\"type\":\"response.output_text.delta\",\"delta\":\"cut\"}" } } },
+        // Chat Completions: remote error, incomplete finish_reason (length), canceled, reflected secrets -> null.
+        .{ .api = .{ .chat_completions = .deepseek }, .why = .remote, .text = "half", .model = "ds-live", .fp = "fp_chat", .frames = &.{ .{ .data = "{\"id\":\"c1\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}" }, .{ .data = "{\"error\":{\"code\":503,\"message\":\"busy\"}}" } } },
+        .{ .api = .{ .chat_completions = .deepseek }, .why = .incomplete, .text = "trunc", .model = "ds-live", .fp = "fp_chat", .frames = &.{ .{ .data = "{\"id\":\"c1\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trunc\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}" }, .{ .data = "[DONE]" } } },
+        .{ .api = .{ .chat_completions = .deepseek }, .fail = .{ .kind = .canceled }, .model = "ds-live", .fp = "fp_chat", .frames = &.{.{ .data = "{\"id\":\"c2\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}" }} },
+        .{ .api = .{ .chat_completions = .deepseek }, .fail = .{ .kind = .drop }, .model = null, .fp = null, .frames = &.{.{ .data = "{\"id\":\"c3\",\"model\":\"api-secret\",\"system_fingerprint\":\"proxy-secret\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}" }} },
+        // Messages: remote error, canceled, absent fp on drop, incomplete (max_tokens & refusal), reflected secrets -> null.
+        .{ .api = .messages, .why = .remote, .model = "claude-live", .fp = "fp_msg", .frames = &.{ .{ .event = "message_start", .data = msg_start }, .{ .event = "error", .data = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}" } } },
+        .{ .api = .messages, .fail = .{ .kind = .canceled }, .text = "part", .model = "claude-live", .fp = "fp_msg", .frames = &.{ .{ .event = "message_start", .data = msg_start }, .{ .event = "content_block_start", .data = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"part\"}}" } } },
+        .{ .api = .messages, .fail = .{ .kind = .drop }, .model = "claude-live", .fp = null, .frames = &.{.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" }} },
+        .{ .api = .messages, .why = .incomplete, .model = "claude-live", .fp = "fp_msg", .frames = &.{ .{ .event = "message_start", .data = msg_start }, .{ .event = "message_delta", .data = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}" }, .{ .event = "message_stop", .data = "{\"type\":\"message_stop\"}" } } },
+        .{ .api = .messages, .why = .incomplete, .model = "claude-live", .fp = "fp_msg", .frames = &.{ .{ .event = "message_start", .data = msg_start }, .{ .event = "message_delta", .data = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}" }, .{ .event = "message_stop", .data = "{\"type\":\"message_stop\"}" } } },
+        .{ .api = .messages, .why = .remote, .model = null, .fp = null, .frames = &.{ .{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"api-secret\",\"system_fingerprint\":\"proxy-secret\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" }, .{ .event = "error", .data = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}" } } },
+    }) |case| {
+        const url = switch (case.api) {
+            .responses => "https://example.com/v1/responses",
+            .chat_completions => "https://example.com/v1/chat/completions",
+            .messages => "https://example.com/v1/messages",
+        };
+        const modes: []const seg.Mode = if (case.both_modes) &.{ .sse, .ws } else &.{.sse};
+        for (modes) |mode| {
+            var session = try Session.init(t.allocator, t.io, .{ .url = url, .key = "api-secret", .headers = &headers, .api = case.api, .mode = mode });
+            defer session.deinit();
             const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            try feedResp(&x, mode == .ws, "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-live\",\"system_fingerprint\":\"fp_resp_1\"}}");
-            try feedResp(&x, mode == .ws, "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}");
-            const done = x.result.?.complete;
-            try t.expectEqualStrings("gpt-live", done.served_model.name().?);
-            try t.expectEqualStrings("fp_resp_1", done.system_fingerprint.name().?);
-        }
-        // Failed (remote incomplete with attempted secret reflection does not clobber valid observation)
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            try feedResp(&x, mode == .ws, "{\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"model\":\"gpt-live\",\"system_fingerprint\":\"fp_resp_2\"}}");
-            try feedResp(&x, mode == .ws, "{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}");
-            try feedResp(&x, mode == .ws, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r2\",\"model\":\"gpt-api-secret\",\"system_fingerprint\":\"fp-proxy-secret\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}");
-            const f = x.result.?.failed;
-            try t.expectEqual(.incomplete, f.why.kind);
-            try t.expectEqualStrings("partial", f.partial.assistant_text);
-            try t.expectEqualStrings("gpt-live", f.served_model.name().?);
-            try t.expectEqualStrings("fp_resp_2", f.system_fingerprint.name().?);
-        }
-        // Interrupted (cancel / drop after send)
-        for ([_]seg.Failure{ .{ .kind = .canceled }, .{ .kind = .drop } }) |why| {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            x.phase = .sent;
-            try feedResp(&x, mode == .ws, "{\"type\":\"response.created\",\"response\":{\"id\":\"r3\",\"model\":\"gpt-live\",\"system_fingerprint\":\"fp_resp_3\"}}");
-            try feedResp(&x, mode == .ws, "{\"type\":\"response.output_text.delta\",\"delta\":\"cut\"}");
-            x.fail(why);
-            const f = x.result.?.failed;
-            try t.expect(f.why.partial);
-            try t.expect(try f.usage == null);
-            try t.expectEqualStrings("cut", f.partial.assistant_text);
-            try t.expectEqualStrings("gpt-live", f.served_model.name().?);
-            try t.expectEqualStrings("fp_resp_3", f.system_fingerprint.name().?);
-        }
-    }
-
-    // 2. Chat Completions: complete, remote failed/incomplete, and interrupted.
-    {
-        var session = try Session.init(t.allocator, t.io, .{
-            .url = "https://example.com/v1/chat/completions",
-            .key = "api-secret",
-            .headers = &headers,
-            .api = .{ .chat_completions = .deepseek },
-            .mode = .sse,
-        });
-        defer session.deinit();
-
-        // Remote error after metadata frame
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            try x.feedSse(.{ .event = null, .data = "{\"id\":\"c1\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat_fail\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}" });
-            try x.feedSse(.{ .event = null, .data = "{\"error\":{\"code\":503,\"message\":\"busy\"}}" });
-            const f = x.result.?.failed;
-            try t.expectEqual(.remote, f.why.kind);
-            try t.expectEqualStrings("half", f.partial.assistant_text);
-            try t.expectEqualStrings("ds-live", f.served_model.name().?);
-            try t.expectEqualStrings("fp_chat_fail", f.system_fingerprint.name().?);
-        }
-        // Incomplete finish_reason (length) preserves served_model and system_fingerprint
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            try x.feedSse(.{ .event = null, .data = "{\"id\":\"c1b\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat_len\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trunc\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}" });
-            try x.feedSse(.{ .event = null, .data = "[DONE]" });
-            const f = x.result.?.failed;
-            try t.expectEqual(.incomplete, f.why.kind);
-            try t.expectEqualStrings("trunc", f.partial.assistant_text);
-            try t.expectEqualStrings("ds-live", f.served_model.name().?);
-            try t.expectEqualStrings("fp_chat_len", f.system_fingerprint.name().?);
-        }
-        // Interrupted after send
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            x.phase = .sent;
-            try x.feedSse(.{ .event = null, .data = "{\"id\":\"c2\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat_int\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}" });
-            x.fail(.{ .kind = .canceled });
-            const f = x.result.?.failed;
-            try t.expect(f.why.partial);
-            try t.expect(try f.usage == null);
-            try t.expectEqualStrings("ds-live", f.served_model.name().?);
-            try t.expectEqualStrings("fp_chat_int", f.system_fingerprint.name().?);
-        }
-        // Reflected secrets stay null on failed outcome
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            x.phase = .sent;
-            try x.feedSse(.{ .event = null, .data = "{\"id\":\"c3\",\"model\":\"api-secret\",\"system_fingerprint\":\"proxy-secret\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}" });
-            x.fail(.{ .kind = .drop });
-            const f = x.result.?.failed;
-            try t.expect(f.served_model.name() == null);
-            try t.expect(f.system_fingerprint.name() == null);
-        }
-    }
-
-    // 3. Messages: complete, remote error, and interrupted (both with and without system_fingerprint).
-    {
-        var session = try Session.init(t.allocator, t.io, .{
-            .url = "https://example.com/v1/messages",
-            .key = "api-secret",
-            .headers = &headers,
-            .api = .messages,
-            .mode = .sse,
-        });
-        defer session.deinit();
-
-        // Remote error after message_start
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"system_fingerprint\":\"fp_msg_err\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
-            try x.feedSse(.{ .event = "error", .data = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}" });
-            const f = x.result.?.failed;
-            try t.expectEqual(.remote, f.why.kind);
-            try t.expectEqualStrings("claude-live", f.served_model.name().?);
-            try t.expectEqualStrings("fp_msg_err", f.system_fingerprint.name().?);
-        }
-        // Interrupted after send
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            x.phase = .sent;
-            try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"system_fingerprint\":\"fp_msg_int\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
-            try x.feedSse(.{ .event = "content_block_start", .data = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"part\"}}" });
-            x.fail(.{ .kind = .canceled });
-            const f = x.result.?.failed;
-            try t.expect(f.why.partial);
-            try t.expect(try f.usage == null);
-            try t.expectEqualStrings("part", f.partial.assistant_text);
-            try t.expectEqualStrings("claude-live", f.served_model.name().?);
-            try t.expectEqualStrings("fp_msg_int", f.system_fingerprint.name().?);
-        }
-        // Absent system_fingerprint on Messages stays null on failed outcome
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            x.phase = .sent;
-            try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
-            x.fail(.{ .kind = .drop });
-            const f = x.result.?.failed;
-            try t.expectEqualStrings("claude-live", f.served_model.name().?);
-            try t.expect(f.system_fingerprint.name() == null);
-        }
-        // Incomplete stop reasons (max_tokens / refusal) preserve served_model & system_fingerprint, while reflected secrets stay null
-        for ([_][]const u8{ "max_tokens", "refusal" }) |reason| {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"system_fingerprint\":\"fp_msg_inc\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
-            try x.feedSse(.{ .event = "message_delta", .data = try a.print("{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}}}}", .{reason}) });
-            try x.feedSse(.{ .event = "message_stop", .data = "{\"type\":\"message_stop\"}" });
-            const f = x.result.?.failed;
-            try t.expectEqual(.incomplete, f.why.kind);
-            try t.expectEqualStrings("claude-live", f.served_model.name().?);
-            try t.expectEqualStrings("fp_msg_inc", f.system_fingerprint.name().?);
-        }
-        {
-            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
-            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
-            try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"api-secret\",\"system_fingerprint\":\"proxy-secret\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
-            try x.feedSse(.{ .event = "error", .data = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}" });
-            const f = x.result.?.failed;
-            try t.expect(f.served_model.name() == null);
-            try t.expect(f.system_fingerprint.name() == null);
+            if (case.fail != null) x.phase = .sent;
+            for (case.frames) |frame| if (mode == .ws) try x.feedResponses(frame.data) else try x.feedSse(.{ .event = frame.event, .data = frame.data });
+            if (case.fail) |why| x.fail(why);
+            const got: [2]?[]const u8 = if (case.complete)
+                .{ x.result.?.complete.served_model.name(), x.result.?.complete.system_fingerprint.name() }
+            else blk: {
+                const f = x.result.?.failed;
+                if (case.why) |k| try t.expectEqual(k, f.why.kind);
+                if (case.fail != null) try t.expect(f.why.partial and ((try f.usage) == null));
+                if (case.text) |txt| try t.expectEqualStrings(txt, f.partial.assistant_text);
+                break :blk .{ f.served_model.name(), f.system_fingerprint.name() };
+            };
+            if (case.model) |want| try t.expectEqualStrings(want, got[0].?) else try t.expect(got[0] == null);
+            if (case.fp) |want| try t.expectEqualStrings(want, got[1].?) else try t.expect(got[1] == null);
         }
     }
 }

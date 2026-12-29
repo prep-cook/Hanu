@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import stat
 import sys
-import tempfile
 import threading
 
 if not __debug__:
@@ -97,31 +96,10 @@ def run_tui_cases():
 
 
 def main():
-    if len(sys.argv) == 1:
-        fx.setup()
-        run_tui_cases()
-        return
-    if len(sys.argv) != 2:
-        raise SystemExit('usage: feedback_tui.py [HANU_TUI_BINARY]')
-    exe = os.path.realpath(sys.argv[1])
-    with tempfile.TemporaryDirectory(prefix='hanu-fb-tui-') as tmp:
-        root = Path(os.path.realpath(tmp))
-        path = os.environ['PATH']
-        os.environ.clear()
-        os.environ.update(PATH=path, TERM='xterm-256color', LANG='en_US.UTF-8')
-        for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME',
-                    'XDG_RUNTIME_DIR', 'TMPDIR'):
-            (root / key).mkdir(mode=0o700)
-            os.environ[key] = str(root / key)
-        user = root / 'XDG_CONFIG_HOME/hanu'
-        user.mkdir(mode=0o700)
-        (user / 'config.json').write_text('{}')
-        fx.exe = exe
-        fx.project, fx.records = root / 'project', root / 'records'
-        (fx.project / '.hanu').mkdir(parents=True)
-        fx.records.mkdir()
-        os.environ['HANU_API_KEY'] = 'fixture-only'
-        run_tui_cases()
+    if len(sys.argv) != 1:
+        raise SystemExit('usage: feedback_tui.py')
+    fx.setup()
+    run_tui_cases()
 
 
 if __name__ == '__main__':

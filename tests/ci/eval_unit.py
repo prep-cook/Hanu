@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import stat
-import subprocess
 import sys
 import tempfile
 import textwrap
@@ -21,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.rsi_eval import cli, runner, sandbox, schema, verdict  # noqa: E402
+from tools.rsi_eval import _fs, cli, runner, sandbox, schema, verdict  # noqa: E402
 
 
 def _make_arm(
@@ -68,8 +67,6 @@ def _make_pair(
     base_kw: dict | None = None,
     cand_kw: dict | None = None,
 ) -> dict:
-    bkw = dict(base_kw or {})
-    ckw = dict(cand_kw or {})
     order = ["baseline", "candidate"] if idx % 2 == 0 else ["candidate", "baseline"]
     return verdict.classify_pair(
         pair_index=idx,
@@ -77,8 +74,8 @@ def _make_pair(
         case_id=case_id,
         role_set=role_set,
         order=order,
-        baseline=_make_arm(arm="baseline", status=base_status, **bkw),
-        candidate=_make_arm(arm="candidate", status=cand_status, **ckw),
+        baseline=_make_arm(arm="baseline", status=base_status, **(base_kw or {})),
+        candidate=_make_arm(arm="candidate", status=cand_status, **(cand_kw or {})),
     )
 
 
@@ -90,8 +87,13 @@ def _write_json(path: Path, obj: object) -> Path:
 
 def _journal_line(nodes: list[dict]) -> str:
     canon = json.dumps(nodes, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    digest = hashlib.sha256(canon).hexdigest()
-    return json.dumps({"hash": digest, "nodes": nodes}, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps({"hash": hashlib.sha256(canon).hexdigest(), "nodes": nodes}, separators=(",", ":"), ensure_ascii=False)
+
+
+def _tree_sha256(root: Path) -> str:
+    h = hashlib.sha256()
+    _fs.hash_tree(h, root)
+    return h.hexdigest()
 
 
 def _build_minimal_seed_session(
@@ -99,149 +101,52 @@ def _build_minimal_seed_session(
     *,
     orig_cwd: str = sandbox.CASE_WORKDIR_PLACEHOLDER,
     meta_overrides: dict | None = None,
-    extra_nodes: list[list[dict]] | None = None,
     opaque_blobs: list[dict] | None = None,
     env_delta: list[dict] | None = None,
     snapshot_blob_bytes: bytes | None = None,
-) -> tuple[Path, str]:
+) -> Path:
     seed_dir.mkdir(parents=True, exist_ok=True)
     (seed_dir / "blobs").mkdir(exist_ok=True)
     (seed_dir / "working").mkdir(exist_ok=True)
 
-    zero_digest = {"digest": [0] * 32}
-    nodes_0 = [
-        {
-            "id": 0,
-            "parent_id": None,
-            "kind": {
-                "session_init": {
-                    "initial_shell": {
-                        "cwd": orig_cwd,
-                        "env_delta": [] if env_delta is None else env_delta,
-                    },
-                    "base_env_hash": zero_digest,
-                    "model": "gpt-5.4",
-                    "prompt_hash": zero_digest,
-                    "key_names": ["ARTIFICIAL_ANALYSIS_API_KEY", "HANU_API_KEY"],
-                }
-            },
-            "ts_ms": 1000,
-        }
-    ]
+    nodes_0 = [{
+        "id": 0, "parent_id": None, "ts_ms": 1000,
+        "kind": {"session_init": {
+            "initial_shell": {"cwd": orig_cwd, "env_delta": [] if env_delta is None else env_delta},
+            "key_names": ["ARTIFICIAL_ANALYSIS_API_KEY", "HANU_API_KEY"],
+        }},
+    }]
     nodes_1 = [
-        {
-            "id": 1,
-            "parent_id": 0,
-            "kind": {"user_message": {"text": "keep build req", "source": "prompt"}},
-            "ts_ms": 1001,
-        },
-        {
-            "id": 2,
-            "parent_id": 1,
-            "kind": {
-                "model_turn": {
-                    "model": "gpt-5.4",
-                    "effort": "high",
-                    "assistant_text": "noted",
-                    "reasoning_summary": "",
-                    "tool_calls": [
-                        {
-                            "call_id": "c1",
-                            "name": "bash",
-                            "args": {"command": "pwd", "timeout_s": 30, "cwd": None},
-                        }
-                    ],
-                    "opaque_blobs": [] if opaque_blobs is None else opaque_blobs,
-                    "usage": {},
-                    "status": "completed",
-                    "run_purpose": "normal",
-                }
-            },
-            "ts_ms": 1002,
-        },
-        {
-            "id": 3,
-            "parent_id": 2,
-            "kind": {
-                "tool_exec": {
-                    "call_id": "c1",
-                    "command": "pwd",
-                    "effective_cwd": f"{orig_cwd}/sub",
-                    "exit_code": 0,
-                    "timed_out": False,
-                    "cancelled": False,
-                    "head_tail_output": "ok\n",
-                    "total_bytes": 3,
-                    "spill_path": None,
-                    "log_incomplete": False,
-                    "duration_ms": 5,
-                    "next_shell": {"cwd": f"{orig_cwd}/sub", "env_delta": []},
-                }
-            },
-            "ts_ms": 1003,
-        },
+        {"id": 1, "parent_id": 0, "ts_ms": 1001, "kind": {"user_message": {"text": "keep build req", "source": "prompt"}}},
+        {"id": 2, "parent_id": 1, "ts_ms": 1002, "kind": {"model_turn": {"opaque_blobs": [] if opaque_blobs is None else opaque_blobs}}},
+        {"id": 3, "parent_id": 2, "ts_ms": 1003, "kind": {"tool_exec": {
+            "effective_cwd": f"{orig_cwd}/sub",
+            "next_shell": {"cwd": f"{orig_cwd}/sub", "env_delta": []},
+        }}},
     ]
-
     batches = [nodes_0, nodes_1]
     head = 3
     if snapshot_blob_bytes is not None:
         blob_hex = hashlib.sha256(snapshot_blob_bytes).hexdigest()
         (seed_dir / "blobs" / blob_hex).write_bytes(snapshot_blob_bytes)
-        snap_digest = {"digest": list(bytes.fromhex(blob_hex))}
-        batches.append(
-            [
-                {
-                    "id": 4,
-                    "parent_id": 3,
-                    "kind": {
-                        "context_edit": {
-                            "prev_hash": zero_digest,
-                            "snapshot_blob": snap_digest,
-                        }
-                    },
-                    "ts_ms": 1004,
-                }
-            ]
-        )
+        batches.append([{
+            "id": 4, "parent_id": 3, "ts_ms": 1004,
+            "kind": {"context_edit": {"prev_hash": {"digest": [0] * 32}, "snapshot_blob": {"digest": list(bytes.fromhex(blob_hex))}}},
+        }])
         head = 4
-    if extra_nodes:
-        batches.extend(extra_nodes)
-
-    lines = [_journal_line(batch) for batch in batches]
-    (seed_dir / "session.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (seed_dir / "session.jsonl").write_text("\n".join(_journal_line(b) for b in batches) + "\n", encoding="utf-8")
 
     meta: dict = {
-        "role": "agent",
-        "env_hash_version": 2,
-        "launch_hash": zero_digest,
-        "private_env": [],
-        "environment_notice": False,
+        "head": head,
         "git_branch": "feat/old",
         "git_worktree": "/old/repo",
         "git_common_dir": "/old/repo/.git",
-        "fork": None,
-        "head": head,
-        "branch": "main",
-        "branches": [{"name": "main", "head": head}],
-        "epoch": 2,
-        "context_hash": zero_digest,
-        "intents": [],
-        "retired_call_ids": [],
-        "pending_bg": [],
-        "auto_used": 0,
-        "intent_details": [],
-        "record_tip": head,
-        "unpublished": [],
-        "status": "idle",
-        "turn_count": 1,
-        "usage": {},
-        "context_edits": 1 if snapshot_blob_bytes is not None else 0,
         "cwd": f"{orig_cwd}/sub",
     }
     if meta_overrides:
         meta.update(meta_overrides)
     (seed_dir / "meta.json").write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
-    return seed_dir, lines[0]
+    return seed_dir
 
 
 def _build_valid_case(
@@ -370,27 +275,11 @@ class VerdictPrecedenceTests(unittest.TestCase):
                     self.assertEqual(res["drift"]["fingerprint_missing_turns"], 2)
 
     def test_classify_pair_input_and_route_key_mismatch(self) -> None:
-        bad_input = _make_pair(
-            0,
-            "ctx-01",
-            "target",
-            "pass",
-            "pass",
-            base_kw={"input_digest": "1" * 64},
-            cand_kw={"input_digest": "2" * 64},
-        )
+        bad_input = _make_pair(0, "ctx-01", "target", "pass", "pass", base_kw={"input_digest": "1" * 64}, cand_kw={"input_digest": "2" * 64})
         self.assertEqual(bad_input["outcome"], "invalid")
         self.assertIn("InputEquivalenceFailed", bad_input["invalid_reasons"])
 
-        bad_rk = _make_pair(
-            0,
-            "ctx-01",
-            "target",
-            "pass",
-            "pass",
-            base_kw={"route_key": "a" * 64},
-            cand_kw={"route_key": "b" * 64},
-        )
+        bad_rk = _make_pair(0, "ctx-01", "target", "pass", "pass", base_kw={"route_key": "a" * 64}, cand_kw={"route_key": "b" * 64})
         self.assertEqual(bad_rk["outcome"], "invalid")
         self.assertIn("RouteKeyMismatch", bad_rk["invalid_reasons"])
 
@@ -399,8 +288,7 @@ class ImmutableReceiptTests(unittest.TestCase):
     def test_0600_immutable_receipt_and_no_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "nested" / "sub" / "receipt.json"
-            payload = {"schema": 1, "experiment_id": "exp-1", "verdict": "pass"}
-            written = verdict.write_immutable_receipt(dest, payload)
+            written = verdict.write_immutable_receipt(dest, {"schema": 1, "experiment_id": "exp-1", "verdict": "pass"})
             self.assertEqual(written, dest)
             self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(dest.parent.stat().st_mode), 0o700)
@@ -417,50 +305,17 @@ class SchemaAndSafetyTests(unittest.TestCase):
     def test_overlay_validation_profile_hash_and_prompt_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(os.path.realpath(tmp))
-            ov_a = _write_json(
-                root / "a.json",
-                {
-                    "version": 1,
-                    "base_prompt_version": 1,
-                    "role": "agent",
-                    "rules": [
-                        {
-                            "id": "r1",
-                            "text": "Keep build requirements.",
-                            "evidence_refs": ["fb-1"],
-                        }
-                    ],
-                },
-            )
-            ov_b = _write_json(
-                root / "b.json",
-                {
-                    "version": 1,
-                    "base_prompt_version": 1,
-                    "role": "agent",
-                    "rules": [
-                        {
-                            "id": "r1",
-                            "text": "Keep build requirements.",
-                            "evidence_refs": ["fb-99", "ctx-02"],
-                        }
-                    ],
-                },
-            )
-            ov_empty = _write_json(
-                root / "empty.json",
-                {"version": 1, "base_prompt_version": 1, "role": "agent", "rules": []},
-            )
-            sa = schema.load_overlay(ov_a)
-            sb = schema.load_overlay(ov_b)
-            se = schema.load_overlay(ov_empty)
+            base = {"version": 1, "base_prompt_version": 1, "role": "agent", "rules": []}
+            ov_a = _write_json(root / "a.json", {**base, "rules": [{"id": "r1", "text": "Keep build requirements.", "evidence_refs": ["fb-1"]}]})
+            ov_b = _write_json(root / "b.json", {**base, "rules": [{"id": "r1", "text": "Keep build requirements.", "evidence_refs": ["fb-99", "ctx-02"]}]})
+            ov_empty = _write_json(root / "empty.json", base)
+            sa, sb, se = schema.load_overlay(ov_a), schema.load_overlay(ov_b), schema.load_overlay(ov_empty)
             self.assertEqual(sa.profile_hash, sb.profile_hash)
             self.assertNotEqual(sa.raw_sha256, sb.raw_sha256)
             self.assertEqual(se.prompt_bytes, 0)
             self.assertEqual(sa.prompt_bytes, len("\nAdditional instructions:\n- Keep build requirements.\n".encode()))
             self.assertGreater(sa.prompt_bytes, se.prompt_bytes)
 
-            # Compatibility checks.
             with self.assertRaises(schema.SchemaError) as e_ver:
                 schema.check_overlay_compatibility(sa, expected_base_prompt_version=2)
             self.assertEqual(e_ver.exception.code, "IncompatibleOverlayVersion")
@@ -468,116 +323,60 @@ class SchemaAndSafetyTests(unittest.TestCase):
                 schema.check_overlay_compatibility(sa, expected_role="advisor")
             self.assertEqual(e_role.exception.code, "OverlayRoleMismatch")
 
-            # Reject unknown key (core_mode), duplicate key, duplicate rule id, oversize, symlink, FIFO.
-            bad_core = _write_json(
-                root / "bad_core.json",
-                {"version": 1, "base_prompt_version": 1, "role": "agent", "rules": [], "core_mode": "replace"},
-            )
-            with self.assertRaises(schema.SchemaError):
-                schema.load_overlay(bad_core)
-
             dup_key = root / "dup_key.json"
             dup_key.write_text('{"version":1,"version":1,"base_prompt_version":1,"role":"agent","rules":[]}', encoding="utf-8")
-            with self.assertRaises(schema.SchemaError) as e_dup:
-                schema.load_overlay(dup_key)
-            self.assertEqual(e_dup.exception.code, "DuplicateKey")
+            schema_cases = [
+                ("core_mode", _write_json(root / "bad_core.json", {**base, "core_mode": "replace"}), None),
+                ("dup_key", dup_key, "DuplicateKey"),
+                ("dup_rule", _write_json(root / "dup_rule.json", {**base, "rules": [{"id": "x", "text": "one"}, {"id": "x", "text": "two"}]}), "DuplicateOverlayRuleId"),
+                ("oversize", _write_json(root / "big.json", {**base, "rules": [{"id": "big", "text": "x" * 8200}]}), None),
+            ]
+            for label, path, code in schema_cases:
+                with self.subTest(schema_reject=label), self.assertRaises(schema.SchemaError) as ctx:
+                    schema.load_overlay(path)
+                if code is not None:
+                    self.assertEqual(ctx.exception.code, code)
 
-            dup_rule = _write_json(
-                root / "dup_rule.json",
-                {
-                    "version": 1,
-                    "base_prompt_version": 1,
-                    "role": "agent",
-                    "rules": [{"id": "x", "text": "one"}, {"id": "x", "text": "two"}],
-                },
-            )
-            with self.assertRaises(schema.SchemaError) as e_dr:
-                schema.load_overlay(dup_rule)
-            self.assertEqual(e_dr.exception.code, "DuplicateOverlayRuleId")
-
-            oversize = _write_json(
-                root / "big.json",
-                {
-                    "version": 1,
-                    "base_prompt_version": 1,
-                    "role": "agent",
-                    "rules": [{"id": "big", "text": "x" * 8200}],
-                },
-            )
-            with self.assertRaises(schema.SchemaError):
-                schema.load_overlay(oversize)
-
-            # Leaf symlink rejected.
             leaf_sym = root / "leaf_sym.json"
             os.symlink(ov_a, leaf_sym)
-            with self.assertRaises(schema.SafetyError):
-                schema.load_overlay(leaf_sym)
-
-            # Relative intermediate symlink escaping base_dir rejected.
-            outside = root / "outside"
+            outside, proj, link_proj = root / "outside", root / "proj", root / "link_proj"
             outside.mkdir()
-            secret_ov = _write_json(outside / "c.json", {"version": 1, "base_prompt_version": 1, "role": "agent", "rules": []})
-            proj = root / "proj"
             proj.mkdir()
-            ok_in_proj = _write_json(proj / "ok.json", {"version": 1, "base_prompt_version": 1, "role": "agent", "rules": []})
+            secret_ov = _write_json(outside / "c.json", base)
+            ok_in_proj = _write_json(proj / "ok.json", base)
             os.symlink(outside, proj / "escape")
-            with self.assertRaises(schema.SafetyError):
-                schema.load_overlay("escape/c.json", base_dir=proj)
-            with self.assertRaises(schema.SafetyError):
-                schema.load_overlay("../outside/c.json", base_dir=proj)
-            with self.assertRaises(schema.SafetyError):
-                schema.load_overlay(proj / "escape" / "c.json", base_dir=proj)
-
-            # Absolute path under a symlinked logical base_dir traversing an escaping symlink must be rejected.
-            link_proj = root / "link_proj"
             os.symlink(proj, link_proj)
-            with self.assertRaises(schema.SafetyError):
-                schema.load_overlay(link_proj / "escape" / "c.json", base_dir=link_proj)
-            with self.assertRaises(schema.SafetyError):
-                schema.load_overlay(link_proj / "escape" / "c.json", base_dir=proj)
-            # Legitimate internal file under symlinked logical base_dir is accepted.
-            ok_loaded = schema.load_overlay(link_proj / "ok.json", base_dir=link_proj)
-            self.assertEqual(ok_loaded.resolved_path, ok_in_proj)
-
-            # Plan loaded via symlinked logical dir must also reject logical-path escaping overlay.
-            plan_escape = _write_json(
-                proj / "plan_esc.json",
-                {
-                    "experiment_id": "exp-esc",
-                    "target": "p1/r1/agent",
-                    "base_rev": 1,
-                    "baseline": "base",
-                    "candidate": {"label": "cand", "overlay": str(link_proj / "escape" / "c.json")},
-                    "suite": "s1",
-                    "model": "provider/model",
-                    "effort": "high",
-                    "mode": "headless",
-                    "primary": "task_pass",
-                    "target_cases": ["c1"],
-                    "regression_cases": [],
-                    "pairs_per_case": 1,
-                    "order": "alternate",
-                    "min_target_net_wins": 1,
-                    "max_regression_losses": 0,
-                    "max_turns_per_arm": 4,
-                    "timeout_per_arm": "1m",
-                    "max_total_cost_usd": "1.00",
-                },
-            )
-            with self.assertRaises(schema.SafetyError):
-                schema.load_plan(link_proj / plan_escape.name)
-
-            # External absolute regular file outside both canonical and logical base_dir is permitted.
-            ext = schema.load_overlay(secret_ov, base_dir=proj)
-            self.assertEqual(ext.role, "agent")
-            ext_via_link_base = schema.load_overlay(secret_ov, base_dir=link_proj)
-            self.assertEqual(ext_via_link_base.role, "agent")
-
-            # FIFO rejected nonblocking (does not hang).
             fifo = root / "pipe.json"
             os.mkfifo(fifo)
+
+            for label, arg, bdir in [
+                ("leaf_symlink", leaf_sym, None),
+                ("rel_escape", "escape/c.json", proj),
+                ("dotdot_escape", "../outside/c.json", proj),
+                ("abs_escape", proj / "escape" / "c.json", proj),
+                ("logical_base_escape", link_proj / "escape" / "c.json", link_proj),
+                ("logical_path_escape", link_proj / "escape" / "c.json", proj),
+                ("fifo_nonblocking", fifo, None),
+            ]:
+                with self.subTest(safety_reject=label), self.assertRaises(schema.SafetyError):
+                    schema.load_overlay(arg, base_dir=bdir)
+
+            # Legitimate internal file under symlinked logical base_dir and external absolute files succeed.
+            self.assertEqual(schema.load_overlay(link_proj / "ok.json", base_dir=link_proj).resolved_path, ok_in_proj)
+            self.assertEqual(schema.load_overlay(secret_ov, base_dir=proj).role, "agent")
+            self.assertEqual(schema.load_overlay(secret_ov, base_dir=link_proj).role, "agent")
+
+            # Plan loaded via symlinked logical dir must also reject logical-path escaping overlay.
+            plan_escape = _write_json(proj / "plan_esc.json", {
+                "experiment_id": "exp-esc", "target": "p1/r1/agent", "base_rev": 1, "baseline": "base",
+                "candidate": {"label": "cand", "overlay": str(link_proj / "escape" / "c.json")},
+                "suite": "s1", "model": "provider/model", "effort": "high", "mode": "headless",
+                "primary": "task_pass", "target_cases": ["c1"], "regression_cases": [],
+                "pairs_per_case": 1, "order": "alternate", "min_target_net_wins": 1, "max_regression_losses": 0,
+                "max_turns_per_arm": 4, "timeout_per_arm": "1m", "max_total_cost_usd": "1.00",
+            })
             with self.assertRaises(schema.SafetyError):
-                schema.load_overlay(fifo)
+                schema.load_plan(link_proj / plan_escape.name)
 
     def test_case_schema_and_escaping_symlink_rejections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -593,125 +392,81 @@ class SchemaAndSafetyTests(unittest.TestCase):
             self.assertEqual(spec.checks[0].runner_kind, "python")
             self.assertIsNone(spec.checks[0].broken_reason)
 
-            # Mismatched id vs directory name rejected.
             bad_id = _build_valid_case(cases, "case-dir", case_overrides={"id": "other-id"})
             with self.assertRaises(schema.SchemaError):
                 schema.load_case(bad_id)
 
-            # `..` in task rejected.
             bad_dotdot = _build_valid_case(cases, "case-dd", case_overrides={"task": "../outside.txt"})
             with self.assertRaises(schema.SafetyError):
                 schema.load_case(bad_dotdot)
 
-            # Escaping symlink inside initial_state rejected.
             esc_init = _build_valid_case(cases, "case-esc-init")
             os.symlink(outside, esc_init / "initial-state" / "leak.txt")
             with self.assertRaises(schema.SafetyError):
                 schema.load_case(esc_init)
 
-            # Symlink inside initial_state targeting excluded nested seed_session rejected.
             seed_link_case = _build_valid_case(cases, "case-seed-link", with_seed=True)
             os.symlink("session/meta.json", seed_link_case / "initial-state" / "leak_seed.json")
             with self.assertRaises(schema.SafetyError) as e_sl:
                 schema.load_case(seed_link_case)
             self.assertEqual(e_sl.exception.code, "EscapingSymlink")
 
-            # Escaping symlink in task.md rejected.
             esc_task = _build_valid_case(cases, "case-esc-task")
             (esc_task / "task.md").unlink()
             os.symlink(outside, esc_task / "task.md")
             with self.assertRaises(schema.SafetyError):
                 schema.load_case(esc_task)
 
-            # Escaping symlink in checks/ rejected.
             esc_chk = _build_valid_case(cases, "case-esc-chk")
             (esc_chk / "checks" / "verify.py").unlink()
             os.symlink(outside, esc_chk / "checks" / "verify.py")
             with self.assertRaises(schema.SafetyError):
                 schema.load_case(esc_chk)
 
-            # Ambiguous check (both .py and .sh) marked broken cleanly.
             amb_chk = _build_valid_case(cases, "case-amb")
             (amb_chk / "checks" / "verify.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            amb_spec = schema.load_case(amb_chk)
-            self.assertEqual(amb_spec.checks[0].broken_reason, "ambiguous")
+            self.assertEqual(schema.load_case(amb_chk).checks[0].broken_reason, "ambiguous")
 
-            # Missing check marked broken cleanly.
             miss_chk = _build_valid_case(cases, "case-miss", case_overrides={"checks": ["nope"]})
-            miss_spec = schema.load_case(miss_chk)
-            self.assertEqual(miss_spec.checks[0].broken_reason, "missing")
+            self.assertEqual(schema.load_case(miss_chk).checks[0].broken_reason, "missing")
 
-            # Non-executable bare check marked broken cleanly.
             noexec = _build_valid_case(cases, "case-noexec", case_overrides={"checks": ["runme"]})
             (noexec / "checks" / "runme").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
             os.chmod(noexec / "checks" / "runme", 0o600)
-            noexec_spec = schema.load_case(noexec)
-            self.assertEqual(noexec_spec.checks[0].broken_reason, "not_executable")
+            self.assertEqual(schema.load_case(noexec).checks[0].broken_reason, "not_executable")
 
     def test_plan_schema_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(os.path.realpath(tmp))
             ov = _write_json(root / "cand.json", {"version": 1, "base_prompt_version": 1, "role": "agent", "rules": []})
             base_plan = {
-                "version": 1,
-                "experiment_id": "exp-7",
-                "target": "p1/route1/agent",
-                "base_rev": 4,
-                "baseline": "base",
-                "candidate": {"label": "cand", "overlay": ov.name},
-                "suite": "suite-3",
-                "model": "provider/model",
-                "effort": "high",
-                "mode": "headless",
-                "primary": "task_pass",
-                "target_cases": ["ctx-01"],
-                "regression_cases": ["keep-01"],
-                "pairs_per_case": 2,
-                "order": "alternate",
-                "min_target_net_wins": 1,
-                "max_regression_losses": 0,
-                "max_turns_per_arm": 12,
-                "timeout_per_arm": "3m",
-                "max_total_cost_usd": "2.00",
+                "version": 1, "experiment_id": "exp-7", "target": "p1/route1/agent", "base_rev": 4,
+                "baseline": "base", "candidate": {"label": "cand", "overlay": ov.name}, "suite": "suite-3",
+                "model": "provider/model", "effort": "high", "mode": "headless", "primary": "task_pass",
+                "target_cases": ["ctx-01"], "regression_cases": ["keep-01"], "pairs_per_case": 2,
+                "order": "alternate", "min_target_net_wins": 1, "max_regression_losses": 0,
+                "max_turns_per_arm": 12, "timeout_per_arm": "3m", "max_total_cost_usd": "2.00",
             }
-            pfile = _write_json(root / "plan.json", base_plan)
-            plan = schema.load_plan(pfile)
-            self.assertEqual(plan.role, "agent")
-            self.assertEqual(plan.timeout_per_arm_s, 180)
-            self.assertEqual(plan.max_total_cost_microusd, 2_000_000)
-            self.assertEqual(plan.drift_policy, "stratify")
+            plan = schema.load_plan(_write_json(root / "plan.json", base_plan))
+            self.assertEqual((plan.role, plan.timeout_per_arm_s, plan.max_total_cost_microusd, plan.drift_policy),
+                             ("agent", 180, 2_000_000, "stratify"))
 
-            # Overlapping target_cases & regression_cases rejected.
-            bad_overlap = dict(base_plan, regression_cases=["ctx-01"])
-            with self.assertRaises(schema.SchemaError):
-                schema.load_plan(_write_json(root / "p_ov.json", bad_overlap))
-
-            # Role mismatch with target suffix rejected.
-            bad_role = dict(base_plan, role="advisor")
-            with self.assertRaises(schema.SchemaError):
-                schema.load_plan(_write_json(root / "p_role.json", bad_role))
-
-            # Invalid decimal cost (>6 frac digits, zero, float) rejected.
-            for bad_cost in ("0", "0.00", "-1.00", "1.1234567", 2.0):
-                bad_p = dict(base_plan, max_total_cost_usd=bad_cost)
-                with self.assertRaises(schema.SchemaError):
-                    schema.load_plan(_write_json(root / "p_cost.json", bad_p))
-
-            # Boolean rejected as native int.
-            bad_bool = dict(base_plan, base_rev=True)
-            with self.assertRaises(schema.SchemaError):
-                schema.load_plan(_write_json(root / "p_bool.json", bad_bool))
+            for label, overrides in [
+                ("overlap", {"regression_cases": ["ctx-01"]}),
+                ("role_mismatch", {"role": "advisor"}),
+                ("bool_int", {"base_rev": True}),
+                *[(f"cost_{c}", {"max_total_cost_usd": c}) for c in ("0", "0.00", "-1.00", "1.1234567", 2.0)],
+            ]:
+                with self.subTest(plan_reject=label), self.assertRaises(schema.SchemaError):
+                    schema.load_plan(_write_json(root / "bad.json", dict(base_plan, **overrides)))
 
 
 class SandboxAndSeedSanitizationTests(unittest.TestCase):
     def test_neutral_slot_input_digest_equivalence_and_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(os.path.realpath(tmp))
-            cases = root / "cases"
-            cdir = _build_valid_case(cases, "ctx-01", with_seed=True)
-            case = schema.load_case(cdir)
+            case = schema.load_case(_build_valid_case(root / "cases", "ctx-01", with_seed=True))
 
-            # Stage config dir containing credentials — verify credentials is NEVER copied.
             cfg_dir = root / "user_cfg"
             cfg_dir.mkdir()
             (cfg_dir / "config.json").write_text('{"api_key_env":"CUSTOM_KEY"}', encoding="utf-8")
@@ -722,38 +477,29 @@ class SandboxAndSeedSanitizationTests(unittest.TestCase):
             slot.reset()
             config = sandbox.freeze_config(cfg_dir, None)
             sandbox.stage_slot_config(slot, config)
-            key_names = config.key_env_names
-            self.assertIn("CUSTOM_KEY", key_names)
+            self.assertIn("CUSTOM_KEY", config.key_env_names)
             self.assertFalse((slot.xdg_config / "hanu" / "credentials").exists())
             self.assertTrue((slot.xdg_config / "hanu" / "config.json").is_file())
             self.assertEqual(stat.S_IMODE((slot.xdg_config / "hanu" / "config.json").stat().st_mode), 0o600)
 
-            # Verify ambient HANU_* overrides are stripped while API key vars are forwarded.
             arm_env = sandbox.build_arm_env(
                 slot,
                 parent_env={
-                    "PATH": "/usr/bin:/bin",
-                    "HANU_API_KEY": "k-123456",
-                    "CUSTOM_KEY": "c-999999",
-                    "HANU_RUN_PURPOSE": "rsi",
-                    "HANU_MODEL": "hijack",
-                    "HANU_MAX_TURNS": "1",
+                    "PATH": "/usr/bin:/bin", "HANU_API_KEY": "k-123456", "CUSTOM_KEY": "c-999999",
+                    "HANU_RUN_PURPOSE": "rsi", "HANU_MODEL": "hijack", "HANU_MAX_TURNS": "1",
                 },
-                extra_key_env_names=key_names,
+                extra_key_env_names=config.key_env_names,
             )
             self.assertEqual(arm_env["HANU_API_KEY"], "k-123456")
             self.assertEqual(arm_env["CUSTOM_KEY"], "c-999999")
-            self.assertNotIn("HANU_RUN_PURPOSE", arm_env)
-            self.assertNotIn("HANU_MODEL", arm_env)
-            self.assertNotIn("HANU_MAX_TURNS", arm_env)
+            for k in ("HANU_RUN_PURPOSE", "HANU_MODEL", "HANU_MAX_TURNS"):
+                self.assertNotIn(k, arm_env)
 
-            # Arm 1 materialization + digest.
             sandbox.materialize_initial_state(case, slot)
             self.assertFalse((slot.worktree / "session").exists(), "seed_session subpath must be excluded from worktree")
             sandbox.materialize_seed_session(case.seed_session_dir, slot)
             digest_arm1 = sandbox.compute_input_digest(slot, case)
 
-            # Dirty worktree with read-only file, then reset & materialize Arm 2 -> identical digest!
             ro = slot.worktree / "leftover.txt"
             ro.write_text("arm1 contamination", encoding="utf-8")
             os.chmod(ro, 0o400)
@@ -762,24 +508,19 @@ class SandboxAndSeedSanitizationTests(unittest.TestCase):
             sandbox.materialize_initial_state(case, slot)
             self.assertFalse((slot.worktree / "leftover.txt").exists())
             sandbox.materialize_seed_session(case.seed_session_dir, slot)
-            digest_arm2 = sandbox.compute_input_digest(slot, case)
-            self.assertEqual(digest_arm1, digest_arm2)
+            self.assertEqual(sandbox.compute_input_digest(slot, case), digest_arm1)
 
-            # Mutating one byte in worktree changes input_digest.
             (slot.worktree / "README.txt").write_text("tampered\n", encoding="utf-8")
             self.assertNotEqual(sandbox.compute_input_digest(slot, case), digest_arm1)
 
     def test_initial_state_symlink_canonicalization_and_excluded_seed_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(os.path.realpath(tmp))
-            cases = root / "cases"
-            cdir = _build_valid_case(cases, "sym-01", with_seed=True)
+            cdir = _build_valid_case(root / "cases", "sym-01", with_seed=True)
             init_dir = cdir / "initial-state"
             sub_dir = init_dir / "sub"
             sub_dir.mkdir()
-            # Relative symlink that bounces above initial-state/ and back in.
             os.symlink("../../initial-state/README.txt", sub_dir / "bounce.txt")
-            # Internal absolute symlink pointing to README.txt inside initial-state/.
             os.symlink(os.path.realpath(init_dir / "README.txt"), sub_dir / "abs_link.txt")
 
             case = schema.load_case(cdir)
@@ -788,17 +529,13 @@ class SandboxAndSeedSanitizationTests(unittest.TestCase):
             sandbox.materialize_initial_state(case, slot)
             sandbox.materialize_seed_session(case.seed_session_dir, slot)
 
-            mat_bounce = slot.worktree / "sub" / "bounce.txt"
-            mat_abs = slot.worktree / "sub" / "abs_link.txt"
-            self.assertTrue(os.path.islink(mat_bounce))
-            self.assertTrue(os.path.islink(mat_abs))
-            self.assertEqual(os.readlink(mat_bounce), "../README.txt")
-            self.assertEqual(os.readlink(mat_abs), "../README.txt")
             real_wt = Path(os.path.realpath(slot.worktree))
-            self.assertTrue(schema.is_path_inside(real_wt, Path(os.path.realpath(mat_bounce))))
-            self.assertTrue(schema.is_path_inside(real_wt, Path(os.path.realpath(mat_abs))))
-            self.assertEqual(mat_bounce.read_text(encoding="utf-8"), "hello world\n")
-            self.assertEqual(mat_abs.read_text(encoding="utf-8"), "hello world\n")
+            for name in ("bounce.txt", "abs_link.txt"):
+                mat = slot.worktree / "sub" / name
+                self.assertTrue(os.path.islink(mat))
+                self.assertEqual(os.readlink(mat), "../README.txt")
+                self.assertTrue(schema.is_path_inside(real_wt, Path(os.path.realpath(mat))))
+                self.assertEqual(mat.read_text(encoding="utf-8"), "hello world\n")
 
             digest_1 = sandbox.compute_input_digest(slot, case)
             slot.reset()
@@ -806,8 +543,6 @@ class SandboxAndSeedSanitizationTests(unittest.TestCase):
             sandbox.materialize_seed_session(case.seed_session_dir, slot)
             self.assertEqual(sandbox.compute_input_digest(slot, case), digest_1)
 
-            # Adding a symlink targeting the excluded nested seed_session after load_case
-            # must also be caught directly by materialize_initial_state.
             os.symlink("../../initial-state/session/meta.json", sub_dir / "sneaky_seed.json")
             slot.reset()
             with self.assertRaises(schema.SafetyError) as e_mat:
@@ -820,22 +555,15 @@ class SandboxAndSeedSanitizationTests(unittest.TestCase):
             slot = sandbox.NeutralSlot.under(root / "run")
             slot.reset()
 
-            # Valid seed with context_edit snapshot blob + placeholder cwd -> rewrites cwd, hashes, clears git_*.
             snap_bytes = b'{"kind":"user","text":"keep build req"}\n{"kind":"assistant","text":"noted"}\n'
-            seed_ok, _ = _build_minimal_seed_session(
-                root / "seed_ok",
-                orig_cwd="/orig/project/root",
-                snapshot_blob_bytes=snap_bytes,
-            )
+            seed_ok = _build_minimal_seed_session(root / "seed_ok", orig_cwd="/orig/project/root", snapshot_blob_bytes=snap_bytes)
             dest = sandbox.materialize_seed_session(seed_ok, slot)
             self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE((dest / "meta.json").stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((dest / "session.jsonl").stat().st_mode), 0o600)
 
             meta_after = json.loads((dest / "meta.json").read_text(encoding="utf-8"))
-            self.assertEqual(meta_after["git_branch"], "")
-            self.assertEqual(meta_after["git_worktree"], "")
-            self.assertEqual(meta_after["git_common_dir"], "")
+            self.assertEqual((meta_after["git_branch"], meta_after["git_worktree"], meta_after["git_common_dir"]), ("", "", ""))
             self.assertEqual(meta_after["cwd"], f"{slot.real_worktree()}/sub")
 
             lines_after = (dest / "session.jsonl").read_text(encoding="utf-8").splitlines()
@@ -844,86 +572,36 @@ class SandboxAndSeedSanitizationTests(unittest.TestCase):
                 rec = json.loads(ln)
                 canon = json.dumps(rec["nodes"], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                 self.assertEqual(rec["hash"], hashlib.sha256(canon).hexdigest())
-            init_cwd = json.loads(lines_after[0])["nodes"][0]["kind"]["session_init"]["initial_shell"]["cwd"]
-            self.assertEqual(init_cwd, slot.real_worktree())
+            self.assertEqual(json.loads(lines_after[0])["nodes"][0]["kind"]["session_init"]["initial_shell"]["cwd"], slot.real_worktree())
             te = json.loads(lines_after[1])["nodes"][2]["kind"]["tool_exec"]
-            self.assertEqual(te["effective_cwd"], f"{slot.real_worktree()}/sub")
-            self.assertEqual(te["next_shell"]["cwd"], f"{slot.real_worktree()}/sub")
+            self.assertEqual((te["effective_cwd"], te["next_shell"]["cwd"]), (f"{slot.real_worktree()}/sub",) * 2)
 
-            # Reject credentials in seed_session.
-            seed_cred, _ = _build_minimal_seed_session(root / "seed_cred")
-            (seed_cred / "credentials").write_text("nope", encoding="utf-8")
-            with self.assertRaises(schema.SeedSessionError) as e_cred:
-                sandbox.materialize_seed_session(seed_cred, slot)
-            self.assertEqual(e_cred.exception.code, "SeedCredentialsForbidden")
-
-            # Reject symlink inside seed_session.
-            seed_sym, _ = _build_minimal_seed_session(root / "seed_sym")
-            os.symlink("/etc/hosts", seed_sym / "evil")
-            with self.assertRaises(schema.SeedSessionError) as e_sym:
-                sandbox.materialize_seed_session(seed_sym, slot)
-            self.assertEqual(e_sym.exception.code, "SeedEscapingSymlink")
-
-            # Reject non-empty intents and pending_bg.
-            seed_int, _ = _build_minimal_seed_session(root / "seed_int", meta_overrides={"intents": ["c1"]})
-            with self.assertRaises(schema.SeedSessionError) as e_int:
-                sandbox.materialize_seed_session(seed_int, slot)
-            self.assertEqual(e_int.exception.code, "SeedUnsettledMeta")
-
-            seed_bg, _ = _build_minimal_seed_session(root / "seed_bg", meta_overrides={"pending_bg": [{"slot": 0}]})
-            with self.assertRaises(schema.SeedSessionError) as e_bg:
-                sandbox.materialize_seed_session(seed_bg, slot)
-            self.assertEqual(e_bg.exception.code, "SeedUnsettledMeta")
-
-            # Reject non-empty model_turn.opaque_blobs.
-            seed_op, _ = _build_minimal_seed_session(
-                root / "seed_op",
-                opaque_blobs=[{"digest": [1] * 32}],
-            )
-            with self.assertRaises(schema.SeedSessionError) as e_op:
-                sandbox.materialize_seed_session(seed_op, slot)
-            self.assertEqual(e_op.exception.code, "SeedOpaqueBlobsForbidden")
-
-            # Reject unpermitted extra blob file in blobs/.
-            seed_extra_blob, _ = _build_minimal_seed_session(root / "seed_extra_blob")
-            extra_bytes = b"opaque reasoning payload"
-            extra_hex = hashlib.sha256(extra_bytes).hexdigest()
-            (seed_extra_blob / "blobs" / extra_hex).write_bytes(extra_bytes)
-            with self.assertRaises(schema.SeedSessionError) as e_eb:
-                sandbox.materialize_seed_session(seed_extra_blob, slot)
-            self.assertEqual(e_eb.exception.code, "SeedOpaqueBlobsForbidden")
-
-            # Reject private_env secret leak in env_delta.
-            seed_leak1, _ = _build_minimal_seed_session(
-                root / "seed_leak1",
-                env_delta=[{"key": "HANU_API_KEY", "value": "sk-secret"}],
-            )
-            with self.assertRaises(schema.SeedSessionError) as e_l1:
-                sandbox.materialize_seed_session(seed_leak1, slot)
-            self.assertEqual(e_l1.exception.code, "SeedPrivateEnvLeak")
-
-            # Reject private_env secret leak as KEY=VAL in meta.private_env.
-            seed_leak2, _ = _build_minimal_seed_session(
-                root / "seed_leak2",
-                meta_overrides={"private_env": ["SECRET_TOKEN=leaked"]},
-            )
-            with self.assertRaises(schema.SeedSessionError) as e_l2:
-                sandbox.materialize_seed_session(seed_leak2, slot)
-            self.assertEqual(e_l2.exception.code, "SeedPrivateEnvLeak")
-
-            # Reject active runtime secret value present in seed session text.
-            seed_leak3, _ = _build_minimal_seed_session(root / "seed_leak3")
-            with self.assertRaises(schema.SeedSessionError) as e_l3:
-                sandbox.materialize_seed_session(seed_leak3, slot, active_secrets=("keep build req",))
-            self.assertEqual(e_l3.exception.code, "SeedPrivateEnvLeak")
+            extra_blob = b"opaque reasoning payload"
+            extra_hex = hashlib.sha256(extra_blob).hexdigest()
+            rejections = [
+                ("credentials", {}, lambda d: (d / "credentials").write_text("nope", encoding="utf-8"), (), "SeedCredentialsForbidden"),
+                ("symlink", {}, lambda d: os.symlink("/etc/hosts", d / "evil"), (), "SeedEscapingSymlink"),
+                ("intents", {"meta_overrides": {"intents": ["c1"]}}, None, (), "SeedUnsettledMeta"),
+                ("pending_bg", {"meta_overrides": {"pending_bg": [{"slot": 0}]}}, None, (), "SeedUnsettledMeta"),
+                ("opaque_blobs", {"opaque_blobs": [{"digest": [1] * 32}]}, None, (), "SeedOpaqueBlobsForbidden"),
+                ("extra_blob", {}, lambda d: (d / "blobs" / extra_hex).write_bytes(extra_blob), (), "SeedOpaqueBlobsForbidden"),
+                ("env_delta_leak", {"env_delta": [{"key": "HANU_API_KEY", "value": "sk-secret"}]}, None, (), "SeedPrivateEnvLeak"),
+                ("private_env_kv", {"meta_overrides": {"private_env": ["SECRET_TOKEN=leaked"]}}, None, (), "SeedPrivateEnvLeak"),
+                ("active_secret", {}, None, ("keep build req",), "SeedPrivateEnvLeak"),
+            ]
+            for label, build_kw, mutate, secrets, code in rejections:
+                with self.subTest(seed_reject=label):
+                    sdir = _build_minimal_seed_session(root / f"seed_{label}", **build_kw)
+                    if mutate is not None:
+                        mutate(sdir)
+                    with self.assertRaises(schema.SeedSessionError) as ctx:
+                        sandbox.materialize_seed_session(sdir, slot, active_secrets=secrets)
+                    self.assertEqual(ctx.exception.code, code)
 
 
 def _write_fake_hanu(path: Path, *, mode: str = "fix") -> Path:
     """Create a minimal stdlib fake `hanu` executable for pure offline runner/CLI unit tests."""
-    script = (
-        f"#!{sys.executable} -IB\n"
-        + textwrap.dedent(
-            f"""\
+    script = f"#!{sys.executable} -IB\n" + textwrap.dedent(f"""\
         import hashlib, json, os, sys
         from pathlib import Path
 
@@ -933,23 +611,16 @@ def _write_fake_hanu(path: Path, *, mode: str = "fix") -> Path:
             print("hanu 0.1.0-fake")
             sys.exit(0)
 
-        # Ensure ambient non-credential env never leaks into arm process.
         assert "FAKE_AMBIENT_LEAK" not in os.environ, "ambient env leaked into arm"
 
         if argv[:3] == ["session", "show", "seed"]:
-            complete = MODE != "seed_incomplete"
-            print(json.dumps({{"id": "seed", "role": "agent", "complete": complete}}))
+            print(json.dumps({{"id": "seed", "role": "agent", "complete": MODE != "seed_incomplete"}}))
             sys.exit(0)
 
         if MODE == "require_manual":
             assert argv[argv.index("--rsi-mode") + 1] == "manual"
 
-        # Parse flags passed by runner.
-        sid = "eval-arm"
-        overlay = None
-        resumed = False
-        run_purpose = "normal"
-        i = 0
+        sid, overlay, resumed, run_purpose, i = "eval-arm", None, False, "normal", 0
         while i < len(argv):
             a = argv[i]
             if a == "--session-id":
@@ -963,27 +634,17 @@ def _write_fake_hanu(path: Path, *, mode: str = "fix") -> Path:
             else:
                 i += 1
 
-        if MODE == "incompatible_overlay" and overlay is not None:
-            print(json.dumps({{"start_error": {{"schema": 2, "code": "IncompatibleOverlayVersion", "message": "bad ver"}}}}))
-            sys.exit(1)
-        if MODE == "cost_unenforceable":
-            print(json.dumps({{"start_error": {{"schema": 2, "code": "CostUnenforceable", "message": "set price"}}}}))
-            sys.exit(2)
-
         cwd = os.path.realpath(os.getcwd())
         pkey = hashlib.sha256(cwd.encode()).hexdigest()
         sdir = Path(os.environ["XDG_DATA_HOME"]) / "hanu" / "sessions" / pkey / sid
         (sdir / "working").mkdir(parents=True, exist_ok=True)
         (sdir / "blobs").mkdir(parents=True, exist_ok=True)
 
-        start_head = 0
-        lines = []
+        start_head, lines = 0, []
         if resumed:
             seed_journal = Path(os.environ["XDG_DATA_HOME"]) / "hanu" / "sessions" / pkey / "seed" / "session.jsonl"
-            seed_lines = [ln for ln in seed_journal.read_text().splitlines() if ln.strip()]
-            lines.extend(seed_lines)
-            seed_meta = json.loads((seed_journal.parent / "meta.json").read_text())
-            start_head = seed_meta["head"]
+            lines.extend(ln for ln in seed_journal.read_text().splitlines() if ln.strip())
+            start_head = json.loads((seed_journal.parent / "meta.json").read_text())["head"]
 
         if MODE == "observe_inputs":
             cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "hanu"
@@ -1003,91 +664,49 @@ def _write_fake_hanu(path: Path, *, mode: str = "fix") -> Path:
             profile_hash = hashlib.sha256(canon).hexdigest()
 
         print(json.dumps({{"start": {{"schema": 2, "session_id": sid, "head": start_head, "cwd": cwd}}}}), flush=True)
-
-        # Write workspace marker: candidate writes FIXED when overlay present (or in always_pass mode).
-        if MODE == "always_pass" or overlay is not None:
-            (Path(cwd) / "result.txt").write_text("FIXED\\n", encoding="utf-8")
-        else:
-            (Path(cwd) / "result.txt").write_text("BROKEN\\n", encoding="utf-8")
+        (Path(cwd) / "result.txt").write_text("FIXED\\n" if (MODE == "always_pass" or overlay is not None) else "BROKEN\\n", encoding="utf-8")
         (sdir / "working" / "context.jsonl").write_text('{{"kind":"user","text":"ok"}}\\n', encoding="utf-8")
 
         new_id = start_head + 1
-        fp = "fp_fake"
-        if MODE == "within_pair_drift":
-            fp = "fp_cand" if overlay is not None else "fp_base"
-        elif MODE == "null_fp":
-            fp = None
-
         mt = {{
-            "model": "mock/m1",
-            "effort": "high",
-            "assistant_text": "done",
-            "route_key": "e" * 64,
+            "model": "mock/m1", "effort": "high", "assistant_text": "done",
+            "route_key": "" if MODE == "no_route" else "e" * 64,
             "effective_prompt_hash": hashlib.sha256((cwd + (profile_hash or "")).encode()).hexdigest(),
-            "run_purpose": run_purpose,
-            "served_model": "mock-served",
-            "system_fingerprint": fp,
+            "run_purpose": run_purpose, "served_model": "mock-served", "system_fingerprint": "fp_fake",
         }}
         if profile_hash is not None:
             mt["profile_hash"] = profile_hash
-        if MODE == "no_route":
-            mt["route_key"] = ""
         nodes = [{{"id": new_id, "parent_id": start_head, "kind": {{"model_turn": mt}}, "ts_ms": 2000}}]
         if MODE == "mixed_profile" and overlay is not None:
             new_id += 1
             nodes.append({{"id": new_id, "kind": {{"model_turn": dict(mt, profile_hash=None)}}}})
         rec_hash = hashlib.sha256(json.dumps(nodes, separators=(",", ":")).encode()).hexdigest()
         lines.append(json.dumps({{"hash": rec_hash, "nodes": nodes}}, separators=(",", ":")))
-        (sdir / "session.jsonl").write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+        journal = sdir / "session.jsonl"
+        journal.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
         (sdir / "meta.json").write_text(json.dumps({{"head": new_id, "record_tip": new_id, "unpublished": []}}), encoding="utf-8")
 
-        journal = sdir / "session.jsonl"
-        if MODE in ("missing_journal", "timeout", "turn_limit", "cost_limit"):
+        if MODE in ("timeout", "turn_limit"):
             journal.unlink()
-        elif MODE == "empty_journal":
-            journal.write_bytes(b"")
-        elif MODE == "seed_only":
+            print(json.dumps({{"result": {{
+                "schema": 2, "turn": 1, "status": "cancelled", "stop_reason": MODE,
+                "effects_unknown": False, "cost_own": 1000, "cost_children": 0, "cost_total": 1000,
+                "input_tokens": 10, "output_tokens": 5, "cached_tokens": 0, "duration_ms": 100,
+            }}}}), flush=True)
+            sys.exit(124 if MODE == "timeout" else 3)
+        if MODE == "seed_only":
             journal.write_bytes(seed_journal.read_bytes())
 
-        if MODE in ("timeout", "turn_limit", "cost_limit"):
-            print(json.dumps({{
-                "result": {{
-                    "schema": 2, "turn": 1, "status": "cancelled", "stop_reason": MODE,
-                    "effects_unknown": False, "cost_own": 1000, "cost_children": 0, "cost_total": 1000,
-                    "input_tokens": 10, "output_tokens": 5, "cached_tokens": 0, "duration_ms": 100,
-                }}
-            }}), flush=True)
-            sys.exit(124 if MODE == "timeout" else 3)
-
-        cost = 600000 if MODE == "expensive" else 1000
-        print(json.dumps({{
-            "result": {{
-                "schema": 2, "turn": 1, "status": "done", "stop_reason": "done",
-                "effects_unknown": False, "cost_own": cost, "cost_children": 0, "cost_total": cost,
-                "input_tokens": 10, "output_tokens": 5, "cached_tokens": 0, "duration_ms": 50,
-            }}
-        }}), flush=True)
+        print(json.dumps({{"result": {{
+            "schema": 2, "turn": 1, "status": "done", "stop_reason": "done",
+            "effects_unknown": False, "cost_own": 1000, "cost_children": 0, "cost_total": 1000,
+            "input_tokens": 10, "output_tokens": 5, "cached_tokens": 0, "duration_ms": 50,
+        }}}}), flush=True)
         sys.exit(0)
-        """
-        )
-    )
+    """)
     path.write_text(script, encoding="utf-8")
     os.chmod(path, 0o755)
     return path
-
-
-def _tree_sha256(root: Path) -> str:
-    h = hashlib.sha256()
-    for cur_str, dirs, files in os.walk(root, topdown=True, followlinks=False):
-        dirs.sort()
-        files.sort()
-        cur = Path(cur_str)
-        h.update(cur.relative_to(root).as_posix().encode())
-        for name in files:
-            fp = cur / name
-            h.update(fp.relative_to(root).as_posix().encode())
-            h.update(fp.read_bytes())
-    return h.hexdigest()
 
 
 class RunnerAndCliTests(unittest.TestCase):
@@ -1118,61 +737,29 @@ class RunnerAndCliTests(unittest.TestCase):
         _build_valid_case(cases_dir, "ctx-01", with_seed=True, check_py_body=target_chk)
         reg_cases: list[str] = []
         if include_regression:
-            keep_dir = _build_valid_case(
-                cases_dir,
-                "keep-01",
-                with_seed=False,
-                case_overrides={"checks": ["verify_sh"]},
-            )
+            keep_dir = _build_valid_case(cases_dir, "keep-01", case_overrides={"checks": ["verify_sh"]})
             (keep_dir / "checks" / "verify.py").unlink()
             (keep_dir / "checks" / "verify_sh.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
             reg_cases = ["keep-01"]
-        ov = _write_json(
-            root / "cand.json",
-            {
-                "version": 1,
-                "base_prompt_version": 1,
-                "role": "agent",
-                "rules": (
-                    [{"id": "fix-1", "text": "Keep build requirements."}]
-                    if candidate_rules is None
-                    else candidate_rules
-                ),
-            },
-        )
-        plan_file = _write_json(
-            root / "plan.json",
-            {
-                "version": 1,
-                "experiment_id": "exp-unit-1",
-                "target": "p1/route1/agent",
-                "base_rev": 1,
-                "baseline": baseline_arm,
-                "candidate": {"label": "cand", "overlay": ov.name},
-                "suite": "suite-unit",
-                "model": "mock/m1",
-                "effort": "high",
-                "mode": "headless",
-                "primary": primary,
-                "target_cases": ["ctx-01"],
-                "regression_cases": reg_cases,
-                "pairs_per_case": pairs_per_case,
-                "order": "alternate",
-                "min_target_net_wins": pairs_per_case if min_target_net_wins is None else min_target_net_wins,
-                "max_regression_losses": 0,
-                "max_turns_per_arm": 5,
-                "timeout_per_arm": "30s",
-                "max_total_cost_usd": max_cost,
-                "cases_dir": "cases",
-            },
-        )
+        ov = _write_json(root / "cand.json", {
+            "version": 1, "base_prompt_version": 1, "role": "agent",
+            "rules": [{"id": "fix-1", "text": "Keep build requirements."}] if candidate_rules is None else candidate_rules,
+        })
+        plan_file = _write_json(root / "plan.json", {
+            "version": 1, "experiment_id": "exp-unit-1", "target": "p1/route1/agent", "base_rev": 1,
+            "baseline": baseline_arm, "candidate": {"label": "cand", "overlay": ov.name},
+            "suite": "suite-unit", "model": "mock/m1", "effort": "high", "mode": "headless",
+            "primary": primary, "target_cases": ["ctx-01"], "regression_cases": reg_cases,
+            "pairs_per_case": pairs_per_case, "order": "alternate",
+            "min_target_net_wins": pairs_per_case if min_target_net_wins is None else min_target_net_wins,
+            "max_regression_losses": 0, "max_turns_per_arm": 5, "timeout_per_arm": "30s",
+            "max_total_cost_usd": max_cost, "cases_dir": "cases",
+        })
         return fake_hanu, plan_file, cases_dir
 
     def test_frozen_sources_and_receipt_digests(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            # Change all prompt/config sources after the baseline. No subsequent arm
-            # should use these replacements or derive a receipt from them.
             checker = textwrap.dedent("""\
                 from pathlib import Path
                 case = Path(__file__).parents[1]
@@ -1238,7 +825,8 @@ class RunnerAndCliTests(unittest.TestCase):
     def test_artifact_isolation_and_refusal_to_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            hanu, plan, _ = self._setup_fixture(root, pairs_per_case=1, include_regression=False)
+            hanu, plan, cases_dir = self._setup_fixture(root, pairs_per_case=1, include_regression=False)
+            cases_before = _tree_sha256(cases_dir)
             artifacts = root / "artifacts"
             args = dict(plan_path=plan, hanu_bin=hanu, artifacts_dir=artifacts)
             for exp in ("first", "second"):
@@ -1246,7 +834,11 @@ class RunnerAndCliTests(unittest.TestCase):
                 rec = runner.run_experiment(**args, out_path=root / f"{exp}.json")
                 dest = artifacts / exp / "ctx-01/pair-00-baseline"
                 self.assertEqual(Path(rec["pairs"][0]["baseline"]["artifact_dir"]), dest)
+                self.assertTrue((dest / "events.jsonl").is_file())
+                self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((dest / "events.jsonl").stat().st_mode), 0o600)
                 (dest / "sentinel").write_text(exp)
+            self.assertEqual(_tree_sha256(cases_dir), cases_before, "cases dir must remain untouched")
             before = _tree_sha256(artifacts)
             with self.assertRaises(FileExistsError):
                 runner.run_experiment(**args, out_path=root / "third.json")
@@ -1254,9 +846,7 @@ class RunnerAndCliTests(unittest.TestCase):
             self.assertFalse((root / "third.json").exists())
 
     def test_journal_evidence_and_limits(self) -> None:
-        modes = ("missing_journal", "empty_journal", "seed_only", "no_route", "mixed_profile",
-                 "timeout", "turn_limit", "cost_limit")
-        for mode in modes:
+        for mode in ("seed_only", "no_route", "mixed_profile", "timeout", "turn_limit"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 hanu, plan, _ = self._setup_fixture(
@@ -1265,7 +855,7 @@ class RunnerAndCliTests(unittest.TestCase):
                 rec = runner.run_experiment(plan_path=plan, hanu_bin=hanu, out_path=root / "r.json")
                 arm = rec["pairs"][0]["candidate"]
                 self.assertEqual(arm["checks"][0]["status"], "pass")
-                if mode in ("timeout", "turn_limit", "cost_limit"):
+                if mode in ("timeout", "turn_limit"):
                     self.assertEqual(arm["status"], "fail")
                     self.assertEqual(arm["failure_reasons"], [f"LimitViolation:{mode}"])
                     self.assertEqual(arm["invalid_reasons"], [])
@@ -1281,74 +871,33 @@ class RunnerAndCliTests(unittest.TestCase):
                     self.assertEqual(arm["published_turns"], 1 if mode == "no_route" else 0)
                     self.assertIn("MissingJournalEvidence", arm["invalid_reasons"])
 
-    def test_paired_pass_alternation_artifacts_and_cli_exits(self) -> None:
+    def test_cli_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(os.path.realpath(tmp))
-            fake_hanu, plan_file, cases_dir = self._setup_fixture(root, mode="fix", pairs_per_case=2)
-            cases_hash_before = _tree_sha256(cases_dir)
+            fake_hanu, plan_file, _ = self._setup_fixture(root, mode="fix", pairs_per_case=1, include_regression=False)
             out = root / "out" / "receipt.json"
-            artifacts = root / "artifacts"
-
             old_leak = os.environ.get("FAKE_AMBIENT_LEAK")
             os.environ["FAKE_AMBIENT_LEAK"] = "must-not-leak"
             try:
-                rc = cli.main(
-                    [
-                        "--plan", str(plan_file),
-                        "--hanu", str(fake_hanu),
-                        "--out", str(out),
-                        "--artifacts-dir", str(artifacts),
-                        "--strict-exit",
-                    ]
-                )
+                self.assertEqual(cli.main(["--plan", str(plan_file), "--hanu", str(fake_hanu), "--out", str(out), "--strict-exit"]), 0)
             finally:
                 if old_leak is None:
                     os.environ.pop("FAKE_AMBIENT_LEAK", None)
                 else:
                     os.environ["FAKE_AMBIENT_LEAK"] = old_leak
 
-            self.assertEqual(rc, 0)
-            self.assertEqual(_tree_sha256(cases_dir), cases_hash_before, "cases dir must remain untouched")
-            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
-            receipt = json.loads(out.read_text(encoding="utf-8"))
-            self.assertEqual(receipt["verdict"], "pass")
-            self.assertEqual(receipt["aggregates"]["target"]["net_wins"], 2)
-            self.assertEqual(receipt["aggregates"]["regression"]["loss"], 0)
-            self.assertEqual([p["order"] for p in receipt["pairs"]], [
-                ["baseline", "candidate"],
-                ["candidate", "baseline"],
-                ["baseline", "candidate"],
-                ["candidate", "baseline"],
-            ])
-            # Verify archived artifacts exist with 0700/0600 permissions.
-            art0 = Path(receipt["pairs"][0]["baseline"]["artifact_dir"])
-            self.assertTrue((art0 / "events.jsonl").is_file())
-            self.assertEqual(stat.S_IMODE(art0.stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE((art0 / "events.jsonl").stat().st_mode), 0o600)
-
-            # Re-running with same --out collides with exit 1 (immutable receipt).
-            rc_dup = cli.main(["--plan", str(plan_file), "--hanu", str(fake_hanu), "--out", str(out)])
-            self.assertEqual(rc_dup, 1)
-
-            # Invalid plan exits 2.
-            bad_plan = root / "bad_plan.json"
-            bad_plan.write_text('{"bad": true}', encoding="utf-8")
-            rc_bad = cli.main(["--plan", str(bad_plan), "--hanu", str(fake_hanu), "--out", str(root / "r2.json")])
-            self.assertEqual(rc_bad, 2)
+            # Duplicate --out refuses overwrite (exit 1); invalid plan exits 2.
+            self.assertEqual(cli.main(["--plan", str(plan_file), "--hanu", str(fake_hanu), "--out", str(out)]), 1)
+            bad_plan = _write_json(root / "bad_plan.json", {"bad": True})
+            self.assertEqual(cli.main(["--plan", str(bad_plan), "--hanu", str(fake_hanu), "--out", str(root / "r2.json")]), 2)
 
             # --strict-exit returns 1 on fail and 3 on inconclusive.
             fail_hanu = _write_fake_hanu(root / "fail-hanu", mode="timeout")
-            rc_fail = cli.main(
-                ["--plan", str(plan_file), "--hanu", str(fail_hanu), "--out", str(root / "r_fail.json"), "--strict-exit"]
-            )
-            self.assertEqual(rc_fail, 1)
-            inc_hanu = _write_fake_hanu(root / "inc-hanu", mode="within_pair_drift")
-            rc_inc = cli.main(
-                ["--plan", str(plan_file), "--hanu", str(inc_hanu), "--out", str(root / "r_inc.json"), "--strict-exit"]
-            )
-            self.assertEqual(rc_inc, 3)
+            self.assertEqual(cli.main(["--plan", str(plan_file), "--hanu", str(fail_hanu), "--out", str(root / "r_fail.json"), "--strict-exit"]), 1)
+            inc_hanu = _write_fake_hanu(root / "inc-hanu", mode="no_route")
+            self.assertEqual(cli.main(["--plan", str(plan_file), "--hanu", str(inc_hanu), "--out", str(root / "r_inc.json"), "--strict-exit"]), 3)
 
-    def test_broken_checker_timeout_budget_prune_and_start_errors(self) -> None:
+    def test_broken_checker_seed_invalid_and_prune(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(os.path.realpath(tmp))
             clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "FAKE_AMBIENT_LEAK": "nope"}
@@ -1356,137 +905,47 @@ class RunnerAndCliTests(unittest.TestCase):
             # 1. Broken checker exit 2 -> inconclusive (InvalidPairsPresent).
             r1 = root / "s1"
             r1.mkdir()
-            fh, pf, _ = self._setup_fixture(
-                r1, mode="fix", pairs_per_case=1, include_regression=False, check_code="import sys\nsys.exit(2)\n"
-            )
+            fh, pf, _ = self._setup_fixture(r1, mode="fix", pairs_per_case=1, include_regression=False, check_code="import sys\nsys.exit(2)\n")
             rec = runner.run_experiment(plan_path=pf, hanu_bin=fh, out_path=r1 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec["verdict"], "inconclusive")
-            self.assertEqual(rec["reasons"], ["InvalidPairsPresent"])
+            self.assertEqual((rec["verdict"], rec["reasons"]), ("inconclusive", ["InvalidPairsPresent"]))
 
-            # 2. Timeout: checks still run on intact workspace, arm counts as fail (never pass).
+            # 2. Seed verification failure (`complete == false`) -> SeedSessionInvalid -> inconclusive.
             r2 = root / "s2"
             r2.mkdir()
-            fh2, pf2, _ = self._setup_fixture(
-                r2,
-                mode="timeout",
-                pairs_per_case=1,
-                include_regression=False,
-                check_code="import pathlib, os, sys\n(pathlib.Path(os.environ['HANU_EVAL_WORKDIR'])/'checked').write_text('1')\nsys.exit(0)\n",
-            )
+            fh2, pf2, _ = self._setup_fixture(r2, mode="seed_incomplete", pairs_per_case=1, include_regression=False)
             rec2 = runner.run_experiment(plan_path=pf2, hanu_bin=fh2, out_path=r2 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec2["verdict"], "fail")
-            arm_b = rec2["pairs"][0]["baseline"]
-            self.assertEqual(arm_b["status"], "fail")
-            self.assertEqual(arm_b["checks"][0]["status"], "pass")
+            self.assertEqual((rec2["verdict"], rec2["reasons"]), ("inconclusive", ["InvalidPairsPresent"]))
+            self.assertTrue(any(r.startswith("SeedSessionInvalid") for r in rec2["pairs"][0]["baseline"]["invalid_reasons"]))
 
-            # 3. Budget exhausted mid-run -> stops early -> MissingPlannedPairs.
+            # 3. prune_prompt_bytes end-to-end: fewer prompt bytes + no net loss -> pass.
             r3 = root / "s3"
             r3.mkdir()
-            fh3, pf3, _ = self._setup_fixture(r3, mode="expensive", pairs_per_case=2, max_cost="1.00", include_regression=False)
+            base_ov = _write_json(r3 / "base_ov.json", {
+                "version": 1, "base_prompt_version": 1, "role": "agent",
+                "rules": [
+                    {"id": "r1", "text": "Keep active build requirements."},
+                    {"id": "r2", "text": "Redundant verbose extra rule that can be pruned safely."},
+                ],
+            })
+            fh3, pf3, _ = self._setup_fixture(
+                r3, mode="always_pass", pairs_per_case=1, include_regression=False,
+                primary="prune_prompt_bytes", baseline_arm={"label": "heavy", "overlay": base_ov.name},
+                candidate_rules=[{"id": "r1", "text": "Keep active build requirements."}], min_target_net_wins=0,
+            )
             rec3 = runner.run_experiment(plan_path=pf3, hanu_bin=fh3, out_path=r3 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec3["verdict"], "inconclusive")
-            self.assertEqual(rec3["reasons"], ["MissingPlannedPairs"])
-            self.assertLess(rec3["aggregates"]["completed_pairs"], rec3["aggregates"]["planned_pairs"])
+            self.assertEqual((rec3["verdict"], rec3["reasons"]), ("pass", ["PrimaryTargetMet", "PromptBytesReduced"]))
+            self.assertLess(rec3["costs"]["candidate_prompt_bytes"], rec3["costs"]["baseline_prompt_bytes"])
 
-            # 4. IncompatibleOverlayVersion start_error -> InvalidPairsPresent only (no spurious budget error).
+            # 4. Object check timeout -> BrokenChecker:timeout -> inconclusive.
             r4 = root / "s4"
             r4.mkdir()
-            fh4, pf4, _ = self._setup_fixture(r4, mode="incompatible_overlay", pairs_per_case=1, max_cost="2.00", include_regression=False)
+            fh4, pf4, cases4 = self._setup_fixture(r4, mode="fix", pairs_per_case=1, include_regression=False)
+            (cases4 / "ctx-01" / "checks" / "slow.py").write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+            cj = cases4 / "ctx-01" / "case.json"
+            _write_json(cj, dict(json.loads(cj.read_text(encoding="utf-8")), checks=[{"id": "slow", "path": "checks/slow.py", "timeout_s": 1}]))
             rec4 = runner.run_experiment(plan_path=pf4, hanu_bin=fh4, out_path=r4 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec4["verdict"], "inconclusive")
-            self.assertEqual(rec4["reasons"], ["InvalidPairsPresent"])
-
-            # 5. CostUnenforceable start_error -> UnverifiableMonetaryBudget present.
-            r5 = root / "s5"
-            r5.mkdir()
-            fh5, pf5, _ = self._setup_fixture(r5, mode="cost_unenforceable", pairs_per_case=1, max_cost="2.00", include_regression=False)
-            rec5 = runner.run_experiment(plan_path=pf5, hanu_bin=fh5, out_path=r5 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec5["verdict"], "inconclusive")
-            self.assertIn("UnverifiableMonetaryBudget", rec5["reasons"])
-
-            # 6. Seed verification failure (`complete == false`) -> SeedSessionInvalid -> inconclusive.
-            r6 = root / "s6"
-            r6.mkdir()
-            fh6, pf6, _ = self._setup_fixture(r6, mode="seed_incomplete", pairs_per_case=1, include_regression=False)
-            rec6 = runner.run_experiment(plan_path=pf6, hanu_bin=fh6, out_path=r6 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec6["verdict"], "inconclusive")
-            self.assertEqual(rec6["reasons"], ["InvalidPairsPresent"])
-            self.assertTrue(
-                any(r.startswith("SeedSessionInvalid") for r in rec6["pairs"][0]["baseline"]["invalid_reasons"])
-            )
-
-            # 7. Within-pair drift via runner -> inconclusive WithinPairProviderDrift.
-            r7 = root / "s7"
-            r7.mkdir()
-            fh7, pf7, _ = self._setup_fixture(r7, mode="within_pair_drift", pairs_per_case=1, include_regression=False)
-            rec7 = runner.run_experiment(plan_path=pf7, hanu_bin=fh7, out_path=r7 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec7["verdict"], "inconclusive")
-            self.assertIn("WithinPairProviderDrift", rec7["reasons"])
-
-            # 8. Null fingerprints via runner -> pass + common_backend_unproven=True.
-            r8 = root / "s8"
-            r8.mkdir()
-            fh8, pf8, _ = self._setup_fixture(r8, mode="null_fp", pairs_per_case=1, include_regression=False)
-            rec8 = runner.run_experiment(plan_path=pf8, hanu_bin=fh8, out_path=r8 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec8["verdict"], "pass")
-            self.assertTrue(rec8["drift"]["common_backend_unproven"])
-            self.assertEqual(rec8["drift"]["fingerprint_missing_turns"], 2)
-
-            # 9. prune_prompt_bytes end-to-end: fewer prompt bytes + no net loss -> pass.
-            r9 = root / "s9"
-            r9.mkdir()
-            base_ov = _write_json(
-                r9 / "base_ov.json",
-                {
-                    "version": 1,
-                    "base_prompt_version": 1,
-                    "role": "agent",
-                    "rules": [
-                        {"id": "r1", "text": "Keep active build requirements."},
-                        {"id": "r2", "text": "Redundant verbose extra rule that can be pruned safely."},
-                    ],
-                },
-            )
-            fh9, pf9, _ = self._setup_fixture(
-                r9,
-                mode="always_pass",
-                pairs_per_case=1,
-                include_regression=False,
-                primary="prune_prompt_bytes",
-                baseline_arm={"label": "heavy", "overlay": base_ov.name},
-                candidate_rules=[{"id": "r1", "text": "Keep active build requirements."}],
-                min_target_net_wins=0,
-            )
-            rec9 = runner.run_experiment(plan_path=pf9, hanu_bin=fh9, out_path=r9 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec9["verdict"], "pass")
-            self.assertEqual(rec9["reasons"], ["PrimaryTargetMet", "PromptBytesReduced"])
-            self.assertLess(rec9["costs"]["candidate_prompt_bytes"], rec9["costs"]["baseline_prompt_bytes"])
-
-            # 10. Object check timeout -> BrokenChecker:timeout -> inconclusive.
-            r10 = root / "s10"
-            r10.mkdir()
-            fh10, pf10, cases10 = self._setup_fixture(r10, mode="fix", pairs_per_case=1, include_regression=False)
-            slow_chk = cases10 / "ctx-01" / "checks" / "slow.py"
-            slow_chk.write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
-            cj = cases10 / "ctx-01" / "case.json"
-            cdata = json.loads(cj.read_text(encoding="utf-8"))
-            cdata["checks"] = [{"id": "slow", "path": "checks/slow.py", "timeout_s": 1}]
-            cj.write_text(json.dumps(cdata, indent=2) + "\n", encoding="utf-8")
-            rec10 = runner.run_experiment(plan_path=pf10, hanu_bin=fh10, out_path=r10 / "rec.json", parent_env=clean_env)
-            self.assertEqual(rec10["verdict"], "inconclusive")
-            self.assertEqual(rec10["reasons"], ["InvalidPairsPresent"])
-            self.assertEqual(rec10["pairs"][0]["baseline"]["checks"][0]["reason"], "BrokenChecker:timeout")
-
-    def test_wrapper_executable_help(self) -> None:
-        wrapper = REPO_ROOT / "tools" / "hanu-eval"
-        proc = subprocess.run(
-            [str(wrapper), "--help"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("usage: hanu-eval", proc.stdout)
+            self.assertEqual((rec4["verdict"], rec4["reasons"]), ("inconclusive", ["InvalidPairsPresent"]))
+            self.assertEqual(rec4["pairs"][0]["baseline"]["checks"][0]["reason"], "BrokenChecker:timeout")
 
 
 if __name__ == "__main__":

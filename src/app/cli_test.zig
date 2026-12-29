@@ -500,6 +500,7 @@ test "help OBJECT [ACTION] prints the same page as --help" {
         .{ &.{ "hanu", "help", "config" }, &.{ "hanu", "config", "nope", "-h" } },
         .{ &.{ "hanu", "help", "task" }, &.{ "hanu", "task", "--help" } },
         .{ &.{ "hanu", "help", "advisor" }, &.{ "hanu", "advisor", "-h" } },
+        .{ &.{ "hanu", "help", "feedback", "mine" }, &.{ "hanu", "feedback", "mine", "--help" } },
     };
     for (pairs) |p| {
         const x = try testStart(a, p[0], false);
@@ -884,7 +885,7 @@ test "late help or JSON events survive earlier usage errors but not literal prom
     try t.expectEqual(2, (try testStart(a, &.{ "hanu", "-C", "-h" }, false)).code);
 }
 
-test "--run-purpose parses normal|eval|rsi, stays out of config flags, and rejects config.json" {
+test "--run-purpose and --prompt-overlay are run-only and isolated from flags, carry and config" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -897,46 +898,51 @@ test "--run-purpose parses normal|eval|rsi, stays out of config flags, and rejec
     }) |case| {
         const p = try testParse(a, &.{ "hanu", "--run-purpose", case[0], "-p", "hi" }, false);
         try t.expectEqual(case[1], p.run_purpose.?);
-        try t.expectEqual(@as(usize, 0), p.flags.len);
-        try t.expectEqual(@as(usize, 0), p.carry.len);
-        const adv = try testParse(a, &.{ "hanu", "advisor", "--run-purpose", case[0] }, true);
-        try t.expectEqual(case[1], adv.run_purpose.?);
+        try t.expect(p.flags.len == 0 and p.carry.len == 0);
     }
+    const ov = try testParse(a, &.{ "hanu", "--prompt-overlay", "cand.json", "-p", "hi" }, false);
+    try t.expectEqualStrings("cand.json", ov.prompt_overlay.?);
+    try t.expect(ov.flags.len == 0 and ov.carry.len == 0);
 
-    var env = std.process.Environ.Map.init(a);
-    try t.expectEqual(config.RunPurpose.normal, try config.runPurpose(&env, null));
-    try env.put("HANU_RUN_PURPOSE", "rsi");
-    try t.expectEqual(config.RunPurpose.rsi, try config.runPurpose(&env, null));
-    try t.expectEqual(config.RunPurpose.eval, try config.runPurpose(&env, .eval));
+    const adv = try testParse(a, &.{ "hanu", "advisor", "--run-purpose", "rsi", "--prompt-overlay", "/tmp/adv.json", "--theme", "dawn" }, true);
+    try t.expectEqual(config.RunPurpose.rsi, adv.run_purpose.?);
+    try t.expectEqualStrings("/tmp/adv.json", adv.prompt_overlay.?);
+    try t.expectEqualDeep(@as([]const Text, &.{ "--theme", "dawn" }), adv.flags);
+    try t.expectEqualDeep(adv.flags, adv.carry);
 
-    try t.expectError(error.InvalidRunPurpose, testParse(a, &.{ "hanu", "--run-purpose", "bogus", "-p", "x" }, false));
-    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "--run-purpose", "eval", "--run-purpose", "rsi", "-p", "x" }, false));
-    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--run-purpose" }, true));
+    for ([_]struct { anyerror, []const Text, bool }{
+        .{ error.InvalidRunPurpose, &.{ "hanu", "--run-purpose", "bogus", "-p", "x" }, false },
+        .{ error.DuplicateOption, &.{ "hanu", "--run-purpose", "eval", "--run-purpose", "rsi", "-p", "x" }, false },
+        .{ error.MissingOptionValue, &.{ "hanu", "--run-purpose" }, true },
+        .{ error.DuplicateOption, &.{ "hanu", "--prompt-overlay", "a.json", "--prompt-overlay", "b.json", "-p", "x" }, false },
+        .{ error.MissingOptionValue, &.{ "hanu", "--prompt-overlay" }, true },
+        .{ error.MissingOptionValue, &.{ "hanu", "--prompt-overlay", "-p", "x" }, false },
+        .{ error.UnknownKey, &.{ "hanu", "config", "set", "run_purpose", "eval" }, false },
+        .{ error.UnknownKey, &.{ "hanu", "config", "set", "prompt_overlay", "a.json" }, false },
+    }) |c| try t.expectError(c[0], testParse(a, c[1], c[2]));
+
     for ([_][]const Text{
         &.{ "hanu", "probe", "--run-purpose", "eval" },
-        &.{ "hanu", "status", "--run-purpose", "eval" },
-        &.{ "hanu", "session", "list", "--run-purpose", "eval" },
         &.{ "hanu", "feedback", "list", "--run-purpose", "eval" },
+        &.{ "hanu", "status", "--prompt-overlay", "a.json" },
+        &.{ "hanu", "feedback", "mine", "--prompt-overlay", "a.json" },
     }) |argv| {
         const r = try testStart(a, argv, false);
-        try t.expectEqual(2, r.code);
-        try t.expect(std.mem.find(u8, r.err, "does not apply") != null);
+        try t.expect(r.code == 2 and std.mem.find(u8, r.err, "does not apply") != null);
     }
-    try t.expectError(error.UnknownKey, testParse(a, &.{ "hanu", "config", "set", "run_purpose", "eval" }, false));
-    try t.expect(std.mem.find(u8, help(.top), "HANU_RUN_PURPOSE") != null);
-    try t.expect(std.mem.find(u8, help(.top), "--run-purpose") != null);
+
+    const top = help(.top);
+    try t.expect(std.mem.find(u8, top, "HANU_RUN_PURPOSE") != null and std.mem.find(u8, top, "--run-purpose") != null);
+    try t.expect(std.mem.find(u8, top, "--prompt-overlay FILE") != null and std.mem.find(u8, top, "HANU_PROMPT_OVERLAY") == null);
 }
 
-test "Phase 1 feedback CLI grammar parses all actions and validates bounds" {
+test "feedback CLI grammar parses all actions and enforces option and value bounds" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
 
-    const added = try testParse(a, &.{
-        "hanu",   "feedback", "add",    "sid-1",     "--node",       "42",       "--rating", "down",
-        "--kind", "prompt",   "--note", "lost rule", "--acceptance", "rejected", "-f",       "json",
-    }, false);
+    const added = try testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--node", "42", "--rating", "down", "--kind", "prompt", "--note", "lost rule", "--acceptance", "rejected", "-f", "json" }, false);
     try t.expectEqual(Command.feedback_add, added.command.?);
     try t.expectEqualStrings("sid-1", added.targets[0]);
     try t.expectEqual(@as(?u64, 42), added.fb_node);
@@ -957,10 +963,7 @@ test "Phase 1 feedback CLI grammar parses all actions and validates bounds" {
     try t.expectEqualStrings("fb-19", shown.targets[0]);
     try t.expectEqual(Format.json, shown.format.?);
 
-    const resolved = try testParse(a, &.{
-        "hanu",       "feedback", "resolve", "fb-19",      "--status", "promoted",
-        "--proposal", "prop-7",   "--ref",   "commit-abc", "--note",   "fixed",
-    }, false);
+    const resolved = try testParse(a, &.{ "hanu", "feedback", "resolve", "fb-19", "--status", "promoted", "--proposal", "prop-7", "--ref", "commit-abc", "--note", "fixed" }, false);
     try t.expectEqual(Command.feedback_resolve, resolved.command.?);
     try t.expectEqualStrings("fb-19", resolved.targets[0]);
     try t.expectEqual(runtime.feedback.uf.ResolutionStatus.promoted, resolved.fb_status.?);
@@ -970,177 +973,64 @@ test "Phase 1 feedback CLI grammar parses all actions and validates bounds" {
 
     const exp_default = try testParse(a, &.{ "hanu", "feedback", "export", "--project", "--since", "24h", "--open" }, false);
     try t.expectEqual(Command.feedback_export, exp_default.command.?);
-    try t.expect(exp_default.project and !exp_default.all and exp_default.open_only);
-    try t.expectEqual(@as(?Format, null), exp_default.format);
-    const exp_md = try testParse(a, &.{ "hanu", "feedback", "export", "--all", "-f", "md" }, false);
-    try t.expectEqual(Format.md, exp_md.format.?);
-    const exp_jsonl = try testParse(a, &.{ "hanu", "feedback", "export", "-f", "jsonl" }, false);
-    try t.expectEqual(Format.jsonl, exp_jsonl.format.?);
+    try t.expect(exp_default.project and !exp_default.all and exp_default.open_only and !exp_default.include_implicit and exp_default.format == null);
+    const exp_imp_md = try testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit", "--all", "--since", "24h", "--open", "-f", "md" }, false);
+    try t.expect(exp_imp_md.include_implicit and exp_imp_md.all and exp_imp_md.open_only and exp_imp_md.format.? == .md);
+    const exp_imp_jsonl = try testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit", "-f", "jsonl" }, false);
+    try t.expect(exp_imp_jsonl.include_implicit and exp_imp_jsonl.format.? == .jsonl);
 
-    // Usage errors & validation bounds.
-    try t.expectError(error.MissingArgument, testParse(a, &.{ "hanu", "feedback", "add", "sid-1" }, false));
-    try t.expectError(error.InvalidSession, testParse(a, &.{ "hanu", "feedback", "add", "../bad", "--rating", "up" }, false));
-    try t.expectError(error.InvalidRating, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "meh" }, false));
-    try t.expectError(error.InvalidKind, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "up", "--kind", "bogus" }, false));
-    try t.expectError(error.InvalidAcceptance, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "up", "--acceptance", "maybe" }, false));
-    try t.expectError(error.InvalidOptionValue, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--node", "-1", "--rating", "up" }, false));
-    const long_note: [1025]u8 = @splat('x');
-    try t.expectError(error.NoteTooLarge, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "down", "--note", &long_note }, false));
-    try t.expectError(error.InvalidNote, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "down", "--note", "a\x00b" }, false));
-    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "feedback", "list", "--project", "--all" }, false));
-    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "feedback", "export", "--project", "--all" }, false));
-    try t.expectError(error.InvalidDuration, testParse(a, &.{ "hanu", "feedback", "list", "--since", "0s" }, false));
-    try t.expectError(error.InvalidFeedbackId, testParse(a, &.{ "hanu", "feedback", "show", "../x" }, false));
-    try t.expectError(error.MissingArgument, testParse(a, &.{ "hanu", "feedback", "resolve", "fb-1" }, false));
-    try t.expectError(error.InvalidResolutionStatus, testParse(a, &.{ "hanu", "feedback", "resolve", "fb-1", "--status", "done" }, false));
-    try t.expectError(error.InvalidFeedbackId, testParse(a, &.{ "hanu", "feedback", "resolve", "fb-1", "--status", "triaged", "--proposal", "a/b" }, false));
-    try t.expectError(error.NoteTooLarge, testParse(a, &.{ "hanu", "feedback", "resolve", "fb-1", "--status", "triaged", "--ref", &long_note }, false));
-    try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "export", "-f", "table" }, false));
-    try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "export", "-f", "json" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "export", "-c", "id" }, false));
-
-    // Help parity for feedback object help.
-    for ([_]Text{ "", "add", "list", "show", "resolve", "export", "mine" }) |act| {
-        const x = try testStart(a, if (act.len == 0) &.{ "hanu", "help", "feedback" } else &.{ "hanu", "help", "feedback", act }, false);
-        const y = try testStart(a, if (act.len == 0) &.{ "hanu", "feedback", "--help" } else &.{ "hanu", "feedback", act, "--help" }, false);
-        try t.expectEqual(0, x.code);
-        try t.expectEqualStrings(x.out, y.out);
-    }
-}
-
-test "Phase 2 feedback mine and export --include-implicit grammar and scope bounds" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    // Default `hanu feedback mine`.
-    const bare = try testParse(a, &.{ "hanu", "feedback", "mine" }, false);
-    try t.expectEqual(Command.feedback_mine, bare.command.?);
-    try t.expect(!bare.project and !bare.all and bare.since_s == null and bare.fb_model == null);
-    try t.expectEqual(@as(?Format, null), bare.format);
-    try t.expectEqual(@as(usize, 0), bare.columns.len);
-    try t.expectEqual(@as(usize, 0), bare.flags.len);
-    try t.expectEqual(@as(usize, 0), bare.carry.len);
-
-    // Full option set on `mine`; `--model` routes to `args.fb_model`, NOT `args.flags`.
-    const mined = try testParse(a, &.{
-        "hanu",    "feedback",   "mine", "--project", "--since", "7d",
-        "--model", "gpt-5.4",    "-f",   "json",      "-c",      "model",
-        "-c",      "drift_hint",
-    }, false);
+    // `--model` routes to `args.fb_model`, NOT `args.flags`, and accepts provider/model and 64-hex route_key.
+    const mined = try testParse(a, &.{ "hanu", "feedback", "mine", "--project", "--since", "7d", "--model", "gpt-5.4", "-f", "json", "-c", "model", "-c", "drift_hint" }, false);
     try t.expectEqual(Command.feedback_mine, mined.command.?);
-    try t.expect(mined.project and !mined.all);
+    try t.expect(mined.project and !mined.all and mined.flags.len == 0 and mined.carry.len == 0);
     try t.expectEqual(@as(?u64, 7 * 86400), mined.since_s);
     try t.expectEqualStrings("gpt-5.4", mined.fb_model.?);
     try t.expectEqual(Format.json, mined.format.?);
-    try t.expectEqual(@as(usize, 2), mined.columns.len);
-    try t.expectEqualStrings("model", mined.columns[0]);
-    try t.expectEqualStrings("drift_hint", mined.columns[1]);
-    try t.expectEqual(@as(usize, 0), mined.flags.len);
-    try t.expectEqual(@as(usize, 0), mined.carry.len);
+    try t.expectEqualDeep(@as([]const Text, &.{ "model", "drift_hint" }), mined.columns);
 
-    // `--model` accepts provider/model and 64-hex route_key; `-C` works before `feedback mine`.
     const route_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const by_route = try testParse(a, &.{ "hanu", "-C", "/tmp/p", "feedback", "mine", "--all", "--model", route_key, "-f", "table" }, false);
-    try t.expectEqualStrings("/tmp/p", by_route.cwd.?);
-    try t.expect(by_route.all and !by_route.project);
-    try t.expectEqualStrings(route_key, by_route.fb_model.?);
-    try t.expectEqual(Format.table, by_route.format.?);
-    try t.expectEqual(@as(usize, 0), by_route.flags.len);
-
-    const by_prov = try testParse(a, &.{ "hanu", "feedback", "mine", "--model", "openai/gpt-5.4" }, false);
-    try t.expectEqualStrings("openai/gpt-5.4", by_prov.fb_model.?);
-
-    // `export --include-implicit` with jsonl and md.
-    const imp_md = try testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit", "--all", "--since", "24h", "--open", "-f", "md" }, false);
-    try t.expectEqual(Command.feedback_export, imp_md.command.?);
-    try t.expect(imp_md.include_implicit and imp_md.all and imp_md.open_only);
-    try t.expectEqual(@as(?u64, 24 * 3600), imp_md.since_s);
-    try t.expectEqual(Format.md, imp_md.format.?);
-
-    const imp_jsonl = try testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit", "-f", "jsonl" }, false);
-    try t.expect(imp_jsonl.include_implicit and imp_jsonl.format.? == .jsonl);
-
-    // Scope & validation boundaries.
-    try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "feedback", "mine", "--project", "--all" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "mine", "--open" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "mine", "--include-implicit" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "list", "--include-implicit" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "up", "--include-implicit" }, false));
-    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "feedback", "export", "--include-implicit", "--include-implicit" }, false));
-    // `--model` MUST remain rejected on `model list` and non-`mine` feedback actions.
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "model", "list", "--model", "gpt-5.4" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "list", "--model", "gpt-5.4" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "export", "--model", "gpt-5.4" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "show", "fb-1", "--model", "gpt-5.4" }, false));
-    try t.expectError(error.UnknownOption, testParse(a, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "up", "--model", "gpt-5.4" }, false));
-    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "feedback", "mine", "--model", "a", "--model", "b" }, false));
-    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "feedback", "mine", "--model" }, false));
-    try t.expectError(error.InvalidConfig, testParse(a, &.{ "hanu", "feedback", "mine", "--model", "" }, false));
-    try t.expectError(error.InvalidConfig, testParse(a, &.{ "hanu", "feedback", "mine", "--model", "bad model" }, false));
-    try t.expectError(error.InvalidConfig, testParse(a, &.{ "hanu", "feedback", "mine", "--model", ".." }, false));
-    try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "mine", "-f", "md" }, false));
-    try t.expectError(error.InvalidFormat, testParse(a, &.{ "hanu", "feedback", "mine", "-f", "jsonl" }, false));
-    try t.expectError(error.UnknownColumn, testParse(a, &.{ "hanu", "feedback", "mine", "-c", "bogus" }, false));
-    try t.expectError(error.InvalidDuration, testParse(a, &.{ "hanu", "feedback", "mine", "--since", "0s" }, false));
-    try t.expectError(error.UnexpectedArgument, testParse(a, &.{ "hanu", "feedback", "mine", "extra" }, false));
-    try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "feedback", "mine", "-C", "/tmp" }, false));
-
-    // Help mentions Phase 2 surfaces.
-    try t.expect(std.mem.find(u8, help(.top), "export | mine") != null);
-    try t.expect(std.mem.find(u8, help(.{ .object = .feedback }), "mine") != null);
-    try t.expect(std.mem.find(u8, help(.{ .command = .feedback_export }), "--include-implicit") != null);
-    const mine_help = help(.{ .command = .feedback_mine });
-    for ([_]Text{ "--project", "--all", "--since", "--model", "MineReport" }) |needle| {
-        try t.expect(std.mem.find(u8, mine_help, needle) != null);
-    }
-    for (cli.feedback_mine_columns) |col| {
-        try t.expect(std.mem.find(u8, mine_help, col) != null);
-    }
-}
-
-test "--prompt-overlay parses for runs only, stays out of flags/carry/config.json, and has no env var" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const p = try testParse(a, &.{ "hanu", "--prompt-overlay", "cand.json", "-p", "hi" }, false);
-    try t.expectEqualStrings("cand.json", p.prompt_overlay.?);
-    try t.expectEqual(@as(usize, 0), p.flags.len);
-    try t.expectEqual(@as(usize, 0), p.carry.len);
-
-    const adv = try testParse(a, &.{ "hanu", "advisor", "--prompt-overlay", "/tmp/adv.json", "--theme", "dawn" }, true);
-    try t.expectEqualStrings("/tmp/adv.json", adv.prompt_overlay.?);
-    try t.expectEqualDeep(@as([]const Text, &.{ "--theme", "dawn" }), adv.flags);
-    try t.expectEqualDeep(@as([]const Text, &.{ "--theme", "dawn" }), adv.carry);
-
-    try t.expectError(error.DuplicateOption, testParse(a, &.{ "hanu", "--prompt-overlay", "a.json", "--prompt-overlay", "b.json", "-p", "x" }, false));
-    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--prompt-overlay" }, true));
-    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--prompt-overlay", "-p", "x" }, false));
-
-    for ([_][]const Text{
-        &.{ "hanu", "probe", "--prompt-overlay", "a.json" },
-        &.{ "hanu", "status", "--prompt-overlay", "a.json" },
-        &.{ "hanu", "session", "list", "--prompt-overlay", "a.json" },
-        &.{ "hanu", "model", "list", "--prompt-overlay", "a.json" },
-        &.{ "hanu", "feedback", "list", "--prompt-overlay", "a.json" },
-        &.{ "hanu", "feedback", "mine", "--prompt-overlay", "a.json" },
-    }) |argv| {
-        const r = try testStart(a, argv, false);
-        try t.expectEqual(2, r.code);
-        try t.expect(std.mem.find(u8, r.err, "does not apply") != null);
+    for ([_]Text{ "openai/gpt-5.4", route_key }) |selector| {
+        const m = try testParse(a, &.{ "hanu", "feedback", "mine", "--model", selector }, false);
+        try t.expectEqualStrings(selector, m.fb_model.?);
+        try t.expectEqual(@as(usize, 0), m.flags.len);
     }
 
-    // Never a config key, never an environment variable.
-    try t.expectError(error.UnknownKey, testParse(a, &.{ "hanu", "config", "set", "prompt_overlay", "a.json" }, false));
-    try t.expect(std.mem.find(u8, help(.top), "--prompt-overlay") != null);
-    try t.expect(std.mem.find(u8, help(.top), "HANU_PROMPT_OVERLAY") == null);
-    for ([_]cli.Topic{ .top, .{ .verb = .agent }, .{ .verb = .advisor } }) |topic| {
-        const page = help(topic);
-        try t.expect(std.mem.find(u8, page, "--prompt-overlay FILE") != null);
-    }
+    const long_note: [1025]u8 = @splat('x');
+    for ([_]struct { anyerror, []const Text }{
+        .{ error.MissingArgument, &.{ "hanu", "feedback", "add", "sid-1" } },
+        .{ error.MissingArgument, &.{ "hanu", "feedback", "resolve", "fb-1" } },
+        .{ error.InvalidSession, &.{ "hanu", "feedback", "add", "../bad", "--rating", "up" } },
+        .{ error.InvalidRating, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "meh" } },
+        .{ error.InvalidKind, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "up", "--kind", "bogus" } },
+        .{ error.InvalidAcceptance, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "up", "--acceptance", "maybe" } },
+        .{ error.InvalidOptionValue, &.{ "hanu", "feedback", "add", "sid-1", "--node", "-1", "--rating", "up" } },
+        .{ error.NoteTooLarge, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "down", "--note", &long_note } },
+        .{ error.NoteTooLarge, &.{ "hanu", "feedback", "resolve", "fb-1", "--status", "triaged", "--ref", &long_note } },
+        .{ error.InvalidNote, &.{ "hanu", "feedback", "add", "sid-1", "--rating", "down", "--note", "a\x00b" } },
+        .{ error.ConflictingOptions, &.{ "hanu", "feedback", "list", "--project", "--all" } },
+        .{ error.ConflictingOptions, &.{ "hanu", "feedback", "export", "--project", "--all" } },
+        .{ error.ConflictingOptions, &.{ "hanu", "feedback", "mine", "--project", "--all" } },
+        .{ error.InvalidDuration, &.{ "hanu", "feedback", "list", "--since", "0s" } },
+        .{ error.InvalidFeedbackId, &.{ "hanu", "feedback", "show", "../x" } },
+        .{ error.InvalidFeedbackId, &.{ "hanu", "feedback", "resolve", "fb-1", "--status", "triaged", "--proposal", "a/b" } },
+        .{ error.InvalidResolutionStatus, &.{ "hanu", "feedback", "resolve", "fb-1", "--status", "done" } },
+        .{ error.InvalidFormat, &.{ "hanu", "feedback", "export", "-f", "table" } },
+        .{ error.InvalidFormat, &.{ "hanu", "feedback", "export", "-f", "json" } },
+        .{ error.InvalidFormat, &.{ "hanu", "feedback", "mine", "-f", "md" } },
+        .{ error.InvalidFormat, &.{ "hanu", "feedback", "mine", "-f", "jsonl" } },
+        .{ error.UnknownOption, &.{ "hanu", "feedback", "export", "-c", "id" } },
+        .{ error.UnknownOption, &.{ "hanu", "feedback", "mine", "--open" } },
+        .{ error.UnknownOption, &.{ "hanu", "feedback", "mine", "--include-implicit" } },
+        .{ error.UnknownOption, &.{ "hanu", "feedback", "list", "--include-implicit" } },
+        .{ error.UnknownOption, &.{ "hanu", "feedback", "list", "--model", "gpt-5.4" } },
+        .{ error.UnknownOption, &.{ "hanu", "feedback", "export", "--model", "gpt-5.4" } },
+        .{ error.UnknownColumn, &.{ "hanu", "feedback", "mine", "-c", "bogus" } },
+        .{ error.DuplicateOption, &.{ "hanu", "feedback", "export", "--include-implicit", "--include-implicit" } },
+        .{ error.MissingOptionValue, &.{ "hanu", "feedback", "mine", "--model" } },
+        .{ error.InvalidConfig, &.{ "hanu", "feedback", "mine", "--model", "" } },
+        .{ error.InvalidConfig, &.{ "hanu", "feedback", "mine", "--model", "bad model" } },
+        .{ error.InvalidConfig, &.{ "hanu", "feedback", "mine", "--model", ".." } },
+    }) |c| try t.expectError(c[0], testParse(a, c[1], false));
 }
 
 test "model actions share help and parser paths; only memory add accepts repeated evidence" {

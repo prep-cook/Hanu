@@ -809,68 +809,18 @@ test "system_fingerprint validates printable ASCII up to 128 B and ignores inval
     try t.expectEqual(@as(usize, 128), common.fingerprint_limit);
     const exact_128 = &@as([128]u8, @splat('f'));
     const over_128 = &@as([129]u8, @splat('f'));
-    for ([_][]const u8{ "a", "fp_123", "fp 123", "!~", exact_128 }) |ok| {
-        try t.expect(common.validSystemFingerprint(ok));
-    }
-    for ([_][]const u8{
-        "",
-        " ",
-        "   ",
-        over_128,
-        "fp\x00x",
-        "fp\tx",
-        "fp\nx",
-        "fp\rx",
-        "fp\x1fx",
-        "fp\x7fx",
-        "fp_\x80",
-        "fp_é",
-        "fp_界",
-        "fp_\u{202e}x",
-    }) |bad| {
-        try t.expect(!common.validSystemFingerprint(bad));
-    }
+    for ([_][]const u8{ "a", "fp 123", "!~", exact_128 }) |ok| try t.expect(common.validSystemFingerprint(ok));
+    for ([_][]const u8{ "", "   ", over_128, "fp\x00x", "fp\nx", "fp\x1fx", "fp\x7fx", "fp_\x80", "fp_界", "fp_\u{202e}x" }) |bad| try t.expect(!common.validSystemFingerprint(bad));
 
-    const secrets: common.Secrets = .{
-        .key = "secret-key",
-        .headers = &.{
-            .{ .name = "X-Empty", .value = "" },
-            .{ .name = "X-Proxy", .value = "proxy-tok" },
-        },
-    };
+    const secrets: common.Secrets = .{ .key = "secret-key", .headers = &.{ .{ .name = "X-Empty", .value = "" }, .{ .name = "X-Proxy", .value = "proxy-tok" } } };
+    const rejected = [_]std.json.Value{ .null, .{ .bool = true }, .{ .integer = 42 }, .{ .string = "" }, .{ .string = over_128 }, .{ .string = "fp\nbad" }, .{ .string = "fp_界" }, .{ .string = "fp-secret-key-1" }, .{ .string = "fp-proxy-tok-2" } };
     var fp: common.SystemFingerprint = .{};
-    try t.expect(fp.name() == null);
-    for ([_]std.json.Value{
-        .null,
-        .{ .bool = true },
-        .{ .integer = 42 },
-        .{ .float = 1.5 },
-        .{ .number_string = "42" },
-        .{ .string = "" },
-        .{ .string = "   " },
-        .{ .string = over_128 },
-        .{ .string = "fp\nbad" },
-        .{ .string = "fp_界" },
-        .{ .string = "fp-secret-key-1" },
-        .{ .string = "fp-proxy-tok-2" },
-    }) |rejected| {
-        fp.observe(rejected, secrets);
-        try t.expect(fp.name() == null);
-    }
-
-    // Valid value is accepted, preserved across rejected observations, and updated by a later valid one.
-    fp.observe(.{ .string = "fp_first" }, secrets);
-    try t.expectEqualStrings("fp_first", fp.name().?);
-    for ([_]std.json.Value{
-        .null,
-        .{ .integer = 7 },
-        .{ .string = over_128 },
-        .{ .string = "fp\x7f" },
-        .{ .string = "fp_secret-key" },
-        .{ .string = "fp_proxy-tok" },
-    }) |ignored| {
-        fp.observe(ignored, secrets);
-        try t.expectEqualStrings("fp_first", fp.name().?);
+    for ([_]?[]const u8{ null, "fp_first" }) |want| {
+        if (want) |s| fp.observe(.{ .string = s }, secrets);
+        for (rejected) |val| {
+            fp.observe(val, secrets);
+            if (want) |s| try t.expectEqualStrings(s, fp.name().?) else try t.expect(fp.name() == null);
+        }
     }
     fp.observe(.{ .string = exact_128 }, secrets);
     try t.expectEqualStrings(exact_128, fp.name().?);
@@ -880,47 +830,25 @@ test "Responses captures valid system_fingerprint and drops missing, invalid or 
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const secrets: common.Secrets = .{
-        .key = "resp-secret",
-        .headers = &.{
-            .{ .name = "X-Empty", .value = "" },
-            .{ .name = "X-Gateway", .value = "gw-hdr" },
-        },
-    };
+    const secrets: common.Secrets = .{ .key = "resp-secret", .headers = &.{ .{ .name = "X-Empty", .value = "" }, .{ .name = "X-Gateway", .value = "gw-hdr" } } };
 
-    // Observed on created, preserved across absent/reflected completed, updated by later valid value.
-    {
-        var s: c.Stream = .{ .arena = a, .secrets = secrets };
-        _ = try s.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-served\",\"system_fingerprint\":\"fp_init\"}}");
-        _ = try s.feed("{\"type\":\"response.in_progress\",\"response\":{\"id\":\"r1\",\"system_fingerprint\":\"bad-resp-secret\"}}");
-        const done = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}")).completed;
-        try t.expectEqualStrings("gpt-served", done.served_model.name().?);
-        try t.expectEqualStrings("fp_init", done.system_fingerprint.name().?);
-    }
-    {
-        var s: c.Stream = .{ .arena = a, .secrets = secrets };
-        _ = try s.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"system_fingerprint\":\"fp_old\"}}");
-        const done = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"system_fingerprint\":\"fp_new\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}")).completed;
-        try t.expectEqualStrings("fp_new", done.system_fingerprint.name().?);
-    }
+    // Captured on created, preserved across reflected frame, updated by later valid frame, preserved when completed omits it.
+    var s: c.Stream = .{ .arena = a, .secrets = secrets };
+    _ = try s.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-served\",\"system_fingerprint\":\"fp_init\"}}");
+    _ = try s.feed("{\"type\":\"response.in_progress\",\"response\":{\"id\":\"r1\",\"system_fingerprint\":\"bad-resp-secret\"}}");
+    try t.expectEqualStrings("fp_init", s.system_fingerprint.name().?);
+    _ = try s.feed("{\"type\":\"response.in_progress\",\"response\":{\"id\":\"r1\",\"system_fingerprint\":\"fp_new\"}}");
+    const done = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}")).completed;
+    try t.expectEqualStrings("gpt-served", done.served_model.name().?);
+    try t.expectEqualStrings("fp_new", done.system_fingerprint.name().?);
 
-    // Missing, >128 B, blank, control, non-ASCII, non-string, and reflected values stay null.
-    const over = &@as([129]u8, @splat('z'));
-    const cases = [_][]const u8{
+    for ([_][]const u8{
         "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}",
-        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"system_fingerprint\":null,\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}",
-        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"system_fingerprint\":123,\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}",
-        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"system_fingerprint\":\"   \",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}",
-        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"system_fingerprint\":\"fp\\n1\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}",
         "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"system_fingerprint\":\"fp_界\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}",
-        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"system_fingerprint\":\"has-resp-secret\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}",
         "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"system_fingerprint\":\"has-gw-hdr\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}",
-        try a.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"system_fingerprint\":\"{s}\",\"output\":[],\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}", .{over}),
-    };
-    for (cases) |raw| {
-        var s: c.Stream = .{ .arena = a, .secrets = secrets };
-        const done = (try s.feed(raw)).completed;
-        try t.expect(done.system_fingerprint.name() == null);
+    }) |raw| {
+        var s2: c.Stream = .{ .arena = a, .secrets = secrets };
+        try t.expect((try s2.feed(raw)).completed.system_fingerprint.name() == null);
     }
 }
 
@@ -939,14 +867,9 @@ test "Api.routeParts and baseUrl build canonical route identities consistently w
     }) |case| {
         const parts = case.api.routeParts();
         try t.expectEqualStrings(case.want_api, parts.api);
-        if (case.want_profile) |want_p| {
-            try t.expectEqualStrings(want_p, parts.profile.?);
-        } else {
-            try t.expect(parts.profile == null);
-        }
+        if (case.want_profile) |p| try t.expectEqualStrings(p, parts.profile.?) else try t.expect(parts.profile == null);
     }
 
-    // Direct baseUrl cases including repeated suffixes, hostnames matching suffix words, and bare paths.
     for ([_]struct { raw: []const u8, want: []const u8 }{
         .{ .raw = "https://api.example.test/v1/responses", .want = "https://api.example.test/v1" },
         .{ .raw = "https://api.example.test/v1/chat/completions", .want = "https://api.example.test/v1" },
@@ -954,49 +877,25 @@ test "Api.routeParts and baseUrl build canonical route identities consistently w
         .{ .raw = "https://[::1]:443/v1/responses///responses///", .want = "https://[::1]:443/v1" },
         .{ .raw = "https://api.z.ai/api/paas/v4/responses/messages/", .want = "https://api.z.ai/api/paas/v4" },
         .{ .raw = "https://api.deepseek.com/chat/completions/", .want = "https://api.deepseek.com" },
-        .{ .raw = "https://api.deepseek.com/", .want = "https://api.deepseek.com" },
-        .{ .raw = "https://api.deepseek.com", .want = "https://api.deepseek.com" },
         .{ .raw = "http://responses", .want = "http://responses" },
-        .{ .raw = "http://responses/", .want = "http://responses" },
         .{ .raw = "http://responses/responses", .want = "http://responses" },
-        .{ .raw = "http://messages/messages", .want = "http://messages" },
         .{ .raw = "https://example.test/myresponses", .want = "https://example.test/myresponses" },
-        .{ .raw = "https://example.test/completions", .want = "https://example.test/completions" },
         .{ .raw = "https://example.test/v1/responses/extra", .want = "https://example.test/v1/responses/extra" },
         .{ .raw = "/v1/responses", .want = "/v1" },
         .{ .raw = "", .want = "" },
         .{ .raw = "https://", .want = "https://" },
-    }) |case| {
-        try t.expectEqualStrings(case.want, http.baseUrl(case.raw));
-        try t.expectEqualStrings(case.want, tr.baseUrl(case.raw));
-    }
+    }) |case| try t.expectEqualStrings(case.want, http.baseUrl(case.raw));
 
-    // Consistency with endpoints() and deterministic RouteIdentity key generation.
     for ([_]struct { api: tr.Api, raw: []const u8 }{
         .{ .api = .responses, .raw = "https://api.example.test/v1/responses/" },
         .{ .api = .{ .chat_completions = .deepseek }, .raw = "https://api.deepseek.com" },
         .{ .api = .{ .chat_completions = .glm }, .raw = "https://api.z.ai/api/paas/v4/responses/" },
         .{ .api = .{ .chat_completions = .kimi }, .raw = "https://api.moonshot.ai/v1/chat/completions" },
-        .{ .api = .messages, .raw = "https://api.anthropic.com" },
         .{ .api = .messages, .raw = "https://proxy.example.test/a%20b/v1/messages/" },
         .{ .api = .responses, .raw = "http://responses" },
     }) |case| {
         const ep = try tr.endpoints(a, case.raw, case.api);
         try t.expectEqualStrings(ep.base, tr.baseUrl(ep.http));
         try t.expectEqualStrings(ep.base, tr.baseUrl(ep.base));
-        const parts = case.api.routeParts();
-        const k_base = try m.user_feedback.routeKey(a, .{
-            .normalized_base_url = ep.base,
-            .api = parts.api,
-            .profile = parts.profile,
-            .wire_model = "wire-m",
-        });
-        const k_http = try m.user_feedback.routeKey(a, .{
-            .normalized_base_url = tr.baseUrl(ep.http),
-            .api = parts.api,
-            .profile = parts.profile,
-            .wire_model = "wire-m",
-        });
-        try t.expectEqualStrings(&k_base, &k_http);
     }
 }

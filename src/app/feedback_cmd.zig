@@ -373,6 +373,19 @@ fn writeExportMeta(w: *Io.Writer, all: bool, res: anytype) !void {
     try w.writeByte('\n');
 }
 
+fn writeExportNotices(w: *Io.Writer, comptime bundle: bool, res: anytype) !void {
+    if (res.truncated) {
+        try w.print("warning: feedback export truncated: omitted {d} segment(s) and {d} record(s)\n", .{ res.omitted_segments, res.omitted_records });
+    }
+    if (res.skipped_corrupt != 0) {
+        const what = if (bundle) "feedback/session record(s)" else "feedback log line(s)";
+        try w.print("warning: skipped {d} corrupt {s}\n", .{ res.skipped_corrupt, what });
+    }
+    if (bundle and res.skipped_unpublished != 0) {
+        try w.print("warning: skipped {d} unpublished session batch(es)\n", .{res.skipped_unpublished});
+    }
+}
+
 fn exportFeedback(cx: Context, args: cli.Args, comptime bundle: bool) !u8 {
     const a = cx.arena;
     const secrets = try objects.collectRedactSecrets(cx);
@@ -393,16 +406,7 @@ fn exportFeedback(cx: Context, args: cli.Args, comptime bundle: bool) !u8 {
         .drift = &.{},
     } else .{ .jsonl = "", .records = &.{} };
 
-    if (res.truncated) {
-        try cx.err.print("warning: feedback export truncated: omitted {d} segment(s) and {d} record(s)\n", .{ res.omitted_segments, res.omitted_records });
-    }
-    if (res.skipped_corrupt != 0) {
-        const what = if (bundle) "feedback/session record(s)" else "feedback log line(s)";
-        try cx.err.print("warning: skipped {d} corrupt {s}\n", .{ res.skipped_corrupt, what });
-    }
-    if (bundle and res.skipped_unpublished != 0) {
-        try cx.err.print("warning: skipped {d} unpublished session batch(es)\n", .{res.skipped_unpublished});
-    }
+    try writeExportNotices(cx.err, bundle, res);
 
     switch (args.format orelse .jsonl) {
         .md => if (bundle) try sig.renderBundleMarkdown(cx.out, res) else try fb.renderExportMarkdown(cx.out, res),
@@ -538,4 +542,39 @@ fn mine(cx: Context, args: cli.Args) !u8 {
     if (format == .table) try writeMineNotices(cx.err, report);
     try objects.emit(cx, args, .feedback_mine, rows);
     return 0;
+}
+
+test "writeMineNotices and writeExportNotices emit every stderr notice" {
+    const t = std.testing;
+    var buf: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try writeMineNotices(&w, .{
+        .scope = "project",
+        .included_segments = sig.max_segments,
+        .omitted_segments = 3,
+        .truncated = true,
+        .skipped_corrupt = 1,
+        .skipped_unpublished = 2,
+        .exclusions = .{ .eval_episodes = 1 },
+        .drift = &.{.{ .drift_hint = true, .drift_hint_count = 1 }},
+    });
+    for ([_]Text{ "mine truncated", "corrupt", "unpublished", "eval=1", "drift hint" }) |s|
+        try t.expect(std.mem.find(u8, w.buffered(), s) != null);
+    w = .fixed(&buf);
+    try writeExportNotices(&w, true, sig.BundleExportResult{
+        .jsonl = "",
+        .explicit_records = &.{},
+        .episodes = &.{},
+        .drift = &.{},
+        .truncated = true,
+        .omitted_segments = 3,
+        .omitted_records = 7,
+        .skipped_corrupt = 1,
+        .skipped_unpublished = 2,
+    });
+    for ([_]Text{ "feedback export truncated", "omitted 3 segment(s) and 7 record(s)", "corrupt feedback/session record(s)", "unpublished session batch(es)" }) |s|
+        try t.expect(std.mem.find(u8, w.buffered(), s) != null);
+    w = .fixed(&buf);
+    try writeExportNotices(&w, false, fb.ExportResult{ .jsonl = "", .records = &.{}, .skipped_corrupt = 2 });
+    try t.expect(std.mem.find(u8, w.buffered(), "corrupt feedback log line(s)") != null);
 }

@@ -89,7 +89,10 @@ pub fn serveScript(listener: *Io.net.Server, a: A, script: PeerScript) !void {
     var request = try server.receiveHead();
     _ = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(2 * 1024 * 1024));
     if (script.status != .ok) {
-        try request.respond("{\"error\":{\"code\":\"server_error\"}}", .{ .status = script.status, .keep_alive = false });
+        if (script.entered) |ev| ev.set(t.io);
+        if (script.gate) |ev| ev.wait(t.io) catch return;
+        const err_body = if (script.body.len != 0) script.body else "{\"error\":{\"code\":\"server_error\"}}";
+        try request.respond(err_body, .{ .status = script.status, .keep_alive = false });
         return;
     }
     if (script.gate == null) {
@@ -108,4 +111,8 @@ pub fn serveScript(listener: *Io.net.Server, a: A, script: PeerScript) !void {
         try writer.interface.writeAll(tail);
         try writer.interface.flush();
     }
+}
+
+pub fn serveScripts(listener: *Io.net.Server, a: A, scripts: []const PeerScript) !void {
+    for (scripts) |script| try serveScript(listener, a, script);
 }

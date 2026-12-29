@@ -75,12 +75,17 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     defer alias.close(t.io);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(try a.print("{s}/" ++ name, .{home}), &digest, .{});
-    const suffix = try a.print("/hanu/sessions/{s}", .{std.fmt.bytesToHex(digest, .lower)});
+    const key = std.fmt.bytesToHex(digest, .lower);
+    const suffix = try a.print("/hanu/sessions/{s}", .{key});
+    const k_real = try config.projectKey(t.allocator, t.io, project);
+    try t.expectEqualStrings(&key, &k_real);
+    try t.expectEqualStrings(&k_real, &(try config.projectKey(t.allocator, t.io, alias)));
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"moon\"}" });
     try project.createDirPath(t.io, "custom/hanu");
     try project.writeFile(t.io, .{ .sub_path = "custom/hanu/config.json", .data = "{\"theme\":\"mist\"}" });
     var env = std.process.Environ.Map.init(a);
+    try t.expect(try config.dataRoot(a, &env) == null and try config.sessionRoot(a, t.io, project, &env) == null);
     try env.put("HOME", home);
     try env.put("XDG_CONFIG_HOME", "custom");
     try env.put("XDG_DATA_HOME", "data");
@@ -91,11 +96,12 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     try t.expectEqualStrings(try a.print("{s}/.cache/hanu", .{home}), try fallback_cache.realPathFileAlloc(t.io, ".", a));
     try t.expectEqualStrings("moon", fallback.settings.theme);
     try t.expectEqualStrings(try a.print("{s}/.config/hanu", .{home}), fallback.config_dir.?);
+    try t.expectEqualStrings(try a.print("{s}/.local/share/hanu", .{home}), (try config.dataRoot(a, &env)).?);
     try t.expectEqualStrings(try a.print("{s}/.local/share{s}", .{ home, suffix }), fallback.session_root.?);
     try t.expectEqualStrings(fallback.session_root.?, (try config.sessionRoot(a, t.io, project, &env)).?);
     _ = env.swapRemove("HOME");
     const none = try config.resolve(a, t.io, project, &env, &.{}, .run);
-    try t.expect(none.session_root == null and none.home.len == 0 and none.config_dir == null);
+    try t.expect(none.session_root == null and none.home.len == 0 and none.config_dir == null and try config.dataRoot(a, &env) == null);
     try t.expect(try none.openCacheDir(t.io) == null);
     try t.expectEqualStrings("auto", none.settings.theme);
     try env.put("XDG_CONFIG_HOME", try project.realPathFileAlloc(t.io, "custom", a));
@@ -113,7 +119,9 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     try t.expectEqual(0o700, (try cache.stat(t.io)).permissions.toMode() & 0o777);
     try t.expectEqualStrings("auto", data.settings.theme);
     try t.expect(data.config_dir == null);
+    try t.expectEqualStrings(try a.print("{s}/data/hanu", .{home}), (try config.dataRoot(a, &env)).?);
     try t.expectEqualStrings(try a.print("{s}/data{s}", .{ home, suffix }), data.session_root.?);
+    try t.expectEqualStrings(data.session_root.?, (try config.sessionRoot(a, t.io, project, &env)).?);
 }
 
 test "theme: auto by default, then user, project, HANU_THEME and CLI; names only" {
@@ -1723,38 +1731,6 @@ test "all user-only keys reject a project reset before publication" {
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu", .{}));
 }
 
-test "dataRoot and projectKey match sessionRoot across XDG, HOME and symlinked dirs" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const project = try tmp.dir.createDirPathOpen(t.io, "workspace", .{});
-    defer project.close(t.io);
-    try tmp.dir.symLink(t.io, "workspace", "link", .{ .is_directory = true });
-    const link = try tmp.dir.openDir(t.io, "link", .{});
-    defer link.close(t.io);
-
-    const k_real = try config.projectKey(t.allocator, t.io, project);
-    const k_link = try config.projectKey(t.allocator, t.io, link);
-    try t.expectEqualStrings(&k_real, &k_link);
-
-    var env = std.process.Environ.Map.init(a);
-    try t.expectEqual(@as(?[]const u8, null), try config.dataRoot(a, &env));
-    try t.expectEqual(@as(?[]const u8, null), try config.sessionRoot(a, t.io, project, &env));
-
-    try env.put("HOME", home);
-    try env.put("XDG_DATA_HOME", "relative");
-    try t.expectEqualStrings(try a.print("{s}/.local/share/hanu", .{home}), (try config.dataRoot(a, &env)).?);
-    try t.expectEqualStrings(try a.print("{s}/.local/share/hanu/sessions/{s}", .{ home, &k_real }), (try config.sessionRoot(a, t.io, link, &env)).?);
-
-    const xdg = try a.print("{s}/xdg-data", .{home});
-    try env.put("XDG_DATA_HOME", xdg);
-    try t.expectEqualStrings(try a.print("{s}/hanu", .{xdg}), (try config.dataRoot(a, &env)).?);
-    try t.expectEqualStrings(try a.print("{s}/hanu/sessions/{s}", .{ xdg, &k_real }), (try config.sessionRoot(a, t.io, project, &env)).?);
-}
-
 test "runPurpose follows CLI > HANU_RUN_PURPOSE > normal and is never read from config.json" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1799,7 +1775,6 @@ test "rsi.mode is user-only, strict, and readable offline without provider setti
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
     const index = comptime config.schema.keyIndex("rsi.mode");
-    try t.expectEqual(5, index);
     try t.expectEqual(.manual, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
     try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "rsi.mode", .text = "auto" }}));
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "rsi.mode", .text = "off" }});

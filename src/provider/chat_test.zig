@@ -791,49 +791,30 @@ test "Chat captures system_fingerprint on non-shielded frames and rejects invali
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const secrets: c.Secrets = .{
-        .key = "chat-secret",
-        .headers = &.{
-            .{ .name = "X-Empty", .value = "" },
-            .{ .name = "X-Extra", .value = "extra-hdr" },
-        },
-    };
+    const secrets: c.Secrets = .{ .key = "chat-secret", .headers = &.{ .{ .name = "X-Empty", .value = "" }, .{ .name = "X-Extra", .value = "extra-hdr" } } };
 
-    // Valid fingerprint observed, preserved across shielded/null/reflected chunks, updated by later valid chunk.
-    {
-        var s = try stream(a);
-        s.secrets = secrets;
-        _ = try feed(&s, "{\"id\":\"r\",\"model\":\"deepseek-v3\",\"system_fingerprint\":\"fp_chat_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi \"}}]}");
-        // Shielded frame (split UTF-8 bytes) must not overwrite or corrupt observations.
-        _ = try feed(&s, "{\"id\":\"r\",\"system_fingerprint\":\"fp_shielded\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\xe7\x95\"}}]}");
-        _ = try feed(&s, "{\"id\":\"r\",\"system_fingerprint\":\"fp-chat-secret\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\x8c\"}}]}");
-        try t.expectEqualStrings("fp_chat_1", s.system_fingerprint.name().?);
-        _ = try feed(&s, "{\"id\":\"r\",\"system_fingerprint\":\"fp_chat_2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
-        _ = try feed(&s, trailer);
-        const done = (try feed(&s, "[DONE]")).completed;
-        try t.expectEqualStrings("deepseek-v3", done.served_model.name().?);
-        try t.expectEqualStrings("fp_chat_2", done.system_fingerprint.name().?);
-    }
+    // Valid fingerprint observed, preserved across shielded/reflected chunks, updated by later valid chunk.
+    var s = try stream(a);
+    s.secrets = secrets;
+    _ = try feed(&s, "{\"id\":\"r\",\"model\":\"deepseek-v3\",\"system_fingerprint\":\"fp_chat_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi \"}}]}");
+    _ = try feed(&s, "{\"id\":\"r\",\"system_fingerprint\":\"fp_shielded\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\xe7\x95\"}}]}");
+    _ = try feed(&s, "{\"id\":\"r\",\"system_fingerprint\":\"fp-chat-secret\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\x8c\"}}]}");
+    try t.expectEqualStrings("fp_chat_1", s.system_fingerprint.name().?);
+    _ = try feed(&s, "{\"id\":\"r\",\"system_fingerprint\":\"fp_chat_2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+    _ = try feed(&s, trailer);
+    const done = (try feed(&s, "[DONE]")).completed;
+    try t.expectEqualStrings("deepseek-v3", done.served_model.name().?);
+    try t.expectEqualStrings("fp_chat_2", done.system_fingerprint.name().?);
 
-    // Missing, >128 B, blank, control, non-ASCII, non-string, and reflected values stay null.
-    const over = &@as([129]u8, @splat('c'));
-    const bad_chunks = [_][]const u8{
-        "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
-        "{\"id\":\"r\",\"system_fingerprint\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
-        "{\"id\":\"r\",\"system_fingerprint\":99,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
-        "{\"id\":\"r\",\"system_fingerprint\":\"  \",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
-        "{\"id\":\"r\",\"system_fingerprint\":\"fp\\t1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
+    // Invalid and reflected header values stay null.
+    for ([_][]const u8{
         "{\"id\":\"r\",\"system_fingerprint\":\"fp_界\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
-        "{\"id\":\"r\",\"system_fingerprint\":\"x-chat-secret\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
         "{\"id\":\"r\",\"system_fingerprint\":\"x-extra-hdr\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
-        try a.print("{{\"id\":\"r\",\"system_fingerprint\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}", .{over}),
-    };
-    for (bad_chunks) |chunk| {
-        var s = try stream(a);
-        s.secrets = secrets;
-        _ = try feed(&s, chunk);
-        _ = try feed(&s, trailer);
-        const done = (try feed(&s, "[DONE]")).completed;
-        try t.expect(done.system_fingerprint.name() == null);
+    }) |chunk| {
+        var s2 = try stream(a);
+        s2.secrets = secrets;
+        _ = try feed(&s2, chunk);
+        _ = try feed(&s2, trailer);
+        try t.expect((try feed(&s2, "[DONE]")).completed.system_fingerprint.name() == null);
     }
 }

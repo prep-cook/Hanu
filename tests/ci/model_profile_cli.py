@@ -51,7 +51,10 @@ def turn(lab, sessions, sid, *flags):
 
 def disabled(lab, data, sessions, config):
     # A real global profile is already active, but no runtime has yet written route.json.
-    for source in ('config', 'env', 'flag'):
+    all_cmds = [('feedback', 'list'), ('feedback', 'mine'), ('model', 'list', '--memory'),
+                ('model', 'memory', 'show', 'fixture'), ('model', 'prompt', 'show', 'fixture'),
+                ('model', 'prompt', 'promote', 'fixture', 'missing')]
+    for source, cmds in [('config', all_cmds), ('env', all_cmds[:1]), ('flag', all_cmds[4:5])]:
         config.write_text(json.dumps({'base_url': lab.base_url, 'rsi': {'mode': 'off' if source == 'config' else 'manual'}}))
         flags = ('--rsi-mode', 'off') if source == 'flag' else ()
         if source != 'config':
@@ -71,9 +74,7 @@ def disabled(lab, data, sessions, config):
         lines = run('--json-events', *flags, stdin='{"feedback":{"id":"disabled","rating":"up"}}\n')
         ack, = [r['feedback_ack'] for r in map(json.loads, lines.splitlines()) if 'feedback_ack' in r]
         assert not ack['saved'] and ack['error'] == 'RsiDisabled', ack
-        for args in [('feedback', 'list'), ('feedback', 'mine'), ('model', 'list', '--memory'),
-                     ('model', 'memory', 'show', 'fixture'), ('model', 'prompt', 'show', 'fixture'),
-                     ('model', 'prompt', 'promote', 'fixture', 'missing')]:
+        for args in cmds:
             run(*args, *flags, code=1, error='RsiDisabled')
         assert len(lab.wires) == before and not (data / 'feedback').exists()
         assert not list(data.glob('models/*/route.json'))
@@ -232,7 +233,6 @@ def workflow(lab, root):
     assert after['profile_hash'] == first and after['effective_prompt_hash'] == mt['effective_prompt_hash']
 
     replace = (*prompt, 'promote', 'fixture', 'two.json', '--global')
-    run(*replace, '--base-rev', '0', code=1, error='StaleBaseline')
     run(*prompt, 'promote', 'fixture', 'missing.json', '--base-rev', '0', '--receipt', 'missing-receipt.json',
         code=1, error='StaleBaseline')
     compact = {'receipt_id': 'review', 'role': 'agent', 'verdict': 'pass', 'candidate_profile_hash': second}

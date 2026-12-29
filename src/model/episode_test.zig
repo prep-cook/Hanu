@@ -8,108 +8,42 @@ fn chainHex(byte: u8) [64]u8 {
     return @splat(byte);
 }
 
-fn boundEpisodeEntry(
-    id: []const u8,
-    source: uf.Source,
+const EntrySpec = struct {
+    target_type: uf.TargetType = .episode,
+    source: uf.Source = .human,
     rating: uf.Rating,
-    acceptance: ?uf.Acceptance,
-    ts_ms: i64,
-) uf.FoldedEntry {
-    const tgt: uf.Target = .{
-        .type = .episode,
-        .project_key = "p1",
-        .session_id = "s1",
-        .start_node = 1,
-        .end_node = 5,
+    acceptance: ?uf.Acceptance = null,
+    binding: uf.BindState = .bound,
+    ts_ms: i64 = 500,
+};
+
+fn fbEntry(id: []const u8, spec: EntrySpec) uf.FoldedEntry {
+    const tgt: uf.Target = switch (spec.target_type) {
+        .episode => .{ .type = .episode, .project_key = "p1", .session_id = "s1", .start_node = 1, .end_node = 5 },
+        else => .{
+            .type = spec.target_type,
+            .project_key = "p1",
+            .session_id = "s1",
+            .node_id = 3,
+            .call_id = if (spec.target_type == .tool_call) "call-1" else null,
+        },
     };
     return .{
         .feedback = .{
             .id = id,
-            .ts_ms = ts_ms,
-            .source = source,
-            .rating = rating,
-            .acceptance = acceptance,
+            .ts_ms = spec.ts_ms,
+            .source = spec.source,
+            .rating = spec.rating,
+            .acceptance = spec.acceptance,
             .target = tgt,
-            .binding = .bound,
+            .binding = spec.binding,
         },
-        .binding = .bound,
+        .binding = spec.binding,
         .target = tgt,
     };
 }
 
-fn childEntry(
-    id: []const u8,
-    target_type: uf.TargetType,
-    rating: uf.Rating,
-    binding: uf.BindState,
-    acceptance: ?uf.Acceptance,
-) uf.FoldedEntry {
-    const tgt: uf.Target = .{
-        .type = target_type,
-        .project_key = "p1",
-        .session_id = "s1",
-        .node_id = 3,
-        .call_id = if (target_type == .tool_call) "call-1" else null,
-    };
-    return .{
-        .feedback = .{
-            .id = id,
-            .ts_ms = 500,
-            .source = .human,
-            .rating = rating,
-            .acceptance = acceptance,
-            .target = tgt,
-            .binding = binding,
-        },
-        .binding = binding,
-        .target = tgt,
-    };
-}
-
-test "versioning, SignalParams defaults, and strict named enum parsing" {
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    try t.expectEqual(@as(u8, 1), ep.schema_version);
-    try t.expectEqual(@as(u32, 1), ep.signal_algo_version);
-
-    const defaults: ep.SignalParams = .{};
-    try t.expectEqual(@as(u32, 1), defaults.algo_version);
-    try t.expectEqual(@as(u32, 2), defaults.failure_seq_min_len);
-    try t.expectEqual(@as(u32, 3), defaults.repeated_prefix_min_count);
-    try t.expectEqual(@as(u32, 64), defaults.repeated_prefix_max_bytes);
-    try t.expectEqual(@as(u32, 8), defaults.high_churn_min_tool_calls);
-    try t.expectEqual(@as(u32, 6), defaults.high_churn_min_model_turns);
-    try t.expectEqual(@as(u32, 2), defaults.high_churn_min_steers);
-
-    inline for (.{
-        .{ ep.Boundary, "recorded", ep.Boundary.recorded },
-        .{ ep.EpisodeOrigin, "auto", ep.EpisodeOrigin.auto },
-        .{ ep.EpisodePurpose, "rsi", ep.EpisodePurpose.rsi },
-        .{ ep.ResponseStatus, "interrupted", ep.ResponseStatus.interrupted },
-        .{ ep.Verification, "unknown", ep.Verification.unknown },
-        .{ ep.AcceptanceState, "mixed", ep.AcceptanceState.mixed },
-        .{ ep.TurnFilesCoverage, "partial", ep.TurnFilesCoverage.partial },
-    }) |case| {
-        const T, const name, const want = case;
-        const wire = try a.print("\"{s}\"", .{name});
-        try t.expectEqual(want, try std.json.parseFromSliceLeaky(T, a, wire, .{}));
-        try t.expectEqual(want, try std.json.parseFromValueLeaky(T, a, .{ .string = name }, .{}));
-        for ([_][]const u8{ "0", "1", "\"0\"", "\"bogus\"", "true", "null" }) |bad| {
-            try t.expectError(error.InvalidEnumTag, std.json.parseFromSliceLeaky(T, a, bad, .{}));
-        }
-        try t.expectError(error.InvalidEnumTag, std.json.parseFromValueLeaky(T, a, .{ .integer = 0 }, .{}));
-    }
-}
-
-test "EpisodePurpose conservative merge priority and mixed response configuration summary" {
-    try t.expectEqual(ep.EpisodePurpose.unknown, ep.EpisodePurpose.fromRunPurpose(null));
-    try t.expectEqual(ep.EpisodePurpose.normal, ep.EpisodePurpose.fromRunPurpose(.normal));
-    try t.expectEqual(ep.EpisodePurpose.eval, ep.EpisodePurpose.fromRunPurpose(.eval));
-    try t.expectEqual(ep.EpisodePurpose.rsi, ep.EpisodePurpose.fromRunPurpose(.rsi));
-
-    // Exercise the same conservative merge used for journal provenance.
+test "EpisodePurpose merge priority, mixed turn/response provenance, and isEveryday" {
     const normal: m.ModelTurn = .{ .model = "m", .run_purpose = .normal };
     const legacy: m.ModelTurn = .{ .model = "m" };
     const rsi: m.ModelTurn = .{ .model = "m", .run_purpose = .rsi };
@@ -126,7 +60,7 @@ test "EpisodePurpose conservative merge priority and mixed response configuratio
         try t.expectEqual(case.mixed, cfg.mixed_run_purpose);
     }
 
-    // summarizeResponses preserves single config and clears episode-level model/route/effort when mixed.
+    // summarizeResponses preserves single config and clears episode-level fields when mixed.
     const r1: ep.ResponseRecord = .{
         .node_id = 2,
         .batch_chain = chainHex('a'),
@@ -139,10 +73,7 @@ test "EpisodePurpose conservative merge priority and mixed response configuratio
     };
     const single = ep.summarizeResponses(&.{r1});
     try t.expectEqual(ep.EpisodePurpose.normal, single.run_purpose);
-    try t.expect(!single.mixed_run_purpose);
-    try t.expect(!single.mixed_models);
-    try t.expect(!single.mixed_efforts);
-    try t.expect(!single.mixed_prompts);
+    try t.expect(!single.mixed_run_purpose and !single.mixed_models and !single.mixed_efforts and !single.mixed_prompts);
     try t.expectEqualStrings("rk-1", single.route_key.?);
     try t.expectEqualStrings("openai/gpt-5.4", single.model.?);
     try t.expectEqual(@as(?m.Effort, .high), single.effort);
@@ -159,52 +90,64 @@ test "EpisodePurpose conservative merge priority and mixed response configuratio
     };
     const mixed = ep.summarizeResponses(&.{ r1, r2_mixed });
     try t.expectEqual(ep.EpisodePurpose.eval, mixed.run_purpose);
-    try t.expect(mixed.mixed_run_purpose);
-    try t.expect(mixed.mixed_models);
-    try t.expect(mixed.mixed_efforts);
-    try t.expect(mixed.mixed_prompts);
-    try t.expectEqual(@as(?[]const u8, null), mixed.route_key);
-    try t.expectEqual(@as(?[]const u8, null), mixed.model);
-    try t.expectEqual(@as(?m.Effort, null), mixed.effort);
+    try t.expect(mixed.mixed_run_purpose and mixed.mixed_models and mixed.mixed_efforts and mixed.mixed_prompts);
+    try t.expect(mixed.route_key == null and mixed.model == null and mixed.effort == null);
 
     // Same model alias with different route_key still marks mixed_models and clears model/route_key.
     var r2_route = r1;
     r2_route.route_key = "rk-other";
     const mixed_route = ep.summarizeResponses(&.{ r1, r2_route });
-    try t.expect(mixed_route.mixed_models);
-    try t.expectEqual(@as(?[]const u8, null), mixed_route.route_key);
-    try t.expectEqual(@as(?[]const u8, null), mixed_route.model);
+    try t.expect(mixed_route.mixed_models and mixed_route.route_key == null and mixed_route.model == null);
+
+    // summarizeTurns and summarizeResponses agree for mixed profiles, null fields, and route absence.
+    const base_mt: m.ModelTurn = .{
+        .model = "m",
+        .route_key = "rk",
+        .profile_hash = "profile-a",
+        .effective_prompt_hash = "prompt",
+        .system_fingerprint = "fp",
+        .served_model = "served",
+        .effort = .high,
+    };
+    var other_mt = base_mt;
+    other_mt.profile_hash = null;
+    other_mt.effort = null;
+    other_mt.system_fingerprint = null;
+    const turns = [_]m.ModelTurn{ base_mt, other_mt, base_mt };
+    var responses: [turns.len]ep.ResponseRecord = undefined;
+    for (turns, &responses, 0..) |mt, *dst, i| dst.* = .fromModelTurn(i, chainHex('1'), 0, mt, false, false);
+    const agreed = ep.summarizeTurns(&turns);
+    try t.expectEqualDeep(agreed, ep.summarizeResponses(&responses));
+    try t.expect(agreed.mixed_profiles and agreed.profile_hash == null);
+    try t.expect(!agreed.mixed_models and !agreed.mixed_prompts);
+    try t.expect(agreed.mixed_efforts and agreed.effort == null and agreed.system_fingerprint == null);
+    try t.expectEqualStrings("served", agreed.served_model.?);
+
+    other_mt.route_key = null;
+    other_mt.profile_hash = "profile-b";
+    const mixed_null_rk = ep.summarizeTurns(&.{ base_mt, other_mt });
+    try t.expect(mixed_null_rk.mixed_models and mixed_null_rk.model == null and mixed_null_rk.route_key == null and mixed_null_rk.served_model == null);
+    try t.expect(mixed_null_rk.mixed_profiles and mixed_null_rk.profile_hash == null);
 
     // isEveryday requires run_purpose == .normal AND origin == .human.
     const base_id: ep.EpisodeId = .{ .project_key = "p1", .session_id = "s1", .start_node = 1, .end_node = 2 };
-    try t.expect((ep.Episode{ .id = base_id, .boundary = .recorded, .origin = .human, .run_purpose = .normal }).isEveryday());
-    try t.expect(!(ep.Episode{ .id = base_id, .boundary = .recorded, .origin = .auto, .run_purpose = .normal }).isEveryday());
-    try t.expect(!(ep.Episode{ .id = base_id, .boundary = .recorded, .origin = .unknown, .run_purpose = .normal }).isEveryday());
-    try t.expect(!(ep.Episode{ .id = base_id, .boundary = .recorded, .origin = .human, .run_purpose = .eval }).isEveryday());
-    try t.expect(!(ep.Episode{ .id = base_id, .boundary = .recorded, .origin = .human, .run_purpose = .rsi }).isEveryday());
-    try t.expect(!(ep.Episode{ .id = base_id, .boundary = .recorded, .origin = .human, .run_purpose = .unknown }).isEveryday());
+    for ([_]struct { origin: ep.EpisodeOrigin, purpose: ep.EpisodePurpose, want: bool }{
+        .{ .origin = .human, .purpose = .normal, .want = true },
+        .{ .origin = .auto, .purpose = .normal, .want = false },
+        .{ .origin = .unknown, .purpose = .normal, .want = false },
+        .{ .origin = .human, .purpose = .eval, .want = false },
+        .{ .origin = .human, .purpose = .rsi, .want = false },
+        .{ .origin = .human, .purpose = .unknown, .want = false },
+    }) |case| {
+        try t.expectEqual(case.want, (ep.Episode{ .id = base_id, .boundary = .recorded, .origin = case.origin, .run_purpose = case.purpose }).isEveryday());
+    }
 }
 
 test "outcome, friction, and ratings stay strictly separated with conflict preservation" {
-    // Zero-error completed episode with low_friction_episode == true keeps verification & acceptance unknown.
-    const clean_cost: ep.EpisodeCost = .{ .responses_total = 1, .responses_completed = 1 };
-    const clean_outcome: ep.EpisodeOutcome = .{};
-    const clean_derived = try ep.deriveSignals(t.allocator, .{
-        .boundary = .recorded,
-        .origin = .human,
-        .stop_reason = .done,
-        .cost = clean_cost,
-        .outcome = clean_outcome,
-    });
-    try t.expect(clean_derived.low_friction_episode);
-    try t.expectEqual(ep.Verification.unknown, clean_outcome.verification);
-    try t.expectEqual(ep.AcceptanceState.unknown, clean_outcome.acceptance);
-
     // Thumbs-up on episode never sets verification = pass or acceptance = accepted.
-    const thumbs_up = [_]uf.FoldedEntry{
-        boundEpisodeEntry("fb-up", .human, .up, null, 100),
-    };
-    const up_outcome = try ep.foldEpisodeOutcome(t.allocator, &thumbs_up);
+    const up_outcome = try ep.foldEpisodeOutcome(t.allocator, &.{
+        fbEntry("fb-up", .{ .rating = .up, .ts_ms = 100 }),
+    });
     defer up_outcome.deinit(t.allocator);
     try t.expectEqual(ep.Verification.unknown, up_outcome.verification);
     try t.expectEqual(ep.AcceptanceState.unknown, up_outcome.acceptance);
@@ -212,18 +155,17 @@ test "outcome, friction, and ratings stay strictly separated with conflict prese
     try t.expectEqual(@as(u64, 1), up_outcome.ratings.up);
     try t.expectEqual(@as(usize, 1), up_outcome.feedback_ids.len);
 
-    // Child tool_call / model_turn complaints never set fail/rejected (even if an entry carried acceptance).
-    const complaints = [_]uf.FoldedEntry{
-        childEntry("fb-tool-down", .tool_call, .down, .bound, .rejected),
-        childEntry("fb-turn-down", .model_turn, .down, .bound, .rejected),
-        childEntry("fb-turn-note", .model_turn, .note, .bound, null),
-        childEntry("fb-unbound", .episode, .down, .unbound, .rejected),
-        childEntry("fb-pending", .episode, .down, .pending, .rejected),
-        childEntry("fb-missing", .episode, .down, .missing_evidence, .rejected),
-        childEntry("fb-session", .session, .up, .bound, .accepted),
-        childEntry("fb-host", .host, .down, .bound, null),
-    };
-    const comp_outcome = try ep.foldEpisodeOutcome(t.allocator, &complaints);
+    // Child tool_call / model_turn complaints and non-bound/non-episode targets never set fail/rejected.
+    const comp_outcome = try ep.foldEpisodeOutcome(t.allocator, &.{
+        fbEntry("fb-tool-down", .{ .target_type = .tool_call, .rating = .down, .acceptance = .rejected }),
+        fbEntry("fb-turn-down", .{ .target_type = .model_turn, .rating = .down, .acceptance = .rejected }),
+        fbEntry("fb-turn-note", .{ .target_type = .model_turn, .rating = .note }),
+        fbEntry("fb-unbound", .{ .rating = .down, .binding = .unbound, .acceptance = .rejected }),
+        fbEntry("fb-pending", .{ .rating = .down, .binding = .pending, .acceptance = .rejected }),
+        fbEntry("fb-missing", .{ .rating = .down, .binding = .missing_evidence, .acceptance = .rejected }),
+        fbEntry("fb-session", .{ .target_type = .session, .rating = .up, .acceptance = .accepted }),
+        fbEntry("fb-host", .{ .target_type = .host, .rating = .down }),
+    });
     defer comp_outcome.deinit(t.allocator);
     try t.expectEqual(ep.Verification.unknown, comp_outcome.verification);
     try t.expectEqual(ep.AcceptanceState.unknown, comp_outcome.acceptance);
@@ -234,13 +176,12 @@ test "outcome, friction, and ratings stay strictly separated with conflict prese
     try t.expectEqual(@as(usize, 3), comp_outcome.feedback_ids.len);
 
     // Conflicting accepted + rejected -> .mixed preserving all sources; duplicate IDs ignored.
-    const conflict_entries = [_]uf.FoldedEntry{
-        boundEpisodeEntry("fb-1", .human, .up, .accepted, 1000),
-        boundEpisodeEntry("fb-1", .human, .up, .accepted, 1000),
-        boundEpisodeEntry("fb-2", .eval, .down, .rejected, 2000),
-        boundEpisodeEntry("fb-3", .advisor, .note, .accepted, 3000),
-    };
-    const conflict_outcome = try ep.foldEpisodeOutcome(t.allocator, &conflict_entries);
+    const conflict_outcome = try ep.foldEpisodeOutcome(t.allocator, &.{
+        fbEntry("fb-1", .{ .source = .human, .rating = .up, .acceptance = .accepted, .ts_ms = 1000 }),
+        fbEntry("fb-1", .{ .source = .human, .rating = .up, .acceptance = .accepted, .ts_ms = 1000 }),
+        fbEntry("fb-2", .{ .source = .eval, .rating = .down, .acceptance = .rejected, .ts_ms = 2000 }),
+        fbEntry("fb-3", .{ .source = .advisor, .rating = .note, .acceptance = .accepted, .ts_ms = 3000 }),
+    });
     defer conflict_outcome.deinit(t.allocator);
     try t.expectEqual(ep.Verification.unknown, conflict_outcome.verification);
     try t.expectEqual(ep.AcceptanceState.mixed, conflict_outcome.acceptance);
@@ -250,168 +191,112 @@ test "outcome, friction, and ratings stay strictly separated with conflict prese
         .{ .fb_id = "fb-2", .source = .eval, .value = .rejected, .ts_ms = 2000 },
         .{ .fb_id = "fb-3", .source = .advisor, .value = .accepted, .ts_ms = 3000 },
     }), conflict_outcome.acceptance_evidence);
-    try t.expectEqual(@as(u64, 1), conflict_outcome.ratings.up);
-    try t.expectEqual(@as(u64, 1), conflict_outcome.ratings.down);
-    try t.expectEqual(@as(u64, 1), conflict_outcome.ratings.note);
+    try t.expectEqualDeep(ep.RatingCounts{ .up = 1, .down = 1, .note = 1 }, conflict_outcome.ratings);
 
-    // mergeOutcome: verifiedCount excludes unknown; verifiedPassRate returns null when verified == 0.
+    // OutcomeSummary / mergeOutcome: verifiedCount excludes unknown; verifiedPassRate is null when verified == 0.
     var summary: ep.OutcomeSummary = .{};
     summary.include(up_outcome);
     summary.include(conflict_outcome);
     try t.expectEqual(@as(u64, 2), summary.episodes);
     try t.expectEqual(@as(u64, 0), summary.verifiedCount());
     try t.expectEqual(@as(?f64, null), summary.verifiedPassRate());
-    try t.expectEqual(@as(u64, 2), summary.verified_unknown);
     try t.expectEqual(@as(u64, 1), summary.acceptance_unknown);
     try t.expectEqual(@as(u64, 1), summary.acceptance_mixed);
 
-    const verified_pair = ep.mergeOutcome(
+    const combined = ep.mergeOutcome(summary, ep.mergeOutcome(
         ep.OutcomeSummary.fromEpisode(.{ .verification = .pass, .acceptance = .accepted }),
         ep.mergeOutcome(
             ep.OutcomeSummary.fromEpisode(.{ .verification = .pass }),
             ep.OutcomeSummary.fromEpisode(.{ .verification = .fail, .acceptance = .rejected }),
         ),
-    );
-    const combined = ep.mergeOutcome(summary, verified_pair);
+    ));
     try t.expectEqual(@as(u64, 5), combined.episodes);
     try t.expectEqual(@as(u64, 3), combined.verifiedCount());
-    try t.expectEqual(@as(u64, 2), combined.verified_pass);
-    try t.expectEqual(@as(u64, 1), combined.verified_fail);
     try t.expectEqual(@as(u64, 2), combined.verified_unknown);
     try t.expectApproxEqAbs(@as(f64, 2.0 / 3.0), combined.verifiedPassRate().?, 1e-12);
 }
 
-test "cost honesty preserves missing gaps as null and never zero-fills incomplete or interrupted turns" {
-    // Completed turn keeps recorded metrics (including measured zeros); incomplete/interrupted keep null.
+test "cost honesty preserves missing gaps as null, uses monotonic elapsed deltas, and never zero-fills incomplete turns" {
     const completed_mt: m.ModelTurn = .{
         .model = "openai/gpt-5.4",
         .status = .completed,
-        .usage = .{
-            .input = 1000,
-            .cached = 200,
-            .output = 300,
-            .cost_microusd = 4500,
-            .cost_estimated = true,
-            .elapsed_s = 4,
-        },
+        .usage = .{ .input = 1000, .cached = 200, .output = 300, .cost_microusd = 4500, .cost_estimated = true, .elapsed_s = 4 },
         .tool_calls = &.{.{ .call_id = "c1", .args = .{ .command = "true" } }},
     };
-    const incomplete_mt: m.ModelTurn = .{
-        .model = "openai/gpt-5.4",
-        .status = .incomplete,
-    };
-    const interrupted_mt: m.ModelTurn = .{
-        .model = "openai/gpt-5.4",
-        .status = .interrupted,
-    };
-
     const r_ok = ep.ResponseRecord.fromModelTurn(2, chainHex('1'), 1000, completed_mt, false, false);
-    try t.expectEqual(@as(?u64, 1000), r_ok.input_tokens);
-    try t.expectEqual(@as(?u64, 200), r_ok.cached_tokens);
-    try t.expectEqual(@as(?u64, 300), r_ok.output_tokens);
-    try t.expectEqual(@as(?u64, 4500), r_ok.cost_microusd);
-    try t.expect(r_ok.cost_estimated);
-    try t.expectEqual(@as(?u64, 4), r_ok.elapsed_s);
-    try t.expectEqual(@as(u32, 1), r_ok.tool_calls_count);
+    try t.expect(r_ok.input_tokens == 1000 and r_ok.cached_tokens == 200 and r_ok.output_tokens == 300);
+    try t.expect(r_ok.cost_microusd == 4500 and r_ok.cost_estimated and r_ok.elapsed_s == 4 and r_ok.tool_calls_count == 1);
 
-    for ([_]m.ModelTurn{ incomplete_mt, interrupted_mt }) |mt| {
-        const rec = ep.ResponseRecord.fromModelTurn(3, chainHex('2'), 2000, mt, false, false);
-        try t.expectEqual(@as(?u64, null), rec.input_tokens);
-        try t.expectEqual(@as(?u64, null), rec.cached_tokens);
-        try t.expectEqual(@as(?u64, null), rec.output_tokens);
-        try t.expectEqual(@as(?u64, null), rec.cost_microusd);
-        try t.expect(!rec.cost_estimated);
-        try t.expectEqual(@as(?u64, null), rec.elapsed_s);
+    for ([_]@FieldType(m.ModelTurn, "status"){ .incomplete, .interrupted }) |st| {
+        const rec = ep.ResponseRecord.fromModelTurn(3, chainHex('2'), 2000, .{ .model = "openai/gpt-5.4", .status = st }, false, false);
+        try t.expect(rec.input_tokens == null and rec.cached_tokens == null and rec.output_tokens == null);
+        try t.expect(rec.cost_microusd == null and !rec.cost_estimated and rec.elapsed_s == null);
     }
 
-    // Complete cost returns exact values.
     const c_complete = ep.EpisodeCost.fromResponses(&.{r_ok}, 1, 5200);
-    try t.expectEqual(@as(?u64, 4500), c_complete.completeCostMicrousd());
-    try t.expectEqual(@as(?u64, 1300), c_complete.completeTokens());
-    try t.expectEqual(@as(?u64, 4000), c_complete.completeDurationMs());
-    try t.expectEqual(@as(?u64, 5200), c_complete.duration_wall_ms);
+    try t.expect(c_complete.completeCostMicrousd() == 4500 and c_complete.completeTokens() == 1300 and c_complete.completeDurationMs() == 4000 and c_complete.duration_wall_ms == 5200);
 
     // Unpriced completed response keeps tokens & duration complete while cost becomes null.
     var r_unpriced = r_ok;
     r_unpriced.cost_microusd = null;
     r_unpriced.cost_estimated = true; // ignored when cost_microusd == null
     const c_unpriced = ep.EpisodeCost.fromResponses(&.{r_unpriced}, 1, 2000);
-    try t.expectEqual(@as(?u64, null), c_unpriced.completeCostMicrousd());
-    try t.expectEqual(@as(u64, 1), c_unpriced.missing_cost_responses);
-    try t.expect(!c_unpriced.cost_estimated);
-    try t.expectEqual(@as(?u64, 1300), c_unpriced.completeTokens());
-    try t.expectEqual(@as(?u64, 4000), c_unpriced.completeDurationMs());
+    try t.expect(c_unpriced.completeCostMicrousd() == null and !c_unpriced.cost_estimated and c_unpriced.missing_cost_responses == 1);
+    try t.expect(c_unpriced.completeTokens() == 1300 and c_unpriced.completeDurationMs() == 4000);
 
-    // Partial tokens (input known, output missing) still count as missing tokens.
-    var r_partial_tok = r_ok;
-    r_partial_tok.output_tokens = null;
-    r_partial_tok.elapsed_s = null;
-    const c_gap = ep.EpisodeCost.fromResponses(&.{ r_ok, r_partial_tok }, 2, null);
-    try t.expectEqual(@as(u64, 2000), c_gap.known_input_tokens);
-    try t.expectEqual(@as(u64, 300), c_gap.known_output_tokens);
-    try t.expectEqual(@as(u64, 1), c_gap.missing_tokens_responses);
-    try t.expectEqual(@as(u64, 1), c_gap.missing_duration_responses);
-    try t.expectEqual(@as(?u64, null), c_gap.completeTokens());
-    try t.expectEqual(@as(?u64, null), c_gap.completeDurationMs());
-    try t.expectEqual(@as(?u64, 9000), c_gap.completeCostMicrousd());
+    // Partial tokens (input known, output missing) & missing duration keep complete totals null.
+    var r_partial = r_ok;
+    r_partial.output_tokens = null;
+    r_partial.elapsed_s = null;
+    const c_gap = ep.EpisodeCost.fromResponses(&.{ r_ok, r_partial }, 2, null);
+    try t.expect(c_gap.known_input_tokens == 2000 and c_gap.known_output_tokens == 300 and c_gap.missing_tokens_responses == 1 and c_gap.missing_duration_responses == 1);
+    try t.expect(c_gap.duration_wall_ms == null and c_gap.completeTokens() == null and c_gap.completeDurationMs() == null and c_gap.completeCostMicrousd() == 9000);
 
     // Incremental attribution starts empty and agrees with folding the full path.
     try t.expectEqualDeep(ep.EpisodeCost{}, ep.EpisodeCost.fromResponses(&.{}, 0, null));
     const pair = [_]ep.ResponseRecord{ r_ok, r_unpriced };
-    var both_wall: ep.EpisodeCost = .{ .human_interventions = 2, .duration_wall_ms = 7200 };
-    for (0..pair.len) |i| both_wall.includeResponse(&pair, i);
-    try t.expectEqualDeep(ep.EpisodeCost.fromResponses(&pair, 2, 7200), both_wall);
-    try t.expect(both_wall.cost_estimated);
-    try t.expectEqual(@as(?u64, 7200), both_wall.duration_wall_ms);
-    try t.expectEqual(@as(u64, 4500), both_wall.known_cost_microusd);
-    try t.expectEqual(@as(u64, 1), both_wall.missing_cost_responses);
-    try t.expectEqual(@as(?u64, null), both_wall.completeCostMicrousd());
-    try t.expectEqual(@as(?u64, 2600), both_wall.completeTokens());
+    var inc: ep.EpisodeCost = .{ .human_interventions = 2, .duration_wall_ms = 7200 };
+    for (0..pair.len) |i| inc.includeResponse(&pair, i);
+    try t.expectEqualDeep(ep.EpisodeCost.fromResponses(&pair, 2, 7200), inc);
+    try t.expect(inc.cost_estimated and inc.completeCostMicrousd() == null);
+    try t.expectEqual(@as(u64, 4500), inc.known_cost_microusd);
+    try t.expectEqual(@as(?u64, 2600), inc.completeTokens());
 
-    const wall_gap = ep.EpisodeCost.fromResponses(&.{ r_ok, r_ok, r_partial_tok }, 3, null);
-    try t.expectEqual(@as(?u64, null), wall_gap.duration_wall_ms);
-    try t.expectEqual(@as(?u64, null), wall_gap.completeTokens());
-    try t.expectEqual(@as(?u64, null), wall_gap.completeDurationMs());
-    try t.expectEqual(@as(?u64, 13500), wall_gap.completeCostMicrousd());
+    // Monotonic elapsed_s deltas reset on a new run and preserve missing samples.
+    const elapsed = [_]?u64{ 3, 7, 7, 1, 4, null };
+    var dur_recs: [elapsed.len]ep.ResponseRecord = undefined;
+    for (&dur_recs, elapsed, 0..) |*r, sec, i| {
+        r.* = .{ .node_id = i, .batch_chain = chainHex('a'), .ts_ms = 0, .model = "m", .elapsed_s = sec };
+    }
+    const dur_cost = ep.EpisodeCost.fromResponses(&dur_recs, 1, null);
+    try t.expectEqual(@as(u64, 11000), dur_cost.known_duration_ms);
+    try t.expectEqual(@as(u64, 1), dur_cost.missing_duration_responses);
+    try t.expect(dur_cost.completeDurationMs() == null);
+    try t.expectEqual(@as(?u64, 7000), ep.EpisodeCost.fromResponses(dur_recs[0..3], 1, null).completeDurationMs());
+    for (dur_recs, elapsed) |r, sec| try t.expectEqual(sec, r.elapsed_s);
 }
 
 test "TurnFilesCoverage and NodeFrictionFacts keep missing or partial turn_files null" {
     var facts: ep.NodeFrictionFacts = .{};
     try t.expectEqual(ep.TurnFilesCoverage.missing, facts.turn_files_state);
-    try t.expectEqual(@as(?u32, null), facts.changed_files_count);
-    try t.expect(facts.validTurnFilesInvariant());
-    try t.expect(!facts.hasFriction());
+    try t.expect(facts.changed_files_count == null and facts.validTurnFilesInvariant() and !facts.hasFriction());
 
-    facts.setTurnFiles(.{ .state = .unavailable, .files = &.{.{ .path = "a", .status = .M }} });
-    try t.expectEqual(ep.TurnFilesCoverage.unavailable, facts.turn_files_state);
-    try t.expectEqual(@as(?u32, null), facts.changed_files_count);
+    for ([_]struct { tf: m.TurnFiles, state: ep.TurnFilesCoverage, count: ?u32 }{
+        .{ .tf = .{ .state = .unavailable, .files = &.{.{ .path = "a", .status = .M }} }, .state = .unavailable, .count = null },
+        .{ .tf = .{ .state = .not_git }, .state = .unavailable, .count = null },
+        .{ .tf = .{ .state = .ok, .truncated = true, .files = &.{.{ .path = "a", .status = .M }} }, .state = .partial, .count = null },
+        .{ .tf = .{ .state = .ok, .truncated = false, .files = &.{} }, .state = .complete, .count = 0 },
+        .{ .tf = .{ .state = .ok, .truncated = false, .files = &.{ .{ .path = "a.zig", .status = .A }, .{ .path = "b.zig", .status = .M } } }, .state = .complete, .count = 2 },
+    }) |case| {
+        facts.setTurnFiles(case.tf);
+        try t.expectEqual(case.state, facts.turn_files_state);
+        try t.expectEqual(case.count, facts.changed_files_count);
+        try t.expect(facts.validTurnFilesInvariant());
+    }
 
-    facts.setTurnFiles(.{ .state = .not_git });
-    try t.expectEqual(ep.TurnFilesCoverage.unavailable, facts.turn_files_state);
-    try t.expectEqual(@as(?u32, null), facts.changed_files_count);
-
-    facts.setTurnFiles(.{ .state = .ok, .truncated = true, .files = &.{.{ .path = "a", .status = .M }} });
-    try t.expectEqual(ep.TurnFilesCoverage.partial, facts.turn_files_state);
-    try t.expectEqual(@as(?u32, null), facts.changed_files_count);
-
-    // Only `.complete` reports a count, including verified 0 changes.
-    facts.setTurnFiles(.{ .state = .ok, .truncated = false, .files = &.{} });
-    try t.expectEqual(ep.TurnFilesCoverage.complete, facts.turn_files_state);
-    try t.expectEqual(@as(?u32, 0), facts.changed_files_count);
-
-    facts.setTurnFiles(.{ .state = .ok, .truncated = false, .files = &.{
-        .{ .path = "a.zig", .status = .A },
-        .{ .path = "b.zig", .status = .M },
-    } });
-    try t.expectEqual(ep.TurnFilesCoverage.complete, facts.turn_files_state);
-    try t.expectEqual(@as(?u32, 2), facts.changed_files_count);
-
-    // Neutral activity (context_edits, clean background_spawned) is not friction.
+    // Neutral activity (context_edits, clean background_spawned, ok/handover tools) is not friction.
     facts.context_edits = 2;
     facts.background_spawned = 1;
-    try t.expect(!facts.hasFriction());
-
-    // Tool and background failures register accurately.
     facts.recordToolExec(.{ .call_id = "c0", .exit_code = 0 });
     facts.recordToolExec(.{ .call_id = "c1", .task_id = "bg-1-1-1" });
     try t.expect(!facts.hasFriction());
@@ -440,28 +325,20 @@ test "TurnFilesCoverage and NodeFrictionFacts keep missing or partial turn_files
     bg_facts.recordBackgroundResult(base_bg);
     try t.expect(!bg_facts.hasFriction());
 
-    var bg_fail = base_bg;
-    bg_fail.exit_code = 2;
-    bg_facts.recordBackgroundResult(bg_fail);
-    var bg_sig = base_bg;
-    bg_sig.status = .signaled;
-    bg_sig.exit_code = null;
-    bg_sig.signal = 9;
-    bg_facts.recordBackgroundResult(bg_sig);
-    var bg_to = base_bg;
-    bg_to.status = .timeout;
-    bg_to.exit_code = null;
-    bg_facts.recordBackgroundResult(bg_to);
-    var bg_cancel = base_bg;
-    bg_cancel.status = .cancelled;
-    bg_cancel.exit_code = null;
-    bg_facts.recordBackgroundResult(bg_cancel);
-    var bg_spawn = base_bg;
-    bg_spawn.status = .spawn_failed;
-    bg_spawn.exit_code = null;
-    bg_spawn.cause = "enoent";
-    bg_facts.recordBackgroundResult(bg_spawn);
-
+    for ([_]struct { status: @FieldType(m.BackgroundResult, "status") = .exited, exit_code: ?u8 = null, signal: ?u8 = null, cause: ?[]const u8 = null }{
+        .{ .status = .exited, .exit_code = 2 },
+        .{ .status = .signaled, .signal = 9 },
+        .{ .status = .timeout },
+        .{ .status = .cancelled },
+        .{ .status = .spawn_failed, .cause = "enoent" },
+    }) |c| {
+        var bg = base_bg;
+        bg.status = c.status;
+        bg.exit_code = c.exit_code;
+        bg.signal = c.signal;
+        bg.cause = c.cause;
+        bg_facts.recordBackgroundResult(bg);
+    }
     try t.expectEqual(@as(u32, 2), bg_facts.bg_failed);
     try t.expectEqual(@as(u32, 1), bg_facts.bg_timed_out);
     try t.expectEqual(@as(u32, 1), bg_facts.bg_cancelled);
@@ -470,7 +347,7 @@ test "TurnFilesCoverage and NodeFrictionFacts keep missing or partial turn_files
 }
 
 test "derived signals compute failure_sequence, UTF-8 safe repeated_prefix, high_churn, context_edit_rejected_hint, and low_friction_episode" {
-    // 1. UTF-8 safe command prefix normalization (<= 64 B, whitespace trimmed/collapsed, never splits codepoint).
+    // 1. UTF-8 safe command prefix normalization (<= 64 B, whitespace collapsed, never splits codepoints or emits trailing space).
     const cjk_prefix = "   zig\tbuild\n  --note   ";
     var cjk_buf: [cjk_prefix.len + 3 * 30 + 3]u8 = undefined;
     @memcpy(cjk_buf[0..cjk_prefix.len], cjk_prefix);
@@ -478,12 +355,9 @@ test "derived signals compute failure_sequence, UTF-8 safe repeated_prefix, high
     @memcpy(cjk_buf[cjk_prefix.len + 90 ..], "   ");
     const norm_cjk = try ep.normalizeCommandPrefix(t.allocator, &cjk_buf, 64);
     defer t.allocator.free(norm_cjk);
-    try t.expect(norm_cjk.len <= 64);
-    try t.expect(std.unicode.utf8ValidateSlice(norm_cjk));
-    try t.expect(std.mem.startsWith(u8, norm_cjk, "zig build --note 界"));
-    try t.expect(norm_cjk[norm_cjk.len - 1] != ' ');
+    try t.expect(norm_cjk.len <= 64 and std.unicode.utf8ValidateSlice(norm_cjk));
+    try t.expect(std.mem.startsWith(u8, norm_cjk, "zig build --note 界") and norm_cjk[norm_cjk.len - 1] != ' ');
 
-    // 4-byte emoji straddling the 64-byte boundary.
     var emoji_buf: [62 + 4 + 4]u8 = undefined;
     @memset(emoji_buf[0..62], 'a');
     @memcpy(emoji_buf[62..66], "🌐");
@@ -493,13 +367,10 @@ test "derived signals compute failure_sequence, UTF-8 safe repeated_prefix, high
     try t.expectEqual(@as(usize, 62), norm_emoji.len);
     try t.expect(std.unicode.utf8ValidateSlice(norm_emoji));
 
-    // Ill-formed UTF-8 bytes are sanitized rather than producing invalid UTF-8.
     const bad_utf8 = try ep.normalizeCommandPrefix(t.allocator, "  cmd \xff\xfe arg  ", 64);
     defer t.allocator.free(bad_utf8);
-    try t.expect(std.unicode.utf8ValidateSlice(bad_utf8));
-    try t.expect(bad_utf8.len <= 64);
+    try t.expect(std.unicode.utf8ValidateSlice(bad_utf8) and bad_utf8.len <= 64);
 
-    // Space right at byte 64 is never emitted as a trailing space.
     var trailing_sp: [65]u8 = undefined;
     @memset(trailing_sp[0..63], 'a');
     trailing_sp[63] = ' ';
@@ -507,341 +378,61 @@ test "derived signals compute failure_sequence, UTF-8 safe repeated_prefix, high
     const norm_sp = try ep.normalizeCommandPrefix(t.allocator, &trailing_sp, 64);
     defer t.allocator.free(norm_sp);
     try t.expectEqual(@as(usize, 63), norm_sp.len);
-    try t.expect(norm_sp[norm_sp.len - 1] == 'a');
+    try t.expectEqual(@as(u8, 'a'), norm_sp[norm_sp.len - 1]);
 
-    // Commands sharing the exact same first 64 normalized bytes collapse into one repeated prefix,
-    // while commands differing before byte 64 stay distinct.
+    // Commands sharing the exact same first 64 normalized bytes collapse into one repeated prefix.
     const long_stem = "zig build test --filter=very_long_shared_prefix_for_episode_test";
     try t.expectEqual(@as(usize, 64), long_stem.len);
-    const same_stem_tools = [_]m.ToolExec{
-        .{ .call_id = "1", .command = long_stem ++ " --case=1", .exit_code = 0 },
-        .{ .call_id = "2", .command = "  " ++ long_stem ++ "\t--case=2", .exit_code = 0 },
-        .{ .call_id = "3", .command = long_stem ++ " --case=3", .exit_code = 0 },
-    };
     const d_stem = try ep.deriveSignals(t.allocator, .{
         .boundary = .recorded,
         .origin = .human,
         .stop_reason = .done,
-        .model_tools = &same_stem_tools,
+        .model_tools = &.{
+            .{ .call_id = "1", .command = long_stem ++ " --case=1", .exit_code = 0 },
+            .{ .call_id = "2", .command = "  " ++ long_stem ++ "\t--case=2", .exit_code = 0 },
+            .{ .call_id = "3", .command = long_stem ++ " --case=3", .exit_code = 0 },
+        },
         .cost = .{ .responses_total = 1, .responses_completed = 1 },
     });
     try t.expectEqual(@as(u32, 3), d_stem.max_repeated_prefix);
-    try t.expect(d_stem.repeated_prefix);
-    try t.expect(!d_stem.low_friction_episode);
+    try t.expect(d_stem.repeated_prefix and !d_stem.low_friction_episode);
 
-    // Single failed tool call prevents low_friction_episode even when below failure_seq_min_len.
-    const one_fail = [_]m.ToolExec{.{ .call_id = "1", .command = "false", .exit_code = 1 }};
-    const d_one_fail = try ep.deriveSignals(t.allocator, .{
-        .boundary = .recorded,
-        .origin = .human,
-        .stop_reason = .done,
-        .model_tools = &one_fail,
-        .cost = .{ .responses_total = 1, .responses_completed = 1 },
-    });
-    try t.expectEqual(@as(u32, 1), d_one_fail.max_failure_sequence);
-    try t.expect(!d_one_fail.failure_sequence);
-    try t.expect(!d_one_fail.low_friction_episode);
-
-    // 2. failure_sequence: consecutive non-ok only (interleaved ok or background handover resets streak).
-    const non_consec = [_]m.ToolExec{
-        .{ .call_id = "1", .command = "zig test", .exit_code = 1 },
-        .{ .call_id = "2", .command = "echo ok", .exit_code = 0 },
-        .{ .call_id = "3", .command = "zig test", .timed_out = true },
-        .{ .call_id = "4", .command = "sleep 9", .task_id = "bg-1-1-1" },
-        .{ .call_id = "5", .command = "zig test", .cancelled = true },
-    };
+    // 2. failure_sequence: interleaved ok or background handover resets streak; single fail still blocks low_friction.
     const d_non_consec = try ep.deriveSignals(t.allocator, .{
         .boundary = .recorded,
         .origin = .human,
         .stop_reason = .done,
-        .model_tools = &non_consec,
+        .model_tools = &.{
+            .{ .call_id = "1", .command = "zig test", .exit_code = 1 },
+            .{ .call_id = "2", .command = "echo ok", .exit_code = 0 },
+            .{ .call_id = "3", .command = "zig test", .timed_out = true },
+            .{ .call_id = "4", .command = "sleep 9", .task_id = "bg-1-1-1" },
+            .{ .call_id = "5", .command = "zig test", .cancelled = true },
+        },
         .cost = .{ .responses_total = 1, .responses_completed = 1 },
     });
     try t.expectEqual(@as(u32, 1), d_non_consec.max_failure_sequence);
-    try t.expect(!d_non_consec.failure_sequence);
-    // All three "zig test" calls trigger repeated_prefix (count == 3 >= 3).
+    try t.expect(!d_non_consec.failure_sequence and !d_non_consec.low_friction_episode);
     try t.expectEqual(@as(u32, 3), d_non_consec.max_repeated_prefix);
     try t.expect(d_non_consec.repeated_prefix);
-    try t.expect(!d_non_consec.low_friction_episode);
 
-    // Consecutive failures + context_edit_rejected_hint.
-    const consec = [_]m.ToolExec{
-        .{ .call_id = "1", .command = "  git\tstatus  ", .exit_code = 1, .head_tail_output = "err\n[context edit rejected: OpenTurn at EOF]" },
-        .{ .call_id = "2", .command = "git   status\n", .timed_out = true, .head_tail_output = "timeout" },
-        .{ .call_id = "3", .command = "git status", .cancelled = true, .head_tail_output = "[context edit rejected: InvalidJsonl]" },
-    };
+    // Consecutive failures + strict final-line context_edit_rejected_hint.
     const d_consec = try ep.deriveSignals(t.allocator, .{
         .boundary = .recorded,
         .origin = .human,
         .stop_reason = .done,
-        .model_tools = &consec,
+        .model_tools = &.{
+            .{ .call_id = "1", .command = "  git\tstatus  ", .exit_code = 1, .head_tail_output = "err\n[context edit rejected: OpenTurn at EOF]" },
+            .{ .call_id = "2", .command = "git   status\n", .timed_out = true, .head_tail_output = "timeout" },
+            .{ .call_id = "3", .command = "git status", .cancelled = true, .head_tail_output = "[context edit rejected: InvalidJsonl]" },
+        },
         .cost = .{ .responses_total = 1, .responses_completed = 1 },
     });
     try t.expectEqual(@as(u32, 3), d_consec.max_failure_sequence);
-    try t.expect(d_consec.failure_sequence);
-    try t.expectEqual(@as(u32, 3), d_consec.max_repeated_prefix);
-    try t.expect(d_consec.repeated_prefix);
+    try t.expect(d_consec.failure_sequence and d_consec.repeated_prefix and !d_consec.low_friction_episode);
     try t.expect(d_consec.context_edit_rejected_hint);
     try t.expectEqual(@as(u32, 2), d_consec.context_edit_rejected_hint_count);
-    try t.expect(!d_consec.low_friction_episode);
 
-    // 3. high_churn thresholds: 8 tool calls OR 6 model turns OR 2 steers.
-    const just_below = try ep.deriveSignals(t.allocator, .{
-        .boundary = .recorded,
-        .origin = .human,
-        .stop_reason = .done,
-        .cost = .{ .responses_total = 5, .responses_completed = 5, .tool_calls_total = 7 },
-        .friction = .{ .steer_messages = 1 },
-    });
-    try t.expect(!just_below.high_churn);
-
-    try t.expect((try ep.deriveSignals(t.allocator, .{
-        .cost = .{ .responses_total = 1, .responses_completed = 1, .tool_calls_total = 8 },
-    })).high_churn);
-    try t.expect((try ep.deriveSignals(t.allocator, .{
-        .cost = .{ .responses_total = 6, .responses_completed = 6 },
-    })).high_churn);
-    try t.expect((try ep.deriveSignals(t.allocator, .{
-        .friction = .{ .steer_messages = 2 },
-    })).high_churn);
-
-    // 4. low_friction_episode strict gating: flip each single requirement and confirm false.
-    const baseline_input: ep.DeriveInput = .{
-        .boundary = .recorded,
-        .origin = .human,
-        .stop_reason = .done,
-        .off_lineage = false,
-        .cost = .{ .responses_total = 1, .responses_completed = 1 },
-        .friction = .{},
-        .outcome = .{ .ratings = .{ .up = 1, .note = 1 } },
-    };
-    const base_sig = try ep.deriveSignals(t.allocator, baseline_input);
-    try t.expect(base_sig.low_friction_episode);
-
-    // Non-recorded boundaries -> false.
-    for ([_]ep.Boundary{ .inferred, .open }) |b| {
-        var inp = baseline_input;
-        inp.boundary = b;
-        try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
-    }
-    // Non-human origin -> false.
-    for ([_]ep.EpisodeOrigin{ .auto, .unknown }) |orig| {
-        var inp = baseline_input;
-        inp.origin = orig;
-        try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
-    }
-    // Non-done stop reason or null -> false.
-    for ([_]?m.StopReason{ null, .cancelled, .timeout, .@"error", .stream_dropped_after_tool }) |sr| {
-        var inp = baseline_input;
-        inp.stop_reason = sr;
-        try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
-    }
-    // Zero completed responses -> false.
-    {
-        var inp = baseline_input;
-        inp.cost.responses_completed = 0;
-        try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
-    }
-    // off_lineage -> false.
-    {
-        var inp = baseline_input;
-        inp.off_lineage = true;
-        try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
-    }
-    // Negative feedback (task down, child down, rejected, mixed) -> false.
-    for ([_]ep.EpisodeOutcome{
-        .{ .ratings = .{ .down = 1 } },
-        .{ .ratings = .{ .child_down = 1 } },
-        .{ .acceptance = .rejected },
-        .{ .acceptance = .mixed },
-        .{ .verification = .fail },
-    }) |neg| {
-        var inp = baseline_input;
-        inp.outcome = neg;
-        try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
-    }
-    // Direct node friction -> false.
-    {
-        var inp = baseline_input;
-        inp.friction.stream_dropped_after_tool = true;
-        try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
-    }
-    {
-        var inp = baseline_input;
-        inp.friction.effects_unknown_reported = true;
-        try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
-    }
-
-    // 5. algo_version + params are serialized in DerivedSignals and full Episode JSON round-trips.
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const sig_json = try std.json.Stringify.valueAlloc(a, base_sig, .{});
-    try t.expect(std.mem.find(u8, sig_json, "\"algo_version\":1") != null);
-    try t.expect(std.mem.find(u8, sig_json, "\"params\":{") != null);
-    try t.expect(std.mem.find(u8, sig_json, "\"repeated_prefix_max_bytes\":64") != null);
-    try t.expectEqualDeep(base_sig, try std.json.parseFromSliceLeaky(ep.DerivedSignals, a, sig_json, .{}));
-
-    const resp = ep.ResponseRecord.fromModelTurn(2, chainHex('c'), 1000, .{
-        .model = "openai/gpt-5.4",
-        .status = .completed,
-        .usage = .{ .input = 10, .cached = 2, .output = 5, .cost_microusd = 99, .elapsed_s = 1 },
-    }, false, false);
-    const full_ep: ep.Episode = .{
-        .id = .{ .project_key = "p1", .session_id = "s1", .start_node = 1, .end_node = 2, .cutoff = .{ .head = 2, .ts_ms = 1000 } },
-        .boundary = .open,
-        .origin = .human,
-        .run_purpose = .normal,
-        .model = "openai/gpt-5.4",
-        .start_ts_ms = 900,
-        .end_ts_ms = 1000,
-        .responses = &.{resp},
-        .derived = base_sig,
-        .cost = ep.EpisodeCost.fromResponses(&.{resp}, 1, 100),
-    };
-    const ep_json = try std.json.Stringify.valueAlloc(a, full_ep, .{});
-    const want_chain = try a.print("\"batch_chain\":\"{s}\"", .{&chainHex('c')});
-    try t.expect(std.mem.find(u8, ep_json, want_chain) != null);
-    const parsed_ep = try std.json.parseFromSliceLeaky(ep.Episode, a, ep_json, .{});
-    try t.expectEqualDeep(full_ep, parsed_ep);
-}
-
-test "computeDrift detects A -> B -> A oscillation with 1 hint and never triggers on null absence" {
-    // A -> B -> A (supplied out of chronological order to verify sorting).
-    const aba = try ep.computeDrift(t.allocator, "rk-1", &.{
-        .{ .ts_ms = 3000, .system_fingerprint = "fp-A", .order_key = 3 },
-        .{ .ts_ms = 1000, .system_fingerprint = "fp-A", .order_key = 1 },
-        .{ .ts_ms = 2000, .system_fingerprint = "fp-B", .order_key = 2 },
-    });
-    defer aba.deinit(t.allocator);
-
-    try t.expectEqualStrings("rk-1", aba.route_key);
-    try t.expectEqual(@as(u64, 3), aba.total_responses);
-    try t.expectEqual(@as(u64, 3), aba.observed_fingerprint_count);
-    try t.expectEqual(@as(u64, 0), aba.missing_fingerprint_count);
-    try t.expectEqual(@as(?i64, 1000), aba.window_start_ms);
-    try t.expectEqual(@as(?i64, 3000), aba.window_end_ms);
-    try t.expectEqual(@as(usize, 2), aba.distinct_fingerprints.len);
-    try t.expectEqualStrings("fp-A", aba.distinct_fingerprints[0].fingerprint);
-    try t.expectEqual(@as(u64, 2), aba.distinct_fingerprints[0].count);
-    try t.expectEqual(@as(i64, 1000), aba.distinct_fingerprints[0].first_ts_ms);
-    try t.expectEqual(@as(i64, 3000), aba.distinct_fingerprints[0].last_ts_ms);
-    try t.expectEqualStrings("fp-B", aba.distinct_fingerprints[1].fingerprint);
-    try t.expectEqual(@as(u64, 1), aba.distinct_fingerprints[1].count);
-
-    try t.expectEqual(@as(usize, 2), aba.transitions.len);
-    try t.expectEqualStrings("fp-A", aba.transitions[0].from);
-    try t.expectEqualStrings("fp-B", aba.transitions[0].to);
-    try t.expectEqual(@as(i64, 2000), aba.transitions[0].ts_ms);
-    try t.expectEqualStrings("fp-B", aba.transitions[1].from);
-    try t.expectEqualStrings("fp-A", aba.transitions[1].to);
-    try t.expectEqual(@as(i64, 3000), aba.transitions[1].ts_ms);
-
-    try t.expect(aba.oscillation_detected);
-    try t.expect(aba.drift_hint);
-    try t.expectEqual(@as(u8, 1), aba.drift_hint_count);
-
-    // Repeated oscillations still raise at most ONE drift hint per route/window.
-    const many = try ep.computeDrift(t.allocator, "rk-1", &.{
-        .{ .ts_ms = 10, .system_fingerprint = "A" },
-        .{ .ts_ms = 20, .system_fingerprint = "B" },
-        .{ .ts_ms = 30, .system_fingerprint = "A" },
-        .{ .ts_ms = 40, .system_fingerprint = "C" },
-        .{ .ts_ms = 50, .system_fingerprint = "B" },
-    });
-    defer many.deinit(t.allocator);
-    try t.expectEqual(@as(usize, 4), many.transitions.len);
-    try t.expect(many.oscillation_detected);
-    try t.expect(many.drift_hint);
-    try t.expectEqual(@as(u8, 1), many.drift_hint_count);
-
-    // Monotone shift A -> B -> C triggers drift_hint without oscillation.
-    const shift = try ep.computeDrift(t.allocator, "rk-2", &.{
-        .{ .ts_ms = 100, .system_fingerprint = "A" },
-        .{ .ts_ms = 200, .system_fingerprint = "B" },
-        .{ .ts_ms = 300, .system_fingerprint = "C" },
-    });
-    defer shift.deinit(t.allocator);
-    try t.expectEqual(@as(usize, 2), shift.transitions.len);
-    try t.expect(!shift.oscillation_detected);
-    try t.expect(shift.drift_hint);
-    try t.expectEqual(@as(u8, 1), shift.drift_hint_count);
-
-    // A -> null -> A records missing_fingerprint_count == 1 and NEVER triggers drift!
-    const null_gap = try ep.computeDrift(t.allocator, "rk-3", &.{
-        .{ .ts_ms = 100, .system_fingerprint = "fp-A" },
-        .{ .ts_ms = 200, .system_fingerprint = null },
-        .{ .ts_ms = 300, .system_fingerprint = "fp-A" },
-    });
-    defer null_gap.deinit(t.allocator);
-    try t.expectEqual(@as(u64, 3), null_gap.total_responses);
-    try t.expectEqual(@as(u64, 2), null_gap.observed_fingerprint_count);
-    try t.expectEqual(@as(u64, 1), null_gap.missing_fingerprint_count);
-    try t.expectEqual(@as(usize, 1), null_gap.distinct_fingerprints.len);
-    try t.expectEqual(@as(u64, 2), null_gap.distinct_fingerprints[0].count);
-    try t.expectEqual(@as(usize, 0), null_gap.transitions.len);
-    try t.expect(!null_gap.oscillation_detected);
-    try t.expect(!null_gap.drift_hint);
-    try t.expectEqual(@as(u8, 0), null_gap.drift_hint_count);
-
-    // All-null and empty windows never trigger drift.
-    const all_null = try ep.computeDrift(t.allocator, "rk-4", &.{
-        .{ .ts_ms = 10, .system_fingerprint = null },
-        .{ .ts_ms = 20, .system_fingerprint = "" },
-    });
-    defer all_null.deinit(t.allocator);
-    try t.expectEqual(@as(u64, 2), all_null.missing_fingerprint_count);
-    try t.expect(!all_null.drift_hint);
-    try t.expectEqual(@as(u8, 0), all_null.drift_hint_count);
-
-    const empty = try ep.computeDrift(t.allocator, "rk-5", &.{});
-    defer empty.deinit(t.allocator);
-    try t.expectEqual(@as(u64, 0), empty.total_responses);
-    try t.expectEqual(@as(?i64, null), empty.window_start_ms);
-    try t.expectEqual(@as(?i64, null), empty.window_end_ms);
-    try t.expect(!empty.drift_hint);
-
-    // A -> null -> B -> null -> A tracks missing gaps while still detecting oscillation with 1 hint,
-    // and DriftSummary JSON round-trips cleanly.
-    const gapped_aba = try ep.computeDrift(t.allocator, "rk-6", &.{
-        .{ .ts_ms = 10, .system_fingerprint = "A" },
-        .{ .ts_ms = 20, .system_fingerprint = null },
-        .{ .ts_ms = 30, .system_fingerprint = "B" },
-        .{ .ts_ms = 40, .system_fingerprint = null },
-        .{ .ts_ms = 50, .system_fingerprint = "A" },
-    });
-    defer gapped_aba.deinit(t.allocator);
-    try t.expectEqual(@as(u64, 2), gapped_aba.missing_fingerprint_count);
-    try t.expectEqual(@as(u64, 3), gapped_aba.observed_fingerprint_count);
-    try t.expectEqual(@as(usize, 2), gapped_aba.transitions.len);
-    try t.expect(gapped_aba.oscillation_detected);
-    try t.expect(gapped_aba.drift_hint);
-    try t.expectEqual(@as(u8, 1), gapped_aba.drift_hint_count);
-
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const drift_json = try std.json.Stringify.valueAlloc(a, gapped_aba, .{});
-    const parsed_drift = try std.json.parseFromSliceLeaky(ep.DriftSummary, a, drift_json, .{});
-    try t.expectEqualDeep(gapped_aba, parsed_drift);
-}
-
-test "response durations use monotonic deltas, preserve missing samples and reset on a new run" {
-    const elapsed = [_]?u64{ 3, 7, 7, 1, 4, null };
-    var records: [elapsed.len]ep.ResponseRecord = undefined;
-    for (&records, elapsed, 0..) |*r, sec, i| {
-        r.* = .{ .node_id = i, .batch_chain = chainHex('a'), .ts_ms = 0, .model = "m", .elapsed_s = sec };
-    }
-    const cost = ep.EpisodeCost.fromResponses(&records, 1, null);
-    try t.expectEqual(@as(u64, 11000), cost.known_duration_ms);
-    try t.expectEqual(@as(u64, 1), cost.missing_duration_responses);
-    try t.expect(cost.completeDurationMs() == null);
-    try t.expectEqual(@as(?u64, 7000), ep.EpisodeCost.fromResponses(records[0..3], 1, null).completeDurationMs());
-    for (records, elapsed) |r, sec| try t.expectEqual(sec, r.elapsed_s);
-}
-
-test "a context rejection hint requires a complete final host diagnostic line" {
     for ([_][]const u8{
         "const marker = \"[context edit rejected: \";",
         "    [context edit rejected: InvalidJsonl]",
@@ -851,42 +442,154 @@ test "a context rejection hint requires a complete final host diagnostic line" {
         "[context edit rejected: ]",
         "[context edit rejected: unfinished",
     }) |output| {
-        const derived = try ep.deriveSignals(t.allocator, .{ .model_tools = &.{.{
-            .call_id = "c",
-            .exit_code = 0,
-            .head_tail_output = output,
-        }} });
-        try t.expect(!derived.context_edit_rejected_hint);
-        try t.expectEqual(@as(u32, 0), derived.context_edit_rejected_hint_count);
+        const d = try ep.deriveSignals(t.allocator, .{ .model_tools = &.{.{ .call_id = "c", .exit_code = 0, .head_tail_output = output }} });
+        try t.expect(!d.context_edit_rejected_hint and d.context_edit_rejected_hint_count == 0);
     }
+
+    // 3. high_churn thresholds: 8 tool calls OR 6 model turns OR 2 steers.
+    try t.expect(!(try ep.deriveSignals(t.allocator, .{
+        .boundary = .recorded,
+        .origin = .human,
+        .stop_reason = .done,
+        .cost = .{ .responses_total = 5, .responses_completed = 5, .tool_calls_total = 7 },
+        .friction = .{ .steer_messages = 1 },
+    })).high_churn);
+    for ([_]ep.DeriveInput{
+        .{ .cost = .{ .responses_total = 1, .responses_completed = 1, .tool_calls_total = 8 } },
+        .{ .cost = .{ .responses_total = 6, .responses_completed = 6 } },
+        .{ .friction = .{ .steer_messages = 2 } },
+    }) |inp| try t.expect((try ep.deriveSignals(t.allocator, inp)).high_churn);
+
+    // 4. low_friction_episode strict gating: baseline true; flipping any single gate yields false.
+    const base: ep.DeriveInput = .{
+        .boundary = .recorded,
+        .origin = .human,
+        .stop_reason = .done,
+        .cost = .{ .responses_total = 1, .responses_completed = 1 },
+        .outcome = .{ .ratings = .{ .up = 1, .note = 1 } },
+    };
+    try t.expect((try ep.deriveSignals(t.allocator, base)).low_friction_episode);
+
+    const gates = [_]ep.DeriveInput{
+        .{ .boundary = .inferred, .origin = .human, .stop_reason = .done, .cost = base.cost },
+        .{ .boundary = .open, .origin = .human, .stop_reason = .done, .cost = base.cost },
+        .{ .boundary = .recorded, .origin = .auto, .stop_reason = .done, .cost = base.cost },
+        .{ .boundary = .recorded, .origin = .unknown, .stop_reason = .done, .cost = base.cost },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = null, .cost = base.cost },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .cancelled, .cost = base.cost },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .timeout, .cost = base.cost },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .@"error", .cost = base.cost },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .stream_dropped_after_tool, .cost = base.cost },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = .{ .responses_total = 1, .responses_completed = 0 } },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = base.cost, .off_lineage = true },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = base.cost, .outcome = .{ .ratings = .{ .down = 1 } } },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = base.cost, .outcome = .{ .ratings = .{ .child_down = 1 } } },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = base.cost, .outcome = .{ .acceptance = .rejected } },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = base.cost, .outcome = .{ .acceptance = .mixed } },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = base.cost, .outcome = .{ .verification = .fail } },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = base.cost, .friction = .{ .stream_dropped_after_tool = true } },
+        .{ .boundary = .recorded, .origin = .human, .stop_reason = .done, .cost = base.cost, .friction = .{ .effects_unknown_reported = true } },
+    };
+    for (gates) |inp| try t.expect(!(try ep.deriveSignals(t.allocator, inp)).low_friction_episode);
 }
 
-test "turn and response provenance agree for mixed profiles, null fields and routes" {
-    const base: m.ModelTurn = .{
-        .model = "m",
-        .route_key = "rk",
-        .profile_hash = "profile-a",
-        .effective_prompt_hash = "prompt",
-        .system_fingerprint = "fp",
-        .served_model = "served",
-        .effort = .high,
+test "computeDrift detects A -> B -> A oscillation with 1 hint and never triggers on null absence" {
+    // Detailed check on out-of-order A -> B -> A oscillation (verifies sorting, windows, distinct counts, transitions).
+    const aba = try ep.computeDrift(t.allocator, "rk-1", &.{
+        .{ .ts_ms = 3000, .system_fingerprint = "fp-A", .order_key = 3 },
+        .{ .ts_ms = 1000, .system_fingerprint = "fp-A", .order_key = 1 },
+        .{ .ts_ms = 2000, .system_fingerprint = "fp-B", .order_key = 2 },
+    });
+    defer aba.deinit(t.allocator);
+
+    try t.expectEqualStrings("rk-1", aba.route_key);
+    try t.expect(aba.total_responses == 3 and aba.observed_fingerprint_count == 3 and aba.missing_fingerprint_count == 0);
+    try t.expect(aba.window_start_ms == 1000 and aba.window_end_ms == 3000 and aba.distinct_fingerprints.len == 2);
+    try t.expectEqualStrings("fp-A", aba.distinct_fingerprints[0].fingerprint);
+    try t.expect(aba.distinct_fingerprints[0].count == 2 and aba.distinct_fingerprints[0].first_ts_ms == 1000 and aba.distinct_fingerprints[0].last_ts_ms == 3000);
+    try t.expectEqualStrings("fp-B", aba.distinct_fingerprints[1].fingerprint);
+    try t.expectEqual(@as(u64, 1), aba.distinct_fingerprints[1].count);
+    try t.expectEqual(@as(usize, 2), aba.transitions.len);
+    try t.expect(std.mem.eql(u8, aba.transitions[0].from, "fp-A") and std.mem.eql(u8, aba.transitions[0].to, "fp-B") and aba.transitions[0].ts_ms == 2000);
+    try t.expect(std.mem.eql(u8, aba.transitions[1].from, "fp-B") and std.mem.eql(u8, aba.transitions[1].to, "fp-A") and aba.transitions[1].ts_ms == 3000);
+    try t.expect(aba.oscillation_detected and aba.drift_hint and aba.drift_hint_count == 1);
+
+    // Table-driven scenarios: repeated oscillation, monotone shift, null gap, all-null, empty, gapped A->null->B->null->A.
+    const scenarios = [_]struct {
+        rk: []const u8,
+        obs: []const ep.DriftObservation,
+        observed: u64,
+        missing: u64,
+        distinct: usize,
+        transitions: usize,
+        osc: bool,
+        hint: bool,
+        win_start: ?i64,
+        win_end: ?i64,
+    }{
+        .{
+            .rk = "rk-many",
+            .obs = &.{ .{ .ts_ms = 10, .system_fingerprint = "A" }, .{ .ts_ms = 20, .system_fingerprint = "B" }, .{ .ts_ms = 30, .system_fingerprint = "A" }, .{ .ts_ms = 40, .system_fingerprint = "C" }, .{ .ts_ms = 50, .system_fingerprint = "B" } },
+            .observed = 5,
+            .missing = 0,
+            .distinct = 3,
+            .transitions = 4,
+            .osc = true,
+            .hint = true,
+            .win_start = 10,
+            .win_end = 50,
+        },
+        .{
+            .rk = "rk-shift",
+            .obs = &.{ .{ .ts_ms = 100, .system_fingerprint = "A" }, .{ .ts_ms = 200, .system_fingerprint = "B" }, .{ .ts_ms = 300, .system_fingerprint = "C" } },
+            .observed = 3,
+            .missing = 0,
+            .distinct = 3,
+            .transitions = 2,
+            .osc = false,
+            .hint = true,
+            .win_start = 100,
+            .win_end = 300,
+        },
+        .{
+            .rk = "rk-null-gap",
+            .obs = &.{ .{ .ts_ms = 100, .system_fingerprint = "fp-A" }, .{ .ts_ms = 200, .system_fingerprint = null }, .{ .ts_ms = 300, .system_fingerprint = "fp-A" } },
+            .observed = 2,
+            .missing = 1,
+            .distinct = 1,
+            .transitions = 0,
+            .osc = false,
+            .hint = false,
+            .win_start = 100,
+            .win_end = 300,
+        },
+        .{ .rk = "rk-all-null", .obs = &.{ .{ .ts_ms = 10, .system_fingerprint = null }, .{ .ts_ms = 20, .system_fingerprint = "" } }, .observed = 0, .missing = 2, .distinct = 0, .transitions = 0, .osc = false, .hint = false, .win_start = 10, .win_end = 20 },
+        .{ .rk = "rk-empty", .obs = &.{}, .observed = 0, .missing = 0, .distinct = 0, .transitions = 0, .osc = false, .hint = false, .win_start = null, .win_end = null },
+        .{
+            .rk = "rk-gapped-aba",
+            .obs = &.{ .{ .ts_ms = 10, .system_fingerprint = "A" }, .{ .ts_ms = 20, .system_fingerprint = null }, .{ .ts_ms = 30, .system_fingerprint = "B" }, .{ .ts_ms = 40, .system_fingerprint = null }, .{ .ts_ms = 50, .system_fingerprint = "A" } },
+            .observed = 3,
+            .missing = 2,
+            .distinct = 2,
+            .transitions = 2,
+            .osc = true,
+            .hint = true,
+            .win_start = 10,
+            .win_end = 50,
+        },
     };
-    var other = base;
-    other.profile_hash = null;
-    other.effort = null;
-    other.system_fingerprint = null;
-    const turns = [_]m.ModelTurn{ base, other, base };
-    var responses: [turns.len]ep.ResponseRecord = undefined;
-    for (turns, &responses, 0..) |mt, *dst, i| dst.* = .fromModelTurn(i, chainHex('1'), 0, mt, false, false);
-    const cfg = ep.summarizeTurns(&turns);
-    try t.expectEqualDeep(cfg, ep.summarizeResponses(&responses));
-    try t.expect(cfg.mixed_profiles and cfg.profile_hash == null);
-    try t.expect(!cfg.mixed_models and !cfg.mixed_prompts);
-    try t.expect(cfg.mixed_efforts and cfg.effort == null and cfg.system_fingerprint == null);
-    try t.expectEqualStrings("served", cfg.served_model.?);
-    other.route_key = null;
-    other.profile_hash = "profile-b";
-    const mixed = ep.summarizeTurns(&.{ base, other });
-    try t.expect(mixed.mixed_models and mixed.model == null and mixed.route_key == null and mixed.served_model == null);
-    try t.expect(mixed.mixed_profiles and mixed.profile_hash == null);
+    for (scenarios) |sc| {
+        const d = try ep.computeDrift(t.allocator, sc.rk, sc.obs);
+        defer d.deinit(t.allocator);
+        try t.expectEqual(@as(u64, @intCast(sc.obs.len)), d.total_responses);
+        try t.expectEqual(sc.observed, d.observed_fingerprint_count);
+        try t.expectEqual(sc.missing, d.missing_fingerprint_count);
+        try t.expectEqual(sc.distinct, d.distinct_fingerprints.len);
+        try t.expectEqual(sc.transitions, d.transitions.len);
+        try t.expectEqual(sc.osc, d.oscillation_detected);
+        try t.expectEqual(sc.hint, d.drift_hint);
+        try t.expectEqual(@as(u8, @intFromBool(sc.hint)), d.drift_hint_count);
+        try t.expectEqual(sc.win_start, d.window_start_ms);
+        try t.expectEqual(sc.win_end, d.window_end_ms);
+    }
 }

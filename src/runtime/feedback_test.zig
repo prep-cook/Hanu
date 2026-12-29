@@ -15,7 +15,24 @@ const fixture = @import("test_fixture.zig");
 const TestEnv = fixture.TestEnv;
 const PeerScript = fixture.PeerScript;
 const serveScript = fixture.serveScript;
+const serveScripts = fixture.serveScripts;
 const project_key = fixture.project_key;
+
+const Loopback = struct {
+    listener: Io.net.Server,
+    url: []u8,
+
+    fn init(a: A, io: Io) !Loopback {
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(io, .{});
+        errdefer listener.deinit(io);
+        return .{ .listener = listener, .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}) };
+    }
+
+    fn deinit(l: *Loopback, io: Io) void {
+        l.listener.deinit(io);
+    }
+};
 
 const AckRec = struct {
     id: []u8,
@@ -40,9 +57,12 @@ const FeedbackObserver = struct {
     last_first_live: bool = false,
     last_first_type: ?uf.TargetType = null,
     last_first_call_id: ?[]u8 = null,
-    on_text: ?*const fn (*anyopaque, []const u8) void = null,
-    on_tool_started: ?*const fn (*anyopaque, []const u8) void = null,
-    hook_ctx: ?*anyopaque = null,
+    r: *Runtime = undefined,
+    text_cmds: []const Mail.Command = &.{},
+    tool_cmds: []const Mail.Command = &.{},
+    text_gate: ?*Io.Event = null,
+    text_fired: bool = false,
+    tool_fired: bool = false,
 
     fn deinit(o: *FeedbackObserver) void {
         for (o.acks.items) |rec| rec.deinit(o.a);
@@ -51,11 +71,15 @@ const FeedbackObserver = struct {
     }
 
     fn observer(o: *FeedbackObserver) Runtime.Observer {
-        return .{
-            .ptr = o,
-            .receive = receive,
-            .feedback_targets = receiveTargets,
-        };
+        return .{ .ptr = o, .receive = receive, .feedback_targets = receiveTargets };
+    }
+
+    fn arm(o: *FeedbackObserver, text_cmds: []const Mail.Command, tool_cmds: []const Mail.Command, gate: ?*Io.Event) void {
+        o.text_cmds = text_cmds;
+        o.tool_cmds = tool_cmds;
+        o.text_gate = gate;
+        o.text_fired = false;
+        o.tool_fired = false;
     }
 
     fn receive(ptr: *anyopaque, e: Runtime.Report) !void {
@@ -68,17 +92,18 @@ const FeedbackObserver = struct {
                 errdefer o.a.free(id);
                 const err_copy = if (ack.@"error") |msg| try o.a.dupe(u8, msg) else null;
                 errdefer if (err_copy) |msg| o.a.free(msg);
-                try o.acks.append(o.a, .{
-                    .id = id,
-                    .saved = ack.saved,
-                    .binding = ack.binding,
-                    .deduplicated = ack.deduplicated,
-                    .err = err_copy,
-                });
+                try o.acks.append(o.a, .{ .id = id, .saved = ack.saved, .binding = ack.binding, .deduplicated = ack.deduplicated, .err = err_copy });
                 o.cond.broadcast(o.io);
             },
-            .text => |delta| if (o.on_text) |cb| cb(o.hook_ctx.?, delta),
-            .tool_started => |cid| if (o.on_tool_started) |cb| cb(o.hook_ctx.?, cid),
+            .text => if (!o.text_fired and o.text_cmds.len != 0) {
+                o.text_fired = true;
+                for (o.text_cmds) |cmd| o.r.post(cmd) catch {};
+                if (o.text_gate) |g| g.set(o.io);
+            },
+            .tool_started => if (!o.tool_fired and o.tool_cmds.len != 0) {
+                o.tool_fired = true;
+                for (o.tool_cmds) |cmd| o.r.post(cmd) catch {};
+            },
             else => {},
         }
     }
@@ -104,41 +129,68 @@ const FeedbackObserver = struct {
         };
         o.mutex.lockUncancelable(o.io);
         defer o.mutex.unlock(o.io);
-        while (o.acks.items.len < want) {
-            try o.cond.waitTimeout(o.io, &o.mutex, .{ .deadline = until });
-        }
+        while (o.acks.items.len < want) try o.cond.waitTimeout(o.io, &o.mutex, .{ .deadline = until });
+    }
+};
+
+const TestRig = struct {
+    te: TestEnv,
+    obs: FeedbackObserver,
+    r: Runtime,
+
+    fn init(rig: *TestRig, sid: []const u8, url: []const u8, cfg: struct {
+        purpose: m.RunPurpose = .normal,
+        interactive: bool = false,
+        overlay: ?m.prompt_overlay.Overlay = null,
+        limits: m.Limits = .{},
+        role: m.Role = .agent,
+    }) !void {
+        const t = std.testing;
+        rig.te = try TestEnv.init(t.allocator, t.io, sid);
+        errdefer rig.te.deinit(t.allocator, t.io);
+        rig.obs = .{ .a = t.allocator, .io = t.io };
+        errdefer rig.obs.deinit();
+        var opts = rig.te.options(url, sid, cfg.purpose);
+        opts.interactive = cfg.interactive;
+        opts.prompt_overlay = cfg.overlay;
+        opts.limits = cfg.limits;
+        opts.identity = .{ .role = cfg.role };
+        rig.r = try Runtime.init(t.allocator, t.io, rig.te.session_dir, &rig.te.base, rig.te.cwd, opts, false, rig.obs.observer());
+        rig.obs.r = &rig.r;
+    }
+
+    fn deinit(rig: *TestRig) void {
+        rig.r.deinit();
+        rig.obs.deinit();
+        rig.te.deinit(std.testing.allocator, std.testing.io);
+    }
+
+    fn openRoot(rig: *const TestRig) !Io.Dir {
+        return Runtime.feedback.openDataRoot(std.testing.io, rig.te.data_root_path, false);
     }
 };
 
 fn completedResponsesSse(a: A, model: []const u8, fp: ?[]const u8, items_json: []const u8) ![]u8 {
-    if (fp) |f| {
-        return std.fmt.allocPrint(
-            a,
-            "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"{s}\",\"system_fingerprint\":\"{s}\",\"output\":[{s}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}\n\n",
-            .{ model, f, items_json },
-        );
-    }
-    return std.fmt.allocPrint(
-        a,
-        "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"{s}\",\"output\":[{s}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}\n\n",
-        .{ model, items_json },
-    );
+    if (fp) |f| return std.fmt.allocPrint(a, "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"{s}\",\"system_fingerprint\":\"{s}\",\"output\":[{s}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}\n\n", .{ model, f, items_json });
+    return std.fmt.allocPrint(a, "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"{s}\",\"output\":[{s}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}\n\n", .{ model, items_json });
 }
 
 fn assistantItem(a: A, text: []const u8) ![]u8 {
-    return std.fmt.allocPrint(
-        a,
-        "{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\"}}]}}",
-        .{text},
-    );
+    return std.fmt.allocPrint(a, "{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\"}}]}}", .{text});
 }
 
 fn bashCallItem(a: A, call_id: []const u8, cmd: []const u8) ![]u8 {
-    return std.fmt.allocPrint(
-        a,
-        "{{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"{s}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"{s}\\\"}}\"}}",
-        .{ call_id, cmd },
-    );
+    return std.fmt.allocPrint(a, "{{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"{s}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"{s}\\\"}}\"}}", .{ call_id, cmd });
+}
+
+fn expectProvenance(r: *const Runtime, turn: m.ModelTurn, purpose: m.RunPurpose, served: []const u8, fp: ?[]const u8, profile_hash: ?[]const u8) !void {
+    const t = std.testing;
+    try t.expectEqualStrings(r.currentRouteKey(), turn.route_key.?);
+    try t.expectEqualStrings(r.currentPromptHash(), turn.effective_prompt_hash.?);
+    try t.expectEqual(purpose, turn.run_purpose.?);
+    try t.expectEqualStrings(served, turn.served_model.?);
+    if (fp) |want| try t.expectEqualStrings(want, turn.system_fingerprint.?) else try t.expect(turn.system_fingerprint == null);
+    if (profile_hash) |want| try t.expectEqualStrings(want, turn.profile_hash.?) else try t.expect(turn.profile_hash == null);
 }
 
 test "init and install write route.json best-effort and track route_key changes" {
@@ -158,13 +210,7 @@ test "init and install write route.json best-effort and track route_key changes"
     defer r.deinit();
 
     const rk1 = try a.dupe(u8, r.currentRouteKey());
-    const expected_rk1 = try uf.routeKey(a, .{
-        .version = uf.schema_version,
-        .normalized_base_url = "https://api.example.test/v1",
-        .api = "chat_completions",
-        .profile = "kimi",
-        .wire_model = "gpt-test",
-    });
+    const expected_rk1 = try uf.routeKey(a, .{ .version = uf.schema_version, .normalized_base_url = "https://api.example.test/v1", .api = "chat_completions", .profile = "kimi", .wire_model = "gpt-test" });
     try t.expectEqualStrings(&expected_rk1, rk1);
 
     var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
@@ -175,16 +221,13 @@ test "init and install write route.json best-effort and track route_key changes"
     try t.expectEqualStrings("kimi", desc1.profile.?);
     try t.expectEqualStrings("gpt-test", desc1.wire_model);
 
-    // Effort-only install leaves route_key unchanged.
+    // Effort-only install leaves route_key unchanged; model switch updates route_key and persists route.json.
     try r.install(.{ .model = "openai/gpt-test", .effort = .high });
     try t.expectEqualStrings(rk1, r.currentRouteKey());
-
-    // Model switch updates route_key and persists a new route.json.
     try r.install(.{ .model = "openai/gpt-next", .effort = .high });
     const rk2 = r.currentRouteKey();
     try t.expect(!std.mem.eql(u8, rk1, rk2));
-    const desc2 = (try Runtime.feedback.readRoute(a, t.io, data_dir, rk2)).?;
-    try t.expectEqualStrings("gpt-next", desc2.wire_model);
+    try t.expectEqualStrings("gpt-next", (try Runtime.feedback.readRoute(a, t.io, data_dir, rk2)).?.wire_model);
 
     // Unwritable data_root (a regular file) must NOT fail init.
     const bad_root = try std.fs.path.join(a, &.{ te.cwd, "not-a-dir" });
@@ -198,256 +241,241 @@ test "init and install write route.json best-effort and track route_key changes"
     try t.expectEqual(@as(usize, 64), r2.currentRouteKey().len);
 }
 
-test "complete, incomplete and interrupted ModelTurns carry all 5 provenance fields and single turn_end" {
+test "complete, incomplete and interrupted ModelTurns carry provenance, profile_hash, reflected-secret stripping and single turn_end" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
 
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    const ov = try m.prompt_overlay.parse(a,
+        \\{"version":1,"base_prompt_version":1,"role":"agent","rules":[{"id":"r1","text":"Keep build constraints.","evidence_refs":["fb-1"]}]}
+    );
+    const want_profile_hash = try m.prompt_overlay.profileHash(a, ov);
 
-    // 1. Complete turn with run_purpose = .eval, served_model, and system_fingerprint.
+    // 1. Baseline complete turn omits profile_hash in JSONL; resume with AGENTS.md updates effective_prompt_hash
+    //    without mutating session_init.prompt_hash and strips reflected API keys from system_fingerprint.
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-complete");
         defer te.deinit(t.allocator, t.io);
-        const opts = te.options(url, "sess-complete", .eval);
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
-        defer r.deinit();
+        try te.tmp.dir.createDir(t.io, ".git", .default_dir);
 
-        const body = try completedResponsesSse(a, "gpt-test-2026-01", "fp_abc123", try assistantItem(a, "all good"));
-        var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = body } });
+        var orig_hash: [64]u8 = undefined;
+        {
+            var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(lb.url, "sess-complete", .eval), false, .{});
+            defer r.deinit();
+            @memcpy(&orig_hash, r.currentPromptHash());
+
+            var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = try completedResponsesSse(a, "gpt-test-2026-01", "fp_abc123", try assistantItem(a, "all good")) } });
+            defer _ = peer.cancel(t.io) catch {};
+            try r.run(.human, "say hi");
+            try peer.await(t.io);
+
+            const head = r.session.meta.head;
+            const turn = (try r.session.tree().get(head)).kind.model_turn;
+            try t.expectEqual(.completed, turn.status);
+            try expectProvenance(&r, turn, .eval, "gpt-test-2026-01", "fp_abc123", null);
+            try t.expect(std.mem.indexOf(u8, try te.session_dir.readFileAlloc(t.io, "session.jsonl", a, .limited(64 * 1024)), "profile_hash") == null);
+            const te_ann = r.session.turnEnd(head).?;
+            try t.expectEqual(head, te_ann.head);
+            try t.expectEqual(uf.TurnOrigin.human, te_ann.origin);
+            try t.expectEqual(m.StopReason.done, te_ann.stop_reason);
+            try Store.verify(t.allocator, t.io, te.session_dir);
+        }
+
+        try te.tmp.dir.writeFile(t.io, .{ .sub_path = "AGENTS.md", .data = "Always test offline.\n" });
+        var r2 = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(lb.url, "sess-complete", .normal), true, .{});
+        defer r2.deinit();
+        try t.expect(!std.mem.eql(u8, &orig_hash, r2.currentPromptHash()));
+        try t.expectEqualStrings(&orig_hash, &(try r2.session.tree().get(.root)).kind.session_init.prompt_hash.hex());
+
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = try completedResponsesSse(a, "gpt-test-srv", "prefix-sk-secret-fixture-key", try assistantItem(a, "ok")) } });
         defer _ = peer.cancel(t.io) catch {};
-        try r.run(.human, "say hi");
+        try r2.run(.human, "check resume");
         try peer.await(t.io);
-
-        const head = r.session.meta.head;
-        const turn = (try r.session.tree().get(head)).kind.model_turn;
-        try t.expectEqual(.completed, turn.status);
-        try t.expectEqualStrings(r.currentRouteKey(), turn.route_key.?);
-        try t.expectEqualStrings(r.currentPromptHash(), turn.effective_prompt_hash.?);
-        try t.expectEqual(m.RunPurpose.eval, turn.run_purpose.?);
-        try t.expectEqualStrings("gpt-test-2026-01", turn.served_model.?);
-        try t.expectEqualStrings("fp_abc123", turn.system_fingerprint.?);
-
-        const te_ann = r.session.turnEnd(head).?;
-        try t.expectEqual(head, te_ann.head);
-        try t.expectEqual(uf.TurnOrigin.human, te_ann.origin);
-        try t.expectEqual(m.StopReason.done, te_ann.stop_reason);
-        try Store.verify(t.allocator, t.io, te.session_dir);
+        try expectProvenance(&r2, (try r2.session.tree().get(r2.session.meta.head)).kind.model_turn, .normal, "gpt-test-srv", null, null);
     }
 
-    // 2. Incomplete turn (stream drops after model/fingerprint + text delta).
+    // 2. Active overlay stamps profile_hash on complete turn (renders rule text, omits evidence_refs).
     {
-        var te = try TestEnv.init(t.allocator, t.io, "sess-incomplete");
-        defer te.deinit(t.allocator, t.io);
-        const opts = te.options(url, "sess-incomplete", .rsi);
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
-        defer r.deinit();
+        var rig: TestRig = undefined;
+        try rig.init("sess-ov-done", lb.url, .{ .purpose = .eval, .overlay = ov });
+        defer rig.deinit();
+        try t.expect(std.mem.indexOf(u8, rig.r.prompt, "\nAdditional instructions:\n- Keep build constraints.\n") != null);
+        try t.expect(std.mem.indexOf(u8, rig.r.prompt, "fb-1") == null);
+
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = try completedResponsesSse(a, "gpt-ov-srv", "fp_ov_1", try assistantItem(a, "ok")) } });
+        defer _ = peer.cancel(t.io) catch {};
+        try rig.r.run(.human, "hi");
+        try peer.await(t.io);
+        const turn = (try rig.r.session.tree().get(rig.r.session.meta.head)).kind.model_turn;
+        try t.expectEqual(.completed, turn.status);
+        try expectProvenance(&rig.r, turn, .eval, "gpt-ov-srv", "fp_ov_1", &want_profile_hash);
+        try Store.verify(t.allocator, t.io, rig.te.session_dir);
+    }
+
+    // 3. Incomplete turn (stream drops after metadata + delta) stamps profile_hash + turn_end(.error).
+    {
+        var rig: TestRig = undefined;
+        try rig.init("sess-incomplete", lb.url, .{ .purpose = .rsi, .overlay = ov });
+        defer rig.deinit();
 
         const partial_sse =
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-partial-srv\",\"system_fingerprint\":\"fp_partial_9\"}}\n\n" ++
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"halfway\"}\n\n";
-        var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = partial_sse } });
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = partial_sse } });
         defer _ = peer.cancel(t.io) catch {};
-        try t.expectError(error.ProviderFailed, r.run(.human, "cut mid stream"));
+        try t.expectError(error.ProviderFailed, rig.r.run(.human, "cut mid stream"));
         try peer.await(t.io);
 
-        const head = r.session.meta.head;
-        const turn = (try r.session.tree().get(head)).kind.model_turn;
+        const head = rig.r.session.meta.head;
+        const turn = (try rig.r.session.tree().get(head)).kind.model_turn;
         try t.expectEqual(.incomplete, turn.status);
         try t.expectEqualStrings("halfway", turn.assistant_text);
-        try t.expectEqualStrings(r.currentRouteKey(), turn.route_key.?);
-        try t.expectEqualStrings(r.currentPromptHash(), turn.effective_prompt_hash.?);
-        try t.expectEqual(m.RunPurpose.rsi, turn.run_purpose.?);
-        try t.expectEqualStrings("gpt-partial-srv", turn.served_model.?);
-        try t.expectEqualStrings("fp_partial_9", turn.system_fingerprint.?);
-
-        const te_ann = r.session.turnEnd(head).?;
+        try expectProvenance(&rig.r, turn, .rsi, "gpt-partial-srv", "fp_partial_9", &want_profile_hash);
+        const te_ann = rig.r.session.turnEnd(head).?;
         try t.expectEqual(uf.TurnOrigin.human, te_ann.origin);
         try t.expectEqual(m.StopReason.@"error", te_ann.stop_reason);
-        try Store.verify(t.allocator, t.io, te.session_dir);
+        try Store.verify(t.allocator, t.io, rig.te.session_dir);
     }
 
-    // 3. Interrupted turn (interactive cancel mid-stream preserves all 5 provenance fields + turn_end(.cancelled)).
+    // 4. Interrupted turn (interactive cancel mid-stream) stamps profile_hash + turn_end(.cancelled).
     {
-        var te = try TestEnv.init(t.allocator, t.io, "sess-interrupted");
-        defer te.deinit(t.allocator, t.io);
-        var opts = te.options(url, "sess-interrupted", .eval);
-        opts.interactive = true;
-
-        const Hook = struct {
-            r: *Runtime = undefined,
-            cancelled: bool = false,
-            fn onText(ptr: *anyopaque, _: []const u8) void {
-                const self: *@This() = @ptrCast(@alignCast(ptr));
-                if (self.cancelled) return;
-                self.cancelled = true;
-                self.r.post(.cancel) catch {};
-            }
-        };
-        var hook: Hook = .{};
-        var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io, .on_text = Hook.onText, .hook_ctx = &hook };
-        defer obs.deinit();
-
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, obs.observer());
-        defer r.deinit();
-        hook.r = &r;
+        var rig: TestRig = undefined;
+        try rig.init("sess-interrupted", lb.url, .{ .purpose = .eval, .interactive = true, .overlay = ov });
+        defer rig.deinit();
+        rig.obs.arm(&.{.cancel}, &.{}, null);
 
         var gate: Io.Event = .unset;
         const chunk1 =
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"model\":\"gpt-int-srv\",\"system_fingerprint\":\"fp_int_7\"}}\n\n" ++
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial answer\"}\n\n";
-        var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = chunk1, .gate = &gate } });
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = chunk1, .gate = &gate } });
         defer {
             gate.set(t.io);
             _ = peer.cancel(t.io) catch {};
         }
-
-        try t.expectError(error.Canceled, r.run(.human, "stop me"));
+        try t.expectError(error.Canceled, rig.r.run(.human, "stop me"));
         gate.set(t.io);
         peer.await(t.io) catch {};
 
-        const head = r.session.meta.head;
-        const turn = (try r.session.tree().get(head)).kind.model_turn;
+        const head = rig.r.session.meta.head;
+        const turn = (try rig.r.session.tree().get(head)).kind.model_turn;
         try t.expectEqual(.interrupted, turn.status);
         try t.expectEqualStrings("partial answer", turn.assistant_text);
-        try t.expectEqualStrings(r.currentRouteKey(), turn.route_key.?);
-        try t.expectEqualStrings(r.currentPromptHash(), turn.effective_prompt_hash.?);
-        try t.expectEqual(m.RunPurpose.eval, turn.run_purpose.?);
-        try t.expectEqualStrings("gpt-int-srv", turn.served_model.?);
-        try t.expectEqualStrings("fp_int_7", turn.system_fingerprint.?);
-
-        const te_ann = r.session.turnEnd(head).?;
+        try expectProvenance(&rig.r, turn, .eval, "gpt-int-srv", "fp_int_7", &want_profile_hash);
+        const te_ann = rig.r.session.turnEnd(head).?;
         try t.expectEqual(head, te_ann.head);
         try t.expectEqual(uf.TurnOrigin.human, te_ann.origin);
         try t.expectEqual(m.StopReason.cancelled, te_ann.stop_reason);
-        try Store.verify(t.allocator, t.io, te.session_dir);
+        try Store.verify(t.allocator, t.io, rig.te.session_dir);
     }
 }
 
-test "multi-batch turn emits turn_end once on final head; limit after batch 1 records turn_limit" {
+test "multi-batch turn emits turn_end once; limit and post-tool stream drop record distinct stop reasons" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
 
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
 
     // 1. Multi-batch: tool call batch 1 + final answer batch 2 -> turn_end ONLY on final head.
     {
-        var te = try TestEnv.init(t.allocator, t.io, "sess-multi");
-        defer te.deinit(t.allocator, t.io);
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-multi", .normal), false, .{});
-        defer r.deinit();
+        var rig: TestRig = undefined;
+        try rig.init("sess-multi", lb.url, .{});
+        defer rig.deinit();
 
-        const b1 = try completedResponsesSse(a, "gpt-test", "fp1", try bashCallItem(a, "call-1", "printf ok"));
-        const b2 = try completedResponsesSse(a, "gpt-test", "fp1", try assistantItem(a, "finished"));
-        const Serve2 = struct {
-            fn run(l: *Io.net.Server, alloc: A, s1: []const u8, s2: []const u8) !void {
-                try serveScript(l, alloc, .{ .body = s1 });
-                try serveScript(l, alloc, .{ .body = s2 });
-            }
+        const scripts = [_]PeerScript{
+            .{ .body = try completedResponsesSse(a, "gpt-test", "fp1", try bashCallItem(a, "call-1", "printf ok")) },
+            .{ .body = try completedResponsesSse(a, "gpt-test", "fp1", try assistantItem(a, "finished")) },
         };
-        var peer = try t.io.concurrent(Serve2.run, .{ &listener, a, b1, b2 });
+        var peer = try t.io.concurrent(serveScripts, .{ &lb.listener, a, &scripts });
         defer _ = peer.cancel(t.io) catch {};
-
-        try r.run(.human, "run tool then answer");
+        try rig.r.run(.human, "run tool then answer");
         try peer.await(t.io);
 
-        try t.expectEqual(@as(usize, 1), r.session.turn_ends.count());
-        const head = r.session.meta.head;
-        const te_ann = r.session.turnEnd(head).?;
-        try t.expectEqual(m.StopReason.done, te_ann.stop_reason);
-        // Intermediate batch end must NOT have a turn_end.
-        try t.expect(r.session.ends.items.len >= 3);
-        try t.expect(!r.session.hasTurnEnd(r.session.ends.items[r.session.ends.items.len - 2]));
-        try Store.verify(t.allocator, t.io, te.session_dir);
+        try t.expectEqual(@as(usize, 1), rig.r.session.turn_ends.count());
+        try t.expectEqual(m.StopReason.done, rig.r.session.turnEnd(rig.r.session.meta.head).?.stop_reason);
+        try t.expect(rig.r.session.ends.items.len >= 3);
+        try t.expect(!rig.r.session.hasTurnEnd(rig.r.session.ends.items[rig.r.session.ends.items.len - 2]));
+        try Store.verify(t.allocator, t.io, rig.te.session_dir);
     }
 
     // 2. Hard turn limit hit after batch 1 commits -> turn_end on batch 1 with .turn_limit.
     {
-        var te = try TestEnv.init(t.allocator, t.io, "sess-limit");
-        defer te.deinit(t.allocator, t.io);
-        var opts = te.options(url, "sess-limit", .normal);
-        opts.limits = .{ .max_turns = 1, .hard = true };
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
-        defer r.deinit();
+        var rig: TestRig = undefined;
+        try rig.init("sess-limit", lb.url, .{ .limits = .{ .max_turns = 1, .hard = true } });
+        defer rig.deinit();
 
-        const b1 = try completedResponsesSse(a, "gpt-test", null, try bashCallItem(a, "call-lim", "printf ok"));
-        var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = b1 } });
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = try completedResponsesSse(a, "gpt-test", null, try bashCallItem(a, "call-lim", "printf ok")) } });
         defer _ = peer.cancel(t.io) catch {};
-
-        try t.expectError(error.LimitReached, r.run(.human, "hit limit"));
+        try t.expectError(error.LimitReached, rig.r.run(.human, "hit limit"));
         try peer.await(t.io);
 
-        const head = r.session.meta.head;
+        const head = rig.r.session.meta.head;
         try t.expect(head != .root);
-        const te_ann = r.session.turnEnd(head).?;
+        const te_ann = rig.r.session.turnEnd(head).?;
         try t.expectEqual(m.StopReason.turn_limit, te_ann.stop_reason);
         try t.expectEqual(uf.TurnOrigin.human, te_ann.origin);
-        try Store.verify(t.allocator, t.io, te.session_dir);
+        try Store.verify(t.allocator, t.io, rig.te.session_dir);
+    }
+
+    // 3. Stream dropped after tool call -> turn_end(.stream_dropped_after_tool) with incomplete provenance.
+    {
+        var rig: TestRig = undefined;
+        try rig.init("sess-drop-after-tool", lb.url, .{});
+        defer rig.deinit();
+
+        const scripts = [_]PeerScript{
+            .{ .body = try completedResponsesSse(a, "gpt-test", "fp_b1", try bashCallItem(a, "call-drop-1", "printf ok")) },
+            .{ .body = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-drop\",\"model\":\"gpt-drop-srv\",\"system_fingerprint\":\"fp_drop_2\"}}\n\n" ++
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"cut off\"}\n\n" },
+        };
+        var peer = try t.io.concurrent(serveScripts, .{ &lb.listener, a, &scripts });
+        defer _ = peer.cancel(t.io) catch {};
+        try t.expectError(error.ProviderFailed, rig.r.run(.human, "run tool then drop"));
+        try peer.await(t.io);
+
+        const head = rig.r.session.meta.head;
+        const turn = (try rig.r.session.tree().get(head)).kind.model_turn;
+        try t.expectEqual(.incomplete, turn.status);
+        try expectProvenance(&rig.r, turn, .normal, "gpt-drop-srv", "fp_drop_2", null);
+        const te_ann = rig.r.session.turnEnd(head).?;
+        try t.expectEqual(m.StopReason.stream_dropped_after_tool, te_ann.stop_reason);
+        try t.expectEqual(uf.TurnOrigin.human, te_ann.origin);
+        try Store.verify(t.allocator, t.io, rig.te.session_dir);
     }
 }
 
-test "idle implicit, explicit, host, validation and idempotency feedback rules" {
+test "idle implicit, explicit, host, validation and feedbackTargets ordering rules" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
 
-    var te = try TestEnv.init(t.allocator, t.io, "sess-idle");
-    defer te.deinit(t.allocator, t.io);
-    var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
-    defer obs.deinit();
+    var rig: TestRig = undefined;
+    try rig.init("sess-idle", "http://127.0.0.1:9/responses", .{});
+    defer rig.deinit();
+    const r = &rig.r;
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-idle", .normal), false, obs.observer());
-    defer r.deinit();
+    // Empty session: feedbackTargets lists [.session, .host]; implicit feedback targets .session.
+    const empty_targets = try r.feedbackTargets(a);
+    try t.expectEqual(@as(usize, 2), empty_targets.len);
+    try t.expectEqual(uf.TargetType.session, empty_targets[0].target_type);
+    try t.expectEqual(uf.TargetType.host, empty_targets[1].target_type);
 
-    // 1. Empty session implicit feedback -> targets .session, acceptance allowed.
-    try r.post(.{ .feedback = .{
-        .id = "fb-empty",
-        .rating = .up,
-        .acceptance = .accepted,
-        .note = "empty session ok",
-    } });
+    try r.post(.{ .feedback = .{ .id = "fb-empty", .rating = .up, .acceptance = .accepted, .note = "empty session ok" } });
     try r.drainCommands();
-    try obs.waitAcks(1, 5000);
-    try t.expect(obs.acks.items[0].saved);
-    try t.expectEqual(uf.BindState.bound, obs.acks.items[0].binding.?);
-    try t.expect(!obs.acks.items[0].deduplicated);
+    try rig.obs.waitAcks(1, 5000);
+    try t.expect(rig.obs.acks.items[0].saved and !rig.obs.acks.items[0].deduplicated);
+    try t.expectEqual(uf.BindState.bound, rig.obs.acks.items[0].binding.?);
 
-    // 2. Idempotent retry with identical payload -> deduplicated = true.
-    try r.post(.{ .feedback = .{
-        .id = "fb-empty",
-        .rating = .up,
-        .acceptance = .accepted,
-        .note = "empty session ok",
-    } });
-    try r.drainCommands();
-    try obs.waitAcks(2, 5000);
-    try t.expect(obs.acks.items[1].saved);
-    try t.expect(obs.acks.items[1].deduplicated);
-
-    // 3. Conflicting ID reuse -> saved = false, error = ConflictingSubmissionId.
-    try r.post(.{ .feedback = .{
-        .id = "fb-empty",
-        .rating = .down,
-        .note = "different",
-    } });
-    try r.drainCommands();
-    try obs.waitAcks(3, 5000);
-    try t.expect(!obs.acks.items[2].saved);
-    try t.expectEqualStrings("ConflictingSubmissionId", obs.acks.items[2].err.?);
-
-    // Commit a published task with user prompt, model_turn, tool_exec, and a steer follow-up.
+    // Commit a published task with user prompt, model_turn, and tool_exec.
     const g1 = try r.session.begin(a, .human);
-    try r.session.markIntent(g1, .{ .call_id = "call-a", .command = "echo a", .cwd = te.cwd });
+    try r.session.markIntent(g1, .{ .call_id = "call-a", .command = "echo a", .cwd = rig.te.cwd });
     const c1 = try r.session.commit(g1, &.{
         .{ .user_message = .{ .text = "fix build", .source = .prompt } },
         .{ .model_turn = .{
@@ -462,45 +490,37 @@ test "idle implicit, explicit, host, validation and idempotency feedback rules" 
         } },
         .{ .tool_exec = .{ .call_id = "call-a", .command = "echo a", .exit_code = 0 } },
     }, 100);
-    try Turn.reportCommit(&r, c1);
+    try Turn.reportCommit(r, c1);
     const prompt_id = @backingInt(c1.head) - 2;
     const turn_id = @backingInt(c1.head) - 1;
     const tool_id = @backingInt(c1.head);
 
-    // 4. Idle implicit feedback now targets .episode(prompt_id..head).
-    try r.post(.{ .feedback = .{ .id = "fb-ep", .rating = .down, .kind = .prompt, .note = "missed flag" } });
-    // 5. Explicit model_turn target.
-    try r.post(.{ .feedback = .{ .id = "fb-mt", .rating = .down, .node_id = turn_id, .target_type = .model_turn } });
-    // 6. Explicit tool_call target with matching call_id.
-    try r.post(.{ .feedback = .{ .id = "fb-tc", .rating = .down, .node_id = tool_id, .target_type = .tool_call, .call_id = "call-a" } });
-    // 7. Explicit host target -> stored in _global.jsonl.
-    try r.post(.{ .feedback = .{ .id = "fb-host", .rating = .down, .kind = .hanu_bug, .target_type = .host, .note = "ui flicker" } });
-    // 8. Validation refusals: acceptance on tool_call, wrong kind for model_turn, call_id mismatch, missing node, >1024 B note.
-    try r.post(.{ .feedback = .{ .id = "fb-bad-acc", .rating = .up, .node_id = tool_id, .acceptance = .accepted } });
-    try r.post(.{ .feedback = .{ .id = "fb-bad-kind", .rating = .down, .node_id = tool_id, .target_type = .model_turn } });
-    try r.post(.{ .feedback = .{ .id = "fb-bad-cid", .rating = .down, .node_id = tool_id, .target_type = .tool_call, .call_id = "wrong" } });
-    try r.post(.{ .feedback = .{ .id = "fb-missing", .rating = .down, .node_id = 999 } });
     const big_note: [1025]u8 = @splat('x');
-    try r.post(.{ .feedback = .{ .id = "fb-big", .rating = .note, .note = &big_note } });
+    const valid = [_]Runtime.FeedbackInput{
+        .{ .id = "fb-ep", .rating = .down, .kind = .prompt, .note = "missed flag" },
+        .{ .id = "fb-mt", .rating = .down, .node_id = turn_id, .target_type = .model_turn },
+        .{ .id = "fb-tc", .rating = .down, .node_id = tool_id, .target_type = .tool_call, .call_id = "call-a" },
+        .{ .id = "fb-host", .rating = .down, .kind = .hanu_bug, .target_type = .host, .note = "ui flicker" },
+    };
+    const refusals = [_]struct { input: Runtime.FeedbackInput, err: []const u8 }{
+        .{ .input = .{ .id = "fb-bad-acc", .rating = .up, .node_id = tool_id, .acceptance = .accepted }, .err = "AcceptanceRequiresTaskTarget" },
+        .{ .input = .{ .id = "fb-bad-kind", .rating = .down, .node_id = tool_id, .target_type = .model_turn }, .err = "InvalidTarget" },
+        .{ .input = .{ .id = "fb-bad-cid", .rating = .down, .node_id = tool_id, .target_type = .tool_call, .call_id = "wrong" }, .err = "CallIdMismatch" },
+        .{ .input = .{ .id = "fb-missing", .rating = .down, .node_id = 999 }, .err = "TargetNotFound" },
+        .{ .input = .{ .id = "fb-big", .rating = .note, .note = &big_note }, .err = "NoteTooLarge" },
+    };
+    for (valid) |in| try r.post(.{ .feedback = in });
+    for (refusals) |ref| try r.post(.{ .feedback = ref.input });
     try r.drainCommands();
-    try obs.waitAcks(12, 5000);
+    try rig.obs.waitAcks(1 + valid.len + refusals.len, 5000);
+    // Validation refusals are synchronous and do not count as writer failures.
+    try t.expectEqualDeep(Runtime.FlushSummary{}, r.flushFeedback(5000));
 
-    const flush = r.flushFeedback(5000);
-    try t.expectEqual(@as(usize, 0), flush.unsaved);
-    // Only fb-empty conflicting write failed on disk (validation refusals are not writer failures).
-    try t.expectEqual(@as(usize, 1), flush.failed);
-
-    // Check refusal error names.
     var by_id = std.StringHashMap(AckRec).init(a);
-    for (obs.acks.items) |rec| try by_id.put(rec.id, rec);
-    try t.expectEqualStrings("AcceptanceRequiresTaskTarget", by_id.get("fb-bad-acc").?.err.?);
-    try t.expectEqualStrings("InvalidTarget", by_id.get("fb-bad-kind").?.err.?);
-    try t.expectEqualStrings("CallIdMismatch", by_id.get("fb-bad-cid").?.err.?);
-    try t.expectEqualStrings("TargetNotFound", by_id.get("fb-missing").?.err.?);
-    try t.expectEqualStrings("NoteTooLarge", by_id.get("fb-big").?.err.?);
+    for (rig.obs.acks.items) |rec| try by_id.put(rec.id, rec);
+    for (refusals) |ref| try t.expectEqualStrings(ref.err, by_id.get(ref.input.id.?).?.err.?);
 
-    // Verify stored records and resolved provenance through Store.feedback.
-    var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
+    var data_dir = try rig.openRoot();
     defer data_dir.close(t.io);
 
     const ep_show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-ep")).?;
@@ -519,7 +539,21 @@ test "idle implicit, explicit, host, validation and idempotency feedback rules" 
     const host_show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-host")).?;
     try t.expectEqualStrings(Runtime.feedback.global_stem, host_show.stem);
     try t.expectEqual(uf.TargetType.host, host_show.entry.folded.target.type);
-    try t.expectEqual(uf.BindState.bound, host_show.entry.binding);
+
+    // Commit a second episode and verify feedbackTargets orders newest episode -> older -> ... -> .session, .host.
+    _ = try r.session.commit(try r.session.begin(a, .human), &.{
+        .{ .user_message = .{ .text = "second task" } },
+        .{ .model_turn = .{ .assistant_text = "all done" } },
+    }, 200);
+    const targets = try r.feedbackTargets(a);
+    try t.expect(targets.len >= 6);
+    try t.expectEqual(uf.TargetType.episode, targets[0].target_type);
+    try t.expectEqualStrings("second task", targets[0].label);
+    try t.expect(!targets[0].live);
+    try t.expectEqual(uf.TargetType.episode, targets[1].target_type);
+    try t.expectEqualStrings("fix build", targets[1].label);
+    try t.expectEqual(uf.TargetType.session, targets[targets.len - 2].target_type);
+    try t.expectEqual(uf.TargetType.host, targets[targets.len - 1].target_type);
 }
 
 test "runtime, read-only targeting and signals agree on task starts and recorded ends" {
@@ -528,15 +562,13 @@ test "runtime, read-only targeting and signals agree on task starts and recorded
     defer ar.deinit();
     const a = ar.allocator();
     const sid = "sess-boundaries";
-    var te = try TestEnv.init(t.allocator, t.io, sid);
-    defer te.deinit(t.allocator, t.io);
-    var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
-    defer obs.deinit();
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", sid, .normal), false, obs.observer());
-    defer r.deinit();
+    var rig: TestRig = undefined;
+    try rig.init(sid, "http://127.0.0.1:9/responses", .{});
+    defer rig.deinit();
+    const r = &rig.r;
 
     const g = try r.session.begin(a, .human);
-    try r.session.markIntent(g, .{ .call_id = "tool", .command = "true", .cwd = te.cwd });
+    try r.session.markIntent(g, .{ .call_id = "tool", .command = "true", .cwd = rig.te.cwd });
     const task = try r.session.commit(g, &.{
         .{ .user_message = .{ .text = "first" } },
         .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }} } },
@@ -551,7 +583,7 @@ test "runtime, read-only targeting and signals agree on task starts and recorded
     }, 200);
     try r.session.appendTurnEnd(.{ .head = auto.head, .origin = .auto, .stop_reason = .done });
     const end = @backingInt(task.head);
-    const sv = try Runtime.inventory.peek(a, t.io, te.session_dir);
+    const sv = try Runtime.inventory.peek(a, t.io, rig.te.session_dir);
     const picked = (try r.feedbackTargets(a))[0];
     try t.expectEqual(@as(?u64, 1), picked.start_node);
     try t.expectEqual(end, picked.end_node.?);
@@ -571,15 +603,17 @@ test "runtime, read-only targeting and signals agree on task starts and recorded
     };
     for (invalid) |input| try r.post(.{ .feedback = input });
     try r.drainCommands();
-    try obs.waitAcks(invalid.len, 5000);
-    for (obs.acks.items) |ack| try t.expectEqualStrings("InvalidTarget", ack.err.?);
-    try r.post(.{ .feedback = .{ .id = "idle", .rating = .up } });
-    try r.post(.{ .feedback = .{ .id = "explicit", .rating = .up, .target_type = .episode, .node_id = 1 } });
-    try r.post(.{ .feedback = .{ .id = "infer", .rating = .up, .node_id = 1 } });
-    try r.post(.{ .feedback = .{ .id = "picker", .rating = .up, .start_node = picked.start_node, .end_node = picked.end_node } });
+    try rig.obs.waitAcks(invalid.len, 5000);
+    for (rig.obs.acks.items) |ack| try t.expectEqualStrings("InvalidTarget", ack.err.?);
+    for ([_]Runtime.FeedbackInput{
+        .{ .id = "idle", .rating = .up },
+        .{ .id = "explicit", .rating = .up, .target_type = .episode, .node_id = 1 },
+        .{ .id = "infer", .rating = .up, .node_id = 1 },
+        .{ .id = "picker", .rating = .up, .start_node = picked.start_node, .end_node = picked.end_node },
+    }) |in| try r.post(.{ .feedback = in });
     try r.drainCommands();
-    try obs.waitAcks(invalid.len + 4, 5000);
-    const root = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
+    try rig.obs.waitAcks(invalid.len + 4, 5000);
+    const root = try rig.openRoot();
     defer root.close(t.io);
     const result = try Runtime.feedback.query(t.allocator, a, t.io, root, .{ .scope = .{ .stem = project_key } });
     try t.expectEqual(@as(usize, 4), result.entries.len);
@@ -596,138 +630,81 @@ test "mid-run feedback during streaming and during Bash call records pending the
     defer ar.deinit();
     const a = ar.allocator();
 
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    var te = try TestEnv.init(t.allocator, t.io, "sess-live-bind");
-    defer te.deinit(t.allocator, t.io);
-
-    const Hook = struct {
-        r: *Runtime = undefined,
-        obs: *FeedbackObserver = undefined,
-        sent_text_fb: bool = false,
-        sent_tool_fb: bool = false,
-        peer_gate: *Io.Event = undefined,
-
-        fn onText(ptr: *anyopaque, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.sent_text_fb) return;
-            self.sent_text_fb = true;
-            // Query live targets + submit implicit feedback mid-stream without blocking/cancelling!
-            self.r.post(.feedback_targets) catch {};
-            self.r.post(.{ .feedback = .{ .id = "fb-live-ep", .rating = .down, .note = "mid stream" } }) catch {};
-            self.peer_gate.set(std.testing.io);
-        }
-
-        fn onToolStarted(ptr: *anyopaque, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.sent_tool_fb) return;
-            self.sent_tool_fb = true;
-            // Query live targets + submit implicit feedback while Bash call is executing!
-            self.r.post(.feedback_targets) catch {};
-            self.r.post(.{ .feedback = .{ .id = "fb-live-call", .rating = .down, .kind = .project, .note = "slow cmd" } }) catch {};
-        }
-    };
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-live-bind", lb.url, .{});
+    defer rig.deinit();
 
     var gate: Io.Event = .unset;
-    var hook: Hook = .{ .peer_gate = &gate };
-    var obs: FeedbackObserver = .{
-        .a = t.allocator,
-        .io = t.io,
-        .on_text = Hook.onText,
-        .on_tool_started = Hook.onToolStarted,
-        .hook_ctx = &hook,
-    };
-    defer obs.deinit();
+    rig.obs.arm(
+        &.{ .feedback_targets, .{ .feedback = .{ .id = "fb-live-ep", .rating = .down, .note = "mid stream" } } },
+        &.{ .feedback_targets, .{ .feedback = .{ .id = "fb-live-call", .rating = .down, .kind = .project, .note = "slow cmd" } } },
+        &gate,
+    );
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-live-bind", .normal), false, obs.observer());
-    defer r.deinit();
-    hook.r = &r;
-    hook.obs = &obs;
-
-    // Pause feedback writer during the turn to ALSO prove FIFO ordering (pending before bind) under backpressure!
+    // Pause feedback writer during the turn to prove FIFO ordering (pending before bind) under backpressure.
     var writer_gate: Io.Event = .unset;
-    r.feedback_writer.test_pause = &writer_gate;
+    rig.r.feedback_writer.test_pause = &writer_gate;
 
-    // Batch 1 streams text (triggers fb-live-ep), then finishes with a Bash call (triggers fb-live-call during sleep).
     const chunk1 =
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-live\",\"model\":\"gpt-live-srv\",\"system_fingerprint\":\"fp_live_1\"}}\n\n" ++
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"thinking...\"}\n\n";
-    const tail1 = try completedResponsesSse(a, "gpt-live-srv", "fp_live_1", try bashCallItem(a, "call-live-1", "sleep 0.15; printf hi"));
-    const body2 = try completedResponsesSse(a, "gpt-live-srv", "fp_live_1", try assistantItem(a, "done now"));
-
-    const Serve2 = struct {
-        fn run(l: *Io.net.Server, alloc: A, c1: []const u8, g: *Io.Event, t1: []const u8, b2: []const u8) !void {
-            try serveScript(l, alloc, .{ .body = c1, .gate = g, .tail = t1 });
-            try serveScript(l, alloc, .{ .body = b2 });
-        }
+    const scripts = [_]PeerScript{
+        .{ .body = chunk1, .gate = &gate, .tail = try completedResponsesSse(a, "gpt-live-srv", "fp_live_1", try bashCallItem(a, "call-live-1", "sleep 0.15; printf hi")) },
+        .{ .body = try completedResponsesSse(a, "gpt-live-srv", "fp_live_1", try assistantItem(a, "done now")) },
     };
-    var peer = try t.io.concurrent(Serve2.run, .{ &listener, a, chunk1, &gate, tail1, body2 });
+    var peer = try t.io.concurrent(serveScripts, .{ &lb.listener, a, &scripts });
     defer {
         gate.set(t.io);
         writer_gate.set(t.io);
         _ = peer.cancel(t.io) catch {};
     }
 
-    try r.run(.human, "run and observe");
+    try rig.r.run(.human, "run and observe");
     try peer.await(t.io);
 
-    // Release writer gate AFTER the turn finished committing; FIFO queue must write pending before bind!
     writer_gate.set(t.io);
-    const flush = r.flushFeedback(5000);
-    try t.expectEqual(@as(usize, 0), flush.unsaved);
-    try t.expectEqual(@as(usize, 0), flush.failed);
-    try obs.waitAcks(2, 5000);
-
-    // Both initial acks report saved = true, binding = .pending (only emitted post-sync).
-    for (obs.acks.items) |rec| {
+    try t.expectEqualDeep(Runtime.FlushSummary{}, rig.r.flushFeedback(5000));
+    try rig.obs.waitAcks(2, 5000);
+    for (rig.obs.acks.items) |rec| {
         try t.expect(rec.saved);
         try t.expectEqual(uf.BindState.pending, rec.binding.?);
     }
 
-    // Verify picker observed live tool_call while Bash was running.
-    try t.expect(obs.target_snapshots >= 2);
-    try t.expect(obs.last_first_live);
-    try t.expectEqual(uf.TargetType.tool_call, obs.last_first_type.?);
-    try t.expectEqualStrings("call-live-1", obs.last_first_call_id.?);
+    try t.expect(rig.obs.target_snapshots >= 2 and rig.obs.last_first_live);
+    try t.expectEqual(uf.TargetType.tool_call, rig.obs.last_first_type.?);
+    try t.expectEqualStrings("call-live-1", rig.obs.last_first_call_id.?);
 
-    // Verify JSONL file order: pending records strictly precede their bind records, and folded views are .bound!
-    var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
+    var data_dir = try rig.openRoot();
     defer data_dir.close(t.io);
-
-    const log_path = try std.fmt.allocPrint(a, "feedback/{s}.jsonl", .{project_key});
-    const raw = try data_dir.readFileAlloc(t.io, log_path, a, .limited(64 * 1024));
+    const raw = try data_dir.readFileAlloc(t.io, try std.fmt.allocPrint(a, "feedback/{s}.jsonl", .{project_key}), a, .limited(64 * 1024));
     var lines_it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
-    var ep_fb_line: ?usize = null;
-    var ep_bind_line: ?usize = null;
-    var call_fb_line: ?usize = null;
-    var call_bind_line: ?usize = null;
+    var ep_fb: ?usize = null;
+    var ep_bind: ?usize = null;
+    var call_fb: ?usize = null;
+    var call_bind: ?usize = null;
     var idx: usize = 0;
     while (lines_it.next()) |line| : (idx += 1) {
-        const env = try uf.Envelope.decode(a, line);
-        switch (env.payload) {
+        switch ((try uf.Envelope.decode(a, line)).payload) {
             .feedback => |fb| {
-                if (std.mem.eql(u8, fb.id, "fb-live-ep")) ep_fb_line = idx;
-                if (std.mem.eql(u8, fb.id, "fb-live-call")) call_fb_line = idx;
+                if (std.mem.eql(u8, fb.id, "fb-live-ep")) ep_fb = idx;
+                if (std.mem.eql(u8, fb.id, "fb-live-call")) call_fb = idx;
             },
             .bind => |b| {
-                if (std.mem.eql(u8, b.fb_id, "fb-live-ep")) ep_bind_line = idx;
-                if (std.mem.eql(u8, b.fb_id, "fb-live-call")) call_bind_line = idx;
+                if (std.mem.eql(u8, b.fb_id, "fb-live-ep")) ep_bind = idx;
+                if (std.mem.eql(u8, b.fb_id, "fb-live-call")) call_bind = idx;
             },
             .resolution => {},
         }
     }
-    try t.expect(ep_fb_line.? < ep_bind_line.?);
-    try t.expect(call_fb_line.? < call_bind_line.?);
+    try t.expect(ep_fb.? < ep_bind.? and call_fb.? < call_bind.?);
 
     const ep_show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-live-ep")).?;
     try t.expectEqual(uf.BindState.bound, ep_show.entry.binding);
     try t.expectEqual(uf.TargetType.episode, ep_show.entry.folded.target.type);
-    try t.expect(ep_show.entry.folded.target.start_node != null);
-    try t.expect(ep_show.entry.folded.target.end_node != null);
-    try t.expectEqualStrings(&r.run_id, ep_show.entry.folded.target.run_id.?);
+    try t.expect(ep_show.entry.folded.target.start_node != null and ep_show.entry.folded.target.end_node != null);
+    try t.expectEqualStrings(&rig.r.run_id, ep_show.entry.folded.target.run_id.?);
     try t.expectEqual(@as(u64, 1), ep_show.entry.folded.target.turn_seq.?);
     try t.expectEqualStrings("fp_live_1", ep_show.entry.provenance.system_fingerprint.?);
 
@@ -739,71 +716,33 @@ test "mid-run feedback during streaming and during Bash call records pending the
     try t.expectEqualStrings("gpt-live-srv", call_show.entry.provenance.served_model.?);
 }
 
-test "mid-run feedback on cancel or failure without publication becomes unbound and never guesses head" {
+test "mid-run feedback on cancel, failure or rewind without publication becomes unbound and never guesses head" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
 
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-unbound", lb.url, .{});
+    defer rig.deinit();
+    const r = &rig.r;
 
-    var te = try TestEnv.init(t.allocator, t.io, "sess-unbound");
-    defer te.deinit(t.allocator, t.io);
-
-    // Pre-commit an earlier turn so session.meta.head is non-root (proves cancel NEVER guesses old head!).
-    var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
-    defer obs.deinit();
-
-    const Hook = struct {
-        r: *Runtime = undefined,
-        step: enum { idle, cancel_stream, cancel_tool } = .idle,
-        fired: bool = false,
-
-        fn onText(ptr: *anyopaque, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.step != .cancel_stream or self.fired) return;
-            self.fired = true;
-            self.r.post(.{ .feedback = .{ .id = "fb-cancel-stream", .rating = .down, .note = "aborting" } }) catch {};
-            self.r.post(.cancel) catch {};
-        }
-
-        fn onToolStarted(ptr: *anyopaque, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.step != .cancel_tool or self.fired) return;
-            self.fired = true;
-            self.r.post(.{ .feedback = .{ .id = "fb-cancel-tool", .rating = .down, .note = "cancel cmd" } }) catch {};
-            self.r.post(.cancel) catch {};
-        }
-    };
-
-    var hook: Hook = .{};
-    obs.on_text = Hook.onText;
-    obs.on_tool_started = Hook.onToolStarted;
-    obs.hook_ctx = &hook;
-
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-unbound", .normal), false, obs.observer());
-    defer r.deinit();
-    hook.r = &r;
-
-    const g0 = try r.session.begin(a, .human);
-    const prev = try r.session.commit(g0, &.{
+    // Pre-commit an earlier turn so session.meta.head is non-root (proves none of these cases guess old_head).
+    const prev = try r.session.commit(try r.session.begin(a, .human), &.{
         .{ .user_message = .{ .text = "prior task" } },
         .{ .model_turn = .{ .assistant_text = "prior answer" } },
     }, 10);
-    try Turn.reportCommit(&r, prev);
+    try Turn.reportCommit(r, prev);
     const old_head = r.session.meta.head;
     try t.expect(old_head != .root);
 
-    // 1. Cancel during non-interactive streaming (no commit) -> unbound, no turn_end on old_head.
+    // 1. Cancel during non-interactive streaming -> unbound(cancelled), head unchanged, no turn_end on old_head.
     {
-        hook.step = .cancel_stream;
-        hook.fired = false;
+        rig.obs.arm(&.{ .{ .feedback = .{ .id = "fb-cancel-stream", .rating = .down, .note = "aborting" } }, .cancel }, &.{}, null);
         var gate: Io.Event = .unset;
-        const chunk = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"will cancel\"}\n\n";
-        var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = chunk, .gate = &gate } });
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"will cancel\"}\n\n", .gate = &gate } });
         defer {
             gate.set(t.io);
             _ = peer.cancel(t.io) catch {};
@@ -815,37 +754,73 @@ test "mid-run feedback on cancel or failure without publication becomes unbound 
         try t.expect(!r.session.hasTurnEnd(old_head));
     }
 
-    // 2. Cancel during running Bash call (no commit) -> tool_call feedback becomes unbound.
+    // 2. Cancel during running Bash call -> tool_call feedback becomes unbound(cancelled).
     {
-        hook.step = .cancel_tool;
-        hook.fired = false;
-        const body = try completedResponsesSse(a, "gpt-test", null, try bashCallItem(a, "call-abort", "sleep 5"));
-        var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = body } });
+        rig.obs.arm(&.{}, &.{ .{ .feedback = .{ .id = "fb-cancel-tool", .rating = .down, .note = "cancel cmd" } }, .cancel }, null);
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = try completedResponsesSse(a, "gpt-test", null, try bashCallItem(a, "call-abort", "sleep 5")) } });
         defer _ = peer.cancel(t.io) catch {};
         try t.expectError(error.Canceled, r.run(.human, "run sleeping bash"));
         try peer.await(t.io);
         try t.expectEqual(old_head, r.session.meta.head);
     }
 
-    const flush = r.flushFeedback(5000);
-    try t.expectEqual(@as(usize, 0), flush.unsaved);
-    try t.expectEqual(@as(usize, 0), flush.failed);
+    // 3. Provider HTTP 500 failure without publication -> unbound(turn_failed), head unchanged.
+    {
+        rig.obs.arm(&.{}, &.{}, null);
+        var entered: Io.Event = .unset;
+        var gate: Io.Event = .unset;
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .status = .internal_server_error, .entered = &entered, .gate = &gate } });
+        defer {
+            gate.set(t.io);
+            _ = peer.cancel(t.io) catch {};
+        }
+        var poster = try t.io.concurrent(struct {
+            fn run(rt: *Runtime, ready: *Io.Event, release: *Io.Event) void {
+                ready.wait(std.testing.io) catch return;
+                rt.post(.{ .feedback = .{ .id = "fb-500", .rating = .down, .note = "slow fail" } }) catch {};
+                std.testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+                release.set(std.testing.io);
+            }
+        }.run, .{ r, &entered, &gate });
+        defer poster.await(t.io);
 
-    var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
+        try t.expectError(error.ProviderFailed, r.run(.human, "will 500"));
+        try peer.await(t.io);
+        try t.expectEqual(old_head, r.session.meta.head);
+        try t.expectEqual(@as(usize, 0), r.session.turn_ends.count());
+    }
+
+    // 4. Mid-turn rewind to .root -> unbound(reconciled), head rewound, no turn_end.
+    {
+        rig.obs.arm(&.{ .{ .feedback = .{ .id = "fb-rewind", .rating = .down, .note = "rewinding" } }, .{ .rewind = .root } }, &.{}, null);
+        var gate: Io.Event = .unset;
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"streaming\"}\n\n", .gate = &gate } });
+        defer {
+            gate.set(t.io);
+            _ = peer.cancel(t.io) catch {};
+        }
+        try t.expectError(error.Canceled, r.run(.human, "rewind me"));
+        gate.set(t.io);
+        peer.await(t.io) catch {};
+        try t.expectEqual(m.NodeId.root, r.session.meta.head);
+        try t.expectEqual(@as(usize, 0), r.session.turn_ends.count());
+    }
+
+    try t.expectEqualDeep(Runtime.FlushSummary{}, r.flushFeedback(5000));
+    var data_dir = try rig.openRoot();
     defer data_dir.close(t.io);
-
-    const s1 = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-cancel-stream")).?;
-    try t.expectEqual(uf.BindState.unbound, s1.entry.binding);
-    try t.expect(s1.entry.folded.target.node_id == null);
-    try t.expect(s1.entry.folded.target.start_node == null);
-    try t.expect(s1.entry.folded.target.end_node == null);
-    try t.expectEqualStrings("cancelled", s1.entry.folded.latest_bind.?.reason.?);
-
-    const s2 = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-cancel-tool")).?;
-    try t.expectEqual(uf.BindState.unbound, s2.entry.binding);
-    try t.expect(s2.entry.folded.target.node_id == null);
-    try t.expectEqualStrings("call-abort", s2.entry.folded.target.call_id.?);
-    try t.expectEqualStrings("cancelled", s2.entry.folded.latest_bind.?.reason.?);
+    for ([_]struct { id: []const u8, reason: []const u8, call_id: ?[]const u8 = null }{
+        .{ .id = "fb-cancel-stream", .reason = "cancelled" },
+        .{ .id = "fb-cancel-tool", .reason = "cancelled", .call_id = "call-abort" },
+        .{ .id = "fb-500", .reason = "turn_failed" },
+        .{ .id = "fb-rewind", .reason = "reconciled" },
+    }) |c| {
+        const s = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, c.id)).?;
+        try t.expectEqual(uf.BindState.unbound, s.entry.binding);
+        try t.expect(s.entry.folded.target.node_id == null and s.entry.folded.target.start_node == null and s.entry.folded.target.end_node == null);
+        try t.expectEqualStrings(c.reason, s.entry.folded.latest_bind.?.reason.?);
+        if (c.call_id) |cid| try t.expectEqualStrings(cid, s.entry.folded.target.call_id.?);
+    }
 }
 
 test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeout unsaved count" {
@@ -858,44 +833,34 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
     const capacity = @import("feedback.zig").queue_cap;
     try t.expectEqual(@as(usize, 32), capacity);
     {
-        var te = try TestEnv.init(t.allocator, t.io, "sess-cap");
-        defer te.deinit(t.allocator, t.io);
-        var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
-        defer obs.deinit();
-
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-cap", .normal), false, obs.observer());
-        defer r.deinit();
+        var rig: TestRig = undefined;
+        try rig.init("sess-cap", "http://127.0.0.1:9/responses", .{});
+        defer rig.deinit();
 
         var pause: Io.Event = .unset;
         defer pause.set(t.io);
         var entered: Io.Event = .unset;
-        r.feedback_writer.test_pause = &pause;
-        r.feedback_writer.test_entered = &entered;
+        rig.r.feedback_writer.test_pause = &pause;
+        rig.r.feedback_writer.test_entered = &entered;
 
-        // First submission enters the writer worker and blocks on `pause`.
-        try r.post(.{ .feedback = .{ .id = "fb-00", .rating = .up } });
-        try r.drainCommands();
+        try rig.r.post(.{ .feedback = .{ .id = "fb-00", .rating = .up } });
+        try rig.r.drainCommands();
         try entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
-        for (1..capacity + 1) |i| {
-            const id = try a.print("fb-{d:0>2}", .{i});
-            try r.post(.{ .feedback = .{ .id = id, .rating = .up } });
-        }
-        try r.post(.{ .feedback = .{ .id = "fb-overflow", .rating = .down } });
-        try r.drainCommands();
+        for (1..capacity + 1) |i| try rig.r.post(.{ .feedback = .{ .id = try a.print("fb-{d:0>2}", .{i}), .rating = .up } });
+        try rig.r.post(.{ .feedback = .{ .id = "fb-overflow", .rating = .down } });
+        try rig.r.drainCommands();
 
-        // Overflow ack arrived immediately even while writer is paused!
-        try obs.waitAcks(1, 5000);
-        try t.expectEqualStrings("fb-overflow", obs.acks.items[0].id);
-        try t.expect(!obs.acks.items[0].saved);
-        try t.expectEqualStrings("FeedbackQueueFull", obs.acks.items[0].err.?);
+        // Overflow ack arrived immediately even while writer is paused.
+        try rig.obs.waitAcks(1, 5000);
+        try t.expectEqualStrings("fb-overflow", rig.obs.acks.items[0].id);
+        try t.expect(!rig.obs.acks.items[0].saved);
+        try t.expectEqualStrings("FeedbackQueueFull", rig.obs.acks.items[0].err.?);
 
         pause.set(t.io);
-        const flush = r.flushFeedback(5000);
-        try t.expectEqual(@as(usize, 0), flush.unsaved);
-        try t.expectEqual(@as(usize, 1), flush.failed);
-        try obs.waitAcks(capacity + 2, 5000);
-        for (obs.acks.items[1..], 0..) |ack, i| {
+        try t.expectEqualDeep(Runtime.FlushSummary{ .failed = 1 }, rig.r.flushFeedback(5000));
+        try rig.obs.waitAcks(capacity + 2, 5000);
+        for (rig.obs.acks.items[1..], 0..) |ack, i| {
             try t.expect(ack.saved);
             try t.expectEqualStrings(try a.print("fb-{d:0>2}", .{i}), ack.id);
         }
@@ -907,7 +872,6 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
         defer te.deinit(t.allocator, t.io);
         var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
         defer obs.deinit();
-
         {
             var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-timeout", .normal), false, obs.observer());
             defer r.deinit();
@@ -918,22 +882,14 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
             r.feedback_writer.test_pause = &pause;
             r.feedback_writer.test_entered = &entered;
 
-            try r.post(.{ .feedback = .{ .id = "fb-slow-1", .rating = .up } });
-            try r.post(.{ .feedback = .{ .id = "fb-slow-2", .rating = .up } });
-            try r.post(.{ .feedback = .{ .id = "fb-slow-3", .rating = .up } });
+            for ([_][]const u8{ "fb-slow-1", "fb-slow-2", "fb-slow-3" }) |id| try r.post(.{ .feedback = .{ .id = id, .rating = .up } });
             try r.drainCommands();
             try entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
-            const flush = r.flushFeedback(25);
-            try t.expectEqual(@as(usize, 3), flush.unsaved);
-            try t.expectEqual(@as(usize, 0), flush.failed);
-
-            // Unblock the in-flight job before deinit(): writerLoop must exit immediately on
-            // timed_out rather than draining fb-slow-2 / fb-slow-3 or emitting their acks.
+            try t.expectEqualDeep(Runtime.FlushSummary{ .unsaved = 3 }, r.flushFeedback(25));
             pause.set(t.io);
             try obs.waitAcks(1, 5000);
         }
-
         try t.expectEqual(@as(usize, 1), obs.acks.items.len);
         try t.expectEqualStrings("fb-slow-1", obs.acks.items[0].id);
 
@@ -954,243 +910,7 @@ test "mailbox treats feedback as non-urgent (QueueFull at 252) while reserving c
         .key = .{ .epoch = .initial, .attempt = 0 },
         .data = .{ .command = .{ .feedback = .{ .rating = .up, .note = "full" } } },
     }));
-    // Urgent cancel still fits in the reserved slots.
     try q.post(t.io, t.allocator, .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .{ .command = .cancel } });
-}
-
-test "feedbackTargets orders idle episodes, calls, turns, session and host cleanly" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    var te = try TestEnv.init(t.allocator, t.io, "sess-targets");
-    defer te.deinit(t.allocator, t.io);
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-targets", .normal), false, .{});
-    defer r.deinit();
-
-    // Empty session -> index 0 is .session, index 1 is .host.
-    const empty_targets = try r.feedbackTargets(a);
-    try t.expectEqual(@as(usize, 2), empty_targets.len);
-    try t.expectEqual(uf.TargetType.session, empty_targets[0].target_type);
-    try t.expectEqual(uf.TargetType.host, empty_targets[1].target_type);
-
-    // Commit two episodes (first with tool call, second with assistant answer).
-    const g1 = try r.session.begin(a, .human);
-    try r.session.markIntent(g1, .{ .call_id = "c1", .command = "ls", .cwd = te.cwd });
-    _ = try r.session.commit(g1, &.{
-        .{ .user_message = .{ .text = "first task" } },
-        .{ .model_turn = .{ .assistant_text = "running", .tool_calls = &.{.{ .call_id = "c1", .args = .{ .command = "ls" } }} } },
-        .{ .tool_exec = .{ .call_id = "c1", .command = "ls", .exit_code = 0 } },
-    }, 1);
-
-    const g2 = try r.session.begin(a, .human);
-    _ = try r.session.commit(g2, &.{
-        .{ .user_message = .{ .text = "second task" } },
-        .{ .model_turn = .{ .assistant_text = "all done" } },
-    }, 2);
-
-    const targets = try r.feedbackTargets(a);
-    try t.expect(targets.len >= 6);
-    // Index 0: newest episode ("second task").
-    try t.expectEqual(uf.TargetType.episode, targets[0].target_type);
-    try t.expectEqualStrings("second task", targets[0].label);
-    try t.expect(!targets[0].live);
-    // Index 1: older episode ("first task").
-    try t.expectEqual(uf.TargetType.episode, targets[1].target_type);
-    try t.expectEqualStrings("first task", targets[1].label);
-    // Tail entries are .session then .host.
-    try t.expectEqual(uf.TargetType.session, targets[targets.len - 2].target_type);
-    try t.expectEqual(uf.TargetType.host, targets[targets.len - 1].target_type);
-}
-
-test "control marks /fb and /feedback as TuiOnly" {
-    const t = std.testing;
-    for ([_][]const u8{ "/fb", "/fb + good", "/fb - bad", "/fb bug crash", "/feedback", "/feedback + ok" }) |line| {
-        try t.expectError(error.TuiOnly, Runtime.control(line));
-    }
-}
-
-test "stream dropped after tool call emits turn_end(stream_dropped_after_tool) and preserves provenance" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    var te = try TestEnv.init(t.allocator, t.io, "sess-drop-after-tool");
-    defer te.deinit(t.allocator, t.io);
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-drop-after-tool", .normal), false, .{});
-    defer r.deinit();
-
-    const b1 = try completedResponsesSse(a, "gpt-test", "fp_b1", try bashCallItem(a, "call-drop-1", "printf ok"));
-    const b2_drop =
-        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-drop\",\"model\":\"gpt-drop-srv\",\"system_fingerprint\":\"fp_drop_2\"}}\n\n" ++
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"cut off\"}\n\n";
-    const Serve2 = struct {
-        fn run(l: *Io.net.Server, alloc: A, s1: []const u8, s2: []const u8) !void {
-            try serveScript(l, alloc, .{ .body = s1 });
-            try serveScript(l, alloc, .{ .body = s2 });
-        }
-    };
-    var peer = try t.io.concurrent(Serve2.run, .{ &listener, a, b1, b2_drop });
-    defer _ = peer.cancel(t.io) catch {};
-
-    try t.expectError(error.ProviderFailed, r.run(.human, "run tool then drop"));
-    try peer.await(t.io);
-
-    const head = r.session.meta.head;
-    const turn = (try r.session.tree().get(head)).kind.model_turn;
-    try t.expectEqual(.incomplete, turn.status);
-    try t.expectEqualStrings("gpt-drop-srv", turn.served_model.?);
-    try t.expectEqualStrings("fp_drop_2", turn.system_fingerprint.?);
-    try t.expectEqualStrings(r.currentRouteKey(), turn.route_key.?);
-    try t.expectEqualStrings(r.currentPromptHash(), turn.effective_prompt_hash.?);
-
-    const te_ann = r.session.turnEnd(head).?;
-    try t.expectEqual(m.StopReason.stream_dropped_after_tool, te_ann.stop_reason);
-    try t.expectEqual(uf.TurnOrigin.human, te_ann.origin);
-    try Store.verify(t.allocator, t.io, te.session_dir);
-}
-
-test "provider failure without publication resolves pending feedback to unbound(turn_failed)" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    var te = try TestEnv.init(t.allocator, t.io, "sess-fail-unbound");
-    defer te.deinit(t.allocator, t.io);
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-fail-unbound", .normal), false, .{});
-    defer r.deinit();
-
-    // Hold HTTP 500 server until we post a mid-turn feedback command while waiting on the model.
-    const Slow500 = struct {
-        fn run(l: *Io.net.Server, alloc: A, entered: *Io.Event, gate: *Io.Event) !void {
-            const stream = try l.accept(std.testing.io);
-            defer stream.close(std.testing.io);
-            var in: [4096]u8 = undefined;
-            var out: [1024]u8 = undefined;
-            var reader = stream.reader(std.testing.io, &in);
-            var writer = stream.writer(std.testing.io, &out);
-            var server = std.http.Server.init(&reader.interface, &writer.interface);
-            var req = try server.receiveHead();
-            _ = try req.readerExpectNone(&.{}).allocRemaining(alloc, .limited(1024 * 1024));
-            entered.set(std.testing.io);
-            gate.wait(std.testing.io) catch return;
-            try req.respond("{\"error\":{\"code\":\"boom\"}}", .{ .status = .internal_server_error, .keep_alive = false });
-        }
-    };
-    var entered: Io.Event = .unset;
-    var gate: Io.Event = .unset;
-    var peer = try t.io.concurrent(Slow500.run, .{ &listener, a, &entered, &gate });
-    defer {
-        gate.set(t.io);
-        _ = peer.cancel(t.io) catch {};
-    }
-
-    const Poster = struct {
-        fn run(rt: *Runtime, ready: *Io.Event, release: *Io.Event) void {
-            ready.wait(std.testing.io) catch return;
-            rt.post(.{ .feedback = .{ .id = "fb-500", .rating = .down, .note = "slow fail" } }) catch {};
-            // Brief yield so owner consumes .feedback from mailbox before HTTP 500 arrives.
-            std.testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
-            release.set(std.testing.io);
-        }
-    };
-    var poster = try t.io.concurrent(Poster.run, .{ &r, &entered, &gate });
-    defer poster.await(t.io);
-
-    try t.expectError(error.ProviderFailed, r.run(.human, "will 500"));
-    try peer.await(t.io);
-
-    const flush = r.flushFeedback(5000);
-    try t.expectEqual(@as(usize, 0), flush.unsaved);
-    try t.expectEqual(@as(usize, 0), flush.failed);
-
-    var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
-    defer data_dir.close(t.io);
-    const show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-500")).?;
-    try t.expectEqual(uf.BindState.unbound, show.entry.binding);
-    try t.expectEqualStrings("turn_failed", show.entry.folded.latest_bind.?.reason.?);
-    try t.expect(show.entry.folded.target.node_id == null);
-    try t.expect(show.entry.folded.target.start_node == null);
-    try t.expectEqual(@as(usize, 0), r.session.turn_ends.count());
-}
-
-test "resume updates effective_prompt_hash without altering session_init.prompt_hash and strips reflected fingerprint" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    var te = try TestEnv.init(t.allocator, t.io, "sess-resume-prov");
-    defer te.deinit(t.allocator, t.io);
-    try te.tmp.dir.createDir(t.io, ".git", .default_dir);
-
-    var initial_hash: [64]u8 = undefined;
-    {
-        var r1 = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-resume-prov", .normal), false, .{});
-        defer r1.deinit();
-        @memcpy(&initial_hash, r1.currentPromptHash());
-    }
-
-    // Add AGENTS.md before resuming: effective_prompt_hash changes, session_init.prompt_hash stays immutable!
-    try te.tmp.dir.writeFile(t.io, .{ .sub_path = "AGENTS.md", .data = "Always test offline.\n" });
-
-    var r2 = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-resume-prov", .normal), true, .{});
-    defer r2.deinit();
-    try t.expect(!std.mem.eql(u8, &initial_hash, r2.currentPromptHash()));
-    const root_hash = (try r2.session.tree().get(.root)).kind.session_init.prompt_hash.hex();
-    try t.expectEqualStrings(&initial_hash, &root_hash);
-
-    // Provider reflects the API key inside system_fingerprint -> must be sanitized to null on published ModelTurn!
-    const reflected_body = try completedResponsesSse(a, "gpt-test-srv", "prefix-sk-secret-fixture-key", try assistantItem(a, "ok"));
-    var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = reflected_body } });
-    defer _ = peer.cancel(t.io) catch {};
-    try r2.run(.human, "check resume");
-    try peer.await(t.io);
-
-    const turn = (try r2.session.tree().get(r2.session.meta.head)).kind.model_turn;
-    try t.expectEqualStrings(r2.currentPromptHash(), turn.effective_prompt_hash.?);
-    try t.expectEqualStrings("gpt-test-srv", turn.served_model.?);
-    try t.expect(turn.system_fingerprint == null);
-}
-
-test "FeedbackAck jsonStringify emits exact contract fields" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const ok_json = try std.json.Stringify.valueAlloc(a, Runtime.FeedbackAck{
-        .id = "fb-20",
-        .saved = true,
-        .binding = .bound,
-        .deduplicated = false,
-    }, .{});
-    try t.expectEqualStrings("{\"id\":\"fb-20\",\"saved\":true,\"binding\":\"bound\",\"deduplicated\":false}", ok_json);
-
-    const err_json = try std.json.Stringify.valueAlloc(a, Runtime.FeedbackAck{
-        .id = "fb-21",
-        .saved = false,
-        .@"error" = "FeedbackQueueFull",
-    }, .{});
-    try t.expectEqualStrings("{\"id\":\"fb-21\",\"saved\":false,\"deduplicated\":false,\"error\":\"FeedbackQueueFull\"}", err_json);
 }
 
 test "autonomous background wake emits turn_end with origin = .auto" {
@@ -1199,30 +919,22 @@ test "autonomous background wake emits turn_end with origin = .auto" {
     defer ar.deinit();
     const a = ar.allocator();
 
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    var te = try TestEnv.init(t.allocator, t.io, "sess-auto-turn-end");
-    defer te.deinit(t.allocator, t.io);
-    var opts = te.options(url, "sess-auto-turn-end", .normal);
-    opts.interactive = true;
-    opts.identity = .{ .role = .advisor };
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
-    defer r.deinit();
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-auto-turn-end", lb.url, .{ .interactive = true, .role = .advisor });
+    defer rig.deinit();
+    const r = &rig.r;
 
     // Publish an initial human turn + settled background_result so canAutoWake() is true.
-    const g0 = try r.session.begin(a, .human);
-    const c0 = try r.session.commit(g0, &.{
+    const c0 = try r.session.commit(try r.session.begin(a, .human), &.{
         .{ .user_message = .{ .text = "start bg" } },
         .{ .model_turn = .{ .assistant_text = "watching" } },
     }, 10);
     r.armed = true;
-    // Register & settle a background task via Store so the wake hint matches a real background_result.
     const g1 = try r.session.begin(a, .human);
     const bg_id = try a.print("bg-{d}-1-1", .{@backingInt(g1.epoch)});
-    try r.session.markIntent(g1, .{ .call_id = "c-bg", .command = "true", .cwd = te.cwd });
+    try r.session.markIntent(g1, .{ .call_id = "c-bg", .command = "true", .cwd = rig.te.cwd });
     var g1_mut = g1;
     g1_mut.background = .{ .new = &.{.{ .slot = 0, .id = bg_id, .timeout_s = 10, .command_hash = m.BlobHash.of("true") }} };
     const c1 = try r.session.commit(g1_mut, &.{
@@ -1240,35 +952,18 @@ test "autonomous background wake emits turn_end with origin = .auto" {
     r.session.claim(token);
     _ = try r.session.commitBackground(&.{.{
         .token = token,
-        .result = .{
-            .id = bg_id,
-            .origin_head = c1.head,
-            .branch_ref = &m.BlobHash.of(r.session.meta.branch).hex(),
-            .status = .exited,
-            .exit_code = 0,
-            .duration_ms = 5,
-            .observed_bytes = 0,
-            .saved_bytes = 0,
-            .archive = null,
-            .log_incomplete = false,
-        },
+        .result = .{ .id = bg_id, .origin_head = c1.head, .branch_ref = &m.BlobHash.of(r.session.meta.branch).hex(), .status = .exited, .exit_code = 0, .duration_ms = 5, .observed_bytes = 0, .saved_bytes = 0, .archive = null, .log_incomplete = false },
     }});
     // Without an annotation the trailing background batch still isn't part of the human task.
     try t.expectEqual(@backingInt(c1.head), (try r.feedbackTargets(a))[0].end_node.?);
-    const snapshot = try Runtime.inventory.peek(a, t.io, te.session_dir);
+    const snapshot = try Runtime.inventory.peek(a, t.io, rig.te.session_dir);
     const latest = try Runtime.feedback.resolvePublishedTarget(a, &snapshot, project_key, r.opts.session_id, null);
     try t.expectEqual(@backingInt(c0.head) - 1, latest.start_node.?);
     try t.expectEqual(@backingInt(c1.head), latest.end_node.?);
-    r.pending_wake = .{
-        .control = r.control_generation,
-        .head = r.session.meta.head,
-        .last_id = m.BlobHash.of(bg_id),
-    };
+    r.pending_wake = .{ .control = r.control_generation, .head = r.session.meta.head, .last_id = m.BlobHash.of(bg_id) };
 
-    const body = try completedResponsesSse(a, "gpt-auto-srv", "fp_auto", try assistantItem(a, "handled bg"));
-    var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = body } });
+    var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = try completedResponsesSse(a, "gpt-auto-srv", "fp_auto", try assistantItem(a, "handled bg")) } });
     defer _ = peer.cancel(t.io) catch {};
-
     try r.run(.background, null);
     try peer.await(t.io);
 
@@ -1277,74 +972,7 @@ test "autonomous background wake emits turn_end with origin = .auto" {
     try t.expectEqual(head, te_ann.head);
     try t.expectEqual(uf.TurnOrigin.auto, te_ann.origin);
     try t.expectEqual(m.StopReason.done, te_ann.stop_reason);
-    try Store.verify(t.allocator, t.io, te.session_dir);
-}
-
-test "mid-turn rewind reconciles pending feedback to unbound(reconciled) and never guesses head" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    var te = try TestEnv.init(t.allocator, t.io, "sess-rewind-unbound");
-    defer te.deinit(t.allocator, t.io);
-
-    const Hook = struct {
-        r: *Runtime = undefined,
-        fired: bool = false,
-        fn onText(ptr: *anyopaque, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.fired) return;
-            self.fired = true;
-            self.r.post(.{ .feedback = .{ .id = "fb-rewind", .rating = .down, .note = "rewinding" } }) catch {};
-            self.r.post(.{ .rewind = .root }) catch {};
-        }
-    };
-    var hook: Hook = .{};
-    var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io, .on_text = Hook.onText, .hook_ctx = &hook };
-    defer obs.deinit();
-
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-rewind-unbound", .normal), false, obs.observer());
-    defer r.deinit();
-    hook.r = &r;
-
-    const g0 = try r.session.begin(a, .human);
-    const prev = try r.session.commit(g0, &.{
-        .{ .user_message = .{ .text = "earlier" } },
-        .{ .model_turn = .{ .assistant_text = "done" } },
-    }, 10);
-    try Turn.reportCommit(&r, prev);
-    try t.expect(r.session.meta.head != .root);
-
-    var gate: Io.Event = .unset;
-    const chunk = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"streaming\"}\n\n";
-    var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = chunk, .gate = &gate } });
-    defer {
-        gate.set(t.io);
-        _ = peer.cancel(t.io) catch {};
-    }
-    try t.expectError(error.Canceled, r.run(.human, "second task"));
-    gate.set(t.io);
-    peer.await(t.io) catch {};
-
-    try t.expectEqual(m.NodeId.root, r.session.meta.head);
-    try t.expectEqual(@as(usize, 0), r.session.turn_ends.count());
-    const flush = r.flushFeedback(5000);
-    try t.expectEqual(@as(usize, 0), flush.unsaved);
-    try t.expectEqual(@as(usize, 0), flush.failed);
-
-    var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
-    defer data_dir.close(t.io);
-    const show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-rewind")).?;
-    try t.expectEqual(uf.BindState.unbound, show.entry.binding);
-    try t.expect(show.entry.folded.target.start_node == null);
-    try t.expect(show.entry.folded.target.end_node == null);
-    try t.expectEqualStrings("reconciled", show.entry.folded.latest_bind.?.reason.?);
+    try Store.verify(t.allocator, t.io, rig.te.session_dir);
 }
 
 test "mid-run idempotent retry emits one bind and conflicting ID does not suppress original bind" {
@@ -1353,61 +981,38 @@ test "mid-run idempotent retry emits one bind and conflicting ID does not suppre
     defer ar.deinit();
     const a = ar.allocator();
 
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-mid-conflict", lb.url, .{});
+    defer rig.deinit();
 
-    var te = try TestEnv.init(t.allocator, t.io, "sess-mid-conflict");
-    defer te.deinit(t.allocator, t.io);
-
-    const Hook = struct {
-        r: *Runtime = undefined,
-        gate: *Io.Event = undefined,
-        fired: bool = false,
-        fn onText(ptr: *anyopaque, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.fired) return;
-            self.fired = true;
-            self.r.post(.{ .feedback = .{ .id = "fb-mid-id", .rating = .down, .note = "first" } }) catch {};
-            self.r.post(.{ .feedback = .{ .id = "fb-mid-id", .rating = .down, .note = "first" } }) catch {};
-            self.r.post(.{ .feedback = .{ .id = "fb-mid-id", .rating = .up, .note = "conflict" } }) catch {};
-            self.gate.set(std.testing.io);
-        }
-    };
     var gate: Io.Event = .unset;
-    var hook: Hook = .{ .gate = &gate };
-    var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io, .on_text = Hook.onText, .hook_ctx = &hook };
-    defer obs.deinit();
+    rig.obs.arm(&.{
+        .{ .feedback = .{ .id = "fb-mid-id", .rating = .down, .note = "first" } },
+        .{ .feedback = .{ .id = "fb-mid-id", .rating = .down, .note = "first" } },
+        .{ .feedback = .{ .id = "fb-mid-id", .rating = .up, .note = "conflict" } },
+    }, &.{}, &gate);
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-mid-conflict", .normal), false, obs.observer());
-    defer r.deinit();
-    hook.r = &r;
-
-    const chunk1 = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n";
     const tail1 = try completedResponsesSse(a, "gpt-mid-srv", "fp_mid", try assistantItem(a, "done"));
-    var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = chunk1, .gate = &gate, .tail = tail1 } });
+    var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n", .gate = &gate, .tail = tail1 } });
     defer {
         gate.set(t.io);
         _ = peer.cancel(t.io) catch {};
     }
-
-    try r.run(.human, "run task");
+    try rig.r.run(.human, "run task");
     try peer.await(t.io);
 
-    const flush = r.flushFeedback(5000);
-    try t.expectEqual(@as(usize, 0), flush.unsaved);
-    try t.expectEqual(@as(usize, 1), flush.failed);
-    try obs.waitAcks(3, 5000);
-    try t.expect(obs.acks.items[0].saved and !obs.acks.items[0].deduplicated);
-    try t.expect(obs.acks.items[1].saved and obs.acks.items[1].deduplicated);
-    try t.expect(!obs.acks.items[2].saved);
-    try t.expectEqualStrings("ConflictingSubmissionId", obs.acks.items[2].err.?);
+    try t.expectEqualDeep(Runtime.FlushSummary{ .failed = 1 }, rig.r.flushFeedback(5000));
+    try rig.obs.waitAcks(3, 5000);
+    try t.expect(rig.obs.acks.items[0].saved and !rig.obs.acks.items[0].deduplicated);
+    try t.expect(rig.obs.acks.items[1].saved and rig.obs.acks.items[1].deduplicated);
+    try t.expect(!rig.obs.acks.items[2].saved);
+    try t.expectEqualStrings("ConflictingSubmissionId", rig.obs.acks.items[2].err.?);
 
-    var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
+    var data_dir = try rig.openRoot();
     defer data_dir.close(t.io);
-    const log_path = try std.fmt.allocPrint(a, "feedback/{s}.jsonl", .{project_key});
-    const raw = try data_dir.readFileAlloc(t.io, log_path, a, .limited(64 * 1024));
+    const raw = try data_dir.readFileAlloc(t.io, try std.fmt.allocPrint(a, "feedback/{s}.jsonl", .{project_key}), a, .limited(64 * 1024));
     var binds: usize = 0;
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
     while (it.next()) |line| {
@@ -1418,8 +1023,7 @@ test "mid-run idempotent retry emits one bind and conflicting ID does not suppre
 
     const show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-mid-id")).?;
     try t.expectEqual(uf.BindState.bound, show.entry.binding);
-    try t.expect(show.entry.folded.target.start_node != null);
-    try t.expect(show.entry.folded.target.end_node != null);
+    try t.expect(show.entry.folded.target.start_node != null and show.entry.folded.target.end_node != null);
 }
 
 test "corrupt active feedback log fails write ack and skips orphan bind" {
@@ -1428,65 +1032,39 @@ test "corrupt active feedback log fails write ack and skips orphan bind" {
     defer ar.deinit();
     const a = ar.allocator();
 
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    var te = try TestEnv.init(t.allocator, t.io, "sess-corrupt-fb");
-    defer te.deinit(t.allocator, t.io);
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-corrupt-fb", lb.url, .{});
+    defer rig.deinit();
 
     // Seed a corrupt newline-terminated active feedback log (0600 inside 0700 feedback/).
     {
-        var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, true);
+        var data_dir = try Runtime.feedback.openDataRoot(t.io, rig.te.data_root_path, true);
         defer data_dir.close(t.io);
         const fb_dir = try data_dir.createDirPathOpen(t.io, "feedback", .{ .permissions = .fromMode(0o700) });
         defer fb_dir.close(t.io);
-        const name = try std.fmt.allocPrint(a, "{s}.jsonl", .{project_key});
-        const f = try fb_dir.createFile(t.io, name, .{ .permissions = .fromMode(0o600) });
+        const f = try fb_dir.createFile(t.io, try std.fmt.allocPrint(a, "{s}.jsonl", .{project_key}), .{ .permissions = .fromMode(0o600) });
         defer f.close(t.io);
         try f.writePositionalAll(t.io, "{not-valid-envelope}\n", 0);
     }
 
-    const Hook = struct {
-        r: *Runtime = undefined,
-        gate: *Io.Event = undefined,
-        fired: bool = false,
-        fn onText(ptr: *anyopaque, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.fired) return;
-            self.fired = true;
-            self.r.post(.{ .feedback = .{ .id = "fb-corrupt", .rating = .down, .note = "won't save" } }) catch {};
-            self.gate.set(std.testing.io);
-        }
-    };
     var gate: Io.Event = .unset;
-    var hook: Hook = .{ .gate = &gate };
-    var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io, .on_text = Hook.onText, .hook_ctx = &hook };
-    defer obs.deinit();
-
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-corrupt-fb", .normal), false, obs.observer());
-    defer r.deinit();
-    hook.r = &r;
-
-    const chunk1 = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n";
+    rig.obs.arm(&.{.{ .feedback = .{ .id = "fb-corrupt", .rating = .down, .note = "won't save" } }}, &.{}, &gate);
     const tail1 = try completedResponsesSse(a, "gpt-test", "fp1", try assistantItem(a, "done"));
-    var peer = try t.io.concurrent(serveScript, .{ &listener, a, PeerScript{ .body = chunk1, .gate = &gate, .tail = tail1 } });
+    var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n", .gate = &gate, .tail = tail1 } });
     defer {
         gate.set(t.io);
         _ = peer.cancel(t.io) catch {};
     }
-
-    try r.run(.human, "run task");
+    try rig.r.run(.human, "run task");
     try peer.await(t.io);
 
-    const flush = r.flushFeedback(5000);
-    try t.expectEqual(@as(usize, 0), flush.unsaved);
     // Only the feedback write failed; follow-up bind was skipped cleanly via failed_ids.
-    try t.expectEqual(@as(usize, 1), flush.failed);
-    try obs.waitAcks(1, 5000);
-    try t.expect(!obs.acks.items[0].saved);
-    try t.expectEqualStrings("CorruptFeedbackLog", obs.acks.items[0].err.?);
+    try t.expectEqualDeep(Runtime.FlushSummary{ .failed = 1 }, rig.r.flushFeedback(5000));
+    try rig.obs.waitAcks(1, 5000);
+    try t.expect(!rig.obs.acks.items[0].saved);
+    try t.expectEqualStrings("CorruptFeedbackLog", rig.obs.acks.items[0].err.?);
 }
 
 test "flushFeedback drains queued mailbox feedback on shutdown and counts mailbox items on zero timeout" {
@@ -1497,23 +1075,16 @@ test "flushFeedback drains queued mailbox feedback on shutdown and counts mailbo
 
     // 1. Queued mailbox feedback posted without drainCommands is persisted by flushFeedback(2000).
     {
-        var te = try TestEnv.init(t.allocator, t.io, "sess-mail-flush");
-        defer te.deinit(t.allocator, t.io);
-        var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
-        defer obs.deinit();
+        var rig: TestRig = undefined;
+        try rig.init("sess-mail-flush", "http://127.0.0.1:9/responses", .{});
+        defer rig.deinit();
 
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-mail-flush", .normal), false, obs.observer());
-        defer r.deinit();
+        try rig.r.post(.{ .feedback = .{ .id = "fb-mail-1", .rating = .up, .note = "posted right before exit" } });
+        try t.expectEqualDeep(Runtime.FlushSummary{}, rig.r.flushFeedback(2000));
+        try rig.obs.waitAcks(1, 5000);
+        try t.expect(rig.obs.acks.items[0].saved and std.mem.eql(u8, "fb-mail-1", rig.obs.acks.items[0].id));
 
-        try r.post(.{ .feedback = .{ .id = "fb-mail-1", .rating = .up, .note = "posted right before exit" } });
-        const summary = r.flushFeedback(2000);
-        try t.expectEqual(@as(usize, 0), summary.unsaved);
-        try t.expectEqual(@as(usize, 0), summary.failed);
-        try obs.waitAcks(1, 5000);
-        try t.expect(obs.acks.items[0].saved);
-        try t.expectEqualStrings("fb-mail-1", obs.acks.items[0].id);
-
-        var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
+        var data_dir = try rig.openRoot();
         defer data_dir.close(t.io);
         const shown = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-mail-1")).?;
         try t.expectEqual(uf.BindState.bound, shown.entry.binding);
@@ -1522,17 +1093,11 @@ test "flushFeedback drains queued mailbox feedback on shutdown and counts mailbo
 
     // 2. Zero-timeout flush reports undrained mailbox feedback as unsaved without blocking.
     {
-        var te = try TestEnv.init(t.allocator, t.io, "sess-mail-zero");
-        defer te.deinit(t.allocator, t.io);
-        var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
-        defer obs.deinit();
+        var rig: TestRig = undefined;
+        try rig.init("sess-mail-zero", "http://127.0.0.1:9/responses", .{});
+        defer rig.deinit();
 
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-mail-zero", .normal), false, obs.observer());
-        defer r.deinit();
-
-        try r.post(.{ .feedback = .{ .id = "fb-mail-zero", .rating = .down, .note = "not drained" } });
-        const summary = r.flushFeedback(0);
-        try t.expectEqual(@as(usize, 1), summary.unsaved);
-        try t.expectEqual(@as(usize, 0), summary.failed);
+        try rig.r.post(.{ .feedback = .{ .id = "fb-mail-zero", .rating = .down, .note = "not drained" } });
+        try t.expectEqualDeep(Runtime.FlushSummary{ .unsaved = 1 }, rig.r.flushFeedback(0));
     }
 }

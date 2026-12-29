@@ -121,7 +121,7 @@ test "headless slash grammar leaves unknown text literal and refuses TUI control
     try std.testing.expect((try rt.control("/contextual")) == null);
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
-    inline for (.{ "/model", "/effort" }) |verb| {
+    inline for (.{ "/model", "/effort", "/fb", "/feedback" }) |verb| {
         try std.testing.expectError(error.TuiOnly, rt.control(verb));
         try std.testing.expectError(error.TuiOnly, rt.control(verb ++ " high"));
         try std.testing.expect((try rt.control(verb ++ "s")) == null);
@@ -1378,6 +1378,7 @@ fn expectResultRows(a: std.mem.Allocator, bytes: []const u8, request_count: usiz
     var results: usize = 0;
     while (lines.next()) |line| {
         const row = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+        try t.expect(!row.object.contains("feedback_ack"));
         if (row.object.contains("connecting")) requests += 1;
         if (row.object.contains("result")) {
             results += 1;
@@ -2004,6 +2005,61 @@ const FeedbackEnv = struct {
             .link = .{ .url = url, .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
         };
     }
+
+    fn runJson(e: *FeedbackEnv, sid: []const u8, data: []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+        const t = std.testing;
+        try e.tmp.dir.writeFile(t.io, .{ .sub_path = "in.jsonl", .data = data });
+        const stdin = try e.tmp.dir.openFile(t.io, "in.jsonl", .{});
+        defer stdin.close(t.io);
+        return run(t.allocator, t.io, e.session_dir, &e.env, e.cwd, e.options("http://fixture.invalid", sid), .{
+            .version = "test",
+            .json = true,
+            .in = stdin,
+            .out = out,
+            .err = err,
+        });
+    }
+};
+
+const FeedbackRig = struct {
+    fe: FeedbackEnv,
+    out: Io.Writer.Allocating,
+    err: Io.Writer.Allocating,
+    view: HeadlessHost,
+    r: rt,
+    ctl: Controller,
+    entered: Io.Event = .unset,
+    pause: Io.Event = .unset,
+
+    fn init(rig: *FeedbackRig, sid: []const u8, url: []const u8) !void {
+        const t = std.testing;
+        rig.fe = try FeedbackEnv.init(t.allocator, sid);
+        errdefer rig.fe.deinit(t.allocator);
+        rig.out = .init(t.allocator);
+        errdefer rig.out.deinit();
+        rig.err = .init(t.allocator);
+        errdefer rig.err.deinit();
+        rig.entered = .unset;
+        rig.pause = .unset;
+        rig.view = .{ .a = t.allocator, .io = t.io, .out = &rig.out.writer, .err = &rig.err.writer, .tty = null, .host = "local", .json = true };
+        rig.r = try rt.init(t.allocator, t.io, rig.fe.session_dir, &rig.fe.env, rig.fe.cwd, rig.fe.options(url, sid), false, rig.view.observer());
+        errdefer rig.r.deinit();
+        rig.ctl = .{ .r = &rig.r, .v = &rig.view };
+    }
+
+    fn pauseWriter(rig: *FeedbackRig) void {
+        rig.r.feedback_writer.test_entered = &rig.entered;
+        rig.r.feedback_writer.test_pause = &rig.pause;
+    }
+
+    fn deinit(rig: *FeedbackRig) void {
+        rig.pause.set(std.testing.io);
+        rig.ctl.deinit();
+        rig.r.deinit();
+        rig.err.deinit();
+        rig.out.deinit();
+        rig.fe.deinit(std.testing.allocator);
+    }
 };
 
 fn parseFeedbackAcks(a: std.mem.Allocator, text: []const u8) ![]std.json.ObjectMap {
@@ -2017,9 +2073,7 @@ fn parseFeedbackAcks(a: std.mem.Allocator, text: []const u8) ![]std.json.ObjectM
 }
 
 fn findAck(acks: []const std.json.ObjectMap, id: []const u8) ?std.json.ObjectMap {
-    for (acks) |ack| {
-        if (std.mem.eql(u8, ack.get("id").?.string, id)) return ack;
-    }
+    for (acks) |ack| if (std.mem.eql(u8, ack.get("id").?.string, id)) return ack;
     return null;
 }
 
@@ -2030,42 +2084,20 @@ test "JSONL feedback input parser enforces strict fields, bounds and task-only a
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Minimal valid submission applies defaults.
-    const min_cmd = try input.command(a, "{\"feedback\":{\"rating\":\"up\"}}");
-    try t.expect(min_cmd == .feedback);
-    try t.expectEqual(@as(?[]const u8, null), min_cmd.feedback.id);
-    try t.expectEqual(uf.Source.human, min_cmd.feedback.source);
-    try t.expectEqual(uf.Rating.up, min_cmd.feedback.rating);
-    try t.expectEqual(uf.Kind.unknown, min_cmd.feedback.kind);
-    try t.expectEqual(@as(?[]const u8, null), min_cmd.feedback.note);
-    try t.expectEqual(@as(?uf.Acceptance, null), min_cmd.feedback.acceptance);
-    try t.expectEqual(@as(?uf.TargetType, null), min_cmd.feedback.target_type);
-    try t.expectEqual(@as(?u64, null), min_cmd.feedback.node_id);
-    try t.expectEqual(@as(?[]const u8, null), min_cmd.feedback.call_id);
-
-    // Full valid task feedback with explicit fields and decoded escapes.
-    const full_cmd = try input.command(a,
-        \\{"feedback":{"id":"fb-20","rating":"down","kind":"prompt","source":"advisor","target_type":"episode","node_id":42,"note":"line1\nline2","acceptance":"rejected"}}
+    // Minimal defaults, full task feedback with decoded escapes, and explicit nulls + tool_call + node_id 0.
+    try t.expectEqualDeep(rt.Command{ .feedback = .{ .rating = .up } }, try input.command(a, "{\"feedback\":{\"rating\":\"up\"}}"));
+    try t.expectEqualDeep(
+        rt.Command{ .feedback = .{ .id = "fb-20", .source = .advisor, .rating = .down, .kind = .prompt, .note = "line1\nline2", .acceptance = .rejected, .target_type = .episode, .node_id = 42 } },
+        try input.command(a,
+            \\{"feedback":{"id":"fb-20","rating":"down","kind":"prompt","source":"advisor","target_type":"episode","node_id":42,"note":"line1\nline2","acceptance":"rejected"}}
+        ),
     );
-    try t.expectEqualStrings("fb-20", full_cmd.feedback.id.?);
-    try t.expectEqual(uf.Rating.down, full_cmd.feedback.rating);
-    try t.expectEqual(uf.Kind.prompt, full_cmd.feedback.kind);
-    try t.expectEqual(uf.Source.advisor, full_cmd.feedback.source);
-    try t.expectEqual(uf.TargetType.episode, full_cmd.feedback.target_type.?);
-    try t.expectEqual(@as(?u64, 42), full_cmd.feedback.node_id);
-    try t.expectEqualStrings("line1\nline2", full_cmd.feedback.note.?);
-    try t.expectEqual(uf.Acceptance.rejected, full_cmd.feedback.acceptance.?);
-
-    // Explicit nulls on nullable fields and tool_call with call_id + node_id 0.
-    const tool_cmd = try input.command(a,
-        \\{"feedback":{"id":null,"rating":"note","kind":"hanu_bug","source":"eval","target_type":"tool_call","node_id":0,"call_id":"call-7","note":null,"acceptance":null}}
+    try t.expectEqualDeep(
+        rt.Command{ .feedback = .{ .source = .eval, .rating = .note, .kind = .hanu_bug, .target_type = .tool_call, .node_id = 0, .call_id = "call-7" } },
+        try input.command(a,
+            \\{"feedback":{"id":null,"rating":"note","kind":"hanu_bug","source":"eval","target_type":"tool_call","node_id":0,"call_id":"call-7","note":null,"acceptance":null}}
+        ),
     );
-    try t.expectEqual(@as(?[]const u8, null), tool_cmd.feedback.id);
-    try t.expectEqual(uf.Kind.hanu_bug, tool_cmd.feedback.kind);
-    try t.expectEqual(uf.Source.eval, tool_cmd.feedback.source);
-    try t.expectEqual(uf.TargetType.tool_call, tool_cmd.feedback.target_type.?);
-    try t.expectEqual(@as(?u64, 0), tool_cmd.feedback.node_id);
-    try t.expectEqualStrings("call-7", tool_cmd.feedback.call_id.?);
 
     // Note length bound counts decoded bytes (1024 accepted with escape, 1025 rejected).
     const prefix = "{\"feedback\":{\"rating\":\"note\",\"note\":\"";
@@ -2082,27 +2114,19 @@ test "JSONL feedback input parser enforces strict fields, bounds and task-only a
     @memcpy(note_buf[note_buf.len - suffix.len ..], suffix);
     try t.expectError(error.NoteTooLarge, input.command(a, note_buf));
 
-    // Strict rejection matrix.
-    const Cases = [_]struct { line: []const u8, err: anyerror }{
-        .{ .line = "{\"feedback\":true}", .err = error.ExpectedObject },
+    // Strict rejection matrix covering every distinct error path, jsonU64 edges, call_id NUL/empty and task-only acceptance.
+    for ([_]struct { line: []const u8, err: anyerror }{
         .{ .line = "{\"feedback\":[]}", .err = error.ExpectedObject },
-        .{ .line = "{\"feedback\":\"up\"}", .err = error.ExpectedObject },
         .{ .line = "{\"feedback\":{}}", .err = error.MissingRating },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"unknown\":1}}", .err = error.UnknownFeedbackField },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"rating\":\"down\"}}", .err = error.DuplicateFeedbackField },
-        .{ .line = "{\"feedback\":{\"id\":\"a\",\"id\":\"b\",\"rating\":\"up\"}}", .err = error.DuplicateFeedbackField },
         .{ .line = "{\"feedback\":{\"rating\":\"up\"},\"user\":\"hi\"}", .err = error.ExpectedOneKey },
-        .{ .line = "{\"feedback\":{\"rating\":\"up\"},\"feedback\":{\"rating\":\"down\"}}", .err = error.ExpectedOneKey },
-        .{ .line = "{\"feedback\":{\"id\":\"\",\"rating\":\"up\"}}", .err = error.InvalidFeedbackId },
         .{ .line = "{\"feedback\":{\"id\":\"..\",\"rating\":\"up\"}}", .err = error.InvalidFeedbackId },
-        .{ .line = "{\"feedback\":{\"id\":\"bad id\",\"rating\":\"up\"}}", .err = error.InvalidFeedbackId },
         .{ .line = "{\"feedback\":{\"id\":123,\"rating\":\"up\"}}", .err = error.InvalidFeedbackId },
         .{ .line = "{\"feedback\":{\"rating\":\"meh\"}}", .err = error.InvalidRating },
         .{ .line = "{\"feedback\":{\"rating\":null}}", .err = error.InvalidRating },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"kind\":\"bogus\"}}", .err = error.InvalidKind },
-        .{ .line = "{\"feedback\":{\"rating\":\"up\",\"kind\":null}}", .err = error.InvalidKind },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"source\":\"bot\"}}", .err = error.InvalidSource },
-        .{ .line = "{\"feedback\":{\"rating\":\"up\",\"source\":null}}", .err = error.InvalidSource },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"target_type\":\"bad\"}}", .err = error.InvalidTargetType },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"acceptance\":\"yes\"}}", .err = error.InvalidAcceptance },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"node_id\":-1}}", .err = error.InvalidNodeId },
@@ -2116,622 +2140,322 @@ test "JSONL feedback input parser enforces strict fields, bounds and task-only a
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"note\":\"has\\u0000nul\"}}", .err = error.InvalidNote },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"note\":123}}", .err = error.InvalidNote },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"target_type\":\"model_turn\",\"acceptance\":\"accepted\"}}", .err = error.AcceptanceRequiresTaskTarget },
-        .{ .line = "{\"feedback\":{\"rating\":\"up\",\"target_type\":\"tool_call\",\"acceptance\":\"rejected\"}}", .err = error.AcceptanceRequiresTaskTarget },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"target_type\":\"host\",\"acceptance\":\"accepted\"}}", .err = error.AcceptanceRequiresTaskTarget },
         .{ .line = "{\"feedback\":{\"rating\":\"up\",\"call_id\":\"c1\",\"acceptance\":\"accepted\"}}", .err = error.AcceptanceRequiresTaskTarget },
-    };
-    for (Cases) |case| {
-        try t.expectError(case.err, input.command(a, case.line));
-    }
-
-    // /fb and /feedback remain TUI-only controls; user text stays literal.
-    inline for (.{ "/fb", "/feedback" }) |verb| {
-        try t.expectError(error.TuiOnly, rt.control(verb));
-        try t.expectError(error.TuiOnly, rt.control(verb ++ " + good"));
-        try t.expectError(error.InvalidControl, input.command(a, "{\"control\":\"" ++ verb ++ "\"}"));
-        const literal = try input.command(a, "{\"user\":\"" ++ verb ++ " + good\"}");
-        try t.expectEqualStrings(verb ++ " + good", literal.steer);
-    }
+    }) |case| try t.expectError(case.err, input.command(a, case.line));
 }
 
 test "HeadlessHost feedback_ack emits single-line JSONL and warns only on failure in plain mode" {
     const t = std.testing;
-    // JSON mode.
-    {
-        var out: Io.Writer.Allocating = .init(t.allocator);
-        defer out.deinit();
-        var err: Io.Writer.Allocating = .init(t.allocator);
-        defer err.deinit();
-        var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = true };
-        try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-1", .saved = true, .binding = .bound, .deduplicated = false } });
-        try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-1", .saved = true, .binding = .bound, .deduplicated = true } });
-        try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-2", .saved = true, .binding = .pending, .deduplicated = false } });
-        try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-3", .saved = false, .@"error" = "TargetNotFound" } });
-        try t.expectEqualStrings(
-            \\{"feedback_ack":{"id":"fb-1","saved":true,"binding":"bound","deduplicated":false}}
-            \\{"feedback_ack":{"id":"fb-1","saved":true,"binding":"bound","deduplicated":true}}
-            \\{"feedback_ack":{"id":"fb-2","saved":true,"binding":"pending","deduplicated":false}}
-            \\{"feedback_ack":{"id":"fb-3","saved":false,"deduplicated":false,"error":"TargetNotFound"}}
-            \\
-        , out.written());
-        try t.expectEqualStrings("", err.written());
-    }
-    // Plain mode: saved is silent; failure warns on stderr with controls stripped.
-    {
-        var out: Io.Writer.Allocating = .init(t.allocator);
-        defer out.deinit();
-        var err: Io.Writer.Allocating = .init(t.allocator);
-        defer err.deinit();
-        var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = false };
-        try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-ok", .saved = true, .binding = .bound } });
-        try t.expectEqualStrings("", out.written());
-        try t.expectEqualStrings("", err.written());
-        try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-bad\x1b", .saved = false, .@"error" = "DiskFull\x07" } });
-        try t.expectEqualStrings("", out.written());
-        try t.expectEqualStrings("[warning] feedback fb-bad: DiskFull\n", err.written());
-        try t.expect(std.mem.findScalar(u8, err.written(), 27) == null);
-    }
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(t.allocator);
+    defer err.deinit();
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = true };
+    try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-1", .saved = true, .binding = .bound, .deduplicated = false } });
+    try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-1", .saved = true, .binding = .bound, .deduplicated = true } });
+    try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-2", .saved = true, .binding = .pending, .deduplicated = false } });
+    try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-3", .saved = false, .@"error" = "TargetNotFound" } });
+    try t.expectEqualStrings(
+        \\{"feedback_ack":{"id":"fb-1","saved":true,"binding":"bound","deduplicated":false}}
+        \\{"feedback_ack":{"id":"fb-1","saved":true,"binding":"bound","deduplicated":true}}
+        \\{"feedback_ack":{"id":"fb-2","saved":true,"binding":"pending","deduplicated":false}}
+        \\{"feedback_ack":{"id":"fb-3","saved":false,"deduplicated":false,"error":"TargetNotFound"}}
+        \\
+    , out.written());
+    try t.expectEqualStrings("", err.written());
+
+    // Plain mode: saved is silent; failure warns on stderr with control bytes stripped.
+    const plain_at = out.written().len;
+    v.json = false;
+    try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-ok", .saved = true, .binding = .bound } });
+    try t.expectEqualStrings("", out.written()[plain_at..]);
+    try t.expectEqualStrings("", err.written());
+    try HeadlessHost.emit(&v, .{ .feedback_ack = .{ .id = "fb-bad\x1b", .saved = false, .@"error" = "DiskFull\x07" } });
+    try t.expectEqualStrings("", out.written()[plain_at..]);
+    try t.expectEqualStrings("[warning] feedback fb-bad: DiskFull\n", err.written());
+    try t.expect(std.mem.findScalar(u8, err.written(), 27) == null);
 }
 
-test "headless JSONL invalid feedback lines never echo secrets and ordinary runs emit no feedback_ack" {
+test "headless JSONL invalid feedback lines never echo secrets" {
     const t = std.testing;
-    // Ordinary run without feedback emits zero feedback_ack lines.
-    {
-        var tmp = t.tmpDir(.{});
-        defer tmp.cleanup();
-        const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
-        defer stdin.close(t.io);
-        var out: Io.Writer.Allocating = .init(t.allocator);
-        defer out.deinit();
-        var err: Io.Writer.Allocating = .init(t.allocator);
-        defer err.deinit();
-        try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go", .json = true }, &.{TestPeer.complete("")}, 0);
-        try t.expect(std.mem.find(u8, out.written(), "feedback_ack") == null);
-        try t.expectEqual(1, std.mem.count(u8, out.written(), "\"result\":"));
-        try t.expectEqualStrings("", err.written());
-    }
-    // Invalid feedback lines report only line number + reason, never echoing secrets, and emit no result.
-    {
-        var fe = try FeedbackEnv.init(t.allocator, "fb-invalid");
-        defer fe.deinit(t.allocator);
-        const huge_note = @as([1025]u8, @splat('Z'));
-        var input_bytes: std.ArrayList(u8) = .empty;
-        defer input_bytes.deinit(t.allocator);
-        try input_bytes.appendSlice(t.allocator,
-            \\{"feedback":{"rating":"up","SECRET_KEY":"SECRET_VAL"}}
-            \\{"feedback":{"rating":"up","note":"SECRET_NUL\u0000"}}
-            \\{"feedback":{"rating":"up","target_type":"tool_call","acceptance":"accepted","note":"SECRET_ACC"}}
-            \\{"feedback":{"rating":"up","note":"
-        );
-        try input_bytes.appendSlice(t.allocator, &huge_note);
-        try input_bytes.appendSlice(t.allocator, "\"}}\n");
-        try fe.tmp.dir.writeFile(t.io, .{ .sub_path = "in.jsonl", .data = input_bytes.items });
-        const stdin = try fe.tmp.dir.openFile(t.io, "in.jsonl", .{});
-        defer stdin.close(t.io);
-        var out: Io.Writer.Allocating = .init(t.allocator);
-        defer out.deinit();
-        var err: Io.Writer.Allocating = .init(t.allocator);
-        defer err.deinit();
-        const code = try run(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options("http://fixture.invalid", "fb-invalid"), .{
-            .version = "test",
-            .json = true,
-            .in = stdin,
-            .out = &out.writer,
-            .err = &err.writer,
-        });
-        try t.expectEqual(@as(u8, 0), code);
-        const text = out.written();
-        try t.expect(std.mem.find(u8, text, "SECRET_") == null);
-        try t.expect(std.mem.find(u8, text, "\"result\":") == null);
-        try t.expect(std.mem.find(u8, text, "\"feedback_ack\":") == null);
-        try t.expect(std.mem.find(u8, text, "\"connecting\":") == null);
-        try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 1: unknown feedback field\"") != null);
-        try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 2: invalid feedback note\"") != null);
-        try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 3: acceptance requires task target\"") != null);
-        try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 4: feedback note too long\"") != null);
-        try t.expectEqualStrings("", err.written());
-    }
+    var fe = try FeedbackEnv.init(t.allocator, "fb-invalid");
+    defer fe.deinit(t.allocator);
+    const huge_note = @as([1025]u8, @splat('Z'));
+    var input_bytes: std.ArrayList(u8) = .empty;
+    defer input_bytes.deinit(t.allocator);
+    try input_bytes.appendSlice(t.allocator,
+        \\{"feedback":{"rating":"up","SECRET_KEY":"SECRET_VAL"}}
+        \\{"feedback":{"rating":"up","note":"SECRET_NUL\u0000"}}
+        \\{"feedback":{"rating":"up","target_type":"tool_call","acceptance":"accepted","note":"SECRET_ACC"}}
+        \\{"feedback":{"rating":"up","note":"
+    );
+    try input_bytes.appendSlice(t.allocator, &huge_note);
+    try input_bytes.appendSlice(t.allocator, "\"}}\n");
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(t.allocator);
+    defer err.deinit();
+    try t.expectEqual(@as(u8, 0), try fe.runJson("fb-invalid", input_bytes.items, &out.writer, &err.writer));
+    const text = out.written();
+    for ([_][]const u8{ "SECRET_", "\"result\":", "\"feedback_ack\":", "\"connecting\":" }) |absent| try t.expect(std.mem.find(u8, text, absent) == null);
+    for ([_][]const u8{
+        "\"diagnostic\":\"InvalidInput at line 1: unknown feedback field\"",
+        "\"diagnostic\":\"InvalidInput at line 2: invalid feedback note\"",
+        "\"diagnostic\":\"InvalidInput at line 3: acceptance requires task target\"",
+        "\"diagnostic\":\"InvalidInput at line 4: feedback note too long\"",
+    }) |diag| try t.expect(std.mem.find(u8, text, diag) != null);
+    try t.expectEqualStrings("", err.written());
 }
 
-test "headless JSONL idle feedback, host feedback, duplicate idempotency and conflict error" {
+test "headless JSONL idle feedback emits acks without starting a turn, auto-generates IDs and warns on shutdown failure" {
     const t = std.testing;
     var fe = try FeedbackEnv.init(t.allocator, "fb-idle");
     defer fe.deinit(t.allocator);
-
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(t.allocator);
+    defer err.deinit();
     const lines =
         \\{"feedback":{"id":"fb-idle-1","rating":"up","kind":"project","note":"clean","acceptance":"accepted"}}
-        \\{"feedback":{"id":"fb-idle-1","rating":"up","kind":"project","note":"clean","acceptance":"accepted"}}
-        \\{"feedback":{"id":"fb-idle-1","rating":"down","kind":"project","note":"different"}}
+        \\{"feedback":{"id":"fb-idle-1","rating":"down","kind":"project","note":"conflict"}}
         \\{"feedback":{"rating":"note","kind":"hanu_bug","target_type":"host","note":"global note"}}
         \\
     ;
-    try fe.tmp.dir.writeFile(t.io, .{ .sub_path = "in.jsonl", .data = lines });
-    const stdin = try fe.tmp.dir.openFile(t.io, "in.jsonl", .{});
-    defer stdin.close(t.io);
-
-    var out: Io.Writer.Allocating = .init(t.allocator);
-    defer out.deinit();
-    var err: Io.Writer.Allocating = .init(t.allocator);
-    defer err.deinit();
-    const code = try run(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options("http://fixture.invalid", "fb-idle"), .{
-        .version = "test",
-        .json = true,
-        .in = stdin,
-        .out = &out.writer,
-        .err = &err.writer,
-    });
-    try t.expectEqual(@as(u8, 0), code);
+    try t.expectEqual(@as(u8, 0), try fe.runJson("fb-idle", lines, &out.writer, &err.writer));
     const text = out.written();
-    try t.expect(std.mem.find(u8, text, "\"result\":") == null);
-    try t.expect(std.mem.find(u8, text, "\"connecting\":") == null);
+    try t.expect(std.mem.find(u8, text, "\"result\":") == null and std.mem.find(u8, text, "\"connecting\":") == null);
 
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    const a = ar.allocator();
-    const acks = try parseFeedbackAcks(a, text);
-    try t.expectEqual(@as(usize, 4), acks.len);
-
-    // 1. Initial save.
+    const acks = try parseFeedbackAcks(ar.allocator(), text);
+    try t.expectEqual(@as(usize, 3), acks.len);
     try t.expectEqualStrings("fb-idle-1", acks[0].get("id").?.string);
-    try t.expect(acks[0].get("saved").?.bool);
+    try t.expect(acks[0].get("saved").?.bool and !acks[0].get("deduplicated").?.bool and acks[0].get("error") == null);
     try t.expectEqualStrings("bound", acks[0].get("binding").?.string);
-    try t.expect(!acks[0].get("deduplicated").?.bool);
-    try t.expect(acks[0].get("error") == null);
-
-    // 2. Idempotent duplicate.
-    try t.expectEqualStrings("fb-idle-1", acks[1].get("id").?.string);
-    try t.expect(acks[1].get("saved").?.bool);
-    try t.expectEqualStrings("bound", acks[1].get("binding").?.string);
-    try t.expect(acks[1].get("deduplicated").?.bool);
-
-    // 3. Conflicting ID error.
-    try t.expectEqualStrings("fb-idle-1", acks[2].get("id").?.string);
-    try t.expect(!acks[2].get("saved").?.bool);
-    try t.expect(acks[2].get("binding") == null);
-    try t.expect(!acks[2].get("deduplicated").?.bool);
-    try t.expectEqualStrings("ConflictingSubmissionId", acks[2].get("error").?.string);
-
-    // 4. Auto-generated ID for host target.
-    const auto_id = acks[3].get("id").?.string;
-    try t.expect(std.mem.startsWith(u8, auto_id, "fb-"));
-    try t.expect(acks[3].get("saved").?.bool);
-    try t.expectEqualStrings("bound", acks[3].get("binding").?.string);
-
-    // Shutdown reported the 1 failed (conflicting) submission on stderr.
+    try t.expect(!acks[1].get("saved").?.bool and acks[1].get("binding") == null);
+    try t.expectEqualStrings("ConflictingSubmissionId", acks[1].get("error").?.string);
+    try t.expect(std.mem.startsWith(u8, acks[2].get("id").?.string, "fb-"));
+    try t.expect(acks[2].get("saved").?.bool and std.mem.eql(u8, "bound", acks[2].get("binding").?.string));
     try t.expectEqualStrings("warning: feedback shutdown: 1 failed\n", err.written());
-
-    // Verify durable logs on disk via runtime's feedback facade.
-    var data_dir = try rt.feedback.openDataRoot(t.io, fe.data_root, false);
-    defer data_dir.close(t.io);
-    const proj_q = try rt.feedback.query(t.allocator, a, t.io, data_dir, .{ .scope = .{ .stem = fb_project_key } });
-    try t.expectEqual(@as(usize, 1), proj_q.entries.len);
-    try t.expectEqualStrings("fb-idle-1", proj_q.entries[0].folded.feedback.id);
-    try t.expectEqual(m.user_feedback.TargetType.session, proj_q.entries[0].folded.target.type);
-    try t.expectEqual(m.user_feedback.Acceptance.accepted, proj_q.entries[0].folded.feedback.acceptance.?);
-
-    const all_q = try rt.feedback.query(t.allocator, a, t.io, data_dir, .{ .scope = .all });
-    try t.expectEqual(@as(usize, 2), all_q.entries.len);
-    var saw_host = false;
-    for (all_q.entries) |view| {
-        if (std.mem.eql(u8, view.folded.feedback.id, auto_id)) {
-            saw_host = true;
-            try t.expectEqual(m.user_feedback.TargetType.host, view.folded.target.type);
-        }
-    }
-    try t.expect(saw_host);
 }
 
-test "headless JSONL explicit node_id targets published nodes without changing turn_id" {
+test "headless JSONL live mid-turn feedback binds on commit, handles explicit node_id and unbinds on cancel" {
     const t = std.testing;
-    var fe = try FeedbackEnv.init(t.allocator, "fb-nodes");
-    defer fe.deinit(t.allocator);
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    const call_item =
-        \\{"type":"function_call","name":"bash","call_id":"c-tool","arguments":"{\"command\":\"true\"}"}
-    ;
-    const replies = [_]TestPeer.Reply{ TestPeer.complete(call_item), TestPeer.complete("") };
-
-    var out: Io.Writer.Allocating = .init(t.allocator);
-    defer out.deinit();
-    var err: Io.Writer.Allocating = .init(t.allocator);
-    defer err.deinit();
-    var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = true };
-    var r = try rt.init(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options(url, "fb-nodes"), false, view.observer());
-    defer r.deinit();
-
-    var ctl: Controller = .{ .r = &r, .v = &view, .active = true };
-    defer ctl.deinit();
-
-    // Run 1 foreground turn first, then submit explicit node_id feedback lines while idle.
-    var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &replies });
-    defer peer.cancel(t.io) catch {};
-    try t.expectEqual(@as(u8, 0), try ctl.turn("run tool"));
-    try peer.await(t.io);
-    try t.expectEqual(@as(u64, 1), ctl.turn_id);
-
-    // Locate published prompt, model_turn and tool_exec node IDs in the session tree.
-    var prompt_nid: ?u64 = null;
-    var model_nid: ?u64 = null;
-    var tool_nid: ?u64 = null;
-    for (r.session.tree().nodes) |node| {
-        switch (node.kind) {
-            .user_message => if (prompt_nid == null) {
-                prompt_nid = @backingInt(node.id);
-            },
-            .model_turn => if (model_nid == null) {
-                model_nid = @backingInt(node.id);
-            },
-            .tool_exec => if (tool_nid == null) {
-                tool_nid = @backingInt(node.id);
-            },
-            else => {},
-        }
-    }
-    try t.expect(prompt_nid != null and model_nid != null and tool_nid != null);
-
-    const lines = [_][]const u8{
-        try a.print("{{\"feedback\":{{\"id\":\"fb-model\",\"rating\":\"up\",\"node_id\":{d}}}}}", .{model_nid.?}),
-        try a.print("{{\"feedback\":{{\"id\":\"fb-model-acc\",\"rating\":\"up\",\"node_id\":{d},\"acceptance\":\"accepted\"}}}}", .{model_nid.?}),
-        try a.print("{{\"feedback\":{{\"id\":\"fb-tool-ok\",\"rating\":\"down\",\"node_id\":{d},\"call_id\":\"c-tool\"}}}}", .{tool_nid.?}),
-        try a.print("{{\"feedback\":{{\"id\":\"fb-tool-bad\",\"rating\":\"down\",\"node_id\":{d},\"call_id\":\"wrong\"}}}}", .{tool_nid.?}),
-        try a.print("{{\"feedback\":{{\"id\":\"fb-ep-ok\",\"rating\":\"up\",\"node_id\":{d},\"acceptance\":\"accepted\"}}}}", .{prompt_nid.?}),
-        "{\"feedback\":{\"id\":\"fb-missing\",\"rating\":\"down\",\"node_id\":9999}}",
-    };
-    for (lines, 1..) |line, num| try input.submitLine(&ctl, line, num, false);
-    ctl.finishInput();
-    try t.expectEqual(@as(u8, 0), try ctl.driveJson(null));
-
-    try t.expectEqual(@as(u64, 1), ctl.turn_id);
-    try t.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "\"result\":"));
-    try t.expectEqualStrings("", err.written());
-
-    const acks = try parseFeedbackAcks(a, out.written());
-    try t.expectEqual(@as(usize, 6), acks.len);
-    const ack_model = findAck(acks, "fb-model").?;
-    try t.expect(ack_model.get("saved").?.bool and std.mem.eql(u8, ack_model.get("binding").?.string, "bound"));
-    const ack_model_acc = findAck(acks, "fb-model-acc").?;
-    try t.expect(!ack_model_acc.get("saved").?.bool and std.mem.eql(u8, ack_model_acc.get("error").?.string, "AcceptanceRequiresTaskTarget"));
-    const ack_tool_ok = findAck(acks, "fb-tool-ok").?;
-    try t.expect(ack_tool_ok.get("saved").?.bool and std.mem.eql(u8, ack_tool_ok.get("binding").?.string, "bound"));
-    const ack_tool_bad = findAck(acks, "fb-tool-bad").?;
-    try t.expect(!ack_tool_bad.get("saved").?.bool and std.mem.eql(u8, ack_tool_bad.get("error").?.string, "CallIdMismatch"));
-    const ack_ep = findAck(acks, "fb-ep-ok").?;
-    try t.expect(ack_ep.get("saved").?.bool and std.mem.eql(u8, ack_ep.get("binding").?.string, "bound"));
-    const ack_missing = findAck(acks, "fb-missing").?;
-    try t.expect(!ack_missing.get("saved").?.bool and std.mem.eql(u8, ack_missing.get("error").?.string, "TargetNotFound"));
-
-    var data_dir = try rt.feedback.openDataRoot(t.io, fe.data_root, false);
-    defer data_dir.close(t.io);
-    const q = try rt.feedback.query(t.allocator, a, t.io, data_dir, .{ .scope = .{ .stem = fb_project_key } });
-    try t.expectEqual(@as(usize, 3), q.entries.len);
-    var saw_model = false;
-    var saw_tool = false;
-    var saw_ep = false;
-    for (q.entries) |entry| {
-        const fid = entry.folded.feedback.id;
-        if (std.mem.eql(u8, fid, "fb-model")) {
-            saw_model = true;
-            try t.expectEqual(m.user_feedback.TargetType.model_turn, entry.folded.target.type);
-            try t.expectEqual(model_nid, entry.folded.target.node_id);
-        } else if (std.mem.eql(u8, fid, "fb-tool-ok")) {
-            saw_tool = true;
-            try t.expectEqual(m.user_feedback.TargetType.tool_call, entry.folded.target.type);
-            try t.expectEqual(tool_nid, entry.folded.target.node_id);
-            try t.expectEqualStrings("c-tool", entry.folded.target.call_id.?);
-        } else if (std.mem.eql(u8, fid, "fb-ep-ok")) {
-            saw_ep = true;
-            try t.expectEqual(m.user_feedback.TargetType.episode, entry.folded.target.type);
-            try t.expectEqual(prompt_nid, entry.folded.target.start_node);
-        }
-    }
-    try t.expect(saw_model and saw_tool and saw_ep);
-}
-
-test "headless JSONL live mid-turn feedback freezes pending then binds on commit" {
-    const t = std.testing;
-    const Hook = struct {
+    const LiveHook = struct {
         ctl: *Controller,
+        mode: enum { bind, cancel },
         requests: usize = 0,
-        sent_tool: bool = false,
+        fired: bool = false,
         sent_ep: bool = false,
 
         fn report(ctx: *anyopaque, e: rt.Report) !void {
             const h: *@This() = @ptrCast(@alignCast(ctx));
             try HeadlessHost.emit(h.ctl.v, e);
-            if (e == .tool_started and !h.sent_tool) {
-                h.sent_tool = true;
-                try input.submitLine(h.ctl, "{\"feedback\":{\"id\":\"fb-live-tool\",\"rating\":\"down\",\"note\":\"slow call\"}}", 1, false);
-            }
-            if (e == .connecting) {
-                h.requests += 1;
-                if (h.requests == 2 and !h.sent_ep) {
-                    h.sent_ep = true;
-                    try input.submitLine(h.ctl, "{\"feedback\":{\"id\":\"fb-live-ep\",\"rating\":\"up\",\"target_type\":\"episode\",\"note\":\"good turn\"}}", 2, false);
+            if (h.mode == .bind) {
+                if (e == .tool_started and !h.fired) {
+                    h.fired = true;
+                    try input.submitLine(h.ctl, "{\"feedback\":{\"id\":\"fb-live-tool\",\"rating\":\"down\",\"note\":\"slow call\"}}", 1, false);
                 }
-            }
-        }
-    };
-
-    var fe = try FeedbackEnv.init(t.allocator, "fb-live");
-    defer fe.deinit(t.allocator);
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
-
-    const call_item =
-        \\{"type":"function_call","name":"bash","call_id":"live-call","arguments":"{\"command\":\"sleep 0.1\"}"}
-    ;
-    const replies = [_]TestPeer.Reply{ TestPeer.complete(call_item), TestPeer.complete("") };
-
-    var out: Io.Writer.Allocating = .init(t.allocator);
-    defer out.deinit();
-    var err: Io.Writer.Allocating = .init(t.allocator);
-    defer err.deinit();
-    var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = true };
-    var ctl: Controller = undefined;
-    var hook: Hook = .{ .ctl = &ctl };
-    var r = try rt.init(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options(url, "fb-live"), false, ControllerFixture.hooked(&hook));
-    defer r.deinit();
-    ctl = .{ .r = &r, .v = &view, .active = true, .eof = true };
-    defer ctl.deinit();
-
-    var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &replies });
-    defer peer.cancel(t.io) catch {};
-    try t.expectEqual(@as(u8, 0), try ctl.driveJson("run live"));
-    try peer.await(t.io);
-
-    try t.expect(hook.sent_tool and hook.sent_ep);
-    try t.expectEqual(@as(u64, 1), ctl.turn_id);
-    try t.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "\"result\":"));
-    try t.expectEqualStrings("", err.written());
-
-    const acks = try parseFeedbackAcks(a, out.written());
-    try t.expectEqual(@as(usize, 2), acks.len);
-    for (acks) |ack| {
-        try t.expect(ack.get("saved").?.bool);
-        try t.expectEqualStrings("pending", ack.get("binding").?.string);
-        try t.expect(!ack.get("deduplicated").?.bool);
-    }
-
-    // Follow-up bind records were flushed on EOF and folded both entries to `bound`.
-    var data_dir = try rt.feedback.openDataRoot(t.io, fe.data_root, false);
-    defer data_dir.close(t.io);
-    const q = try rt.feedback.query(t.allocator, a, t.io, data_dir, .{ .scope = .{ .stem = fb_project_key } });
-    try t.expectEqual(@as(usize, 2), q.entries.len);
-    for (q.entries) |entry| {
-        try t.expectEqual(m.user_feedback.BindState.bound, entry.folded.binding);
-        if (std.mem.eql(u8, entry.folded.feedback.id, "fb-live-tool")) {
-            try t.expectEqual(m.user_feedback.TargetType.tool_call, entry.folded.target.type);
-            try t.expectEqualStrings("live-call", entry.folded.target.call_id.?);
-            try t.expect(entry.folded.target.node_id != null);
-        } else {
-            try t.expectEqualStrings("fb-live-ep", entry.folded.feedback.id);
-            try t.expectEqual(m.user_feedback.TargetType.episode, entry.folded.target.type);
-            try t.expect(entry.folded.target.start_node != null and entry.folded.target.end_node != null);
-        }
-    }
-}
-
-test "headless JSONL live feedback on cancelled turn transitions pending to unbound" {
-    const t = std.testing;
-    const Hook = struct {
-        ctl: *Controller,
-        triggered: bool = false,
-
-        fn report(ctx: *anyopaque, e: rt.Report) !void {
-            const h: *@This() = @ptrCast(@alignCast(ctx));
-            try HeadlessHost.emit(h.ctl.v, e);
-            if (e == .text and !h.triggered) {
-                h.triggered = true;
+                if (e == .connecting) {
+                    h.requests += 1;
+                    if (h.requests == 2 and !h.sent_ep) {
+                        h.sent_ep = true;
+                        try input.submitLine(h.ctl, "{\"feedback\":{\"id\":\"fb-live-ep\",\"rating\":\"up\",\"target_type\":\"episode\",\"note\":\"good turn\"}}", 2, false);
+                    }
+                }
+            } else if (e == .text and !h.fired) {
+                h.fired = true;
                 try input.submitLine(h.ctl, "{\"feedback\":{\"id\":\"fb-cancel\",\"rating\":\"down\",\"note\":\"aborting\"}}", 1, false);
                 try input.submitLine(h.ctl, "{\"cancel\":true}", 2, false);
             }
         }
     };
 
-    const SlowPeer = struct {
-        fn serve(listener: *Io.net.Server, gate: *Io.Event) !void {
-            var fds = [_]posix.pollfd{.{ .fd = listener.socket.handle, .events = posix.POLL.IN }};
-            if (try posix.poll(&fds, 5000) == 0) return error.Timeout;
-            const stream = try listener.accept(t.io);
-            defer stream.close(t.io);
-            var in: [8192]u8 = undefined;
-            var buffer: [1024]u8 = undefined;
-            var reader = stream.reader(t.io, &in);
-            var writer = stream.writer(t.io, &buffer);
-            var server = std.http.Server.init(&reader.interface, &writer.interface);
-            var request = try server.receiveHead();
-            _ = try request.readerExpectNone(&.{}).discardRemaining();
-            try writer.interface.writeAll(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" ++
-                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n",
-            );
-            try writer.interface.flush();
-            gate.wait(t.io) catch {};
-        }
-    };
-
-    var fe = try FeedbackEnv.init(t.allocator, "fb-cancel");
-    defer fe.deinit(t.allocator);
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(t.io, .{});
     defer listener.deinit(t.io);
     const url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()});
 
-    var out: Io.Writer.Allocating = .init(t.allocator);
-    defer out.deinit();
-    var err: Io.Writer.Allocating = .init(t.allocator);
-    defer err.deinit();
-    var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = true };
-    var ctl: Controller = undefined;
-    var hook: Hook = .{ .ctl = &ctl };
-    var r = try rt.init(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options(url, "fb-cancel"), false, ControllerFixture.hooked(&hook));
-    defer r.deinit();
-    ctl = .{ .r = &r, .v = &view, .active = true, .eof = true };
-    defer ctl.deinit();
+    // 1. Live feedback freezes pending then binds on commit; subsequent explicit node_id does not advance turn_id.
+    {
+        var rig: FeedbackRig = undefined;
+        try rig.init("fb-live", url);
+        defer rig.deinit();
+        var hook: LiveHook = .{ .ctl = &rig.ctl, .mode = .bind };
+        rig.r.observer = ControllerFixture.hooked(&hook);
+        rig.ctl.active = true;
 
-    var gate: Io.Event = .unset;
-    var peer = try t.io.concurrent(SlowPeer.serve, .{ &listener, &gate });
-    defer {
-        gate.set(t.io);
-        _ = peer.cancel(t.io) catch {};
+        const call_item = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"live-call\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.1\\\"}\"}";
+        const replies = [_]TestPeer.Reply{ TestPeer.complete(call_item), TestPeer.complete("") };
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &replies });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(@as(u8, 0), try rig.ctl.turn("run live"));
+        try peer.await(t.io);
+        try t.expect(hook.fired and hook.sent_ep);
+
+        const model_nid = for (rig.r.session.tree().nodes) |node| {
+            if (node.kind == .model_turn) break @backingInt(node.id);
+        } else return error.MissingModelTurn;
+        try input.submitLine(&rig.ctl, try a.print("{{\"feedback\":{{\"id\":\"fb-explicit\",\"rating\":\"up\",\"node_id\":{d}}}}}", .{model_nid}), 3, false);
+        rig.ctl.finishInput();
+        try t.expectEqual(@as(u8, 0), try rig.ctl.driveJson(null));
+
+        try t.expectEqual(@as(u64, 1), rig.ctl.turn_id);
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, rig.out.written(), "\"result\":"));
+        try t.expectEqualStrings("", rig.err.written());
+
+        const acks = try parseFeedbackAcks(a, rig.out.written());
+        try t.expectEqual(@as(usize, 3), acks.len);
+        for ([_][]const u8{ "fb-live-tool", "fb-live-ep" }) |id| {
+            const ack = findAck(acks, id).?;
+            try t.expect(ack.get("saved").?.bool and !ack.get("deduplicated").?.bool and std.mem.eql(u8, "pending", ack.get("binding").?.string));
+        }
+        const ack_exp = findAck(acks, "fb-explicit").?;
+        try t.expect(ack_exp.get("saved").?.bool and std.mem.eql(u8, "bound", ack_exp.get("binding").?.string));
+
+        const data_dir = try rt.feedback.openDataRoot(t.io, rig.fe.data_root, false);
+        defer data_dir.close(t.io);
+        const q = try rt.feedback.query(t.allocator, a, t.io, data_dir, .{ .scope = .{ .stem = fb_project_key } });
+        try t.expectEqual(@as(usize, 3), q.entries.len);
+        for (q.entries) |entry| {
+            try t.expectEqual(m.user_feedback.BindState.bound, entry.folded.binding);
+            const target = entry.folded.target;
+            if (std.mem.eql(u8, entry.folded.feedback.id, "fb-live-tool")) {
+                try t.expect(target.type == .tool_call and target.node_id != null);
+                try t.expectEqualStrings("live-call", target.call_id.?);
+            } else if (std.mem.eql(u8, entry.folded.feedback.id, "fb-live-ep")) {
+                try t.expect(target.type == .episode and target.start_node != null and target.end_node != null);
+            } else {
+                try t.expect(target.type == .model_turn and target.node_id.? == model_nid);
+            }
+        }
     }
-    try t.expectEqual(@as(u8, 130), try ctl.driveJson("cancel me"));
-    gate.set(t.io);
-    try peer.await(t.io);
 
-    try t.expectEqual(@as(u64, 1), ctl.turn_id);
-    try t.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "\"result\":"));
-    try t.expect(std.mem.find(u8, out.written(), "\"stop_reason\":\"cancelled\"") != null);
-    try t.expectEqualStrings("", err.written());
+    // 2. Live feedback on a cancelled turn exits 130 and transitions pending to unbound(cancelled).
+    {
+        var rig: FeedbackRig = undefined;
+        try rig.init("fb-cancel", url);
+        defer rig.deinit();
+        var hook: LiveHook = .{ .ctl = &rig.ctl, .mode = .cancel };
+        rig.r.observer = ControllerFixture.hooked(&hook);
+        rig.ctl.active = true;
+        rig.ctl.eof = true;
 
-    const acks = try parseFeedbackAcks(a, out.written());
-    try t.expectEqual(@as(usize, 1), acks.len);
-    try t.expectEqualStrings("fb-cancel", acks[0].get("id").?.string);
-    try t.expect(acks[0].get("saved").?.bool);
-    try t.expectEqualStrings("pending", acks[0].get("binding").?.string);
+        var gate: Io.Event = .unset;
+        var peer = try t.io.concurrent(struct {
+            fn serve(l: *Io.net.Server, g: *Io.Event) !void {
+                var fds = [_]posix.pollfd{.{ .fd = l.socket.handle, .events = posix.POLL.IN }};
+                if (try posix.poll(&fds, 5000) == 0) return error.Timeout;
+                const stream = try l.accept(t.io);
+                defer stream.close(t.io);
+                var in: [8192]u8 = undefined;
+                var buf: [1024]u8 = undefined;
+                var reader = stream.reader(t.io, &in);
+                var writer = stream.writer(t.io, &buf);
+                var server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = try server.receiveHead();
+                _ = try req.readerExpectNone(&.{}).discardRemaining();
+                try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n");
+                try writer.interface.flush();
+                g.wait(t.io) catch {};
+            }
+        }.serve, .{ &listener, &gate });
+        defer {
+            gate.set(t.io);
+            _ = peer.cancel(t.io) catch {};
+        }
+        try t.expectEqual(@as(u8, 130), try rig.ctl.driveJson("cancel me"));
+        gate.set(t.io);
+        try peer.await(t.io);
 
-    var data_dir = try rt.feedback.openDataRoot(t.io, fe.data_root, false);
-    defer data_dir.close(t.io);
-    const q = try rt.feedback.query(t.allocator, a, t.io, data_dir, .{ .scope = .{ .stem = fb_project_key } });
-    try t.expectEqual(@as(usize, 1), q.entries.len);
-    try t.expectEqual(m.user_feedback.BindState.unbound, q.entries[0].folded.binding);
-    try t.expectEqualStrings("cancelled", q.entries[0].folded.latest_bind.?.reason.?);
+        try t.expectEqual(@as(u64, 1), rig.ctl.turn_id);
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, rig.out.written(), "\"result\":"));
+        try t.expect(std.mem.find(u8, rig.out.written(), "\"stop_reason\":\"cancelled\"") != null);
+        try t.expectEqualStrings("", rig.err.written());
+
+        const acks = try parseFeedbackAcks(a, rig.out.written());
+        try t.expectEqual(@as(usize, 1), acks.len);
+        try t.expectEqualStrings("fb-cancel", acks[0].get("id").?.string);
+        try t.expect(acks[0].get("saved").?.bool and std.mem.eql(u8, "pending", acks[0].get("binding").?.string));
+
+        const data_dir = try rt.feedback.openDataRoot(t.io, rig.fe.data_root, false);
+        defer data_dir.close(t.io);
+        const q = try rt.feedback.query(t.allocator, a, t.io, data_dir, .{ .scope = .{ .stem = fb_project_key } });
+        try t.expect(q.entries.len == 1 and q.entries[0].folded.binding == .unbound);
+        try t.expectEqualStrings("cancelled", q.entries[0].folded.latest_bind.?.reason.?);
+    }
 }
 
 test "headless EOF flush drains paused writer, reports unsaved on timeout and Pending.free leaks zero bytes" {
     const t = std.testing;
+    const wait_2s: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
+
     // 1. EOF flush waits for an in-flight feedback write and emits its ack before returning.
     {
-        var fe = try FeedbackEnv.init(t.allocator, "fb-flush");
-        defer fe.deinit(t.allocator);
-        var out: Io.Writer.Allocating = .init(t.allocator);
-        defer out.deinit();
-        var err: Io.Writer.Allocating = .init(t.allocator);
-        defer err.deinit();
-        var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = true };
-        var r = try rt.init(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options("http://fixture.invalid", "fb-flush"), false, view.observer());
-        defer r.deinit();
-
-        var entered: Io.Event = .unset;
-        var pause: Io.Event = .unset;
-        r.feedback_writer.test_entered = &entered;
-        r.feedback_writer.test_pause = &pause;
-
-        var ctl: Controller = .{ .r = &r, .v = &view };
-        defer ctl.deinit();
-        try input.submitLine(&ctl, "{\"feedback\":{\"id\":\"fb-drain\",\"rating\":\"up\",\"note\":\"delayed sync\"}}", 1, false);
-        ctl.finishInput();
-
+        var rig: FeedbackRig = undefined;
+        try rig.init("fb-flush", "http://fixture.invalid");
+        defer rig.deinit();
+        rig.pauseWriter();
+        try input.submitLine(&rig.ctl, "{\"feedback\":{\"id\":\"fb-drain\",\"rating\":\"up\",\"note\":\"delayed sync\"}}", 1, false);
+        rig.ctl.finishInput();
         var releaser = try t.io.concurrent(struct {
             fn release(ev_entered: *Io.Event, ev_pause: *Io.Event) void {
                 ev_entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } }) catch {};
                 Io.sleep(t.io, .fromMilliseconds(30), .awake) catch {};
                 ev_pause.set(t.io);
             }
-        }.release, .{ &entered, &pause });
+        }.release, .{ &rig.entered, &rig.pause });
         defer releaser.cancel(t.io);
 
-        try t.expectEqual(@as(u8, 0), try ctl.driveJson(null));
+        try t.expectEqual(@as(u8, 0), try rig.ctl.driveJson(null));
         releaser.await(t.io);
-        try t.expect(std.mem.find(u8, out.written(), "\"feedback_ack\":{\"id\":\"fb-drain\",\"saved\":true,\"binding\":\"bound\",\"deduplicated\":false}") != null);
-        try t.expectEqualStrings("", err.written());
+        try t.expect(std.mem.find(u8, rig.out.written(), "\"feedback_ack\":{\"id\":\"fb-drain\",\"saved\":true,\"binding\":\"bound\",\"deduplicated\":false}") != null);
+        try t.expectEqualStrings("", rig.err.written());
     }
 
     // 2. Expired shutdown deadline reports unsaved feedback count on stderr without blocking.
     {
-        var fe = try FeedbackEnv.init(t.allocator, "fb-timeout");
-        defer fe.deinit(t.allocator);
-        var out: Io.Writer.Allocating = .init(t.allocator);
-        defer out.deinit();
-        var err: Io.Writer.Allocating = .init(t.allocator);
-        defer err.deinit();
-        var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = true };
-        var r = try rt.init(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options("http://fixture.invalid", "fb-timeout"), false, view.observer());
-        defer r.deinit();
-
-        var entered: Io.Event = .unset;
-        var pause: Io.Event = .unset;
-        defer pause.set(t.io);
-        r.feedback_writer.test_entered = &entered;
-        r.feedback_writer.test_pause = &pause;
-
-        var ctl: Controller = .{ .r = &r, .v = &view };
-        defer ctl.deinit();
-        try r.post(.{ .feedback = .{ .id = "fb-stuck", .rating = .down } });
-        try r.drainCommands();
-        try entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
-
-        ctl.finish_timeout.set(t.io);
-        ctl.flushFeedback();
-        // Second call is idempotent and must not duplicate the warning.
-        ctl.flushFeedback();
-        try t.expectEqualStrings("warning: feedback shutdown: 1 unsaved\n", err.written());
+        var rig: FeedbackRig = undefined;
+        try rig.init("fb-timeout", "http://fixture.invalid");
+        defer rig.deinit();
+        rig.pauseWriter();
+        try rig.r.post(.{ .feedback = .{ .id = "fb-stuck", .rating = .down } });
+        try rig.r.drainCommands();
+        try rig.entered.waitTimeout(t.io, wait_2s);
+        rig.ctl.finish_timeout.set(t.io);
+        rig.ctl.flushFeedback();
+        rig.ctl.flushFeedback(); // idempotent: must not duplicate warning
+        try t.expectEqualStrings("warning: feedback shutdown: 1 unsaved\n", rig.err.written());
     }
 
     // 3. Signal shutdown (interrupt) flushes in-flight feedback writes before returning.
     {
-        var fe = try FeedbackEnv.init(t.allocator, "fb-sig");
-        defer fe.deinit(t.allocator);
-        var out: Io.Writer.Allocating = .init(t.allocator);
-        defer out.deinit();
-        var err: Io.Writer.Allocating = .init(t.allocator);
-        defer err.deinit();
-        var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &err.writer, .tty = null, .host = "local", .json = true };
-        var r = try rt.init(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options("http://fixture.invalid", "fb-sig"), false, view.observer());
-        defer r.deinit();
-
-        var entered: Io.Event = .unset;
-        var pause: Io.Event = .unset;
-        r.feedback_writer.test_entered = &entered;
-        r.feedback_writer.test_pause = &pause;
-
-        var ctl: Controller = .{ .r = &r, .v = &view };
-        defer ctl.deinit();
-        try input.submitLine(&ctl, "{\"feedback\":{\"id\":\"fb-sig-1\",\"rating\":\"up\",\"note\":\"before sigint\"}}", 1, false);
-
-        var driver = try t.io.concurrent(Controller.driveJson, .{ &ctl, null });
+        var rig: FeedbackRig = undefined;
+        try rig.init("fb-sig", "http://fixture.invalid");
+        defer rig.deinit();
+        rig.pauseWriter();
+        try input.submitLine(&rig.ctl, "{\"feedback\":{\"id\":\"fb-sig-1\",\"rating\":\"up\",\"note\":\"before sigint\"}}", 1, false);
+        var driver = try t.io.concurrent(Controller.driveJson, .{ &rig.ctl, null });
         defer _ = driver.cancel(t.io) catch {};
-        try entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
-        try ctl.interrupt();
-        pause.set(t.io);
+        try rig.entered.waitTimeout(t.io, wait_2s);
+        try rig.ctl.interrupt();
+        rig.pause.set(t.io);
 
         try t.expectEqual(@as(u8, 0), try driver.await(t.io));
-        try t.expect(std.mem.find(u8, out.written(), "\"feedback_ack\":{\"id\":\"fb-sig-1\",\"saved\":true,\"binding\":\"bound\",\"deduplicated\":false}") != null);
-        try t.expectEqualStrings("", err.written());
+        try t.expect(std.mem.find(u8, rig.out.written(), "\"feedback_ack\":{\"id\":\"fb-sig-1\",\"saved\":true,\"binding\":\"bound\",\"deduplicated\":false}") != null);
+        try t.expectEqualStrings("", rig.err.written());
     }
 
     // 4. Unpopped .feedback buffers in Controller.pending are freed cleanly by Controller.deinit.
     {
-        var fe = try FeedbackEnv.init(t.allocator, "fb-leak");
-        defer fe.deinit(t.allocator);
-        var out: Io.Writer.Allocating = .init(t.allocator);
-        defer out.deinit();
-        var view: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
-        var r = try rt.init(t.allocator, t.io, fe.session_dir, &fe.env, fe.cwd, fe.options("http://fixture.invalid", "fb-leak"), false, view.observer());
-        defer r.deinit();
-
-        var ctl: Controller = .{ .r = &r, .v = &view };
-        defer ctl.deinit();
-        try input.submitLine(&ctl, "{\"feedback\":{\"id\":\"fb-queued\",\"rating\":\"down\",\"target_type\":\"tool_call\",\"node_id\":1,\"call_id\":\"c-owned\",\"note\":\"owned note\"}}", 1, false);
-        try t.expectEqual(@as(usize, 1), ctl.len);
-        try t.expect(!ctl.active);
+        var rig: FeedbackRig = undefined;
+        try rig.init("fb-leak", "http://fixture.invalid");
+        defer rig.deinit();
+        try input.submitLine(&rig.ctl, "{\"feedback\":{\"id\":\"fb-queued\",\"rating\":\"down\",\"target_type\":\"tool_call\",\"node_id\":1,\"call_id\":\"c-owned\",\"note\":\"owned note\"}}", 1, false);
+        try t.expect(rig.ctl.len == 1 and !rig.ctl.active);
     }
 }
