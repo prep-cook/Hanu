@@ -13,7 +13,8 @@ const mcp = @import("mcp.zig");
 const provider = @import("hanu_provider");
 pub const Retry = provider.segment.Policy;
 
-const task = @import("hanu_model").task;
+const m = @import("hanu_model");
+const task = m.task;
 
 pub fn unsignedDecimal(text: []const u8) !u64 {
     for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidConfig;
@@ -108,7 +109,11 @@ pub const Display = enum {
     }
 };
 
+const RsiPatch = struct { mode: ?m.RsiMode = null };
+pub const RsiPolicy = struct { mode: m.RsiMode = .manual };
+
 const Patch = struct {
+    rsi: RsiPatch = .{},
     providers: ?std.json.Value = null,
     aa_api_key_env: ?[]const u8 = null,
     // An absent key inherits; explicit null and JSON byte arrays are not names.
@@ -227,6 +232,7 @@ pub const Settings = struct {
     skills_dirs: []const []const u8 = &.{ "~/.agents/skills", ".hanu/skills" },
     background: task.Policy = .{},
     retry: Retry = .{},
+    rsi: RsiPolicy = .{},
 
     pub fn projectModel(s: *const Settings, a: Allocator, id: Text) !Text {
         const chosen = s.providerName();
@@ -332,6 +338,7 @@ pub const Settings = struct {
         var patch = switch (purpose) {
             .run => std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}),
             .models => subset(.{ "providers", "base_url", "api_key_env", "aa_api_key_env", "extra_headers", "model" }, arena, bytes),
+            .rsi => subset(.{"rsi"}, arena, bytes),
             .mcp => subset(.{"mcp_servers"}, arena, bytes),
             .skills => subset(.{"skills_dirs"}, arena, bytes),
             .probe => subset(.{ "providers", "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
@@ -341,7 +348,13 @@ pub const Settings = struct {
         };
         // Repo-controlled config must not choose the request destination, credentials or executable.
         if (!user) inline for (keys) |k| {
-            if (k.user_only and @field(patch, k.name) != null) return error.InvalidConfig;
+            if (k.user_only) {
+                const value = if (comptime mem.cutScalar(u8, k.name, '.')) |parts|
+                    @field(@field(patch, parts[0]), parts[1])
+                else
+                    @field(patch, k.name);
+                if (value != null) return error.InvalidConfig;
+            }
         };
         if (!user) if (patch.model) |id| {
             patch.model = try s.projectModel(arena, id);
@@ -349,6 +362,7 @@ pub const Settings = struct {
         const source: Source = if (user) .user else .project;
         if (patch.providers) |v| s.assign("providers", source, parseProviders(arena, v, patch.api_key_env orelse s.api_key_env) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig);
         if (patch.mcp_servers) |v| s.assign("mcp_servers", source, try mcp.parse(arena, v));
+        if (patch.rsi.mode) |v| s.assign("rsi.mode", source, v);
         if (patch.theme.value) |name| s.assign("theme", source, name);
         layer.* = .{
             .raw = bytes,
@@ -422,7 +436,7 @@ pub fn absolute(env: *const Env, key: []const u8) ?[]const u8 {
     return if (Io.Dir.path.isAbsolute(v)) v else null;
 }
 
-pub const Purpose = enum { run, probe, skills, models, mcp };
+pub const Purpose = enum { run, probe, skills, models, mcp, rsi };
 
 pub const Preview = struct {
     options: ExplainOptions,
@@ -451,6 +465,7 @@ pub const ResolveOptions = struct {
     pub const probe: ResolveOptions = .{ .purpose = .probe };
     pub const skills: ResolveOptions = .{ .purpose = .skills };
     pub const models: ResolveOptions = .{ .purpose = .models };
+    pub const rsi: ResolveOptions = .{ .purpose = .rsi };
     pub const mcp: ResolveOptions = .{ .purpose = .mcp };
 };
 pub const max_file = 64 * 1024;
@@ -495,6 +510,7 @@ pub const keys = [_]Key{
     .{ .name = "api_key_env", .env = "HANU_API_KEY_ENV", .kind = .string, .user_only = true },
     .{ .name = "worker_api_key_env", .env = "HANU_WORKER_API_KEY_ENV", .kind = .string, .user_only = true },
     .{ .name = "aa_api_key_env", .env = "HANU_AA_API_KEY_ENV", .kind = .string, .user_only = true },
+    .{ .name = "rsi.mode", .env = "HANU_RSI_MODE", .kind = .string, .user_only = true },
     .{ .name = "mcp_servers", .kind = .servers, .user_only = true },
     .{ .name = "extra_headers", .env = "HANU_EXTRA_HEADERS", .kind = .headers, .user_only = true },
     .{ .name = "model", .env = "HANU_MODEL", .kind = .string },

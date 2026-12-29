@@ -299,6 +299,7 @@ test "parser carries every config flag spelling and keeps repeated options in ar
             .base_url => "http://gw/v1",
             .key_env => "WORK_KEY",
             .headers => "{}",
+            .rsi_mode => "manual",
             .value => if (eq(u8, flag, "--transport")) "ws" else if (eq(u8, flag, "--theme")) "light" else "30",
             .literal,
             .once,
@@ -1120,4 +1121,21 @@ test "--prompt-overlay parses for runs only, stays out of flags/carry/config.jso
             }
         }
     }
+}
+
+test "--rsi-mode is a standard setting, not a run-purpose override" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]Text{ "off", "manual" }) |mode| {
+        const p = try testParse(a, &.{ "hanu", "advisor", "--rsi-mode", mode }, true);
+        try t.expectEqualDeep(@as([]const Text, &.{ "--rsi-mode", mode }), p.flags);
+        try t.expectEqualDeep(p.flags, p.carry);
+        try t.expect(p.run_purpose == null);
+    }
+    try t.expectError(error.InvalidOptionValue, testParse(a, &.{ "hanu", "--rsi-mode", "auto" }, true));
+    try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "--rsi-mode" }, true));
+    try t.expectError(error.UserOnlyKey, testParse(a, &.{ "hanu", "config", "set", "--project", "rsi.mode", "off" }, false));
+    try t.expect(std.mem.find(u8, help(.top), "--rsi-mode off|manual") != null);
 }

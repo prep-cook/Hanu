@@ -21,7 +21,7 @@ pub fn service(self: *const Adapter) Panel.Service {
 
 fn group(key: Text) Panel.Group {
     if (std.mem.startsWith(u8, key, "retry.")) return .retry;
-    if (std.mem.startsWith(u8, key, "background.")) return .tools;
+    if (std.mem.startsWith(u8, key, "background.") or std.mem.startsWith(u8, key, "rsi.")) return .tools;
     for ([_]Text{ "handoff_note", "skills_dirs", "mcp_servers" }) |name| if (std.mem.eql(u8, key, name)) return .tools;
     for ([_]Text{ "theme", "symbols", "language", "tui", "notify" }) |name| if (std.mem.eql(u8, key, name)) return .appearance;
     for ([_]Text{ "model", "context_window", "context_budget", "reasoning_effort" }) |name| if (std.mem.eql(u8, key, name)) return .model;
@@ -36,7 +36,7 @@ fn choices(self: *const Adapter, a: A, key: schema.Key) ![]const Text {
         for (list, names.items[0..names.len]) |*dst, *name| dst.* = try a.dupe(u8, name.text());
         return list;
     }
-    inline for (.{ .{ "language", schema.Language }, .{ "tui", schema.Display }, .{ "symbols", schema.Symbols }, .{ "notify", schema.Notify }, .{ "transport", schema.Transport }, .{ "reasoning_effort", config.models.Effort } }) |pair| {
+    inline for (.{ .{ "rsi.mode", config.RsiMode }, .{ "language", schema.Language }, .{ "tui", schema.Display }, .{ "symbols", schema.Symbols }, .{ "notify", schema.Notify }, .{ "transport", schema.Transport }, .{ "reasoning_effort", config.models.Effort } }) |pair| {
         if (std.mem.eql(u8, key.name, pair[0])) return std.meta.fieldNames(pair[1]);
     }
     return &.{};

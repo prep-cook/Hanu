@@ -28,6 +28,7 @@ pub const prompt_overlay = @import("prompt_overlay.zig");
 pub const skills = @import("skills.zig");
 const m = @import("hanu_model");
 pub const Limits = m.Limits;
+pub const RsiMode = m.RsiMode;
 pub const RunPurpose = m.RunPurpose;
 pub const Choice = schema.Choice;
 
@@ -85,6 +86,15 @@ pub fn runLimits(env: *const Env, cli: Limits) !Limits {
     };
     if (l.hard and (l.max_turns == 0 or l.max_cost_microusd == 0 or l.timeout_ms == 0)) return error.BudgetExhausted;
     return l;
+}
+
+pub fn parseRsiMode(text: []const u8) !RsiMode {
+    return std.meta.stringToEnum(RsiMode, text) orelse error.InvalidConfig;
+}
+
+/// Offline inspection needs neither a usable gateway nor a model catalog.
+pub fn rsiMode(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8) !RsiMode {
+    return (try inputs(arena, io, project, env, flags, .rsi, false)).settings.rsi.mode;
 }
 
 pub fn parseRunPurpose(text: []const u8) !m.RunPurpose {
@@ -193,7 +203,15 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     const user_key_env = s.api_key_env;
     const user_model = s.model;
     if (options.project) try s.read(arena, io, project, null, layers.getPtr(.project), options, null);
-    if (purpose == .skills or purpose == .mcp) return .{
+    if (purpose == .run or purpose == .rsi) {
+        if (environment(env, "rsi.mode")) |v| s.assign("rsi.mode", .env, try parseRsiMode(v));
+        if (purpose == .rsi) for (flags, 0..) |arg, i| {
+            if (!mem.eql(u8, arg, "--rsi-mode")) continue;
+            if (i + 1 == flags.len) return error.MissingOptionValue;
+            s.assign("rsi.mode", .flag, try parseRsiMode(flags[i + 1]));
+        };
+    }
+    if (purpose == .skills or purpose == .mcp or purpose == .rsi) return .{
         .settings = s,
         .home = home,
         .config_dir = config_dir,
@@ -254,6 +272,8 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
             cli.window = try std.fmt.parseUnsigned(u64, v, 10);
         } else if (mem.eql(u8, arg, "--context-budget")) {
             cli.budget = try SoftBudget.parse(v);
+        } else if (mem.eql(u8, arg, "--rsi-mode")) {
+            s.assign("rsi.mode", .flag, try parseRsiMode(v));
         } else if (mem.eql(u8, arg, "--theme")) {
             s.assign("theme", .flag, try schema.themeName(v));
         } else if (mem.eql(u8, arg, "--transport")) {
@@ -337,7 +357,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     const home = loaded.home;
     const config_dir = loaded.config_dir;
     const dir = loaded.directory;
-    if (purpose == .skills or purpose == .mcp) return .{
+    if (purpose == .skills or purpose == .mcp or purpose == .rsi) return .{
         .settings = s,
         .directory = .empty,
         .cache_dir = null,

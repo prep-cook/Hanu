@@ -6,6 +6,7 @@ pub const context = @import("context.zig");
 pub const episode = @import("episode.zig");
 pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
+pub const model_profile = @import("model_profile.zig");
 pub const prompt_overlay = @import("prompt_overlay.zig");
 pub const Refusal = @import("refusal.zig").Refusal;
 pub const task = @import("task.zig");
@@ -43,6 +44,14 @@ pub const Notify = enum {
 
     pub const jsonParse = ByName(Notify).jsonParse;
     pub const jsonParseFromValue = ByName(Notify).jsonParseFromValue;
+};
+
+pub const RsiMode = enum {
+    off,
+    manual,
+
+    pub const jsonParse = ByName(RsiMode).jsonParse;
+    pub const jsonParseFromValue = ByName(RsiMode).jsonParseFromValue;
 };
 
 /// Classification of a run so evaluation and RSI traffic stay separate from everyday work.
@@ -824,6 +833,8 @@ pub const EventTree = struct {
 test {
     _ = context;
     _ = episode;
+    _ = model_profile;
+    _ = @import("model_profile_test.zig");
     _ = prompt_overlay;
     _ = task;
     _ = user_feedback;

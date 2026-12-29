@@ -28,11 +28,7 @@ pub const max_route_bytes = 16 * 1024;
 pub const redaction_marker = "[REDACTED]";
 
 pub fn validProjectKey(key: []const u8) bool {
-    if (key.len != 64) return false;
-    for (key) |c| {
-        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
-    }
-    return true;
+    return m.model_profile.validHash(key);
 }
 
 pub fn validRouteKey(key: []const u8) bool {
@@ -69,7 +65,7 @@ fn verifyFileFd(io: Io, file: Io.File, ost: ?owner.Stat) !void {
     if ((fst.permissions.toMode() & 0o7777) != owner.private_file.toMode()) return error.UnsafeFile;
 }
 
-fn openPrivateDir(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
+pub fn openPrivateDir(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
     const dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return error.FileNotFound,
         error.SymLinkLoop, error.NotDir => return error.UnsafeDirectory,
@@ -81,7 +77,7 @@ fn openPrivateDir(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
     return dir;
 }
 
-fn createPrivateDirIfMissing(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
+pub fn createPrivateDirIfMissing(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
     var created = true;
     parent.createDir(io, name, owner.private_dir) catch |err| switch (err) {
         error.PathAlreadyExists => created = false,
@@ -97,7 +93,7 @@ fn createPrivateDirIfMissing(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
     return dir;
 }
 
-fn openPrivateFd(io: Io, dir: Io.Dir, name: []const u8, mode: enum { read, write, create }) !Io.File {
+pub fn openPrivateFd(io: Io, dir: Io.Dir, name: []const u8, mode: enum { read, write, create }) !Io.File {
     const create = mode == .create;
     const flags: posix.O = .{
         .ACCMODE = if (mode == .read) .RDONLY else .RDWR,
@@ -135,6 +131,16 @@ fn openForAppend(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
     return error.OpenFailed;
 }
 
+/// Store-internal lock on a permanent private file. Recheck metadata after waiting.
+pub fn lockPrivate(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
+    const file = try openForAppend(io, dir, name);
+    errdefer file.close(io);
+    try file.lock(io, .exclusive);
+    errdefer file.unlock(io);
+    try verifyFileFd(io, file, owner.stat(file.handle));
+    return file;
+}
+
 /// Receipt returned only after `file.sync()` (or idempotent duplicate match).
 pub const Receipt = struct {
     saved: bool = true,
@@ -159,7 +165,7 @@ fn receiptFor(payload: uf.Payload, deduplicated: bool) Receipt {
     };
 }
 
-const SegmentInfo = struct {
+pub const SegmentInfo = struct {
     name: []const u8,
     /// `null` for the active `<stem>.jsonl` segment; 1-based sequence for rotated `<stem>.NNNNNN.jsonl`.
     seq: ?u64,
@@ -200,7 +206,7 @@ fn parseStemFromSegment(filename: []const u8) ?[]const u8 {
     return stem;
 }
 
-fn listSegmentsForStem(a: A, io: Io, fb_dir: Io.Dir, stem: []const u8) ![]SegmentInfo {
+pub fn listSegmentsForStem(a: A, io: Io, fb_dir: Io.Dir, stem: []const u8) ![]SegmentInfo {
     var list: std.ArrayList(SegmentInfo) = .empty;
     var it = fb_dir.iterate();
     while (try it.next(io)) |entry| {
@@ -283,14 +289,26 @@ fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: u
     const fb_dir = try createPrivateDirIfMissing(io, data_root, "feedback");
     defer fb_dir.close(io);
 
-    const lock_name = try std.fmt.allocPrint(tmp, "{s}.lock", .{stem});
-    const lock_file = try openForAppend(io, fb_dir, lock_name);
-    defer lock_file.close(io);
+    var check: FeedbackCheck = .{ .payload = payload };
+    try appendSegmented(gpa, tmp, io, fb_dir, stem, line, max_seg_bytes, &check);
+    return check.duplicate orelse receiptFor(payload, false);
+}
 
-    try lock_file.lock(io, .exclusive);
+const FeedbackCheck = struct {
+    payload: uf.Payload,
+    duplicate: ?Receipt = null,
+
+    pub fn scanFile(self: *FeedbackCheck, gpa: A, io: Io, file: Io.File, active: bool) !u64 {
+        return scanForAppend(gpa, io, file, if (active) .active else .rotated, self.payload, &self.duplicate);
+    }
+};
+
+/// Store-internal JSONL publication. The schema-specific scan validates records,
+/// detects duplicates and returns the byte length of the last complete prefix.
+pub fn appendSegmented(gpa: A, tmp: A, io: Io, fb_dir: Io.Dir, stem: []const u8, line: []const u8, max_seg_bytes: u64, check: anytype) !void {
+    const lock_file = try lockPrivate(io, fb_dir, try tmp.print("{s}.lock", .{stem}));
+    defer lock_file.close(io);
     defer lock_file.unlock(io);
-    // Re-verify lock descriptor after acquisition in case metadata changed while waiting.
-    try verifyFileFd(io, lock_file, owner.stat(lock_file.handle));
 
     const segments = try listSegmentsForStem(tmp, io, fb_dir, stem);
     const active_name = try std.fmt.allocPrint(tmp, "{s}.jsonl", .{stem});
@@ -298,14 +316,13 @@ fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: u
     var active_open = true;
     defer if (active_open) active_file.close(io);
 
-    var duplicate: ?Receipt = null;
-    var good = try scanForAppend(gpa, io, active_file, .active, payload, &duplicate);
+    var good = try check.scanFile(gpa, io, active_file, true);
     var max_seq: u64 = 0;
     for (segments) |seg| {
         max_seq = @max(max_seq, seg.seq orelse continue);
         const rot = try openPrivateFd(io, fb_dir, seg.name, .read);
         defer rot.close(io);
-        _ = try scanForAppend(gpa, io, rot, .rotated, payload, &duplicate);
+        _ = try check.scanFile(gpa, io, rot, false);
     }
 
     // Repair torn EOF tail on the active segment under lock before returning or appending.
@@ -315,11 +332,11 @@ fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: u
         try active_file.sync(io);
     }
 
-    if (duplicate) |receipt| return receipt;
+    if (check.duplicate != null) return;
 
     // Rotate active segment when `good > 0` and adding this record would exceed `max_seg_bytes`.
     if (good > 0 and good + line.len + 1 > max_seg_bytes) {
-        const next_seq = max_seq + 1;
+        const next_seq = try std.math.add(u64, max_seq, 1);
         const rotated_name = try std.fmt.allocPrint(tmp, "{s}.{d:0>6}.jsonl", .{ stem, next_seq });
         if (fb_dir.statFile(io, rotated_name, .{ .follow_symlinks = false })) |_| {
             return error.UnsafeFile;
@@ -342,8 +359,6 @@ fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: u
         active_file.sync(io) catch {};
         return err;
     };
-
-    return receiptFor(payload, false);
 }
 
 pub fn appendFeedback(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, record: uf.FeedbackRecord) !Receipt {

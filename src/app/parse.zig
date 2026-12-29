@@ -388,7 +388,11 @@ const State = struct {
                     try st.flags.appendSlice(st.arena, &.{ arg, v });
                 }
             },
-            .effort, .base_url, .key_env, .headers, .value => {
+            .effort, .base_url, .key_env, .headers, .value, .rsi_mode => {
+                if (opt == .rsi_mode) _ = config.parseRsiMode(v) catch {
+                    diag.arg = arg;
+                    return error.InvalidOptionValue;
+                };
                 try st.flags.appendSlice(st.arena, &.{ arg, v });
             },
         }

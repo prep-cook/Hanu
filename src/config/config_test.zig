@@ -1704,14 +1704,14 @@ test "effort choices retain unknown support but never override API restrictions"
     try t.expect(limited.allowedEfforts().count() == 1 and limited.allowedEfforts().contains(.low));
 }
 
-test "all eleven user-only keys reject a project reset before publication" {
+test "all user-only keys reject a project reset before publication" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const env = std.process.Environ.Map.init(a);
-    const names = [_][]const u8{ "providers", "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "mcp_servers", "extra_headers", "tui", "symbols", "notify", "store" };
+    const names = [_][]const u8{ "providers", "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "rsi.mode", "mcp_servers", "extra_headers", "tui", "symbols", "notify", "store" };
     var found: usize = 0;
     for (config.keys) |key| {
         if (!key.user_only) continue;
@@ -1788,4 +1788,39 @@ test "runPurpose follows CLI > HANU_RUN_PURPOSE > normal and is never read from 
     try tmp.dir.createDirPath(t.io, ".hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"run_purpose\":\"eval\"}" });
     try t.expectError(error.UnknownField, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+}
+
+test "rsi.mode is user-only, strict, and readable offline without provider settings" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const index = comptime config.schema.keyIndex("rsi.mode");
+    try t.expectEqual(5, index);
+    try t.expectEqual(.manual, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "rsi.mode", .text = "auto" }}));
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "rsi.mode", .text = "off" }});
+    try t.expectEqual(.off, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try env.put("HANU_RSI_MODE", "manual");
+    const items = try config.explain(a, t.io, tmp.dir, &env, .{});
+    try t.expectEqualStrings("env", items[index].source);
+    try t.expectEqualStrings("\"manual\"", items[index].value);
+    const flags = &.{ "--rsi-mode", "off" };
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, flags, .run);
+    try t.expectEqual(.off, cfg.settings.rsi.mode);
+    try t.expectEqual(.flag, cfg.settings.sources[index]);
+    try env.put("HANU_RSI_MODE", "auto");
+    try t.expectError(error.InvalidConfig, config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try env.put("HANU_RSI_MODE", "manual");
+    try env.put("HANU_EXTRA_HEADERS", "not JSON");
+    try t.expectEqual(.off, try config.rsiMode(a, t.io, tmp.dir, &env, flags));
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    for ([_][]const u8{ "\"off\"", "\"manual\"", "1", "\"1\"" }) |mode| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = try a.print("{{\"rsi\":{{\"mode\":{s}}}}}", .{mode}) });
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, flags, .run));
+        try t.expectError(error.InvalidConfig, config.rsiMode(a, t.io, tmp.dir, &env, flags));
+    }
 }

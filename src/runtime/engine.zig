@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
+pub const profiles = Store.model_profile;
 pub const ledger = @import("ledger.zig");
 const provider = @import("hanu_provider");
 const exec = @import("hanu_exec");

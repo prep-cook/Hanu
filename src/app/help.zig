@@ -220,6 +220,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\  --extra-headers JSON  --theme NAME  --run-purpose normal|eval|rsi
+    \\  --rsi-mode off|manual
     \\  --prompt-overlay FILE  -C, --cwd DIR  -h, --help  -V, --version
     \\  Inside the TUI, /help lists keys and slash commands.
     \\
@@ -227,7 +228,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
 ++ environmentHelp() ++
     \\Precedence: CLI > HANU_* environment > .hanu/config.json > ~/.config/hanu/config.json
     \\User-only keys: base_url, api_key_env, extra_headers, aa_api_key_env, worker_api_key_env,
-    \\  providers, mcp_servers, store, tui, symbols, notify (not in .hanu/config.json)
+    \\  providers, mcp_servers, store, tui, symbols, notify, rsi.mode (not in .hanu/config.json)
     \\Exit codes: 0 ok, 1 failure, 2 usage error, 3 hard limit, 4 unknown effects,
     \\  77 no API key, 124 hard timeout, 130 cancelled
     \\
@@ -252,6 +253,7 @@ const chat_options =
     \\                         Both sessions edit the same files.
     \\  -n, --name NAME        name a new session (shown by 'hanu session list')
     \\  --session-id ID        choose a new session's id (letters, digits, - and _)
+    \\  --rsi-mode off|manual  RSI mode (default: manual; or HANU_RSI_MODE)
     \\  --run-purpose PURPOSE  tag turns as normal (default), eval or rsi
     \\                         (or HANU_RUN_PURPOSE; never saved in config.json)
     \\  --prompt-overlay FILE  temporary prompt rules JSON for this run only
@@ -326,7 +328,7 @@ const status_help =
     \\Options
     \\  --model ID  --effort LEVEL (alias --reasoning-effort)  --api-key-env NAME
     \\  --base-url URL  --transport auto|ws|sse  --extra-headers JSON
-    \\  --context-window N  --context-budget VALUE  --theme NAME
+    \\  --context-window N  --context-budget VALUE  --theme NAME  --rsi-mode off|manual
     \\  --auto-retry | --no-auto-retry  --retry-max N  --retry-max-delay-ms MS
     \\  --store | --no-store  --ws-soft-ttl-s S  --ws-idle-ttl-s S
     \\
