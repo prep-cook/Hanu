@@ -133,9 +133,11 @@ def objects():
                                                         'model_turn', 'tool_exec', 'model_turn']
         lab.cli(*resume, '-p', 'unpublished')
         meta.write_bytes(published)
-        # Crash after the batch sync but before meta publication or the annotation.
-        *prefix, annotation = journal.read_bytes().splitlines(keepends=True)
-        assert json.loads(annotation)['turn_files']['head'] == 7
+        # Crash after the batch sync but before meta publication or its annotations.
+        *prefix, turn_end, files = journal.read_bytes().splitlines(keepends=True)
+        assert json.loads(turn_end)['turn_end']['head'] == 7
+        assert json.loads(files)['turn_files']['head'] == 7
+        assert len(prefix) == 6
         intact = b''.join(prefix)
         journal.write_bytes(intact + b'{"torn')
         first = lab.cli(*resume)[0]['start']
@@ -167,7 +169,7 @@ def objects():
     journal.write_bytes(intact + b'{"torn')
     export = json.loads(at('/', *here, 'session', 'export', 'current').stdout)
     assert (export['launch_path'], export['head'], export['last_answer'], export['complete']) == (str(project), 5, 'done', True)
-    assert [c['exit_code'] for c in export['commands']] == [0] and export['incomplete'] == [{'line': 6, 'reason': 'Truncated'}]
+    assert [c['exit_code'] for c in export['commands']] == [0] and export['incomplete'] == [{'line': len(prefix) + 1, 'reason': 'Truncated'}]
     assert [f['head'] for f in export['changed_files']] == [5]
     assert '## Commands' in at(str(project), 'session', 'export', 'current', '-f', 'md').stdout
     journal.write_bytes(intact)
