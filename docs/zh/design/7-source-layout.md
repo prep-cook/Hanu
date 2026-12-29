@@ -17,7 +17,7 @@
 - `connection.zig` 通过 `Context` 借用启动目录、环境变量、命令行参数和 I/O。它核对配置页的模型目录和凭据绑定，准备写入，并报告已替换的文件。
 - `launch_model.zig` 为启动和运行时的模型选择提供服务商显示名称和启动计价规则，不依赖前端。`output_test.zig` 在两种构建中测试 CLI 输出。
 - `setup.zig` 判断启动时是否打开设置向导，填入初始选项，请求模型列表，核对下次启动的配置，并通过 `settings.zig` 保存。
-- `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。`feedback_cmd.zig` 通过 `hanu_runtime` 实现 `hanu feedback add|list|show|resolve|export|mine`（含 `export --include-implicit`，不导入 `hanu_store`），并从解析出的配置与凭据提供挖掘和导出脱敏密钥。
+- `cli.zig` 定义命令名、输出列和选项规则。`parse.zig` 只读取一次选项值，记住首个用法错误后继续检查帮助、版本和 JSON 事件选项。`help.zig` 在编译期根据命令规格与 `config.keys` 生成帮助。`feedback_cmd.zig` 通过 `hanu_runtime` 实现 `hanu feedback add|list|show|resolve|export|mine`（含 `export --include-implicit`，不导入 `hanu_store`），并从解析出的配置与凭据提供挖掘和导出脱敏密钥。`feedback_cmd_test.zig` 通过 CLI 解析器与运行时测试这些命令。
 - `main.zig` 分派命令。`launch.zig` 检查启动目录、解析 `data_root`、`project_key`、`base_url` 与 `run_purpose`、在角色解析之后与创建会话/分叉/请求网关之前加载并校验临时 `--prompt-overlay FILE`、创建或恢复会话并启动前端。只有在前端确认启动之前失败，才会清理新建的 fork。`startup_log.zig` 为 TUI 暂存最多 16 条警告或错误，每条上限 4,224 字节，并统计丢弃的行数。
 
 `src/config/` 内部按职责拆分：
@@ -45,7 +45,7 @@
 - `shell.zig` 执行用户输入的命令，并保存结果，直到有消息将其发送。`shell_test.zig` 仅在测试构建中加载。
 - `handover.zig` 管理 Bash 作业，在发布时移交 future。`handover_test.zig` 无需终端即可测试交接边界。
 - `tasks.zig` 规划、激活和结算后台任务，检查自动唤醒条件。`background.zig` 管理槽位、Worker 和归档核验。
-- `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`project_instructions_test.zig` 测试查找边界和截断行为。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。`feedback.zig` 负责实时反馈定位、待绑定跟踪和有界异步 FIFO 写入器（由 `feedback_test.zig` 测试）。
+- `files.zig` 读取计划并采集轮次文件。`project_instructions.zig` 查找项目指令。`project_instructions_test.zig` 测试查找边界和截断行为。`accounting.zig` 管理限制、子进程预算与运行交接；`ledger.zig` 读写运行报告。`feedback.zig` 负责实时反馈定位、待绑定跟踪和有界异步 FIFO 写入器（由 `feedback_test.zig` 测试）。仅 `feedback_test.zig` 与 `overlay_test.zig` 导入测试专用的 `test_fixture.zig`，共用会话环境和按脚本响应的 SSE 服务端。
 
 `src/headless/` 内的职责：
 
@@ -72,4 +72,4 @@
 - `panel/status.zig` 定义设置页的显示输入，`panel/report.zig` 管理模型用量行。`region_test.zig` 保存测试终端和回滚历史检查。`panel/config_test.zig` 和 `panel/connection_test.zig` 通过公开接口测试表单。
 - `glyph_guard_test.zig` 检查界面字形和绘制调用。`overlay_guard_test.zig` 检查面板及隐藏输入的借用方式。`i18n.zig` 核对帮助分组的行数，并检查两种中文界面中时间、显示模式和日志来源的用词区别。
 
-在 Zig 核心之外，`tools/hanu-eval` 封装纯 Python 3 标准库包 `tools/rsi_eval/`（`schema.py`、`sandbox.py`、`runner.py`、`verdict.py`、`cli.py`），用于受控配对 A/B 评估与不可变 `0600` 回执生成，由 `tests/ci/eval_unit.py` 与 `tests/ci/eval_ab.py` 测试覆盖。
+在 Zig 核心之外，`tools/hanu-eval` 封装纯 Python 3 标准库包 `tools/rsi_eval/`（`schema.py`、`sandbox.py`、`runner.py`、`verdict.py`、`cli.py`），用于受控配对 A/B 评估与不可变 `0600` 回执生成，由 `tests/ci/eval_unit.py` 与 `tests/ci/eval_ab.py` 测试覆盖。`tools/rsi_eval/_fs.py` 创建私有目录，并在不跟随符号链接的前提下计算文件与目录树的哈希。

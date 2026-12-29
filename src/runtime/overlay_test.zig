@@ -3,100 +3,13 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
-const provider = @import("hanu_provider");
 const Runtime = @import("engine.zig");
 const Io = std.Io;
-const A = std.mem.Allocator;
 
-const project_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-const TestEnv = struct {
-    tmp: std.testing.TmpDir,
-    data_root_path: [:0]u8,
-    session_dir: Io.Dir,
-    base: std.process.Environ.Map,
-    cwd: [:0]u8,
-
-    fn init(a: A, io: Io, sid: []const u8) !TestEnv {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const data_dir = try tmp.dir.createDirPathOpen(io, "data", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
-        defer data_dir.close(io);
-        const data_root_path = try tmp.dir.realPathFileAlloc(io, "data", a);
-        errdefer a.free(data_root_path);
-        const rel_session = try std.fmt.allocPrint(a, "data/sessions/{s}/{s}", .{ project_key, sid });
-        defer a.free(rel_session);
-        const session_dir = try tmp.dir.createDirPathOpen(io, rel_session, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
-        errdefer session_dir.close(io);
-        const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
-        errdefer a.free(cwd);
-        var base = std.process.Environ.Map.init(a);
-        errdefer base.deinit();
-        if (std.testing.environ.getPosix("PATH")) |path| try base.put("PATH", path);
-        return .{
-            .tmp = tmp,
-            .data_root_path = data_root_path,
-            .session_dir = session_dir,
-            .base = base,
-            .cwd = cwd,
-        };
-    }
-
-    fn deinit(e: *TestEnv, a: A, io: Io) void {
-        e.base.deinit();
-        e.session_dir.close(io);
-        a.free(e.data_root_path);
-        a.free(e.cwd);
-        e.tmp.cleanup();
-    }
-
-    fn options(e: *const TestEnv, url: []const u8, sid: []const u8) Runtime.Options {
-        return .{
-            .model = "openai/gpt-test",
-            .provider_name = "openai",
-            .session_id = sid,
-            .data_root = e.data_root_path,
-            .project_key = project_key,
-            .base_url = provider.transport.baseUrl(url),
-            .run_purpose = .eval,
-            .link = .{
-                .mode = .sse,
-                .url = url,
-                .key = "sk-secret-fixture-key",
-                .policy = .{ .max_attempts = 1 },
-            },
-        };
-    }
-};
-
-const PeerScript = struct {
-    body: []const u8,
-    gate: ?*Io.Event = null,
-};
-
-fn serveScript(listener: *Io.net.Server, a: A, script: PeerScript) !void {
-    const t = std.testing;
-    const stream = try listener.accept(t.io);
-    defer stream.close(t.io);
-    var in: [8192]u8 = undefined;
-    var out: [4096]u8 = undefined;
-    var reader = stream.reader(t.io, &in);
-    var writer = stream.writer(t.io, &out);
-    var server = std.http.Server.init(&reader.interface, &writer.interface);
-    var request = try server.receiveHead();
-    _ = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(2 * 1024 * 1024));
-    if (script.gate == null) {
-        try request.respond(script.body, .{
-            .keep_alive = false,
-            .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
-        });
-        return;
-    }
-    try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
-    try writer.interface.writeAll(script.body);
-    try writer.interface.flush();
-    script.gate.?.wait(t.io) catch return;
-}
+const fixture = @import("test_fixture.zig");
+const TestEnv = fixture.TestEnv;
+const PeerScript = fixture.PeerScript;
+const serveScript = fixture.serveScript;
 
 test "Runtime records profile_hash on complete, incomplete and interrupted turns, and keeps empty overlay prompt byte-identical" {
     const t = std.testing;
@@ -127,13 +40,13 @@ test "Runtime records profile_hash on complete, incomplete and interrupted turns
         const sdir_ov = try te.tmp.dir.createDirPathOpen(t.io, "sess_ov", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
         defer sdir_ov.close(t.io);
 
-        var r_base = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-base"), false, .{});
+        var r_base = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-base", .eval), false, .{});
         defer r_base.deinit();
-        var empty_opts = te.options(url, "sess-empty");
+        var empty_opts = te.options(url, "sess-empty", .eval);
         empty_opts.prompt_overlay = empty_ov;
         var r_empty = try Runtime.init(t.allocator, t.io, sdir_empty, &te.base, te.cwd, empty_opts, false, .{});
         defer r_empty.deinit();
-        var ov_opts = te.options(url, "sess-ov");
+        var ov_opts = te.options(url, "sess-ov", .eval);
         ov_opts.prompt_overlay = ov;
         var r_ov = try Runtime.init(t.allocator, t.io, sdir_ov, &te.base, te.cwd, ov_opts, false, .{});
         defer r_ov.deinit();
@@ -178,7 +91,7 @@ test "Runtime records profile_hash on complete, incomplete and interrupted turns
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-ov-inc");
         defer te.deinit(t.allocator, t.io);
-        var opts = te.options(url, "sess-ov-inc");
+        var opts = te.options(url, "sess-ov-inc", .eval);
         opts.prompt_overlay = ov;
         var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
         defer r.deinit();
@@ -202,7 +115,7 @@ test "Runtime records profile_hash on complete, incomplete and interrupted turns
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-ov-int");
         defer te.deinit(t.allocator, t.io);
-        var opts = te.options(url, "sess-ov-int");
+        var opts = te.options(url, "sess-ov-int", .eval);
         opts.interactive = true;
         opts.prompt_overlay = ov;
 
@@ -261,7 +174,7 @@ test "Runtime resume updates effective_prompt_hash without mutating session_init
     var orig_init_hash: m.BlobHash = undefined;
     var base_effective_hash: [64]u8 = undefined;
     {
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-res"), false, .{});
+        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-res", .eval), false, .{});
         defer r.deinit();
         orig_init_hash = (try r.session.tree().get(.root)).kind.session_init.prompt_hash;
         @memcpy(&base_effective_hash, r.currentPromptHash());
@@ -272,7 +185,7 @@ test "Runtime resume updates effective_prompt_hash without mutating session_init
         \\{"version":1,"base_prompt_version":1,"role":"agent","rules":[{"id":"r-res","text":"Resume rule."}]}
     );
     {
-        var opts = te.options(url, "sess-res");
+        var opts = te.options(url, "sess-res", .eval);
         opts.prompt_overlay = ov;
         var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, true, .{});
         defer r.deinit();
@@ -285,12 +198,12 @@ test "Runtime resume updates effective_prompt_hash without mutating session_init
 
     // Defensively reject incompatible base_prompt_version and role mismatch in Runtime.init.
     const bad_ver = try m.prompt_overlay.parse(a, "{\"version\":1,\"base_prompt_version\":99,\"role\":\"agent\",\"rules\":[]}");
-    var bad_ver_opts = te.options(url, "sess-res");
+    var bad_ver_opts = te.options(url, "sess-res", .eval);
     bad_ver_opts.prompt_overlay = bad_ver;
     try t.expectError(error.IncompatibleOverlayVersion, Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, bad_ver_opts, true, .{}));
 
     const bad_role = try m.prompt_overlay.parse(a, "{\"version\":1,\"base_prompt_version\":1,\"role\":\"advisor\",\"rules\":[]}");
-    var bad_role_opts = te.options(url, "sess-res");
+    var bad_role_opts = te.options(url, "sess-res", .eval);
     bad_role_opts.prompt_overlay = bad_role;
     try t.expectError(error.OverlayRoleMismatch, Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, bad_role_opts, true, .{}));
 }

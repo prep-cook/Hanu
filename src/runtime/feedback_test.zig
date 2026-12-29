@@ -4,7 +4,6 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
-const provider = @import("hanu_provider");
 const Mail = @import("queue.zig");
 const Runtime = @import("engine.zig");
 const Turn = @import("turn.zig").Turn(Runtime);
@@ -12,7 +11,11 @@ const uf = m.user_feedback;
 const Io = std.Io;
 const A = std.mem.Allocator;
 
-const project_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const fixture = @import("test_fixture.zig");
+const TestEnv = fixture.TestEnv;
+const PeerScript = fixture.PeerScript;
+const serveScript = fixture.serveScript;
+const project_key = fixture.project_key;
 
 const AckRec = struct {
     id: []u8,
@@ -107,107 +110,6 @@ const FeedbackObserver = struct {
     }
 };
 
-const TestEnv = struct {
-    tmp: std.testing.TmpDir,
-    data_root_path: [:0]u8,
-    session_dir: Io.Dir,
-    base: std.process.Environ.Map,
-    cwd: [:0]u8,
-
-    fn init(a: A, io: Io, sid: []const u8) !TestEnv {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const data_dir = try tmp.dir.createDirPathOpen(io, "data", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
-        defer data_dir.close(io);
-        const data_root_path = try tmp.dir.realPathFileAlloc(io, "data", a);
-        errdefer a.free(data_root_path);
-        const rel_session = try std.fmt.allocPrint(a, "data/sessions/{s}/{s}", .{ project_key, sid });
-        defer a.free(rel_session);
-        const session_dir = try tmp.dir.createDirPathOpen(io, rel_session, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
-        errdefer session_dir.close(io);
-        const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
-        errdefer a.free(cwd);
-        var base = std.process.Environ.Map.init(a);
-        errdefer base.deinit();
-        if (std.testing.environ.getPosix("PATH")) |path| try base.put("PATH", path);
-        return .{
-            .tmp = tmp,
-            .data_root_path = data_root_path,
-            .session_dir = session_dir,
-            .base = base,
-            .cwd = cwd,
-        };
-    }
-
-    fn deinit(e: *TestEnv, a: A, io: Io) void {
-        e.base.deinit();
-        e.session_dir.close(io);
-        a.free(e.data_root_path);
-        a.free(e.cwd);
-        e.tmp.cleanup();
-    }
-
-    fn options(e: *const TestEnv, url: []const u8, sid: []const u8) Runtime.Options {
-        return .{
-            .model = "openai/gpt-test",
-            .provider_name = "openai",
-            .session_id = sid,
-            .data_root = e.data_root_path,
-            .project_key = project_key,
-            .base_url = provider.transport.baseUrl(url),
-            .run_purpose = .normal,
-            .link = .{
-                .mode = .sse,
-                .url = url,
-                .key = "sk-secret-fixture-key",
-                .policy = .{ .max_attempts = 1 },
-            },
-        };
-    }
-};
-
-const PeerScript = struct {
-    status: std.http.Status = .ok,
-    body: []const u8 = "",
-    /// If non-null, write `body` in raw SSE chunk 1, wait on `gate`, then write `tail` (or close if `tail == null`).
-    gate: ?*Io.Event = null,
-    entered: ?*Io.Event = null,
-    tail: ?[]const u8 = null,
-};
-
-fn serveScript(listener: *Io.net.Server, a: A, script: PeerScript) !void {
-    const t = std.testing;
-    const stream = try listener.accept(t.io);
-    defer stream.close(t.io);
-    var in: [8192]u8 = undefined;
-    var out: [4096]u8 = undefined;
-    var reader = stream.reader(t.io, &in);
-    var writer = stream.writer(t.io, &out);
-    var server = std.http.Server.init(&reader.interface, &writer.interface);
-    var request = try server.receiveHead();
-    _ = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(2 * 1024 * 1024));
-    if (script.status != .ok) {
-        try request.respond("{\"error\":{\"code\":\"server_error\"}}", .{ .status = script.status, .keep_alive = false });
-        return;
-    }
-    if (script.gate == null) {
-        try request.respond(script.body, .{
-            .keep_alive = false,
-            .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
-        });
-        return;
-    }
-    try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
-    try writer.interface.writeAll(script.body);
-    try writer.interface.flush();
-    if (script.entered) |ev| ev.set(t.io);
-    script.gate.?.wait(t.io) catch return;
-    if (script.tail) |tail| {
-        try writer.interface.writeAll(tail);
-        try writer.interface.flush();
-    }
-}
-
 fn completedResponsesSse(a: A, model: []const u8, fp: ?[]const u8, items_json: []const u8) ![]u8 {
     if (fp) |f| {
         return std.fmt.allocPrint(
@@ -247,7 +149,7 @@ test "init and install write route.json best-effort and track route_key changes"
     defer ar.deinit();
     const a = ar.allocator();
 
-    var opts = te.options("https://api.example.test/v1/responses", "sess-route");
+    var opts = te.options("https://api.example.test/v1/responses", "sess-route", .normal);
     opts.link.api = .{ .chat_completions = .kimi };
     opts.link.mode = .sse;
     opts.base_url = "https://api.example.test/v1";
@@ -287,7 +189,7 @@ test "init and install write route.json best-effort and track route_key changes"
     // Unwritable data_root (a regular file) must NOT fail init.
     const bad_root = try std.fs.path.join(a, &.{ te.cwd, "not-a-dir" });
     try te.tmp.dir.writeFile(t.io, .{ .sub_path = "not-a-dir", .data = "x" });
-    var bad_opts = te.options("https://api.example.test/v1/responses", "sess-route-bad");
+    var bad_opts = te.options("https://api.example.test/v1/responses", "sess-route-bad", .normal);
     bad_opts.data_root = bad_root;
     const bad_sdir = try te.tmp.dir.createDirPathOpen(t.io, "bad_sess", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
     defer bad_sdir.close(t.io);
@@ -311,8 +213,7 @@ test "complete, incomplete and interrupted ModelTurns carry all 5 provenance fie
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-complete");
         defer te.deinit(t.allocator, t.io);
-        var opts = te.options(url, "sess-complete");
-        opts.run_purpose = .eval;
+        const opts = te.options(url, "sess-complete", .eval);
         var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
         defer r.deinit();
 
@@ -342,8 +243,7 @@ test "complete, incomplete and interrupted ModelTurns carry all 5 provenance fie
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-incomplete");
         defer te.deinit(t.allocator, t.io);
-        var opts = te.options(url, "sess-incomplete");
-        opts.run_purpose = .rsi;
+        const opts = te.options(url, "sess-incomplete", .rsi);
         var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
         defer r.deinit();
 
@@ -375,9 +275,8 @@ test "complete, incomplete and interrupted ModelTurns carry all 5 provenance fie
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-interrupted");
         defer te.deinit(t.allocator, t.io);
-        var opts = te.options(url, "sess-interrupted");
+        var opts = te.options(url, "sess-interrupted", .eval);
         opts.interactive = true;
-        opts.run_purpose = .eval;
 
         const Hook = struct {
             r: *Runtime = undefined,
@@ -444,7 +343,7 @@ test "multi-batch turn emits turn_end once on final head; limit after batch 1 re
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-multi");
         defer te.deinit(t.allocator, t.io);
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-multi"), false, .{});
+        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-multi", .normal), false, .{});
         defer r.deinit();
 
         const b1 = try completedResponsesSse(a, "gpt-test", "fp1", try bashCallItem(a, "call-1", "printf ok"));
@@ -475,7 +374,7 @@ test "multi-batch turn emits turn_end once on final head; limit after batch 1 re
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-limit");
         defer te.deinit(t.allocator, t.io);
-        var opts = te.options(url, "sess-limit");
+        var opts = te.options(url, "sess-limit", .normal);
         opts.limits = .{ .max_turns = 1, .hard = true };
         var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
         defer r.deinit();
@@ -507,7 +406,7 @@ test "idle implicit, explicit, host, validation and idempotency feedback rules" 
     var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
     defer obs.deinit();
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-idle"), false, obs.observer());
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-idle", .normal), false, obs.observer());
     defer r.deinit();
 
     // 1. Empty session implicit feedback -> targets .session, acceptance allowed.
@@ -633,7 +532,7 @@ test "runtime, read-only targeting and signals agree on task starts and recorded
     defer te.deinit(t.allocator, t.io);
     var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
     defer obs.deinit();
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", sid), false, obs.observer());
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", sid, .normal), false, obs.observer());
     defer r.deinit();
 
     const g = try r.session.begin(a, .human);
@@ -743,7 +642,7 @@ test "mid-run feedback during streaming and during Bash call records pending the
     };
     defer obs.deinit();
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-live-bind"), false, obs.observer());
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-live-bind", .normal), false, obs.observer());
     defer r.deinit();
     hook.r = &r;
     hook.obs = &obs;
@@ -885,7 +784,7 @@ test "mid-run feedback on cancel or failure without publication becomes unbound 
     obs.on_tool_started = Hook.onToolStarted;
     obs.hook_ctx = &hook;
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-unbound"), false, obs.observer());
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-unbound", .normal), false, obs.observer());
     defer r.deinit();
     hook.r = &r;
 
@@ -955,14 +854,16 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
     defer ar.deinit();
     const a = ar.allocator();
 
-    // 1. Writer cap 32: 1 in-flight + 32 queued accepted; 34th rejected immediately with FeedbackQueueFull.
+    // One in flight does not consume any of the 32 pending user slots.
+    const capacity = @import("feedback.zig").queue_cap;
+    try t.expectEqual(@as(usize, 32), capacity);
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-cap");
         defer te.deinit(t.allocator, t.io);
         var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
         defer obs.deinit();
 
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-cap"), false, obs.observer());
+        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-cap", .normal), false, obs.observer());
         defer r.deinit();
 
         var pause: Io.Event = .unset;
@@ -976,12 +877,10 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
         try r.drainCommands();
         try entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
-        // Next 32 fill the bounded queue to capacity.
-        for (1..33) |i| {
+        for (1..capacity + 1) |i| {
             const id = try a.print("fb-{d:0>2}", .{i});
             try r.post(.{ .feedback = .{ .id = id, .rating = .up } });
         }
-        // 34th exceeds cap 32 -> immediate FeedbackQueueFull ack!
         try r.post(.{ .feedback = .{ .id = "fb-overflow", .rating = .down } });
         try r.drainCommands();
 
@@ -995,11 +894,14 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
         const flush = r.flushFeedback(5000);
         try t.expectEqual(@as(usize, 0), flush.unsaved);
         try t.expectEqual(@as(usize, 1), flush.failed);
-        try obs.waitAcks(34, 5000);
+        try obs.waitAcks(capacity + 2, 5000);
+        for (obs.acks.items[1..], 0..) |ack, i| {
+            try t.expect(ack.saved);
+            try t.expectEqualStrings(try a.print("fb-{d:0>2}", .{i}), ack.id);
+        }
     }
 
-    // 2. flushFeedback timeout reports unsaved > 0, stops draining remaining queued jobs even
-    //    if the in-flight job unblocks before deinit(), and drops/frees them cleanly without leaks.
+    // After timeout only the in-flight job may finish, even if unblocked before deinit().
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-timeout");
         defer te.deinit(t.allocator, t.io);
@@ -1007,7 +909,7 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
         defer obs.deinit();
 
         {
-            var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-timeout"), false, obs.observer());
+            var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-timeout", .normal), false, obs.observer());
             defer r.deinit();
 
             var pause: Io.Event = .unset;
@@ -1064,7 +966,7 @@ test "feedbackTargets orders idle episodes, calls, turns, session and host clean
 
     var te = try TestEnv.init(t.allocator, t.io, "sess-targets");
     defer te.deinit(t.allocator, t.io);
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-targets"), false, .{});
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-targets", .normal), false, .{});
     defer r.deinit();
 
     // Empty session -> index 0 is .session, index 1 is .host.
@@ -1122,7 +1024,7 @@ test "stream dropped after tool call emits turn_end(stream_dropped_after_tool) a
 
     var te = try TestEnv.init(t.allocator, t.io, "sess-drop-after-tool");
     defer te.deinit(t.allocator, t.io);
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-drop-after-tool"), false, .{});
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-drop-after-tool", .normal), false, .{});
     defer r.deinit();
 
     const b1 = try completedResponsesSse(a, "gpt-test", "fp_b1", try bashCallItem(a, "call-drop-1", "printf ok"));
@@ -1168,7 +1070,7 @@ test "provider failure without publication resolves pending feedback to unbound(
 
     var te = try TestEnv.init(t.allocator, t.io, "sess-fail-unbound");
     defer te.deinit(t.allocator, t.io);
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-fail-unbound"), false, .{});
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-fail-unbound", .normal), false, .{});
     defer r.deinit();
 
     // Hold HTTP 500 server until we post a mid-turn feedback command while waiting on the model.
@@ -1242,7 +1144,7 @@ test "resume updates effective_prompt_hash without altering session_init.prompt_
 
     var initial_hash: [64]u8 = undefined;
     {
-        var r1 = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-resume-prov"), false, .{});
+        var r1 = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-resume-prov", .normal), false, .{});
         defer r1.deinit();
         @memcpy(&initial_hash, r1.currentPromptHash());
     }
@@ -1250,7 +1152,7 @@ test "resume updates effective_prompt_hash without altering session_init.prompt_
     // Add AGENTS.md before resuming: effective_prompt_hash changes, session_init.prompt_hash stays immutable!
     try te.tmp.dir.writeFile(t.io, .{ .sub_path = "AGENTS.md", .data = "Always test offline.\n" });
 
-    var r2 = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-resume-prov"), true, .{});
+    var r2 = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-resume-prov", .normal), true, .{});
     defer r2.deinit();
     try t.expect(!std.mem.eql(u8, &initial_hash, r2.currentPromptHash()));
     const root_hash = (try r2.session.tree().get(.root)).kind.session_init.prompt_hash.hex();
@@ -1304,7 +1206,7 @@ test "autonomous background wake emits turn_end with origin = .auto" {
 
     var te = try TestEnv.init(t.allocator, t.io, "sess-auto-turn-end");
     defer te.deinit(t.allocator, t.io);
-    var opts = te.options(url, "sess-auto-turn-end");
+    var opts = te.options(url, "sess-auto-turn-end", .normal);
     opts.interactive = true;
     opts.identity = .{ .role = .advisor };
     var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
@@ -1407,7 +1309,7 @@ test "mid-turn rewind reconciles pending feedback to unbound(reconciled) and nev
     var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io, .on_text = Hook.onText, .hook_ctx = &hook };
     defer obs.deinit();
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-rewind-unbound"), false, obs.observer());
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-rewind-unbound", .normal), false, obs.observer());
     defer r.deinit();
     hook.r = &r;
 
@@ -1478,7 +1380,7 @@ test "mid-run idempotent retry emits one bind and conflicting ID does not suppre
     var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io, .on_text = Hook.onText, .hook_ctx = &hook };
     defer obs.deinit();
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-mid-conflict"), false, obs.observer());
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-mid-conflict", .normal), false, obs.observer());
     defer r.deinit();
     hook.r = &r;
 
@@ -1563,7 +1465,7 @@ test "corrupt active feedback log fails write ack and skips orphan bind" {
     var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io, .on_text = Hook.onText, .hook_ctx = &hook };
     defer obs.deinit();
 
-    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-corrupt-fb"), false, obs.observer());
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options(url, "sess-corrupt-fb", .normal), false, obs.observer());
     defer r.deinit();
     hook.r = &r;
 
@@ -1600,7 +1502,7 @@ test "flushFeedback drains queued mailbox feedback on shutdown and counts mailbo
         var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
         defer obs.deinit();
 
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-mail-flush"), false, obs.observer());
+        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-mail-flush", .normal), false, obs.observer());
         defer r.deinit();
 
         try r.post(.{ .feedback = .{ .id = "fb-mail-1", .rating = .up, .note = "posted right before exit" } });
@@ -1625,7 +1527,7 @@ test "flushFeedback drains queued mailbox feedback on shutdown and counts mailbo
         var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
         defer obs.deinit();
 
-        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-mail-zero"), false, obs.observer());
+        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-mail-zero", .normal), false, obs.observer());
         defer r.deinit();
 
         try r.post(.{ .feedback = .{ .id = "fb-mail-zero", .rating = .down, .note = "not drained" } });

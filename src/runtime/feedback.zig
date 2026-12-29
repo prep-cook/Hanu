@@ -136,13 +136,27 @@ pub const Writer = struct {
     closing: bool = false,
     timed_out: bool = false,
     failed: usize = 0,
+    /// Only the FIFO worker touches this set until shutdown joins it.
     failed_ids: std.StringHashMapUnmanaged(void) = .empty,
     worker: ?Io.Future(void) = null,
     test_pause: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
     test_entered: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
 
-    fn recordFailedLocked(w: *Writer, gpa: A, fb_id: []const u8) void {
+    fn popLocked(w: *Writer) WriteJob {
+        const job = w.ring[w.head];
+        w.head = (w.head + 1) % ring_cap;
+        w.count -= 1;
+        if (job.payload == .feedback) w.user_queued -= 1;
+        return job;
+    }
+
+    fn countFailure(w: *Writer, io: Io) void {
+        w.mutex.lockUncancelable(io);
+        defer w.mutex.unlock(io);
         w.failed += 1;
+    }
+
+    fn rememberFailedId(w: *Writer, gpa: A, fb_id: []const u8) void {
         if (w.failed_ids.contains(fb_id)) return;
         const copy = gpa.dupe(u8, fb_id) catch return;
         w.failed_ids.put(gpa, copy, {}) catch gpa.free(copy);
@@ -187,11 +201,7 @@ pub fn Feedback(comptime Runtime: type) type {
         }
 
         fn emitRefusal(r: *Runtime, id: []const u8, err_name: []const u8, count_failure: bool) !void {
-            if (count_failure) {
-                r.feedback_writer.mutex.lockUncancelable(r.io);
-                r.feedback_writer.failed += 1;
-                r.feedback_writer.mutex.unlock(r.io);
-            }
+            if (count_failure) r.feedback_writer.countFailure(r.io);
             try r.report(.{ .feedback_ack = .{
                 .id = id,
                 .saved = false,
@@ -255,22 +265,14 @@ pub fn Feedback(comptime Runtime: type) type {
             return nodes[start .. target + 1];
         }
 
-        fn ensureWorkerLocked(r: *Runtime) !void {
-            const w = &r.feedback_writer;
-            if (w.worker != null) return;
-            w.closing = false;
-            w.timed_out = false;
-            w.worker = try r.io.concurrent(writerLoop, .{r});
-        }
-
-        fn enqueueJob(r: *Runtime, job: WriteJob, is_user: bool) enum { ok, queue_full, spawn_failed } {
+        fn enqueueJob(r: *Runtime, job: WriteJob) enum { ok, queue_full, spawn_failed } {
             const w = &r.feedback_writer;
             w.mutex.lockUncancelable(r.io);
             defer w.mutex.unlock(r.io);
             if (w.closing or w.timed_out) return .spawn_failed;
-            if (is_user and w.user_queued >= queue_cap) return .queue_full;
-            if (w.count >= ring_cap) return .queue_full;
-            ensureWorkerLocked(r) catch return .spawn_failed;
+            const is_user = job.payload == .feedback;
+            if (w.count >= ring_cap or (is_user and w.user_queued >= queue_cap)) return .queue_full;
+            if (w.worker == null) w.worker = r.io.concurrent(writerLoop, .{r}) catch return .spawn_failed;
             const slot = (w.head + w.count) % ring_cap;
             w.ring[slot] = job;
             w.count += 1;
@@ -291,13 +293,9 @@ pub fn Feedback(comptime Runtime: type) type {
                         w.cond.wait(r.io, &w.mutex) catch return;
                         if (w.timed_out) return;
                     }
-                    const next = w.ring[w.head];
-                    w.head = (w.head + 1) % ring_cap;
-                    w.count -= 1;
-                    if (next.payload == .feedback) w.user_queued -= 1;
                     w.busy = true;
                     break :blk .{
-                        .job = next,
+                        .job = w.popLocked(),
                         .entered = if (builtin.is_test) w.test_entered else {},
                         .pause = if (builtin.is_test) w.test_pause else {},
                     };
@@ -315,44 +313,30 @@ pub fn Feedback(comptime Runtime: type) type {
                     if (picked.pause) |gate| gate.wait(r.io) catch return;
                 }
 
-                processJob(r, picked.job);
+                appendJob(r, picked.job) catch |err| switch (picked.job.payload) {
+                    .feedback => |fb| {
+                        // Conflicting reuse must not suppress the original submission's bind.
+                        if (err != error.ConflictingSubmissionId) w.rememberFailedId(r.gpa, fb.id);
+                        emitRefusal(r, fb.id, @errorName(err), true) catch {};
+                    },
+                    .bind => {
+                        w.countFailure(r.io);
+                        std.log.warn("feedback bind: {t}", .{err});
+                    },
+                    .resolution => unreachable,
+                };
             }
         }
 
-        fn processJob(r: *Runtime, job: WriteJob) void {
-            const w = &r.feedback_writer;
+        fn appendJob(r: *Runtime, job: WriteJob) !void {
+            const failed = &r.feedback_writer.failed_ids;
+            if (job.payload == .bind and failed.contains(job.payload.bind.fb_id)) return;
+            const dir = try Store.feedback.openDataRoot(r.io, job.data_root, true);
+            defer dir.close(r.io);
             switch (job.payload) {
                 .feedback => |fb| {
-                    var dir = Store.feedback.openDataRoot(r.io, job.data_root, true) catch |err| {
-                        w.mutex.lockUncancelable(r.io);
-                        w.recordFailedLocked(r.gpa, fb.id);
-                        w.mutex.unlock(r.io);
-                        r.report(.{ .feedback_ack = .{
-                            .id = fb.id,
-                            .saved = false,
-                            .@"error" = @errorName(err),
-                        } }) catch {};
-                        return;
-                    };
-                    defer dir.close(r.io);
-                    const receipt = Store.feedback.appendFeedback(r.gpa, r.io, dir, job.stem, fb) catch |err| {
-                        w.mutex.lockUncancelable(r.io);
-                        if (err == error.ConflictingSubmissionId) {
-                            w.failed += 1;
-                        } else {
-                            w.recordFailedLocked(r.gpa, fb.id);
-                        }
-                        w.mutex.unlock(r.io);
-                        r.report(.{ .feedback_ack = .{
-                            .id = fb.id,
-                            .saved = false,
-                            .@"error" = @errorName(err),
-                        } }) catch {};
-                        return;
-                    };
-                    w.mutex.lockUncancelable(r.io);
-                    if (w.failed_ids.fetchRemove(fb.id)) |kv| r.gpa.free(kv.key);
-                    w.mutex.unlock(r.io);
+                    const receipt = try Store.feedback.appendFeedback(r.gpa, r.io, dir, job.stem, fb);
+                    if (failed.fetchRemove(fb.id)) |kv| r.gpa.free(kv.key);
                     r.report(.{ .feedback_ack = .{
                         .id = fb.id,
                         .saved = receipt.saved,
@@ -360,29 +344,7 @@ pub fn Feedback(comptime Runtime: type) type {
                         .deduplicated = receipt.deduplicated,
                     } }) catch {};
                 },
-                .bind => |b| {
-                    const parent_failed = blk: {
-                        w.mutex.lockUncancelable(r.io);
-                        defer w.mutex.unlock(r.io);
-                        break :blk w.failed_ids.contains(b.fb_id);
-                    };
-                    if (parent_failed) return;
-                    var dir = Store.feedback.openDataRoot(r.io, job.data_root, true) catch |err| {
-                        w.mutex.lockUncancelable(r.io);
-                        w.failed += 1;
-                        w.mutex.unlock(r.io);
-                        std.log.warn("feedback bind open: {t}", .{err});
-                        return;
-                    };
-                    defer dir.close(r.io);
-                    _ = Store.feedback.appendBind(r.gpa, r.io, dir, job.stem, b) catch |err| {
-                        w.mutex.lockUncancelable(r.io);
-                        w.failed += 1;
-                        w.mutex.unlock(r.io);
-                        std.log.warn("feedback bind: {t}", .{err});
-                        return;
-                    };
-                },
+                .bind => |b| _ = try Store.feedback.appendBind(r.gpa, r.io, dir, job.stem, b),
                 .resolution => unreachable,
             }
         }
@@ -590,7 +552,7 @@ pub fn Feedback(comptime Runtime: type) type {
                 .payload = .{ .feedback = record },
             };
 
-            switch (enqueueJob(r, job, true)) {
+            switch (enqueueJob(r, job)) {
                 .ok => {
                     job_owned = false;
                     if (pending_entry) |pb| {
@@ -630,20 +592,10 @@ pub fn Feedback(comptime Runtime: type) type {
         }
 
         fn enqueueBind(r: *Runtime, pb: PendingBind, status: uf.BindStatus, target: ?uf.Target, reason: ?[]const u8) void {
-            const job = buildBindJob(r, pb, status, target, reason) catch {
-                r.feedback_writer.mutex.lockUncancelable(r.io);
-                r.feedback_writer.failed += 1;
-                r.feedback_writer.mutex.unlock(r.io);
-                return;
-            };
-            switch (enqueueJob(r, job, false)) {
-                .ok => {},
-                .queue_full, .spawn_failed => {
-                    job.deinit(r.gpa);
-                    r.feedback_writer.mutex.lockUncancelable(r.io);
-                    r.feedback_writer.failed += 1;
-                    r.feedback_writer.mutex.unlock(r.io);
-                },
+            const job = buildBindJob(r, pb, status, target, reason) catch return r.feedback_writer.countFailure(r.io);
+            if (enqueueJob(r, job) != .ok) {
+                job.deinit(r.gpa);
+                r.feedback_writer.countFailure(r.io);
             }
         }
 
@@ -726,11 +678,7 @@ pub fn Feedback(comptime Runtime: type) type {
             if (timeout_ms > 0) {
                 while (r.queue.popCommandMatching(r.io, .feedback)) |ev| {
                     defer ev.release(r.gpa);
-                    submit(r, ev.data.command.feedback) catch {
-                        r.feedback_writer.mutex.lockUncancelable(r.io);
-                        r.feedback_writer.failed += 1;
-                        r.feedback_writer.mutex.unlock(r.io);
-                    };
+                    submit(r, ev.data.command.feedback) catch r.feedback_writer.countFailure(r.io);
                 }
             }
             abandonPending(r, null, "shutdown");
@@ -766,10 +714,7 @@ pub fn Feedback(comptime Runtime: type) type {
                 defer w.mutex.unlock(r.io);
                 break :blk w.timed_out;
             };
-            if (!timed_out) abandonPending(r, null, "shutdown") else {
-                for (r.pending_feedback.items) |pb| pb.deinit(r.gpa);
-                r.pending_feedback.clearRetainingCapacity();
-            }
+            if (!timed_out) abandonPending(r, null, "shutdown");
             const worker = blk: {
                 w.mutex.lockUncancelable(r.io);
                 defer w.mutex.unlock(r.io);
@@ -784,15 +729,9 @@ pub fn Feedback(comptime Runtime: type) type {
                 if (timed_out) job.cancel(r.io) else job.await(r.io);
             }
             w.mutex.lockUncancelable(r.io);
-            while (w.count > 0) {
-                const next = w.ring[w.head];
-                w.head = (w.head + 1) % ring_cap;
-                w.count -= 1;
-                if (next.payload == .feedback) w.user_queued -= 1;
-                next.deinit(r.gpa);
-            }
-            w.clearFailedIds(r.gpa);
+            while (w.count > 0) w.popLocked().deinit(r.gpa);
             w.mutex.unlock(r.io);
+            w.clearFailedIds(r.gpa);
             for (r.pending_feedback.items) |pb| pb.deinit(r.gpa);
             r.pending_feedback.deinit(r.gpa);
             r.pending_feedback = .empty;

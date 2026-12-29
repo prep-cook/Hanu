@@ -820,6 +820,13 @@ def test_feedback_join_export_redaction_and_cli_views(root, user_cfg, base_env):
         all_pkeys = {e['id']['project_key'] for e in all_rep['episodes']}
         assert all_pkeys == {pkey_main, pkey_other}, all_pkeys
 
+        # --all identifies each stratum by project_key unless -c overrides the defaults.
+        all_table = run_cmd(proj_main, 'feedback', 'mine', '--all', env=env).stdout.splitlines()
+        assert ' '.join(all_table[0].split()).startswith('MODEL PROJECT KEY EFFORT '), all_table
+        assert {row.split()[1] for row in all_table[1:]} == all_pkeys, all_table
+        selected = run_cmd(proj_main, 'feedback', 'mine', '--all', '-c', 'model', env=env).stdout
+        assert selected.splitlines()[0] == 'MODEL', selected
+
         # 3. hanu feedback mine --project --since 1h -f json
         since_rep = json.loads(run_cmd(proj_main, 'feedback', 'mine', '--project', '--since', '1h', '-f', 'json', env=env).stdout)
         assert since_rep['since_ms'] is not None and len(since_rep['episodes']) == 4, since_rep
@@ -828,6 +835,7 @@ def test_feedback_join_export_redaction_and_cli_views(root, user_cfg, base_env):
         table_out = run_cmd(proj_main, 'feedback', 'mine', '--project', '-f', 'table', env=env).stdout
         assert_no_leaks(table_out, secrets)
         header = table_out.splitlines()[0]
+        assert 'PROJECT KEY' not in header, table_out
         for col in ('MODEL', 'EPISODES', 'ACCEPTED', 'REJECTED', 'DRIFT HINT'):
             assert col in header, (col, table_out)
         assert 'model-a' in table_out, table_out

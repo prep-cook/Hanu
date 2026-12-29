@@ -51,7 +51,10 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
 fn chosen(args: cli.Args, c: cli.Command) []const Text {
     const s = cli.spec(c);
     if (args.columns.len != 0) return args.columns;
-    if ((args.format orelse s.formats[0]) == .table and s.defaults.len != 0) return s.defaults;
+    if ((args.format orelse s.formats[0]) == .table) {
+        if (args.all and s.defaults_all.len != 0) return s.defaults_all;
+        if (s.defaults.len != 0) return s.defaults;
+    }
     return s.columns;
 }
 

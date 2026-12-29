@@ -197,6 +197,9 @@ def main():
         # List defaults to current project; --open filters resolutions.
         listed = json.loads(run_cmd(fx.project, 'feedback', 'list', '-f', 'json').stdout)
         assert {row['id'] for row in listed} == {fb_id, add_tool['id']}, listed
+        all_table = run_cmd(fx.project, 'feedback', 'list', '--all').stdout.splitlines()
+        assert all_table[0].split()[:2] == ['ID', 'PROJECT'], all_table
+        assert any(row.split()[:2] == [fb_id, pkey] for row in all_table[1:]), all_table
 
         res1 = json.loads(run_cmd(
             fx.project, 'feedback', 'resolve', fb_id,
