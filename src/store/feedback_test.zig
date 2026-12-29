@@ -539,6 +539,7 @@ test "feedback: pending -> bind -> resolution folding, target provenance, and mi
     try fb.ensureRoute(t.allocator, t.io, tmp.dir, route2_id.descriptor(&rk2));
 
     const prompt_hash = m.BlobHash.of("effective-prompt-v1").hex();
+    const profile = m.BlobHash.of("profile-v1").hex();
 
     // Create a real session with provenance on model_turns, a tool_call, and a mixed-model episode.
     const sdir = try tmp.dir.createDirPathOpen(t.io, try a.print("sessions/{s}/sid-1", .{&proj_a}), .{ .open_options = .{ .iterate = true } });
@@ -565,6 +566,7 @@ test "feedback: pending -> bind -> resolution folding, target provenance, and mi
                 .tool_calls = &.{.{ .call_id = "call-7", .args = .{ .command = "zig build" } }},
                 .route_key = &rk1,
                 .effective_prompt_hash = &prompt_hash,
+                .profile_hash = &profile,
                 .run_purpose = .eval,
                 .served_model = "gpt-5.4-2026-04",
                 .system_fingerprint = "fp_abc123",
@@ -726,6 +728,7 @@ test "feedback: pending -> bind -> resolution folding, target provenance, and mi
     try t.expectEqualStrings("gpt-5.4-2026-04", show_ep.entry.provenance.served_model.?);
     try t.expectEqualStrings("fp_abc123", show_ep.entry.provenance.system_fingerprint.?);
     try t.expectEqualStrings(&prompt_hash, show_ep.entry.provenance.effective_prompt_hash.?);
+    try t.expectEqualStrings(&profile, show_ep.entry.provenance.profile_hash.?);
     try t.expectEqual(@as(?m.RunPurpose, .eval), show_ep.entry.provenance.run_purpose);
     try t.expectEqual(@as(?m.Effort, .high), show_ep.entry.provenance.effort);
     try t.expectEqualStrings("https://api.example.test/v1", show_ep.entry.provenance.route.?.normalized_base_url);
@@ -746,6 +749,7 @@ test "feedback: pending -> bind -> resolution folding, target provenance, and mi
     const show_mixed = (try fb.show(t.allocator, a, t.io, tmp.dir, &proj_a, "fb-mixed")).?;
     try t.expectEqual(uf.BindState.bound, show_mixed.entry.binding);
     try t.expect(show_mixed.entry.provenance.mixed_models);
+    try t.expect(show_mixed.entry.provenance.profile_hash == null);
     try t.expect(show_mixed.entry.provenance.model == null and show_mixed.entry.provenance.route_key == null);
     try t.expectEqual(@as(?m.RunPurpose, .eval), show_mixed.entry.provenance.run_purpose);
     try t.expectEqualStrings(&prompt_hash, show_mixed.entry.provenance.effective_prompt_hash.?);
@@ -768,6 +772,15 @@ test "feedback: pending -> bind -> resolution folding, target provenance, and mi
     try t.expectEqual(@as(usize, 2), since.entries.len);
     try t.expectEqualStrings("fb-host", since.entries[0].folded.feedback.id);
     try t.expectEqualStrings("fb-unbound", since.entries[1].folded.feedback.id);
+
+    // Verified journal lines remain salvageable, but unreadable publication
+    // metadata cannot prove that any of these nodes were published.
+    try fs.atomic(t.io, sdir, "meta.json", "not-json");
+    const salvage = try S.inventory.peek(a, t.io, sdir);
+    try t.expect(salvage.meta == null and salvage.root() != null);
+    const corrupt = (try fb.show(t.allocator, a, t.io, tmp.dir, &proj_a, "fb-mt")).?;
+    try t.expectEqual(uf.BindState.missing_evidence, corrupt.entry.binding);
+    try t.expect(corrupt.entry.provenance.isEmpty());
 
     // Delete the session directory -> previously bound targets now report missing_evidence!
     try tmp.dir.deleteTree(t.io, try a.print("sessions/{s}/sid-1", .{&proj_a}));

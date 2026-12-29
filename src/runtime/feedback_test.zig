@@ -623,6 +623,74 @@ test "idle implicit, explicit, host, validation and idempotency feedback rules" 
     try t.expectEqual(uf.BindState.bound, host_show.entry.binding);
 }
 
+test "runtime, read-only targeting and signals agree on task starts and recorded ends" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const sid = "sess-boundaries";
+    var te = try TestEnv.init(t.allocator, t.io, sid);
+    defer te.deinit(t.allocator, t.io);
+    var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
+    defer obs.deinit();
+    var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", sid), false, obs.observer());
+    defer r.deinit();
+
+    const g = try r.session.begin(a, .human);
+    try r.session.markIntent(g, .{ .call_id = "tool", .command = "true", .cwd = te.cwd });
+    const task = try r.session.commit(g, &.{
+        .{ .user_message = .{ .text = "first" } },
+        .{ .model_turn = .{ .tool_calls = &.{.{ .call_id = "tool", .args = .{ .command = "true" } }} } },
+        .{ .tool_exec = .{ .call_id = "tool", .command = "true", .exit_code = 0 } },
+        .{ .user_message = .{ .text = "steer", .source = .steer } },
+        .{ .model_turn = .{ .assistant_text = "done" } },
+    }, 100);
+    try r.session.appendTurnEnd(.{ .head = task.head, .origin = .human, .stop_reason = .done });
+    const auto = try r.session.commit(try r.session.begin(a, .human), &.{
+        .{ .user_message = .{ .text = "", .shell = .{ .call_id = "bang", .command = "pwd", .exit_code = 0 } } },
+        .{ .model_turn = .{ .assistant_text = "auto" } },
+    }, 200);
+    try r.session.appendTurnEnd(.{ .head = auto.head, .origin = .auto, .stop_reason = .done });
+    const end = @backingInt(task.head);
+    const sv = try Runtime.inventory.peek(a, t.io, te.session_dir);
+    const picked = (try r.feedbackTargets(a))[0];
+    try t.expectEqual(@as(?u64, 1), picked.start_node);
+    try t.expectEqual(end, picked.end_node.?);
+    const want = try Runtime.feedback.resolvePublishedTarget(a, &sv, project_key, sid, null);
+    try t.expectEqual(end, want.end_node.?);
+    try t.expect(want.eql(try Runtime.feedback.resolvePublishedTarget(a, &sv, project_key, sid, 1)));
+    try t.expectError(error.InvalidTarget, Runtime.feedback.resolvePublishedTarget(a, &sv, project_key, sid, 4));
+
+    const invalid = [_]Runtime.FeedbackInput{
+        .{ .id = "model", .target_type = .episode, .node_id = 2, .rating = .down },
+        .{ .id = "tool", .target_type = .episode, .node_id = 3, .rating = .down },
+        .{ .id = "steer", .target_type = .episode, .node_id = 4, .rating = .down },
+        .{ .id = "infer-steer", .node_id = 4, .rating = .down },
+        .{ .id = "range-steer", .start_node = 4, .end_node = end, .rating = .down },
+        .{ .id = "range-auto", .start_node = 1, .end_node = @backingInt(auto.head), .rating = .down },
+        .{ .id = "shell", .target_type = .episode, .node_id = @backingInt(auto.head) - 1, .rating = .down },
+    };
+    for (invalid) |input| try r.post(.{ .feedback = input });
+    try r.drainCommands();
+    try obs.waitAcks(invalid.len, 5000);
+    for (obs.acks.items) |ack| try t.expectEqualStrings("InvalidTarget", ack.err.?);
+    try r.post(.{ .feedback = .{ .id = "idle", .rating = .up } });
+    try r.post(.{ .feedback = .{ .id = "explicit", .rating = .up, .target_type = .episode, .node_id = 1 } });
+    try r.post(.{ .feedback = .{ .id = "infer", .rating = .up, .node_id = 1 } });
+    try r.post(.{ .feedback = .{ .id = "picker", .rating = .up, .start_node = picked.start_node, .end_node = picked.end_node } });
+    try r.drainCommands();
+    try obs.waitAcks(invalid.len + 4, 5000);
+    const root = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, false);
+    defer root.close(t.io);
+    const result = try Runtime.feedback.query(t.allocator, a, t.io, root, .{ .scope = .{ .stem = project_key } });
+    try t.expectEqual(@as(usize, 4), result.entries.len);
+    for (result.entries) |entry| try t.expect(want.eql(entry.folded.target));
+    const mined = try Runtime.signals.mine(t.allocator, a, t.io, root, .{ .scope = .{ .stem = project_key } });
+    try t.expectEqual(@as(usize, 2), mined.episodes.len);
+    try t.expectEqual(end, mined.episodes[0].id.end_node);
+    try t.expectEqual(@as(usize, 4), mined.episodes[0].outcome.feedback_ids.len);
+}
+
 test "mid-run feedback during streaming and during Bash call records pending then binds in FIFO order on commit" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -1283,7 +1351,12 @@ test "autonomous background wake emits turn_end with origin = .auto" {
             .log_incomplete = false,
         },
     }});
-    _ = c0;
+    // Without an annotation the trailing background batch still isn't part of the human task.
+    try t.expectEqual(@backingInt(c1.head), (try r.feedbackTargets(a))[0].end_node.?);
+    const snapshot = try Runtime.inventory.peek(a, t.io, te.session_dir);
+    const latest = try Runtime.feedback.resolvePublishedTarget(a, &snapshot, project_key, r.opts.session_id, null);
+    try t.expectEqual(@backingInt(c0.head) - 1, latest.start_node.?);
+    try t.expectEqual(@backingInt(c1.head), latest.end_node.?);
     r.pending_wake = .{
         .control = r.control_generation,
         .head = r.session.meta.head,

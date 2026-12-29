@@ -88,6 +88,7 @@ const TurnSpec = struct {
     status: @FieldType(m.ModelTurn, "status") = .completed,
     route_key: ?[]const u8 = null,
     prompt_hash: ?[]const u8 = null,
+    profile_hash: ?[]const u8 = null,
     run_purpose: ?m.RunPurpose = .normal,
     served_model: ?[]const u8 = null,
     fingerprint: ?[]const u8 = null,
@@ -122,6 +123,7 @@ fn modelTurnNode(id: u64, parent: u64, ts_ms: i64, spec: TurnSpec) m.EventNode {
             .status = spec.status,
             .route_key = spec.route_key,
             .effective_prompt_hash = spec.prompt_hash,
+            .profile_hash = spec.profile_hash,
             .run_purpose = spec.run_purpose,
             .served_model = spec.served_model,
             .system_fingerprint = spec.fingerprint,
@@ -481,6 +483,8 @@ test "signals: mixed-model fixture splits per-response spend, isolates mixed out
                 .cost_microusd = 1000,
                 .tool_calls = &call1,
                 .fingerprint = "fp-a1",
+                .elapsed_s = 3,
+                .profile_hash = "profile-one",
             }),
             toolExecNode(3, 2, 1200, .{ .call_id = "c1", .command = "echo hi", .exit_code = 0 }),
         });
@@ -493,6 +497,7 @@ test "signals: mixed-model fixture splits per-response spend, isolates mixed out
                 .output = 80,
                 .cost_microusd = 2000,
                 .fingerprint = "fp-b1",
+                .elapsed_s = 8,
             }),
         });
         try jb.appendTurnEnd(4, .human, .done);
@@ -514,6 +519,11 @@ test "signals: mixed-model fixture splits per-response spend, isolates mixed out
     const all = try sig.mine(t.allocator, a, t.io, tmp.dir, .{ .scope = .{ .stem = &proj_a } });
     try t.expectEqual(@as(usize, 1), all.episodes.len);
     try t.expect(all.episodes[0].mixed_models);
+    try t.expect(all.episodes[0].mixed_profiles and all.episodes[0].profile_hash == null);
+    try t.expectEqualStrings("profile-one", all.episodes[0].responses[0].profile_hash.?);
+    try t.expectEqual(@as(?u64, 8), all.episodes[0].responses[1].elapsed_s);
+    try t.expectEqual(@as(u64, 8000), all.episodes[0].cost.known_duration_ms);
+    try t.expectEqual(@as(u64, 8000), all.everyday.cost.known_duration_ms);
     try t.expect(all.episodes[0].model == null);
     try t.expect(all.episodes[0].route_key == null);
     try t.expectEqual(ep.AcceptanceState.accepted, all.episodes[0].outcome.acceptance);
@@ -565,6 +575,8 @@ test "signals: mixed-model fixture splits per-response spend, isolates mixed out
         try t.expectEqual(@as(u64, 200), filtered.everyday.cost.known_input_tokens);
         try t.expectEqual(@as(u64, 2000), filtered.everyday.cost.known_cost_microusd);
         try t.expectEqual(@as(usize, 1), filtered.strata.len);
+        try t.expectEqual(@as(u64, 5000), filtered.strata[0].cost.known_duration_ms);
+        try t.expectEqual(@as(u64, 5000), filtered.everyday.cost.known_duration_ms);
         try t.expect(!filtered.strata[0].mixed_models);
         try t.expectEqual(@as(u64, 0), filtered.strata[0].outcome.episodes);
         try t.expectEqual(@as(u64, 2000), filtered.strata[0].cost.known_cost_microusd);
@@ -1545,4 +1557,90 @@ test "signals: empty data root, bash_handover origin attribution, derived signal
     try t.expectEqualStrings("fb-open", bundle.explicit_records[0].payload.id());
     try t.expectEqual(@as(usize, 1), bundle.episodes.len);
     try t.expectEqual(ep.AcceptanceState.accepted, bundle.episodes[0].outcome.acceptance);
+}
+
+test "secret-bearing IDs stay distinct and join across explicit, implicit and mine exports" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const key = "secret-A";
+    const other = "secret-B";
+    const sid = "sess-" ++ key;
+    const id = "fb-" ++ key;
+    const profile = m.BlobHash.of("example overlay").hex();
+    var jb: JournalBuilder = .{ .a = a };
+    try jb.appendBatch(&.{rootNode("m", &.{})});
+    try jb.appendBatch(&.{ promptNode(1, 0, 100, "task"), modelTurnNode(2, 1, 200, .{ .profile_hash = &profile, .run_purpose = .eval }) });
+    try jb.appendBatch(&.{modelTurnNode(3, 2, 300, .{ .profile_hash = &profile, .run_purpose = .eval, .elapsed_s = 6 })});
+    try jb.appendBatch(&.{shellReceiptNode(4, 3, 400, "pwd", 0)});
+    const dir = try writeSessionFiles(a, tmp.dir, &proj_a, sid, jb.buf.items, .{ .head = 4 });
+    defer dir.close(t.io);
+    const snapshot = try S.inventory.peek(a, t.io, dir);
+    const task = try fb.resolvePublishedTarget(a, &snapshot, &proj_a, sid, null);
+    try t.expectEqual(@as(?u64, 3), task.end_node);
+    _ = try fb.appendFeedback(t.allocator, t.io, tmp.dir, &proj_a, .{
+        .id = id,
+        .ts_ms = 500,
+        .rating = .up,
+        .acceptance = .accepted,
+        .target = .{ .type = .episode, .project_key = &proj_a, .session_id = sid, .run_id = "run-" ++ key, .turn_seq = 1 },
+        .binding = .pending,
+    });
+    _ = try fb.appendBind(t.allocator, t.io, tmp.dir, &proj_a, .{
+        .id = "bind-" ++ key,
+        .fb_id = id,
+        .ts_ms = 501,
+        .status = .bound,
+        .target = task,
+    });
+    _ = try fb.appendResolution(t.allocator, t.io, tmp.dir, &proj_a, .{
+        .id = "res-" ++ key,
+        .fb_id = id,
+        .ts_ms = 502,
+        .status = .triaged,
+        .proposal_id = "proposal-" ++ key,
+    });
+    _ = try fb.appendFeedback(t.allocator, t.io, tmp.dir, &proj_a, .{
+        .id = "fb-" ++ other,
+        .ts_ms = 503,
+        .rating = .note,
+        .target = task,
+    });
+
+    const secrets: sig.RedactSecrets = .{ .secret_values = &.{ key, other } };
+    const scope: sig.Scope = .{ .stem = &proj_a };
+    const report = try sig.mine(t.allocator, a, t.io, tmp.dir, .{ .scope = scope, .secrets = secrets });
+    const bundle = try sig.exportBundle(t.allocator, a, t.io, tmp.dir, .{ .scope = scope, .secrets = secrets });
+    const explicit = try fb.exportExplicit(t.allocator, a, t.io, tmp.dir, .{ .scope = scope, .secrets = secrets });
+    const records = bundle.explicit_records;
+    try t.expectEqual(@as(usize, 4), records.len);
+    const red = records[0].payload.feedback;
+    try t.expect(!mem.eql(u8, red.id, records[3].payload.feedback.id));
+    try t.expectEqualStrings(red.id, records[1].payload.bind.fb_id);
+    try t.expectEqualStrings(red.id, records[2].payload.resolution.fb_id);
+    try t.expectEqualStrings(red.id, explicit.records[0].payload.feedback.id);
+    try t.expectEqualStrings(&profile, records[0].provenance.?.profile_hash.?);
+    try t.expectEqual(@as(u64, 6000), report.excluded_strata[0].cost.known_duration_ms);
+    for ([_]ep.Episode{ report.episodes[0], bundle.episodes[0] }) |episode| {
+        try t.expectEqual(@as(u64, 3), episode.id.end_node);
+        try t.expectEqualStrings(red.target.session_id.?, episode.id.session_id);
+        try t.expectEqualStrings(episode.id.session_id, records[1].payload.bind.target.?.session_id.?);
+        try t.expectEqualStrings(red.id, episode.outcome.acceptance_evidence[0].fb_id);
+        try t.expectEqual(@as(usize, 2), episode.outcome.feedback_ids.len);
+        try t.expect(mem.eql(u8, red.id, episode.outcome.feedback_ids[0]) or mem.eql(u8, red.id, episode.outcome.feedback_ids[1]));
+        try t.expectEqualStrings(&profile, episode.profile_hash.?);
+        try t.expect(!episode.mixed_profiles);
+    }
+    var md: Io.Writer.Allocating = .init(a);
+    try sig.renderBundleMarkdown(&md.writer, bundle);
+    var explicit_md: Io.Writer.Allocating = .init(a);
+    try fb.renderExportMarkdown(&explicit_md.writer, explicit);
+    const report_json = try std.json.Stringify.valueAlloc(a, report, .{});
+    for ([_][]const u8{ report_json, bundle.jsonl, md.written(), explicit.jsonl, explicit_md.written() }) |out| {
+        try t.expect(mem.find(u8, out, key) == null and mem.find(u8, out, other) == null);
+        try t.expect(mem.find(u8, out, red.id) != null);
+        try t.expect(mem.find(u8, out, &profile) != null);
+    }
 }

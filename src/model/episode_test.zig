@@ -838,3 +838,67 @@ test "computeDrift detects A -> B -> A oscillation with 1 hint and never trigger
     const parsed_drift = try std.json.parseFromSliceLeaky(ep.DriftSummary, a, drift_json, .{});
     try t.expectEqualDeep(gapped_aba, parsed_drift);
 }
+
+test "response durations use monotonic deltas, preserve missing samples and reset on a new run" {
+    const elapsed = [_]?u64{ 3, 7, 7, 1, 4, null };
+    var records: [elapsed.len]ep.ResponseRecord = undefined;
+    for (&records, elapsed, 0..) |*r, sec, i| {
+        r.* = .{ .node_id = i, .batch_chain = chainHex('a'), .ts_ms = 0, .model = "m", .elapsed_s = sec };
+    }
+    const cost = ep.EpisodeCost.fromResponses(&records, 1, null);
+    try t.expectEqual(@as(u64, 11000), cost.known_duration_ms);
+    try t.expectEqual(@as(u64, 1), cost.missing_duration_responses);
+    try t.expect(cost.completeDurationMs() == null);
+    try t.expectEqual(@as(?u64, 7000), ep.EpisodeCost.fromResponses(records[0..3], 1, null).completeDurationMs());
+    for (records, elapsed) |r, sec| try t.expectEqual(sec, r.elapsed_s);
+}
+
+test "a context rejection hint requires a complete final host diagnostic line" {
+    for ([_][]const u8{
+        "const marker = \"[context edit rejected: \";",
+        "    [context edit rejected: InvalidJsonl]",
+        "[context edit rejected: InvalidJsonl]\nmore output",
+        "[context edit rejected: InvalidJsonl]\n",
+        "[context edit rejected:InvalidJsonl]",
+        "[context edit rejected: ]",
+        "[context edit rejected: unfinished",
+    }) |output| {
+        const derived = try ep.deriveSignals(t.allocator, .{ .model_tools = &.{.{
+            .call_id = "c",
+            .exit_code = 0,
+            .head_tail_output = output,
+        }} });
+        try t.expect(!derived.context_edit_rejected_hint);
+        try t.expectEqual(@as(u32, 0), derived.context_edit_rejected_hint_count);
+    }
+}
+
+test "turn and response provenance agree for mixed profiles, null fields and routes" {
+    const base: m.ModelTurn = .{
+        .model = "m",
+        .route_key = "rk",
+        .profile_hash = "profile-a",
+        .effective_prompt_hash = "prompt",
+        .system_fingerprint = "fp",
+        .served_model = "served",
+        .effort = .high,
+    };
+    var other = base;
+    other.profile_hash = null;
+    other.effort = null;
+    other.system_fingerprint = null;
+    const turns = [_]m.ModelTurn{ base, other, base };
+    var responses: [turns.len]ep.ResponseRecord = undefined;
+    for (turns, &responses, 0..) |mt, *dst, i| dst.* = .fromModelTurn(i, chainHex('1'), 0, mt, false, false);
+    const cfg = ep.summarizeTurns(&turns);
+    try t.expectEqualDeep(cfg, ep.summarizeResponses(&responses));
+    try t.expect(cfg.mixed_profiles and cfg.profile_hash == null);
+    try t.expect(!cfg.mixed_models and !cfg.mixed_prompts);
+    try t.expect(cfg.mixed_efforts and cfg.effort == null and cfg.system_fingerprint == null);
+    try t.expectEqualStrings("served", cfg.served_model.?);
+    other.route_key = null;
+    other.profile_hash = "profile-b";
+    const mixed = ep.summarizeTurns(&.{ base, other });
+    try t.expect(mixed.mixed_models and mixed.model == null and mixed.route_key == null and mixed.served_model == null);
+    try t.expect(mixed.mixed_profiles and mixed.profile_hash == null);
+}

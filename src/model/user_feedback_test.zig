@@ -530,3 +530,25 @@ test "TurnEnd round-trips strictly with named origin and stop_reason" {
     try t.expectError(error.InvalidEnumTag, std.json.parseFromSliceLeaky(uf.TurnEnd, a, "{\"head\":7,\"origin\":0,\"stop_reason\":\"done\"}", .{}));
     try t.expectError(error.InvalidEnumTag, std.json.parseFromSliceLeaky(uf.TurnEnd, a, "{\"head\":7,\"origin\":\"human\",\"stop_reason\":0}", .{}));
 }
+
+test "node targets distinguish prompt, steer and shell; clone owns all identifiers" {
+    var node: m.EventNode = .{ .id = @fromBackingInt(1), .parent_id = .root, .kind = .{ .user_message = .{ .text = "task" } } };
+    try t.expect(node.isTaskStart());
+    try t.expectEqual(uf.TargetType.episode, (try uf.Target.fromNode(&node, "project", "session")).type);
+    node.kind.user_message.source = .steer;
+    try t.expect(!node.isTaskStart());
+    try t.expectError(error.InvalidTarget, uf.Target.fromNode(&node, "project", "session"));
+    node.kind = .{ .user_message = .{ .text = "", .shell = .{ .call_id = "shell" } } };
+    try t.expect(!node.isTaskStart());
+    var target = try uf.Target.fromNode(&node, "project", "session");
+    try t.expectEqual(uf.TargetType.tool_call, target.type);
+    try t.expectEqualStrings("shell", target.call_id.?);
+    target.run_id = "run";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const copy = try target.clone(arena.allocator());
+    try t.expect(target.eql(copy));
+    inline for (.{ "project_key", "session_id", "call_id", "run_id" }) |field| {
+        try t.expect(@field(target, field).?.ptr != @field(copy, field).?.ptr);
+    }
+}

@@ -250,6 +250,36 @@ pub const Target = struct {
         return jsonParseFromValue(a, try parseStrictValue(a, source, options), options);
     }
 
+    /// Classify one published node. A task's end must be resolved on its branch.
+    pub fn fromNode(node: *const m.EventNode, project_key: []const u8, session_id: []const u8) !Target {
+        var target: Target = .{ .type = .session, .project_key = project_key, .session_id = session_id };
+        if (node.kind == .session_init) return target;
+        const id = @backingInt(node.id);
+        if (node.isTaskStart()) {
+            target.type = .episode;
+            target.start_node = id;
+            target.end_node = id;
+        } else if (node.kind.ran()) |tool| {
+            if (!validCleanString(tool.call_id)) return error.InvalidTarget;
+            target.type = .tool_call;
+            target.node_id = id;
+            target.call_id = tool.call_id;
+        } else if (node.kind == .model_turn) {
+            target.type = .model_turn;
+            target.node_id = id;
+        } else return error.InvalidTarget;
+        return target;
+    }
+
+    /// Copy borrowed identifiers into the destination arena.
+    pub fn clone(target: Target, a: A) !Target {
+        var copy = target;
+        inline for (.{ "project_key", "session_id", "call_id", "run_id" }) |name| {
+            if (@field(target, name)) |value| @field(copy, name) = try a.dupe(u8, value);
+        }
+        return copy;
+    }
+
     pub fn eql(a: Target, b: Target) bool {
         return a.type == b.type and
             optStrEql(a.project_key, b.project_key) and

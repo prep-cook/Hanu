@@ -156,12 +156,6 @@ pub const Writer = struct {
     }
 };
 
-fn isTaskStart(node: *const m.EventNode) bool {
-    return node.kind == .user_message and
-        node.kind.user_message.source == .prompt and
-        node.kind.user_message.shell == null;
-}
-
 fn singleLine(a: A, raw: []const u8, max_bytes: usize) ![]const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return "";
@@ -221,39 +215,28 @@ pub fn Feedback(comptime Runtime: type) type {
             return node;
         }
 
-        fn isAncestor(r: *const Runtime, ancestor_id: u64, descendant_id: u64) bool {
-            if (ancestor_id > descendant_id) return false;
-            var walk = r.session.tree().ancestors(@fromBackingInt(descendant_id));
-            while (walk.next() catch return false) |node| {
-                const cur = @backingInt(node.id);
-                if (cur == ancestor_id) return true;
-                if (cur < ancestor_id) return false;
-            }
-            return false;
-        }
+        const Task = struct { start: u64, end: u64 };
 
-        fn latestPromptOnLineage(r: *const Runtime, head: m.NodeId) ?m.NodeId {
+        fn taskOnPath(r: *const Runtime, head: m.NodeId, wanted: ?u64) ?Task {
             var walk = r.session.tree().ancestors(head);
+            var cursor: m.episode.TaskCursor = .{};
             while (walk.next() catch return null) |node| {
-                if (isTaskStart(node)) return node.id;
+                const id = @backingInt(node.id);
+                if (wanted != null and id < wanted.?) break;
+                const end = cursor.visit(node, r.session.turnEnd(node.id)) orelse continue;
+                if (wanted == null or wanted == id) return .{ .start = id, .end = end };
             }
             return null;
         }
 
-        fn episodeEndOnLineage(r: *const Runtime, start_id: u64) !u64 {
-            var ar = std.heap.ArenaAllocator.init(r.gpa);
-            defer ar.deinit();
-            const lineage = r.session.tree().lineage(ar.allocator(), r.session.meta.head) catch return start_id;
-            for (lineage, 0..) |node, i| {
-                if (@backingInt(node.id) != start_id) continue;
-                var end_id = start_id;
-                for (lineage[i + 1 ..]) |later| {
-                    if (isTaskStart(later)) break;
-                    end_id = @backingInt(later.id);
-                }
-                return end_id;
+        fn episodeEnd(r: *const Runtime, start: u64) u64 {
+            const meta = r.session.meta;
+            if (taskOnPath(r, meta.head, start)) |task| return task.end;
+            for (meta.branches) |branch| {
+                if (branch.head == meta.head) continue;
+                if (taskOnPath(r, branch.head, start)) |task| return task.end;
             }
-            return start_id;
+            return start;
         }
 
         fn batchNodesFor(r: *const Runtime, head: m.NodeId) ?[]const m.EventNode {
@@ -418,8 +401,6 @@ pub fn Feedback(comptime Runtime: type) type {
                 stem: []const u8,
                 target: uf.Target,
                 binding: uf.BindState,
-                pending_turn_seq: ?u64 = null,
-                pending_call_id: ?[]const u8 = null,
             };
 
             const resolved: Resolved = resolve: {
@@ -451,268 +432,78 @@ pub fn Feedback(comptime Runtime: type) type {
                     };
                 }
 
-                const has_explicit_node = input.node_id != null or input.start_node != null or input.end_node != null;
-                if (has_explicit_node) {
-                    if (input.start_node != null or input.end_node != null) {
-                        if (input.target_type != null and input.target_type != .episode) {
-                            return emitRefusal(r, fb_id, "InvalidTarget", false);
-                        }
-                        if (input.node_id != null or input.call_id != null) {
-                            return emitRefusal(r, fb_id, "InvalidTarget", false);
-                        }
-                        const s_id = input.start_node orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
-                        const e_id = input.end_node orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
-                        if (s_id > e_id) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                        if (publishedNode(r, s_id) == null or publishedNode(r, e_id) == null) {
-                            return emitRefusal(r, fb_id, "TargetNotFound", false);
-                        }
-                        if (!isAncestor(r, s_id, e_id)) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                        break :resolve .{
-                            .stem = pkey,
-                            .target = .{
-                                .type = .episode,
-                                .project_key = pkey,
-                                .session_id = sid,
-                                .start_node = s_id,
-                                .end_node = e_id,
-                            },
-                            .binding = .bound,
-                        };
-                    }
-
-                    const nid = input.node_id.?;
-                    const node = publishedNode(r, nid) orelse return emitRefusal(r, fb_id, "TargetNotFound", false);
-                    if (input.target_type) |explicit_type| {
-                        switch (explicit_type) {
-                            .model_turn => {
-                                if (input.acceptance != null) return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
-                                if (input.call_id != null or node.kind != .model_turn) {
-                                    return emitRefusal(r, fb_id, "InvalidTarget", false);
-                                }
-                                break :resolve .{
-                                    .stem = pkey,
-                                    .target = .{
-                                        .type = .model_turn,
-                                        .project_key = pkey,
-                                        .session_id = sid,
-                                        .node_id = nid,
-                                    },
-                                    .binding = .bound,
-                                };
-                            },
-                            .tool_call => {
-                                if (input.acceptance != null) return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
-                                const ran = node.kind.ran() orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
-                                if (input.call_id) |cid| {
-                                    if (!std.mem.eql(u8, ran.call_id, cid)) {
-                                        return emitRefusal(r, fb_id, "CallIdMismatch", false);
-                                    }
-                                }
-                                break :resolve .{
-                                    .stem = pkey,
-                                    .target = .{
-                                        .type = .tool_call,
-                                        .project_key = pkey,
-                                        .session_id = sid,
-                                        .node_id = nid,
-                                        .call_id = ran.call_id,
-                                    },
-                                    .binding = .bound,
-                                };
-                            },
-                            .episode => {
-                                if (input.call_id != null) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                                const end_id = try episodeEndOnLineage(r, nid);
-                                break :resolve .{
-                                    .stem = pkey,
-                                    .target = .{
-                                        .type = .episode,
-                                        .project_key = pkey,
-                                        .session_id = sid,
-                                        .start_node = nid,
-                                        .end_node = end_id,
-                                    },
-                                    .binding = .bound,
-                                };
-                            },
-                            .host, .session => unreachable,
-                        }
-                    } else {
-                        // Infer target type from the published node kind.
-                        switch (node.kind) {
-                            .model_turn => {
-                                if (input.acceptance != null) return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
-                                if (input.call_id != null) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                                break :resolve .{
-                                    .stem = pkey,
-                                    .target = .{
-                                        .type = .model_turn,
-                                        .project_key = pkey,
-                                        .session_id = sid,
-                                        .node_id = nid,
-                                    },
-                                    .binding = .bound,
-                                };
-                            },
-                            .tool_exec => |tool| {
-                                if (input.acceptance != null) return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
-                                if (input.call_id) |cid| {
-                                    if (!std.mem.eql(u8, tool.call_id, cid)) {
-                                        return emitRefusal(r, fb_id, "CallIdMismatch", false);
-                                    }
-                                }
-                                break :resolve .{
-                                    .stem = pkey,
-                                    .target = .{
-                                        .type = .tool_call,
-                                        .project_key = pkey,
-                                        .session_id = sid,
-                                        .node_id = nid,
-                                        .call_id = tool.call_id,
-                                    },
-                                    .binding = .bound,
-                                };
-                            },
-                            .user_message => |msg| {
-                                if (msg.shell) |tool| {
-                                    if (input.acceptance != null) return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
-                                    if (input.call_id) |cid| {
-                                        if (!std.mem.eql(u8, tool.call_id, cid)) {
-                                            return emitRefusal(r, fb_id, "CallIdMismatch", false);
-                                        }
-                                    }
-                                    break :resolve .{
-                                        .stem = pkey,
-                                        .target = .{
-                                            .type = .tool_call,
-                                            .project_key = pkey,
-                                            .session_id = sid,
-                                            .node_id = nid,
-                                            .call_id = tool.call_id,
-                                        },
-                                        .binding = .bound,
-                                    };
-                                }
-                                if (input.call_id != null) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                                const end_id = try episodeEndOnLineage(r, nid);
-                                break :resolve .{
-                                    .stem = pkey,
-                                    .target = .{
-                                        .type = .episode,
-                                        .project_key = pkey,
-                                        .session_id = sid,
-                                        .start_node = nid,
-                                        .end_node = end_id,
-                                    },
-                                    .binding = .bound,
-                                };
-                            },
-                            .session_init => {
-                                if (input.call_id != null) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                                break :resolve .{
-                                    .stem = pkey,
-                                    .target = .{
-                                        .type = .session,
-                                        .project_key = pkey,
-                                        .session_id = sid,
-                                    },
-                                    .binding = .bound,
-                                };
-                            },
-                            else => return emitRefusal(r, fb_id, "InvalidTarget", false),
-                        }
-                    }
-                }
-
-                // No explicit node IDs: handle explicit live target types or implicit active/idle rules.
-                if (r.active_turn) |at| {
-                    if (input.target_type == .model_turn) {
+                if (input.start_node != null or input.end_node != null) {
+                    if ((input.target_type != null and input.target_type != .episode) or input.node_id != null or input.call_id != null) {
                         return emitRefusal(r, fb_id, "InvalidTarget", false);
                     }
-                    if (input.target_type == .tool_call) {
-                        if (input.acceptance != null) return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
-                        const live_cid = at.current_call_id orelse return emitRefusal(r, fb_id, "TargetNotFound", false);
-                        if (input.call_id) |want| {
-                            if (!std.mem.eql(u8, live_cid, want)) return emitRefusal(r, fb_id, "CallIdMismatch", false);
-                        }
-                        break :resolve .{
-                            .stem = pkey,
-                            .target = .{
-                                .type = .tool_call,
-                                .project_key = pkey,
-                                .session_id = sid,
-                                .call_id = live_cid,
-                                .run_id = &r.run_id,
-                                .turn_seq = at.turn_seq,
-                            },
-                            .binding = .pending,
-                            .pending_turn_seq = at.turn_seq,
-                            .pending_call_id = live_cid,
-                        };
+                    const start = input.start_node orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    const end = input.end_node orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    if (start > end) return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    if (publishedNode(r, start) == null or publishedNode(r, end) == null) {
+                        return emitRefusal(r, fb_id, "TargetNotFound", false);
                     }
-                    if (input.target_type == .episode) {
-                        if (input.call_id != null) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                        break :resolve .{
-                            .stem = pkey,
-                            .target = .{
-                                .type = .episode,
-                                .project_key = pkey,
-                                .session_id = sid,
-                                .run_id = &r.run_id,
-                                .turn_seq = at.turn_seq,
-                            },
-                            .binding = .pending,
-                            .pending_turn_seq = at.turn_seq,
-                        };
+                    // A picker snapshot may be older than head, but may not span tasks,
+                    // cross a recorded end or include trailing background/shell receipts.
+                    const task = taskOnPath(r, @fromBackingInt(end), null) orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    if (task.start != start or task.end != end) return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    break :resolve .{
+                        .stem = pkey,
+                        .target = .{ .type = .episode, .project_key = pkey, .session_id = sid, .start_node = start, .end_node = end },
+                        .binding = .bound,
+                    };
+                }
+
+                if (input.node_id) |nid| {
+                    const node = publishedNode(r, nid) orelse return emitRefusal(r, fb_id, "TargetNotFound", false);
+                    var target = uf.Target.fromNode(node, pkey, sid) catch return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    if (input.target_type) |wanted| {
+                        if (wanted != target.type) return emitRefusal(r, fb_id, "InvalidTarget", false);
                     }
-                    // Implicit active rule: running Bash call -> `.tool_call`, otherwise -> `.episode`.
-                    if (input.call_id != null) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                    if (at.current_call_id) |live_cid| {
-                        if (input.acceptance != null) return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
-                        break :resolve .{
-                            .stem = pkey,
-                            .target = .{
-                                .type = .tool_call,
-                                .project_key = pkey,
-                                .session_id = sid,
-                                .call_id = live_cid,
-                                .run_id = &r.run_id,
-                                .turn_seq = at.turn_seq,
-                            },
-                            .binding = .pending,
-                            .pending_turn_seq = at.turn_seq,
-                            .pending_call_id = live_cid,
-                        };
+                    if (input.acceptance != null and !target.type.allowsAcceptance()) {
+                        return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
+                    }
+                    if (input.call_id) |wanted| {
+                        const actual = target.call_id orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
+                        if (!std.mem.eql(u8, actual, wanted)) return emitRefusal(r, fb_id, "CallIdMismatch", false);
+                    }
+                    if (target.type == .episode) target.end_node = episodeEnd(r, nid);
+                    break :resolve .{ .stem = pkey, .target = target, .binding = .bound };
+                }
+
+                if (input.target_type == .model_turn or (input.call_id != null and input.target_type != .tool_call)) {
+                    return emitRefusal(r, fb_id, "InvalidTarget", false);
+                }
+                if (r.active_turn) |at| {
+                    const kind: uf.TargetType = input.target_type orelse if (at.current_call_id != null) .tool_call else .episode;
+                    if (input.acceptance != null and !kind.allowsAcceptance()) {
+                        return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
+                    }
+                    const call_id = if (kind == .tool_call)
+                        at.current_call_id orelse return emitRefusal(r, fb_id, "TargetNotFound", false)
+                    else
+                        null;
+                    if (input.call_id) |wanted| {
+                        if (!std.mem.eql(u8, call_id.?, wanted)) return emitRefusal(r, fb_id, "CallIdMismatch", false);
                     }
                     break :resolve .{
                         .stem = pkey,
                         .target = .{
-                            .type = .episode,
+                            .type = kind,
                             .project_key = pkey,
                             .session_id = sid,
+                            .call_id = call_id,
                             .run_id = &r.run_id,
                             .turn_seq = at.turn_seq,
                         },
                         .binding = .pending,
-                        .pending_turn_seq = at.turn_seq,
                     };
                 }
 
-                // Idle with no explicit node IDs.
-                if (input.target_type == .model_turn or input.target_type == .tool_call) {
-                    return emitRefusal(r, fb_id, "InvalidTarget", false);
-                }
-                if (input.call_id != null) return emitRefusal(r, fb_id, "InvalidTarget", false);
-                if (latestPromptOnLineage(r, r.session.meta.head)) |start_node| {
+                if (input.target_type == .tool_call) return emitRefusal(r, fb_id, "InvalidTarget", false);
+                if (taskOnPath(r, r.session.meta.head, null)) |task| {
                     break :resolve .{
                         .stem = pkey,
-                        .target = .{
-                            .type = .episode,
-                            .project_key = pkey,
-                            .session_id = sid,
-                            .start_node = @backingInt(start_node),
-                            .end_node = @backingInt(r.session.meta.head),
-                        },
+                        .target = .{ .type = .episode, .project_key = pkey, .session_id = sid, .start_node = task.start, .end_node = task.end },
                         .binding = .bound,
                     };
                 }
@@ -748,17 +539,7 @@ pub fn Feedback(comptime Runtime: type) type {
                 .kind = input.kind,
                 .note = if (input.note) |n| try ja.dupe(u8, n) else null,
                 .acceptance = input.acceptance,
-                .target = .{
-                    .type = resolved.target.type,
-                    .project_key = if (resolved.target.project_key) |s| try ja.dupe(u8, s) else null,
-                    .session_id = if (resolved.target.session_id) |s| try ja.dupe(u8, s) else null,
-                    .node_id = resolved.target.node_id,
-                    .start_node = resolved.target.start_node,
-                    .end_node = resolved.target.end_node,
-                    .call_id = if (resolved.target.call_id) |s| try ja.dupe(u8, s) else null,
-                    .run_id = if (resolved.target.run_id) |s| try ja.dupe(u8, s) else null,
-                    .turn_seq = resolved.target.turn_seq,
-                },
+                .target = try resolved.target.clone(ja),
                 .observed = .{
                     .head = @backingInt(r.session.meta.head),
                     .branch = try ja.dupe(u8, r.session.meta.branch),
@@ -775,7 +556,7 @@ pub fn Feedback(comptime Runtime: type) type {
             // Pre-allocate PendingBind before enqueueing so OOM never leaves an orphaned pending record.
             var pending_entry: ?PendingBind = null;
             defer if (pending_entry) |pb| pb.deinit(r.gpa);
-            if (resolved.pending_turn_seq) |tseq| {
+            if (resolved.target.turn_seq) |tseq| {
                 const already_pending = for (r.pending_feedback.items) |existing| {
                     if (existing.turn_seq == tseq and std.mem.eql(u8, existing.fb_id, fb_id)) break true;
                 } else false;
@@ -789,7 +570,7 @@ pub fn Feedback(comptime Runtime: type) type {
                     errdefer r.gpa.free(pb_pkey);
                     const pb_root = try r.gpa.dupe(u8, data_root);
                     errdefer r.gpa.free(pb_root);
-                    const pb_cid = if (resolved.pending_call_id) |cid| try r.gpa.dupe(u8, cid) else null;
+                    const pb_cid = if (resolved.target.call_id) |cid| try r.gpa.dupe(u8, cid) else null;
                     pending_entry = .{
                         .fb_id = pb_fb_id,
                         .stem = pb_stem,
@@ -831,24 +612,12 @@ pub fn Feedback(comptime Runtime: type) type {
 
             var id_buf: [32]u8 = undefined;
             const bind_id = genId(r.io, "bind", &id_buf);
-            const dup_target: ?uf.Target = if (target) |tgt| .{
-                .type = tgt.type,
-                .project_key = if (tgt.project_key) |s| try ja.dupe(u8, s) else null,
-                .session_id = if (tgt.session_id) |s| try ja.dupe(u8, s) else null,
-                .node_id = tgt.node_id,
-                .start_node = tgt.start_node,
-                .end_node = tgt.end_node,
-                .call_id = if (tgt.call_id) |s| try ja.dupe(u8, s) else null,
-                .run_id = if (tgt.run_id) |s| try ja.dupe(u8, s) else null,
-                .turn_seq = tgt.turn_seq,
-            } else null;
-
             const rec: uf.BindRecord = .{
                 .id = try ja.dupe(u8, bind_id),
                 .fb_id = try ja.dupe(u8, pb.fb_id),
                 .ts_ms = Io.Clock.real.now(r.io).toMilliseconds(),
                 .status = status,
-                .target = dup_target,
+                .target = if (target) |tgt| try tgt.clone(ja) else null,
                 .reason = if (reason) |why| try ja.dupe(u8, why) else null,
             };
 
@@ -915,10 +684,8 @@ pub fn Feedback(comptime Runtime: type) type {
                     }
                     i += 1;
                 } else {
-                    const start_id: u64 = if (latestPromptOnLineage(r, head)) |pid|
-                        @backingInt(pid)
-                    else
-                        @backingInt(batch_nodes[0].id);
+                    const task = taskOnPath(r, head, null);
+                    const start_id = if (task != null and task.?.end == @backingInt(head)) task.?.start else @backingInt(batch_nodes[0].id);
                     enqueueBind(r, pb, .bound, .{
                         .type = .episode,
                         .project_key = pb.project_key,
@@ -1056,91 +823,53 @@ pub fn Feedback(comptime Runtime: type) type {
                 });
             }
 
-            var tmp_ar = std.heap.ArenaAllocator.init(r.gpa);
-            defer tmp_ar.deinit();
-            const lineage = try r.session.tree().lineage(tmp_ar.allocator(), r.session.meta.head);
-
             // Collect published episodes on the current lineage, newest first (max 16).
-            const EpisodeSpan = struct { start: u64, end: u64, text: []const u8 };
-            var episodes: std.ArrayList(EpisodeSpan) = .empty;
-            var cur_start: ?usize = null;
-            for (lineage, 0..) |node, i| {
-                if (isTaskStart(node)) {
-                    if (cur_start) |s_idx| {
-                        try episodes.append(tmp_ar.allocator(), .{
-                            .start = @backingInt(lineage[s_idx].id),
-                            .end = @backingInt(lineage[i - 1].id),
-                            .text = lineage[s_idx].kind.user_message.text,
-                        });
-                    }
-                    cur_start = i;
-                }
-            }
-            if (cur_start) |s_idx| {
-                try episodes.append(tmp_ar.allocator(), .{
-                    .start = @backingInt(lineage[s_idx].id),
-                    .end = @backingInt(lineage[lineage.len - 1].id),
-                    .text = lineage[s_idx].kind.user_message.text,
-                });
-            }
+            var cursor: m.episode.TaskCursor = .{};
+            var walk = r.session.tree().ancestors(r.session.meta.head);
             var ep_added: usize = 0;
-            var ep_i = episodes.items.len;
-            while (ep_i > 0 and ep_added < 16) : (ep_added += 1) {
-                ep_i -= 1;
-                const ep = episodes.items[ep_i];
-                const label = try singleLine(a, ep.text, 96);
+            while (ep_added < 16) {
+                const node = try walk.next() orelse break;
+                const end = cursor.visit(node, r.session.turnEnd(node.id)) orelse continue;
+                const start = @backingInt(node.id);
+                const label = try singleLine(a, node.kind.user_message.text, 96);
                 try out.append(a, .{
-                    .label = if (label.len != 0) label else try std.fmt.allocPrint(a, "Task #{d}..#{d}", .{ ep.start, ep.end }),
+                    .label = if (label.len != 0) label else try std.fmt.allocPrint(a, "Task #{d}..#{d}", .{ start, end }),
                     .target_type = .episode,
-                    .start_node = ep.start,
-                    .end_node = ep.end,
+                    .start_node = start,
+                    .end_node = end,
                 });
+                ep_added += 1;
             }
 
-            // Collect recent published tool calls and model turns on the current lineage, newest first (max 24).
+            // Collect recent calls (including `!`) and model turns, newest first (max 24).
+            walk = r.session.tree().ancestors(r.session.meta.head);
             var node_added: usize = 0;
-            var li = lineage.len;
-            while (li > 0 and node_added < 24) {
-                li -= 1;
-                const node = lineage[li];
-                switch (node.kind) {
-                    .tool_exec => |tool| {
-                        const label = try singleLine(a, tool.command, 96);
-                        try out.append(a, .{
-                            .label = if (label.len != 0) label else try a.dupe(u8, tool.call_id),
-                            .target_type = .tool_call,
-                            .node_id = @backingInt(node.id),
-                            .call_id = try a.dupe(u8, tool.call_id),
-                        });
-                        node_added += 1;
-                    },
-                    .user_message => |msg| if (msg.shell) |tool| {
-                        const label = try singleLine(a, tool.command, 96);
-                        try out.append(a, .{
-                            .label = if (label.len != 0) label else try a.dupe(u8, tool.call_id),
-                            .target_type = .tool_call,
-                            .node_id = @backingInt(node.id),
-                            .call_id = try a.dupe(u8, tool.call_id),
-                        });
-                        node_added += 1;
-                    },
-                    .model_turn => |turn| {
-                        const text_preview = try singleLine(a, turn.assistant_text, 96);
-                        const label = if (text_preview.len != 0)
-                            text_preview
-                        else if (turn.model.len != 0)
-                            try a.dupe(u8, turn.model)
-                        else
-                            try std.fmt.allocPrint(a, "Model turn #{d}", .{@backingInt(node.id)});
-                        try out.append(a, .{
-                            .label = label,
-                            .target_type = .model_turn,
-                            .node_id = @backingInt(node.id),
-                        });
-                        node_added += 1;
-                    },
-                    else => {},
-                }
+            while (node_added < 24) {
+                const node = try walk.next() orelse break;
+                if (node.kind.ran()) |tool| {
+                    const label = try singleLine(a, tool.command, 96);
+                    try out.append(a, .{
+                        .label = if (label.len != 0) label else try a.dupe(u8, tool.call_id),
+                        .target_type = .tool_call,
+                        .node_id = @backingInt(node.id),
+                        .call_id = try a.dupe(u8, tool.call_id),
+                    });
+                } else if (node.kind == .model_turn) {
+                    const turn = node.kind.model_turn;
+                    const text_preview = try singleLine(a, turn.assistant_text, 96);
+                    const label = if (text_preview.len != 0)
+                        text_preview
+                    else if (turn.model.len != 0)
+                        try a.dupe(u8, turn.model)
+                    else
+                        try std.fmt.allocPrint(a, "Model turn #{d}", .{@backingInt(node.id)});
+                    try out.append(a, .{
+                        .label = label,
+                        .target_type = .model_turn,
+                        .node_id = @backingInt(node.id),
+                    });
+                } else continue;
+                node_added += 1;
             }
 
             // Session and Host targets are always selectable.

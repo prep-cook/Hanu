@@ -721,27 +721,6 @@ const SessionMineResult = struct {
     ambiguous_nodes: usize,
 };
 
-fn isPromptStart(node: *const m.EventNode) bool {
-    return node.kind == .user_message and
-        node.kind.user_message.source == .prompt and
-        node.kind.user_message.shell == null;
-}
-
-fn isPureShellBatch(nodes: []const *const m.EventNode) bool {
-    if (nodes.len == 0) return false;
-    for (nodes) |n| {
-        if (n.kind != .user_message or n.kind.user_message.shell == null) return false;
-    }
-    return true;
-}
-
-fn batchHasPromptStart(nodes: []const *const m.EventNode) bool {
-    for (nodes) |n| {
-        if (isPromptStart(n)) return true;
-    }
-    return false;
-}
-
 fn batchHasTaskId(nodes: []const *const m.EventNode, task_id: []const u8) bool {
     for (nodes) |n| {
         if (n.kind == .tool_exec) {
@@ -854,6 +833,8 @@ fn closeOpenEpisode(
             .mixed_models = cfg.mixed_models,
             .mixed_efforts = cfg.mixed_efforts,
             .mixed_prompts = cfg.mixed_prompts,
+            .mixed_profiles = cfg.mixed_profiles,
+            .profile_hash = cfg.profile_hash,
             .route_key = cfg.route_key,
             .model = cfg.model,
             .effort = cfg.effort,
@@ -1034,45 +1015,19 @@ fn mineSession(
                 continue;
             }
 
-            if (isPureShellBatch(pnodes)) {
-                // Standalone `!` receipts never start tasks or leak into prior open episodes.
-                continue;
-            }
-
-            // If this batch introduces a new prompt (even after leading `!` receipts, see turn.zig:547-555),
-            // close any prior open episode BEFORE this batch as `inferred`.
-            if (batchHasPromptStart(pnodes)) {
-                if (open) |*oe| {
-                    try closeOpenEpisode(
-                        tmp,
-                        cand.project_key,
-                        cand.sid,
-                        oe,
-                        .inferred,
-                        oe.initial_origin,
-                        null,
-                        null,
-                        &on_selected,
-                        handoffs,
-                        &emitted_ranges,
-                        &skipped_inherited_ranges,
-                        &inherited_origin_nodes,
-                        &session_seen_response_chains,
-                        &session_seen_interventions,
-                        &built_eps,
-                        &path_episodes,
-                        &deduped_fork_episodes,
-                    );
-                    open = null;
-                }
-            }
-
             var attached_handovers = false;
+            var foreground = false;
+            var recorded: ?uf.TurnEnd = null;
             for (pnodes) |n| {
+                const step = ep.PathStep.classify(n, vb.turn_end);
+                if (step == .skip) continue;
+                foreground = true;
+                if (vb.turn_end) |te| if (te.head == n.id) {
+                    recorded = te;
+                };
                 switch (n.kind) {
-                    .user_message => |msg| {
-                        if (msg.shell != null) continue;
-                        if (msg.source == .prompt) {
+                    .user_message => {
+                        if (step == .start) {
                             if (open) |*oe| {
                                 try closeOpenEpisode(
                                     tmp,
@@ -1171,6 +1126,7 @@ fn mineSession(
                     .session_init, .bash_handover, .background_result => {},
                 }
             }
+            if (!foreground) continue; // Standalone `!` receipts do not consume pending handovers.
             pending_handovers.clearRetainingCapacity();
 
             const reached_batch_end = pnodes[pnodes.len - 1].id == vb.nodes[vb.nodes.len - 1].id;
@@ -1178,7 +1134,7 @@ fn mineSession(
                 if (vb.turn_files) |tf| {
                     try open.?.tf_tracker.add(tmp, tf);
                 }
-                if (vb.turn_end) |te| {
+                if (recorded) |te| {
                     try closeOpenEpisode(
                         tmp,
                         cand.project_key,
@@ -1377,6 +1333,13 @@ fn matchesModelFilter(
 
 fn redactEpisode(r: *const fb.Redactor, a: A, src: ep.Episode) !ep.Episode {
     var out = src;
+    out.id.session_id = try r.redactId(a, src.id.session_id);
+    const ids = try a.dupe([]const u8, src.outcome.feedback_ids);
+    for (ids) |*id| id.* = try r.redactId(a, id.*);
+    out.outcome.feedback_ids = ids;
+    const evidence = try a.dupe(ep.AcceptanceEvidence, src.outcome.acceptance_evidence);
+    for (evidence) |*ev| ev.fb_id = try r.redactId(a, ev.fb_id);
+    out.outcome.acceptance_evidence = evidence;
     out.model = try r.redactOpt(a, src.model);
     if (src.responses.len != 0) {
         const resps = try a.alloc(ep.ResponseRecord, src.responses.len);
@@ -1410,6 +1373,7 @@ fn dupeEpisode(a: A, src: ep.Episode) !ep.Episode {
             .status = r.status,
             .route_key = try dupeOptStr(a, r.route_key),
             .effective_prompt_hash = try dupeOptStr(a, r.effective_prompt_hash),
+            .profile_hash = try dupeOptStr(a, r.profile_hash),
             .run_purpose = r.run_purpose,
             .served_model = try dupeOptStr(a, r.served_model),
             .system_fingerprint = try dupeOptStr(a, r.system_fingerprint),
@@ -1454,6 +1418,8 @@ fn dupeEpisode(a: A, src: ep.Episode) !ep.Episode {
         .mixed_models = src.mixed_models,
         .mixed_efforts = src.mixed_efforts,
         .mixed_prompts = src.mixed_prompts,
+        .mixed_profiles = src.mixed_profiles,
+        .profile_hash = try dupeOptStr(a, src.profile_hash),
         .route_key = try dupeOptStr(a, src.route_key),
         .model = try dupeOptStr(a, src.model),
         .effort = src.effort,
@@ -1961,7 +1927,7 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
                 corpus.exclusions.mixed_model_episodes_excluded += 1;
             }
             // Attribute per-response spend into excluded_strata without double counting.
-            for (raw_ep.responses, red_ep.responses) |r_raw, r_red| {
+            for (raw_ep.responses, red_ep.responses, 0..) |r_raw, r_red, index| {
                 if (r_raw.inherited_from_fork or r_raw.shared_prefix) continue;
                 const rr_raw = if (r_raw.route_key) |rk| try routes.get(rk) else null;
                 if (opts.model) |mf| {
@@ -1982,7 +1948,7 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
                     r_purpose,
                     rr_red,
                 );
-                st.row.cost.includeResponse(r_red);
+                st.row.cost.includeResponse(raw_ep.responses, index);
             }
             continue;
         }
@@ -2027,7 +1993,7 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
         }
 
         // Route per-response spend/tokens/drift to each response's own stratum (deduped by batch_chain).
-        for (raw_ep.responses, red_ep.responses) |r_raw, r_red| {
+        for (raw_ep.responses, red_ep.responses, 0..) |r_raw, r_red, index| {
             if (r_raw.inherited_from_fork or r_raw.shared_prefix) continue;
             const rr_raw = if (r_raw.route_key) |rk| try routes.get(rk) else null;
             if (opts.model) |mf| {
@@ -2050,10 +2016,10 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
                 r_purpose,
                 rr_red,
             );
-            st.row.cost.includeResponse(r_red);
+            st.row.cost.includeResponse(raw_ep.responses, index);
 
             if (is_everyday) {
-                everyday.cost.includeResponse(r_red);
+                everyday.cost.includeResponse(raw_ep.responses, index);
                 if (r_red.route_key) |rk| {
                     if (r_raw.run_purpose == .normal) {
                         const dgop = try drift_obs.getOrPut(tmp, rk);
@@ -2442,6 +2408,8 @@ pub fn renderBundleMarkdown(w: *Io.Writer, res: BundleExportResult) !void {
             }
             if (e.route_key) |rk| try w.print(" route=`{s}`", .{rk});
             if (e.effort) |ef| try w.print(" effort={t}", .{ef});
+            if (e.profile_hash) |ph| try w.print(" profile_hash=`{s}`", .{ph});
+            if (e.mixed_profiles) try w.writeAll(" mixed_profiles=true");
             try w.print(" verification={t} acceptance={t} ratings=+{d}/-{d} low_friction={}", .{
                 e.outcome.verification,
                 e.outcome.acceptance,

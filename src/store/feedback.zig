@@ -482,12 +482,60 @@ pub const QueryOptions = struct {
     open_only: bool = false,
 };
 
+/// Resolve a CLI target from a read-only inventory snapshot. Prefer the selected
+/// branch, then try other published branches for an explicit off-lineage prompt.
+pub fn resolvePublishedTarget(a: A, sv: *const scan.Salvage, project_key: []const u8, sid: []const u8, node_id: ?u64) !uf.Target {
+    const md = sv.meta orelse return error.TargetNotFound;
+    var cursor: m.episode.TaskCursor = .{};
+    var i = sv.lineage.len;
+    while (i != 0) {
+        i -= 1;
+        const step = sv.lineage[i];
+        const batch = sv.batches[step.batch];
+        if (!batch.verified or !batch.published) continue;
+        const end = cursor.visit(step.node, batch.turn_end);
+        if (node_id != @backingInt(step.node.id) and !(node_id == null and end != null)) continue;
+        var target = try uf.Target.fromNode(step.node, project_key, sid);
+        target.end_node = end;
+        return target;
+    }
+
+    const nid = node_id orelse return error.NoPublishedTask;
+    var published: std.AutoHashMapUnmanaged(u64, scan.Salvage.Step) = .empty;
+    defer published.deinit(a);
+    for (sv.batches, 0..) |batch, idx| {
+        if (!batch.verified or !batch.published) continue;
+        for (batch.nodes) |*node| {
+            _ = try published.getOrPutValue(a, @backingInt(node.id), .{ .batch = idx, .node = node });
+        }
+    }
+    const start = published.get(nid) orelse return error.TargetNotFound;
+    var target = try uf.Target.fromNode(start.node, project_key, sid);
+    if (target.type != .episode) return target;
+    for (md.branches) |branch| {
+        cursor = .{};
+        var id = @backingInt(branch.head);
+        while (published.get(id)) |step| {
+            const end = cursor.visit(step.node, sv.batches[step.batch].turn_end);
+            if (id == nid) {
+                target.end_node = end.?;
+                return target;
+            }
+            const pid = step.node.parent_id orelse break;
+            if (@backingInt(pid) >= id or @backingInt(pid) < nid) break;
+            id = @backingInt(pid);
+        }
+    }
+    return target;
+}
+
 pub const Provenance = struct {
     model: ?[]const u8 = null,
     route_key: ?[]const u8 = null,
     served_model: ?[]const u8 = null,
     system_fingerprint: ?[]const u8 = null,
     effective_prompt_hash: ?[]const u8 = null,
+    profile_hash: ?[]const u8 = null,
     run_purpose: ?m.RunPurpose = null,
     effort: ?m.Effort = null,
     mixed_models: bool = false,
@@ -499,6 +547,7 @@ pub const Provenance = struct {
             p.served_model == null and
             p.system_fingerprint == null and
             p.effective_prompt_hash == null and
+            p.profile_hash == null and
             p.run_purpose == null and
             p.effort == null and
             !p.mixed_models and
@@ -581,15 +630,16 @@ const SessionCache = struct {
                     if (pdir.openDir(sc.io, sid, .{ .iterate = false, .follow_symlinks = false })) |sdir| {
                         defer sdir.close(sc.io);
                         const sv = try scan.peek(sc.a, sc.io, sdir);
-                        var nodes: std.AutoHashMapUnmanaged(u64, *const m.EventNode) = .empty;
-                        for (sv.batches) |b| {
-                            if (!b.verified or !b.published) continue;
-                            for (b.nodes) |*n| {
-                                _ = try nodes.getOrPutValue(sc.a, @backingInt(n.id), n);
+                        // Salvage without meta can supply redaction keys, not publication evidence.
+                        entry.salvage = sv;
+                        if (sv.meta != null) {
+                            for (sv.batches) |b| {
+                                if (!b.verified or !b.published) continue;
+                                for (b.nodes) |*n| {
+                                    _ = try entry.nodes.getOrPutValue(sc.a, @backingInt(n.id), n);
+                                }
                             }
-                        }
-                        if (nodes.count() > 0 or sv.root() != null) {
-                            entry = .{ .present = true, .salvage = sv, .nodes = nodes };
+                            entry.present = entry.nodes.count() != 0;
                         }
                     } else |_| {}
                 } else |_| {}
@@ -612,84 +662,20 @@ const SessionCache = struct {
     }
 };
 
-fn provenanceFromTurn(turn: m.ModelTurn) Provenance {
-    return .{
-        .model = if (turn.model.len != 0) turn.model else null,
-        .route_key = turn.route_key,
-        .served_model = turn.served_model,
-        .system_fingerprint = turn.system_fingerprint,
-        .effective_prompt_hash = turn.effective_prompt_hash,
-        .run_purpose = turn.run_purpose,
-        .effort = turn.effort,
-    };
-}
-
 fn provenanceFromTurns(turns: []const m.ModelTurn) Provenance {
     if (turns.len == 0) return .{};
-    if (turns.len == 1) return provenanceFromTurn(turns[0]);
-
-    var p = provenanceFromTurn(turns[0]);
-    var model_conflict = false;
-    var route_conflict = false;
-    var served_conflict = false;
-    var fp_conflict = false;
-    var prompt_conflict = false;
-    var purpose_conflict = false;
-    var effort_conflict = false;
-
-    for (turns[1..]) |t| {
-        const cur = provenanceFromTurn(t);
-        if (cur.model) |mv| {
-            if (p.model) |pm| {
-                if (!mem.eql(u8, pm, mv)) {
-                    model_conflict = true;
-                    p.mixed_models = true;
-                }
-            } else p.model = mv;
-        }
-        if (cur.route_key) |rk| {
-            if (p.route_key) |prk| {
-                if (!mem.eql(u8, prk, rk)) {
-                    route_conflict = true;
-                    p.mixed_models = true;
-                }
-            } else p.route_key = rk;
-        }
-        if (cur.served_model) |sm| {
-            if (p.served_model) |psm| {
-                if (!mem.eql(u8, psm, sm)) served_conflict = true;
-            } else p.served_model = sm;
-        }
-        if (cur.system_fingerprint) |fp| {
-            if (p.system_fingerprint) |pfp| {
-                if (!mem.eql(u8, pfp, fp)) fp_conflict = true;
-            } else p.system_fingerprint = fp;
-        }
-        if (cur.effective_prompt_hash) |ph| {
-            if (p.effective_prompt_hash) |pph| {
-                if (!mem.eql(u8, pph, ph)) prompt_conflict = true;
-            } else p.effective_prompt_hash = ph;
-        }
-        if (cur.run_purpose) |rp| {
-            if (p.run_purpose) |prp| {
-                if (prp != rp) purpose_conflict = true;
-            } else p.run_purpose = rp;
-        }
-        if (cur.effort) |ef| {
-            if (p.effort) |pef| {
-                if (pef != ef) effort_conflict = true;
-            } else p.effort = ef;
-        }
-    }
-
-    if (model_conflict or p.mixed_models) p.model = null;
-    if (route_conflict or p.mixed_models) p.route_key = null;
-    if (served_conflict or p.mixed_models) p.served_model = null;
-    if (fp_conflict or p.mixed_models) p.system_fingerprint = null;
-    if (prompt_conflict) p.effective_prompt_hash = null;
-    if (purpose_conflict) p.run_purpose = null;
-    if (effort_conflict) p.effort = null;
-    return p;
+    const cfg = m.episode.summarizeTurns(turns);
+    return .{
+        .model = cfg.model,
+        .route_key = cfg.route_key,
+        .served_model = cfg.served_model,
+        .system_fingerprint = cfg.system_fingerprint,
+        .effective_prompt_hash = cfg.effective_prompt_hash,
+        .profile_hash = cfg.profile_hash,
+        .run_purpose = if (cfg.mixed_run_purpose) null else turns[0].run_purpose,
+        .effort = cfg.effort,
+        .mixed_models = cfg.mixed_models,
+    };
 }
 
 const EvidenceOutcome = struct {
@@ -717,7 +703,8 @@ fn resolveEvidence(tmp: A, sc: *SessionCache, stem: []const u8, entry: uf.Folded
             var turns: std.ArrayList(m.ModelTurn) = .empty;
             if (cached.salvage.lineage.len != 0) {
                 for (cached.salvage.lineage) |step| {
-                    if (!cached.salvage.batches[step.batch].verified) continue;
+                    const batch = cached.salvage.batches[step.batch];
+                    if (!batch.verified or !batch.published) continue;
                     if (step.node.kind == .model_turn) try turns.append(tmp, step.node.kind.model_turn);
                 }
             } else {
@@ -732,7 +719,7 @@ fn resolveEvidence(tmp: A, sc: *SessionCache, stem: []const u8, entry: uf.Folded
             const nid = tgt.node_id orelse return .{ .binding = .missing_evidence };
             const node = cached.nodes.get(nid) orelse return .{ .binding = .missing_evidence };
             if (node.kind != .model_turn) return .{ .binding = .missing_evidence };
-            prov = provenanceFromTurn(node.kind.model_turn);
+            prov = provenanceFromTurns(&.{node.kind.model_turn});
         },
         .tool_call => {
             const nid = tgt.node_id orelse return .{ .binding = .missing_evidence };
@@ -748,7 +735,7 @@ fn resolveEvidence(tmp: A, sc: *SessionCache, stem: []const u8, entry: uf.Folded
                     const parent = cached.nodes.get(@backingInt(pid)) orelse break;
                     switch (parent.kind) {
                         .model_turn => |turn| {
-                            prov = provenanceFromTurn(turn);
+                            prov = provenanceFromTurns(&.{turn});
                             break;
                         },
                         .tool_exec, .bash_handover => cur = parent.parent_id,
@@ -783,10 +770,10 @@ fn resolveEvidence(tmp: A, sc: *SessionCache, stem: []const u8, entry: uf.Folded
                 prov = provenanceFromTurns(turns.items);
             } else if (tgt.start_node) |start_id| {
                 const node = cached.nodes.get(start_id) orelse return .{ .binding = .missing_evidence };
-                if (node.kind == .model_turn) prov = provenanceFromTurn(node.kind.model_turn);
+                if (node.kind == .model_turn) prov = provenanceFromTurns(&.{node.kind.model_turn});
             } else if (tgt.node_id) |nid| {
                 const node = cached.nodes.get(nid) orelse return .{ .binding = .missing_evidence };
-                if (node.kind == .model_turn) prov = provenanceFromTurn(node.kind.model_turn);
+                if (node.kind == .model_turn) prov = provenanceFromTurns(&.{node.kind.model_turn});
             } else {
                 return .{ .binding = .missing_evidence };
             }
@@ -802,20 +789,6 @@ fn resolveEvidence(tmp: A, sc: *SessionCache, stem: []const u8, entry: uf.Folded
 
 fn dupeOptStr(a: A, s: ?[]const u8) !?[]const u8 {
     return if (s) |v| try a.dupe(u8, v) else null;
-}
-
-fn dupeTarget(a: A, tgt: uf.Target) !uf.Target {
-    return .{
-        .type = tgt.type,
-        .project_key = try dupeOptStr(a, tgt.project_key),
-        .session_id = try dupeOptStr(a, tgt.session_id),
-        .node_id = tgt.node_id,
-        .start_node = tgt.start_node,
-        .end_node = tgt.end_node,
-        .call_id = try dupeOptStr(a, tgt.call_id),
-        .run_id = try dupeOptStr(a, tgt.run_id),
-        .turn_seq = tgt.turn_seq,
-    };
 }
 
 fn dupeObserved(a: A, obs: ?uf.Observed) !?uf.Observed {
@@ -835,7 +808,7 @@ fn dupeFeedbackRecord(a: A, fb: uf.FeedbackRecord) !uf.FeedbackRecord {
         .kind = fb.kind,
         .note = try dupeOptStr(a, fb.note),
         .acceptance = fb.acceptance,
-        .target = try dupeTarget(a, fb.target),
+        .target = try fb.target.clone(a),
         .observed = try dupeObserved(a, fb.observed),
         .binding = fb.binding,
     };
@@ -847,7 +820,7 @@ fn dupeBindRecord(a: A, b: uf.BindRecord) !uf.BindRecord {
         .fb_id = try a.dupe(u8, b.fb_id),
         .ts_ms = b.ts_ms,
         .status = b.status,
-        .target = if (b.target) |t| try dupeTarget(a, t) else null,
+        .target = if (b.target) |t| try t.clone(a) else null,
         .reason = try dupeOptStr(a, b.reason),
     };
 }
@@ -890,6 +863,7 @@ fn dupeProvenance(a: A, p: Provenance) !Provenance {
         .served_model = try dupeOptStr(a, p.served_model),
         .system_fingerprint = try dupeOptStr(a, p.system_fingerprint),
         .effective_prompt_hash = try dupeOptStr(a, p.effective_prompt_hash),
+        .profile_hash = try dupeOptStr(a, p.profile_hash),
         .run_purpose = p.run_purpose,
         .effort = p.effort,
         .mixed_models = p.mixed_models,
@@ -905,7 +879,7 @@ fn dupeEntryView(a: A, v: EntryView) !EntryView {
         .folded = .{
             .feedback = try dupeFeedbackRecord(a, v.folded.feedback),
             .binding = v.folded.binding,
-            .target = try dupeTarget(a, v.folded.target),
+            .target = try v.folded.target.clone(a),
             .latest_bind = if (v.folded.latest_bind) |b| try dupeBindRecord(a, b) else null,
             .resolutions = res,
         },
@@ -1359,9 +1333,24 @@ pub const Redactor = struct {
         return try r.redactText(a, v);
     }
 
+    /// Only pseudonymize sensitive IDs. A single replacement marker would join
+    /// unrelated records; use a stable, ID-safe token across all export views.
+    pub fn redactId(r: *const Redactor, a: A, id: []const u8) ![]const u8 {
+        const clean = try r.redactText(a, id);
+        if (mem.eql(u8, clean, id)) return id;
+        const digest = m.BlobHash.of(id).hex();
+        return a.print("redacted-{s}", .{digest[0..32]});
+    }
+
+    fn redactOptId(r: *const Redactor, a: A, id: ?[]const u8) !?[]const u8 {
+        return if (id) |v| try r.redactId(a, v) else null;
+    }
+
     pub fn redactTarget(r: *const Redactor, a: A, tgt: uf.Target) !uf.Target {
         var out = tgt;
-        out.call_id = try r.redactOpt(a, tgt.call_id);
+        out.session_id = try r.redactOptId(a, tgt.session_id);
+        out.run_id = try r.redactOptId(a, tgt.run_id);
+        out.call_id = try r.redactOptId(a, tgt.call_id);
         return out;
     }
 
@@ -1369,6 +1358,7 @@ pub const Redactor = struct {
         return switch (p) {
             .feedback => |fb| blk: {
                 var out = fb;
+                out.id = try r.redactId(a, fb.id);
                 out.note = try r.redactOpt(a, fb.note);
                 out.target = try r.redactTarget(a, fb.target);
                 if (fb.observed) |obs| {
@@ -1381,12 +1371,17 @@ pub const Redactor = struct {
             },
             .bind => |b| blk: {
                 var out = b;
+                out.id = try r.redactId(a, b.id);
+                out.fb_id = try r.redactId(a, b.fb_id);
                 out.reason = try r.redactOpt(a, b.reason);
                 if (b.target) |t| out.target = try r.redactTarget(a, t);
                 break :blk .{ .bind = out };
             },
             .resolution => |res| blk: {
                 var out = res;
+                out.id = try r.redactId(a, res.id);
+                out.fb_id = try r.redactId(a, res.fb_id);
+                out.proposal_id = try r.redactOptId(a, res.proposal_id);
                 out.ref = try r.redactOpt(a, res.ref);
                 out.note = try r.redactOpt(a, res.note);
                 break :blk .{ .resolution = out };
@@ -1518,7 +1513,6 @@ pub fn collectExplicitSegments(tmp: A, io: Io, data_root: Io.Dir, opts: ExportOp
     // Collect `key_names` and `private_env` from every peeked session for redaction.
     var sess_it = sc.map.valueIterator();
     while (sess_it.next()) |cached| {
-        if (!cached.present) continue;
         if (cached.salvage.root()) |root| {
             for (root.key_names) |name| try redactor.addKey(name, opts.secrets.env);
         }
@@ -1680,6 +1674,7 @@ pub fn renderExportRecordMarkdown(w: *Io.Writer, rec: ExportRecord) !void {
                 if (prov.route_key) |rk| try w.print(" route=`{s}`", .{rk});
                 if (prov.served_model) |sm| try w.print(" served_model=`{s}`", .{sm});
                 if (prov.system_fingerprint) |fp| try w.print(" fingerprint=`{s}`", .{fp});
+                if (prov.profile_hash) |ph| try w.print(" profile_hash=`{s}`", .{ph});
                 if (prov.run_purpose) |rp| try w.print(" purpose={t}", .{rp});
                 if (prov.effort) |ef| try w.print(" effort={t}", .{ef});
                 if (prov.mixed_models) try w.writeAll(" mixed_models=true");

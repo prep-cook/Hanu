@@ -60,6 +60,49 @@ pub const EpisodeId = struct {
     }
 };
 
+/// Only foreground nodes advance the episode. An annotation belongs to the
+/// verified batch head, never to a branch that forks earlier in that batch.
+pub const PathStep = enum {
+    skip,
+    start,
+    extend,
+    recorded,
+
+    pub fn classify(node: *const m.EventNode, turn_end: ?uf.TurnEnd) PathStep {
+        if (node.isTaskStart()) return .start;
+        switch (node.kind) {
+            .session_init, .background_result => return .skip,
+            .user_message => |msg| if (msg.shell != null) return .skip,
+            else => {},
+        }
+        if (turn_end) |te| if (te.head == node.id) return .recorded;
+        return .extend;
+    }
+};
+
+/// Walk a published path newest-first. The first recorded end after a prompt
+/// wins over any later autonomous work; legacy tasks use the last foreground node.
+pub const TaskCursor = struct {
+    end: ?u64 = null,
+
+    pub fn visit(cursor: *TaskCursor, node: *const m.EventNode, turn_end: ?uf.TurnEnd) ?u64 {
+        const id = @backingInt(node.id);
+        switch (PathStep.classify(node, turn_end)) {
+            .skip => {},
+            .start => {
+                const end = cursor.end orelse id;
+                cursor.end = null;
+                return end;
+            },
+            .extend => if (cursor.end == null) {
+                cursor.end = id;
+            },
+            .recorded => cursor.end = id,
+        }
+        return null;
+    }
+};
+
 /// How an episode's end boundary was established (RFC v2 §3.3).
 pub const Boundary = enum {
     /// Verified host-recorded `turn_end` journal annotation.
@@ -173,6 +216,7 @@ pub const ResponseRecord = struct {
     status: ResponseStatus = .completed,
     route_key: ?[]const u8 = null,
     effective_prompt_hash: ?[]const u8 = null,
+    profile_hash: ?[]const u8 = null,
     run_purpose: ?m.RunPurpose = null,
     served_model: ?[]const u8 = null,
     system_fingerprint: ?[]const u8 = null,
@@ -210,6 +254,7 @@ pub const ResponseRecord = struct {
             .status = status,
             .route_key = mt.route_key,
             .effective_prompt_hash = mt.effective_prompt_hash,
+            .profile_hash = mt.profile_hash,
             .run_purpose = mt.run_purpose,
             .served_model = mt.served_model,
             .system_fingerprint = mt.system_fingerprint,
@@ -232,6 +277,11 @@ pub const ResponseConfigSummary = struct {
     mixed_models: bool = false,
     mixed_efforts: bool = false,
     mixed_prompts: bool = false,
+    mixed_profiles: bool = false,
+    profile_hash: ?[]const u8 = null,
+    served_model: ?[]const u8 = null,
+    system_fingerprint: ?[]const u8 = null,
+    effective_prompt_hash: ?[]const u8 = null,
     route_key: ?[]const u8 = null,
     model: ?[]const u8 = null,
     effort: ?m.Effort = null,
@@ -243,45 +293,55 @@ fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
-/// Derive episode-level configuration and mixed-configuration flags from its responses.
-/// When models/routes or efforts mix within an episode, episode-level `route_key`/`model`
-/// or `effort` MUST be `null` (never credited to the last response; RFC v2 §3.3(4)).
-pub fn summarizeResponses(responses: []const ResponseRecord) ResponseConfigSummary {
-    if (responses.len == 0) return .{};
-    const first = responses[0];
-    const first_purpose = EpisodePurpose.fromRunPurpose(first.run_purpose);
-    var best_purpose = first_purpose;
-    var mixed_run_purpose = false;
-    var mixed_models = false;
-    var mixed_efforts = false;
-    var mixed_prompts = false;
-
-    for (responses[1..]) |r| {
-        const p = EpisodePurpose.fromRunPurpose(r.run_purpose);
-        if (p != first_purpose) mixed_run_purpose = true;
-        best_purpose = best_purpose.merge(p);
-
+/// Compare the same fields on raw journal turns and derived response records.
+/// Absence is significant (e.g. a baseline turn followed by an overlay). Never
+/// credit mixed routes/models to the last response. Purpose also retains its
+/// conservative classification for excluding eval/rsi episodes from aggregates.
+fn summarizeConfig(records: anytype) ResponseConfigSummary {
+    if (records.len == 0) return .{};
+    const first = records[0];
+    var cfg: ResponseConfigSummary = .{
+        .run_purpose = .fromRunPurpose(first.run_purpose),
+        .model = if (first.model.len != 0) first.model else null,
+        .route_key = first.route_key,
+        .served_model = first.served_model,
+        .system_fingerprint = first.system_fingerprint,
+        .effective_prompt_hash = first.effective_prompt_hash,
+        .profile_hash = first.profile_hash,
+        .effort = first.effort,
+    };
+    for (records[1..]) |r| {
+        if (r.run_purpose != first.run_purpose) cfg.mixed_run_purpose = true;
+        cfg.run_purpose = cfg.run_purpose.merge(.fromRunPurpose(r.run_purpose));
         if (!std.mem.eql(u8, r.model, first.model) or !optStrEql(r.route_key, first.route_key)) {
-            mixed_models = true;
+            cfg.mixed_models = true;
+            cfg.model = null;
+            cfg.route_key = null;
         }
+        if (cfg.mixed_models or !optStrEql(r.served_model, first.served_model)) cfg.served_model = null;
+        if (cfg.mixed_models or !optStrEql(r.system_fingerprint, first.system_fingerprint)) cfg.system_fingerprint = null;
         if (r.effort != first.effort) {
-            mixed_efforts = true;
+            cfg.mixed_efforts = true;
+            cfg.effort = null;
         }
         if (!optStrEql(r.effective_prompt_hash, first.effective_prompt_hash)) {
-            mixed_prompts = true;
+            cfg.mixed_prompts = true;
+            cfg.effective_prompt_hash = null;
+        }
+        if (!optStrEql(r.profile_hash, first.profile_hash)) {
+            cfg.mixed_profiles = true;
+            cfg.profile_hash = null;
         }
     }
+    return cfg;
+}
 
-    return .{
-        .run_purpose = best_purpose,
-        .mixed_run_purpose = mixed_run_purpose,
-        .mixed_models = mixed_models,
-        .mixed_efforts = mixed_efforts,
-        .mixed_prompts = mixed_prompts,
-        .route_key = if (mixed_models) null else first.route_key,
-        .model = if (mixed_models) null else first.model,
-        .effort = if (mixed_efforts) null else first.effort,
-    };
+pub fn summarizeResponses(responses: []const ResponseRecord) ResponseConfigSummary {
+    return summarizeConfig(responses);
+}
+
+pub fn summarizeTurns(turns: []const m.ModelTurn) ResponseConfigSummary {
+    return summarizeConfig(turns);
 }
 
 /// Independent task verification state. Phase 2 never infers `pass` or `fail`
@@ -660,7 +720,7 @@ pub const DerivedSignals = struct {
     max_repeated_prefix: u32 = 0,
     repeated_prefix: bool = false,
     high_churn: bool = false,
-    /// Hint only: matched `"[context edit rejected:"` in model `tool_exec.head_tail_output`.
+    /// Hint only: matched the final rejection line appended by the host.
     context_edit_rejected_hint: bool = false,
     context_edit_rejected_hint_count: u32 = 0,
     /// Descriptive only: NEVER sets `verification` or `acceptance`.
@@ -711,7 +771,10 @@ pub const EpisodeCost = struct {
             c.missing_duration_responses == 0;
     }
 
-    pub fn includeResponse(c: *EpisodeCost, r: ResponseRecord) void {
+    /// Index the unfiltered path: elapsed_s is cumulative within runWithImages,
+    /// even when the previous response belongs to another stratum or fork.
+    pub fn includeResponse(c: *EpisodeCost, responses: []const ResponseRecord, index: usize) void {
+        const r = responses[index];
         c.responses_total +|= 1;
         if (r.status == .completed) c.responses_completed +|= 1;
         c.tool_calls_total +|= r.tool_calls_count;
@@ -731,7 +794,9 @@ pub const EpisodeCost = struct {
         }
 
         if (r.elapsed_s) |sec| {
-            c.known_duration_ms +|= sec *| 1000;
+            const prev = if (index == 0) null else responses[index - 1].elapsed_s;
+            const delta = if (prev != null and sec >= prev.?) sec - prev.? else sec;
+            c.known_duration_ms +|= delta *| 1000;
         } else {
             c.missing_duration_responses +|= 1;
         }
@@ -742,7 +807,7 @@ pub const EpisodeCost = struct {
             .human_interventions = human_interventions,
             .duration_wall_ms = duration_wall_ms,
         };
-        for (responses) |r| c.includeResponse(r);
+        for (0..responses.len) |i| c.includeResponse(responses, i);
         return c;
     }
 
@@ -802,6 +867,8 @@ pub const Episode = struct {
     mixed_models: bool = false,
     mixed_efforts: bool = false,
     mixed_prompts: bool = false,
+    mixed_profiles: bool = false,
+    profile_hash: ?[]const u8 = null,
     route_key: ?[]const u8 = null,
     model: ?[]const u8 = null,
     effort: ?m.Effort = null,
@@ -899,7 +966,10 @@ pub fn deriveSignals(a: A, input: DeriveInput) !DerivedSignals {
             .queued, .running, .not_started, .unknown => unreachable,
         }
 
-        if (std.mem.find(u8, tool.head_tail_output, context_edit_rejected_marker) != null) {
+        const output = tool.head_tail_output;
+        const last_line = if (std.mem.findScalarLast(u8, output, '\n')) |nl| output[nl + 1 ..] else output;
+        const prefix = context_edit_rejected_marker ++ " ";
+        if (last_line.len > prefix.len + 1 and std.mem.startsWith(u8, last_line, prefix) and last_line[last_line.len - 1] == ']') {
             ctx_rej_count +|= 1;
         }
 

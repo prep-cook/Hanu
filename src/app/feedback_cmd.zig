@@ -31,19 +31,6 @@ pub fn run(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     };
 }
 
-const Batch = std.meta.Child(@FieldType(inv.Salvage, "batches"));
-const EventNode = std.meta.Child(@FieldType(Batch, "nodes"));
-
-fn isTaskStart(node: *const EventNode) bool {
-    return node.kind == .user_message and
-        node.kind.user_message.source == .prompt and
-        node.kind.user_message.shell == null;
-}
-
-fn validCallId(s: Text) bool {
-    return s.len != 0 and std.mem.findScalar(u8, s, 0) == null and std.unicode.utf8ValidateSlice(s);
-}
-
 fn genId(a: A, io: Io, prefix: Text) !Text {
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
@@ -128,52 +115,6 @@ fn formatTarget(a: A, target: uf.Target) !Text {
     };
 }
 
-fn episodeEnd(
-    a: A,
-    sv: *const inv.Salvage,
-    published: *const std.AutoHashMapUnmanaged(u64, *const EventNode),
-    start_id: u64,
-) !u64 {
-    for (sv.lineage, 0..) |step, i| {
-        if (@backingInt(step.node.id) != start_id) continue;
-        var end_id = start_id;
-        for (sv.lineage[i + 1 ..]) |later| {
-            const b = sv.batches[later.batch];
-            if (!b.verified or !b.published) continue;
-            if (isTaskStart(later.node)) break;
-            end_id = @backingInt(later.node.id);
-        }
-        return end_id;
-    }
-    if (sv.meta) |md| {
-        for (md.branches) |br| {
-            var path: std.ArrayList(*const EventNode) = .empty;
-            var cur: ?u64 = @backingInt(br.head);
-            var reached = false;
-            while (cur) |id| {
-                const node = published.get(id) orelse break;
-                try path.append(a, node);
-                if (id == start_id) {
-                    reached = true;
-                    break;
-                }
-                const pid = node.parent_id orelse break;
-                if (@backingInt(pid) >= id) break;
-                cur = @backingInt(pid);
-            }
-            if (!reached) continue;
-            std.mem.reverse(*const EventNode, path.items);
-            var end_id = start_id;
-            for (path.items[1..]) |later| {
-                if (isTaskStart(later)) break;
-                end_id = @backingInt(later.id);
-            }
-            return end_id;
-        }
-    }
-    return start_id;
-}
-
 fn add(cx: Context, args: cli.Args) !u8 {
     const a = cx.arena;
     const sid = args.targets[0];
@@ -199,95 +140,20 @@ fn add(cx: Context, args: cli.Args) !u8 {
     const pkey_buf = try config.projectKey(a, cx.io, cx.project);
     const pkey = try a.dupe(u8, &pkey_buf);
 
-    var published: std.AutoHashMapUnmanaged(u64, *const EventNode) = .empty;
-    for (sv.batches) |b| {
-        if (!b.verified or !b.published) continue;
-        for (b.nodes) |*n| _ = try published.getOrPutValue(a, @backingInt(n.id), n);
-    }
-
-    const target: uf.Target = if (args.fb_node) |nid| blk: {
-        const node = published.get(nid) orelse {
-            try cx.err.print("error: node {d} not found in published history of session '{s}'\n", .{ nid, sid });
+    const target = fb.resolvePublishedTarget(a, &sv, pkey, sid, args.fb_node) catch |err| switch (err) {
+        error.TargetNotFound => {
+            try cx.err.print("error: node {d} not found in published history of session '{s}'\n", .{ args.fb_node.?, sid });
             return 1;
-        };
-        break :blk switch (node.kind) {
-            .model_turn => .{
-                .type = .model_turn,
-                .project_key = pkey,
-                .session_id = sid,
-                .node_id = nid,
-            },
-            .tool_exec => |tool| tool_blk: {
-                if (!validCallId(tool.call_id)) {
-                    try cx.err.print("error: InvalidTarget: node {d} has no valid call_id\n", .{nid});
-                    return 2;
-                }
-                break :tool_blk .{
-                    .type = .tool_call,
-                    .project_key = pkey,
-                    .session_id = sid,
-                    .node_id = nid,
-                    .call_id = tool.call_id,
-                };
-            },
-            .user_message => |msg| msg_blk: {
-                if (msg.shell) |tool| {
-                    if (!validCallId(tool.call_id)) {
-                        try cx.err.print("error: InvalidTarget: node {d} has no valid call_id\n", .{nid});
-                        return 2;
-                    }
-                    break :msg_blk .{
-                        .type = .tool_call,
-                        .project_key = pkey,
-                        .session_id = sid,
-                        .node_id = nid,
-                        .call_id = tool.call_id,
-                    };
-                }
-                const end_id = try episodeEnd(a, &sv, &published, nid);
-                break :msg_blk .{
-                    .type = .episode,
-                    .project_key = pkey,
-                    .session_id = sid,
-                    .start_node = nid,
-                    .end_node = end_id,
-                };
-            },
-            .session_init => .{
-                .type = .session,
-                .project_key = pkey,
-                .session_id = sid,
-            },
-            .context_edit, .bash_handover, .background_result => {
-                try cx.err.print("error: InvalidTarget: node {d} ({t}) cannot be targeted by feedback\n", .{ nid, node.kind });
-                return 2;
-            },
-        };
-    } else blk: {
-        var latest_start: ?u64 = null;
-        var latest_end: ?u64 = null;
-        for (sv.lineage) |step| {
-            const b = sv.batches[step.batch];
-            if (!b.verified or !b.published) continue;
-            const nid = @backingInt(step.node.id);
-            if (isTaskStart(step.node)) {
-                latest_start = nid;
-                latest_end = nid;
-            } else if (latest_start != null) {
-                latest_end = nid;
-            }
-        }
-        const start_id = latest_start orelse {
+        },
+        error.InvalidTarget => {
+            try cx.err.print("error: InvalidTarget: node {d} cannot be targeted by feedback\n", .{args.fb_node.?});
+            return 2;
+        },
+        error.NoPublishedTask => {
             try cx.err.print("error: session '{s}' has no published task; pass --node ID (or --node 0 for the session)\n", .{sid});
             return 1;
-        };
-        break :blk .{
-            .type = .episode,
-            .project_key = pkey,
-            .session_id = sid,
-            .start_node = start_id,
-            .end_node = latest_end.?,
-        };
+        },
+        else => return err,
     };
 
     if (args.fb_acceptance != null and !target.type.allowsAcceptance()) {
@@ -423,6 +289,7 @@ fn show(cx: Context, args: cli.Args) !u8 {
         objects.text(prov.served_model),
         objects.text(prov.system_fingerprint),
         objects.text(prov.effective_prompt_hash),
+        objects.text(prov.profile_hash),
         objects.text(if (prov.run_purpose) |rp| @tagName(rp) else null),
         objects.text(if (prov.effort) |ef| @tagName(ef) else null),
         .{ .flag = prov.mixed_models },
@@ -953,11 +820,22 @@ test "feedback CLI add, list, show, resolve, missing_evidence and redacted expor
         .data_root = data_root,
         .project_key = &pkey_buf,
         .base_url = base_url,
+        .prompt_overlay = .{ .base_prompt_version = 1, .role = .agent },
         .run_purpose = .eval,
     }, false, .{});
     defer task_rt.deinit();
     try task_rt.run(.human, "check build rules");
     try peer.await(t.io);
+
+    const human_end = @backingInt(task_rt.session.meta.head);
+    const extra = try task_rt.session.commit(try task_rt.session.begin(a, .human), &.{
+        .{ .user_message = .{ .text = "follow up", .source = .steer } },
+        .{ .model_turn = .{ .assistant_text = "another response" } },
+    }, 1);
+    const steer = try a.print("{d}", .{@backingInt(extra.head) - 1});
+    const bad_steer = try runCli(a, t.io, proj_dir, &env, &.{ "hanu", "feedback", "add", "task-sid", "--node", steer, "--rating", "up" });
+    try t.expectEqual(@as(u8, 2), bad_steer.code);
+    try t.expect(std.mem.find(u8, bad_steer.err, "InvalidTarget") != null);
 
     // Inspect nodes to locate model_turn and tool_exec IDs.
     const sv = try inv.peek(a, t.io, task_sess_dir);
@@ -984,7 +862,7 @@ test "feedback CLI add, list, show, resolve, missing_evidence and redacted expor
     const ep_obj = try std.json.parseFromSliceLeaky(struct { id: Text, saved: bool, binding: Text, target: Text }, a, ep_add.out, .{ .ignore_unknown_fields = true });
     try t.expect(ep_obj.saved);
     try t.expectEqualStrings("bound", ep_obj.binding);
-    try t.expect(std.mem.startsWith(u8, ep_obj.target, "episode:"));
+    try t.expectEqualStrings(try a.print("episode:1..{d}", .{human_end}), ep_obj.target);
 
     // 2. --node on model_turn and tool_call reject --acceptance, succeed without it.
     const model_nid_str = try a.print("{d}", .{model_nid.?});
@@ -1058,6 +936,7 @@ test "feedback CLI add, list, show, resolve, missing_evidence and redacted expor
         served_model: ?Text,
         system_fingerprint: ?Text,
         effective_prompt_hash: ?Text,
+        profile_hash: ?Text,
         run_purpose: ?Text,
         route: ?struct { normalized_base_url: Text, api: Text, wire_model: Text },
         resolutions: []const struct { status: Text, proposal_id: ?Text = null, ref: ?Text = null, note: ?Text = null },
@@ -1071,6 +950,7 @@ test "feedback CLI add, list, show, resolve, missing_evidence and redacted expor
     try t.expectEqualStrings("eval", ep_show.run_purpose.?);
     try t.expectEqual(@as(usize, 64), ep_show.route_key.?.len);
     try t.expectEqual(@as(usize, 64), ep_show.effective_prompt_hash.?.len);
+    try t.expectEqualStrings(task_rt.currentProfileHash().?, ep_show.profile_hash.?);
     try t.expectEqualStrings(base_url, ep_show.route.?.normalized_base_url);
     try t.expectEqualStrings("responses", ep_show.route.?.api);
 
@@ -1168,6 +1048,7 @@ test "feedback CLI add, list, show, resolve, missing_evidence and redacted expor
     const exp_md = try runCli(a, t.io, proj_dir, &env, &.{ "hanu", "feedback", "export", "--all", "-f", "md" });
     try t.expectEqual(@as(u8, 0), exp_md.code);
     try t.expect(std.mem.startsWith(u8, exp_md.out, "# Feedback Export\n"));
+    try t.expect(std.mem.find(u8, exp_md.out, try a.print("profile_hash=`{s}`", .{ep_show.profile_hash.?})) != null);
     for ([_]Text{ api_secret, hdr_secret, priv_secret }) |secret| {
         try t.expect(std.mem.find(u8, exp_md.out, secret) == null);
     }

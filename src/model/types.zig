@@ -773,7 +773,17 @@ pub const NodeKind = union(enum) {
     }
 };
 
-pub const EventNode = struct { id: NodeId, parent_id: ?NodeId, kind: NodeKind, ts_ms: i64 = 0 };
+pub const EventNode = struct {
+    id: NodeId,
+    parent_id: ?NodeId,
+    kind: NodeKind,
+    ts_ms: i64 = 0,
+
+    pub fn isTaskStart(node: *const EventNode) bool {
+        return node.kind == .user_message and node.kind.user_message.source == .prompt and
+            node.kind.user_message.shell == null;
+    }
+};
 
 pub const EventTree = struct {
     nodes: []const EventNode,
