@@ -113,6 +113,67 @@ const commands = .{
         .summary = "Show one model with its field sources and AA benchmark variants.",
         .example = "hanu model show gpt-5.4 -f json",
     },
+    .model_memory_show = Spec{
+        .args = &.{"MODEL"},
+        .formats = &table_json,
+        .brief = "local hypotheses and observations",
+        .summary = "Inspect this route's assessments and last observation snapshot offline.",
+        .example = "hanu model memory show MODEL -f json",
+    },
+    .model_memory_add = Spec{
+        .args = &.{"MODEL"},
+        .brief = "add or replace an assessment by ID",
+        .summary = "Record advice, never prompt text. Global assessments need at least two\ndistinct supporting project keys.",
+        .example = "hanu model memory add MODEL --id h1 --family tests \\\n      --hypothesis 'Run CI' --rationale 'Prior failure' --ref fb-1",
+    },
+    .model_memory_obsolete = Spec{
+        .args = &.{"MODEL"},
+        .brief = "retire an assessment by ID",
+        .summary = "Mark an entry obsolete without deleting it.",
+        .example = "hanu model memory obsolete MODEL --id h1",
+    },
+    .model_memory_rebuild = Spec{
+        .args = &.{"MODEL"},
+        .brief = "rebuild local observations",
+        .summary = "Recompute observations from local sessions without editing assessments.",
+        .example = "hanu model memory rebuild MODEL",
+    },
+    .model_prompt_show = Spec{
+        .args = &.{"MODEL"},
+        .formats = &table_json,
+        .brief = "effective binding and prompt rules",
+        .summary = "Resolve project, then global, then base, without contacting a gateway.",
+        .example = "hanu model prompt show MODEL --role advisor",
+    },
+    .model_prompt_diff = Spec{
+        .args = &.{ "MODEL", "REV_A", "REV_B" },
+        .formats = &table_json,
+        .project = true,
+        .brief = "compare rule revisions",
+        .summary = "Compare revisions within one scope and role. Revision 0 means base.",
+        .example = "hanu model prompt diff MODEL 0 1 --global",
+    },
+    .model_prompt_promote = Spec{
+        .args = &.{ "MODEL", "FILE" },
+        .project = true,
+        .brief = "activate a reviewed overlay",
+        .summary = "Publish a compatible overlay and switch the binding if still current.",
+        .example = "hanu model prompt promote MODEL rules.json --base-rev 0",
+    },
+    .model_prompt_pin_base = Spec{
+        .args = &.{"MODEL"},
+        .project = true,
+        .brief = "pin the unmodified base prompt",
+        .summary = "Bind base explicitly, blocking inheritance of a global profile.",
+        .example = "hanu model prompt pin-base MODEL --project",
+    },
+    .model_prompt_revert = Spec{
+        .args = &.{ "MODEL", "REV" },
+        .project = true,
+        .brief = "restore a revision as a new revision",
+        .summary = "Reactivate a prior revision in the selected scope without erasing history.",
+        .example = "hanu model prompt revert MODEL 1",
+    },
     .skill_list = Spec{
         .columns = &skill_columns,
         .defaults = skill_columns[0..2],
@@ -163,7 +224,7 @@ const commands = .{
         .args = &.{ "KEY", "VALUE" },
         .project = true,
         .brief = "write a value to the user or project config",
-        .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env, worker_api_key_env, providers, store, tui,\nsymbols, notify and mcp_servers.\nSetting mcp_servers replaces the entire map of stdio servers.",
+        .summary = "Write KEY to the user config, or with --project to .hanu/config.json.\nThe project file cannot take user-only keys: base_url, api_key_env,\nextra_headers, aa_api_key_env, worker_api_key_env, providers, store, tui,\nsymbols, notify, rsi.mode and mcp_servers.\nSetting mcp_servers replaces the entire map of stdio servers.",
         .example = "hanu config set theme dawn",
     },
     .usage_agents = Spec{
@@ -234,17 +295,39 @@ pub fn path(c: Command) struct { object: Object, action: Text } {
     return switch (c) {
         inline else => |known| comptime blk: {
             const object, const action = std.mem.cutScalar(u8, @tagName(known), '_').?;
-            break :blk .{ .object = std.meta.stringToEnum(Object, object).?, .action = if (known == .usage_agents) "--agents" else action };
+            const words = switch (known) {
+                .usage_agents => "--agents",
+                .model_prompt_pin_base => "prompt pin-base",
+                else => if (std.mem.cutScalar(u8, action, '_')) |parts| parts[0] ++ " " ++ parts[1] else action,
+            };
+            break :blk .{ .object = std.meta.stringToEnum(Object, object).?, .action = words };
         },
     };
 }
 
-pub fn commandOf(o: Object, word: Text) ?Command {
+/// Return the action together with the number of words it consumes.
+pub fn commandOf(o: Object, words: []const Text) ?struct { Command, usize } {
+    if (words.len == 0) return null;
     for (std.meta.tags(Command)) |c| {
         const s = path(c);
-        if (s.object == o and eq(u8, s.action, word)) return c;
+        if (s.object != o) continue;
+        if (std.mem.cutScalar(u8, s.action, ' ')) |parts| {
+            if (words.len >= 2 and eq(u8, parts[0], words[0]) and eq(u8, parts[1], words[1])) return .{ c, 2 };
+        } else if (eq(u8, s.action, words[0])) return .{ c, 1 };
     }
     return null;
+}
+
+pub fn supportsRsi(c: Command) bool {
+    return switch (path(c).object) {
+        .model => c != .model_show,
+        .feedback => true,
+        else => false,
+    };
+}
+
+pub fn isPrompt(c: Command) bool {
+    return std.mem.startsWith(u8, path(c).action, "prompt ");
 }
 
 pub const Topic = union(enum) { top, verb: Verb, object: Object, command: Command };
@@ -295,10 +378,25 @@ pub const Args = struct {
     run_purpose: ?config.RunPurpose = null,
     /// Temporary prompt overlay JSON file; never saved in `config.json` or carried on relaunch.
     prompt_overlay: ?Text = null,
+    /// Offline model inspection and manual edits.
+    memory: bool = false,
+    global: bool = false,
+    base_rev: ?u64 = null,
+    receipt: ?Text = null,
+    revisions: [2]u64 = .{ 0, 0 },
+    memory_id: ?Text = null,
+    family: ?Text = null,
+    hypothesis: ?Text = null,
+    rationale: ?Text = null,
+    samples: u64 = 1,
+    refs: []const Text = &.{},
+    contrary: []const Text = &.{},
+    project_refs: []const Text = &.{},
     /// Feedback command options.
     fb_node: ?u64 = null,
     fb_rating: ?runtime.feedback.uf.Rating = null,
     fb_kind: runtime.feedback.uf.Kind = .unknown,
+    /// Also used for manual binding revisions.
     fb_note: ?Text = null,
     fb_acceptance: ?runtime.feedback.uf.Acceptance = null,
     fb_status: ?runtime.feedback.uf.ResolutionStatus = null,
@@ -354,6 +452,19 @@ pub const Option = enum {
     run_purpose,
     rsi_mode,
     prompt_overlay,
+    memory,
+    global,
+    role,
+    base_rev,
+    receipt,
+    id,
+    family,
+    hypothesis,
+    rationale,
+    scope,
+    samples,
+    contrary,
+    project_ref,
     node,
     rating,
     kind,
@@ -370,7 +481,7 @@ pub const Option = enum {
     version,
 };
 
-const Scope = enum { any, first, end, run, settings, selection, model_opt, gateway, catalog, columns, formats, older, project, task, fb_add, fb_scope, fb_open, fb_export, fb_resolve, fb_note };
+const Scope = enum { any, first, end, run, settings, selection, model_opt, gateway, catalog, columns, formats, older, project, task, fb_add, fb_scope, fb_open, fb_export, fb_resolve, note, ref, rsi, model_list, memory_id, memory_add, prompt, binding, promote };
 const Operand = enum { none, value, unsigned, budget, prompt, resume_id, task, internal };
 const Repeat = enum { single, many, outside_catalog };
 
@@ -385,7 +496,9 @@ pub const Rule = struct {
         const run = topic == .top or verb == .agent or verb == .advisor;
         const settings = run or verb == .status;
         const selection = settings or verb == .probe;
-        const s = if (topic == .command) spec(topic.command) else null;
+        const c = if (topic == .command) topic.command else null;
+        const s = if (c) |cmd| spec(cmd) else null;
+        const prompt = c != null and isPrompt(c.?);
         return switch (r.scope) {
             .any => true,
             .first => false,
@@ -393,7 +506,7 @@ pub const Rule = struct {
             .run => run,
             .settings => settings,
             .selection => selection,
-            .model_opt => selection or (topic == .command and topic.command == .feedback_mine),
+            .model_opt => selection or c == .feedback_mine,
             .gateway => selection or (s != null and s.?.catalog),
             .catalog => s != null and s.?.catalog,
             .columns => s != null and s.?.columns.len != 0,
@@ -401,12 +514,20 @@ pub const Rule = struct {
             .older => s != null and s.?.older,
             .project => s != null and s.?.project,
             .task => verb == .task,
-            .fb_add => topic == .command and topic.command == .feedback_add,
-            .fb_scope => topic == .command and (topic.command == .feedback_list or topic.command == .feedback_export or topic.command == .feedback_mine),
-            .fb_open => topic == .command and (topic.command == .feedback_list or topic.command == .feedback_export),
-            .fb_export => topic == .command and topic.command == .feedback_export,
-            .fb_resolve => topic == .command and topic.command == .feedback_resolve,
-            .fb_note => topic == .command and (topic.command == .feedback_add or topic.command == .feedback_resolve),
+            .fb_add => c == .feedback_add,
+            .fb_scope => c == .feedback_list or c == .feedback_export or c == .feedback_mine,
+            .fb_open => c == .feedback_list or c == .feedback_export,
+            .fb_export => c == .feedback_export,
+            .fb_resolve => c == .feedback_resolve,
+            .rsi => settings or (c != null and supportsRsi(c.?)),
+            .model_list => c == .model_list,
+            .memory_id => c == .model_memory_add or c == .model_memory_obsolete,
+            .memory_add => c == .model_memory_add,
+            .prompt => prompt,
+            .binding => prompt and s.?.project,
+            .promote => c == .model_prompt_promote,
+            .note => c == .feedback_add or c == .feedback_resolve or (prompt and s.?.project and c != .model_prompt_diff),
+            .ref => c == .feedback_resolve or c == .model_memory_add,
         };
     }
 
@@ -464,7 +585,7 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--auto-retry", rule(.boolean, .settings, .none, .many) },
     .{ "--no-auto-retry", rule(.boolean, .settings, .none, .many) },
     .{ "--transport", rule(.value, .selection, .value, .many) },
-    .{ "--rsi-mode", rule(.rsi_mode, .settings, .value, .single) },
+    .{ "--rsi-mode", rule(.rsi_mode, .rsi, .value, .single) },
     .{ "--theme", rule(.value, .settings, .value, .many) },
     .{ "--retry-max", rule(.value, .settings, .unsigned, .many) },
     .{ "--retry-max-delay-ms", rule(.value, .settings, .unsigned, .many) },
@@ -484,10 +605,23 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--fork", rule(.fork, .run, .none, .single) },
     .{ "--run-purpose", rule(.run_purpose, .run, .value, .single) },
     .{ "--prompt-overlay", rule(.prompt_overlay, .run, .value, .single) },
+    .{ "--memory", rule(.memory, .model_list, .none, .single) },
+    .{ "--global", rule(.global, .binding, .none, .single) },
+    .{ "--role", rule(.role, .prompt, .value, .single) },
+    .{ "--base-rev", rule(.base_rev, .promote, .unsigned, .single) },
+    .{ "--receipt", rule(.receipt, .promote, .value, .single) },
+    .{ "--id", rule(.id, .memory_id, .value, .single) },
+    .{ "--family", rule(.family, .memory_add, .value, .single) },
+    .{ "--hypothesis", rule(.hypothesis, .memory_add, .value, .single) },
+    .{ "--rationale", rule(.rationale, .memory_add, .value, .single) },
+    .{ "--scope", rule(.scope, .memory_add, .value, .single) },
+    .{ "--samples", rule(.samples, .memory_add, .unsigned, .single) },
+    .{ "--contrary", rule(.contrary, .memory_add, .value, .many) },
+    .{ "--project-ref", rule(.project_ref, .memory_add, .value, .many) },
     .{ "--node", rule(.node, .fb_add, .unsigned, .single) },
     .{ "--rating", rule(.rating, .fb_add, .value, .single) },
     .{ "--kind", rule(.kind, .fb_add, .value, .single) },
-    .{ "--note", rule(.note, .fb_note, .value, .single) },
+    .{ "--note", rule(.note, .note, .value, .single) },
     .{ "--acceptance", rule(.acceptance, .fb_add, .value, .single) },
     .{ "--all", rule(.all, .fb_scope, .none, .single) },
     .{ "--since", rule(.since, .fb_scope, .value, .single) },
@@ -495,7 +629,7 @@ pub const option_list = [_]struct { Text, Rule }{
     .{ "--include-implicit", rule(.include_implicit, .fb_export, .none, .single) },
     .{ "--status", rule(.status, .fb_resolve, .value, .single) },
     .{ "--proposal", rule(.proposal, .fb_resolve, .value, .single) },
-    .{ "--ref", rule(.ref, .fb_resolve, .value, .single) },
+    .{ "--ref", rule(.ref, .ref, .value, .single) },
     .{ resume_project, rule(.resume_project, .run, .internal, .single) },
     .{ resume_choice, rule(.resume_choice, .run, .internal, .single) },
     .{ "--cursor", rule(.task_value, .task, .task, .many) },

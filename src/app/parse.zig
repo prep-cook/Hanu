@@ -169,10 +169,11 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         diag.topic = .{ .object = object };
         rest = rest[1..];
         const action = if (rest.len == 0) "" else rest[0];
-        if (cli.commandOf(object, action)) |c| {
+        if (cli.commandOf(object, rest)) |match| {
+            const c, const count = match;
             args.command = c;
             diag.topic = .{ .command = c };
-            rest = rest[1..];
+            rest = rest[count..];
         } else if (object == .usage) {
             diag.arg = "--agents";
             failure = error.MissingArgument;
@@ -231,6 +232,9 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         args.flags = try choose(a, args.carry, args.resume_choice);
         args.columns = state.columns.items;
         args.images = state.images.items;
+        args.refs = state.refs.items;
+        args.contrary = state.contrary.items;
+        args.project_refs = state.project_refs.items;
         if (args.command) |c| try state.checkObject(c) else try state.checkRun();
     }
     return args.*;
@@ -265,6 +269,9 @@ const State = struct {
     flags: std.ArrayList(Text) = .empty,
     columns: std.ArrayList(Text) = .empty,
     images: std.ArrayList(Text) = .empty,
+    refs: std.ArrayList(Text) = .empty,
+    contrary: std.ArrayList(Text) = .empty,
+    project_refs: std.ArrayList(Text) = .empty,
     spelled: std.EnumArray(Option, ?Text) = .initFill(null),
     n: usize = 0,
 
@@ -285,7 +292,8 @@ const State = struct {
         const diag = st.diag;
         const opt = r.kind;
         const single = r.repeat == .single or (r.repeat == .outside_catalog and args.command != null);
-        if (single and st.spelled.get(opt) != null) return error.DuplicateOption;
+        const repeated_ref = opt == .ref and args.command == .model_memory_add;
+        if (single and !repeated_ref and st.spelled.get(opt) != null) return error.DuplicateOption;
         st.spelled.set(opt, arg);
         if (opt == .resume_id and value == null) {
             if (!st.tty) return error.ResumeNeedsId;
@@ -343,6 +351,28 @@ const State = struct {
                 }
             },
             .project => args.project = true,
+            .memory => args.memory = true,
+            .global => args.global = true,
+            .role => args.role = std.meta.stringToEnum(runtime.Role, v) orelse return error.InvalidOptionValue,
+            .receipt => args.receipt = v,
+            .base_rev => args.base_rev = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue,
+            .id => {
+                if (!runtime.feedback.uf.validId(v)) return error.InvalidOptionValue;
+                args.memory_id = v;
+            },
+            .family => args.family = v,
+            .hypothesis => args.hypothesis = v,
+            .rationale => args.rationale = v,
+            .scope => {
+                args.global = eq(u8, v, "global");
+                if (!args.global and !eq(u8, v, "project")) return error.InvalidOptionValue;
+            },
+            .samples => {
+                args.samples = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue;
+                if (args.samples == 0) return error.InvalidOptionValue;
+            },
+            .contrary => try st.contrary.append(st.arena, v),
+            .project_ref => try st.project_refs.append(st.arena, v),
             .format => {
                 const f = std.meta.stringToEnum(cli.Format, v) orelse return error.InvalidFormat;
                 if (std.mem.findScalar(cli.Format, spec(args.command.?).formats, f) == null) return error.InvalidFormat;
@@ -367,6 +397,7 @@ const State = struct {
                 args.fb_proposal = v;
             },
             .note, .ref => {
+                if (repeated_ref) return st.refs.append(st.arena, v);
                 runtime.feedback.uf.validateNote(v) catch |err| {
                     diag.arg = arg;
                     return switch (err) {
@@ -439,15 +470,45 @@ const State = struct {
             diag.arg = "--older DURATION";
             return error.MissingArgument;
         }
+        if (args.project and args.global) {
+            diag.arg = "--project";
+            diag.other = "--global";
+            return error.ConflictingOptions;
+        }
+        if (args.memory) for ([_]Option{ .refresh, .column, .base_url, .key_env, .headers }) |opt| {
+            if (st.spelled.get(opt)) |spelling| {
+                diag.arg = "--memory";
+                diag.other = spelling;
+                return error.ConflictingOptions;
+            }
+        };
         diag.arg = args.targets[0];
+        if (cli.path(c).object == .model and c != .model_list and !config.models.validId(diag.arg)) return error.InvalidConfig;
         switch (c) {
             .session_show, .session_log, .session_rm, .session_export => _ = try sessionId(args.targets[0]),
             .usage_agents => if (n != 0) {
                 _ = try sessionId(args.targets[0]);
             },
-            .model_show => {
-                if (!config.models.validId(args.targets[0])) return error.InvalidConfig;
-                args.query.id = args.targets[0];
+            .model_show => args.query.id = args.targets[0],
+            .model_memory_add, .model_memory_obsolete => {
+                const required = [_]struct { Option, Text }{
+                    .{ .id, "--id ID" },
+                    .{ .family, "--family FAMILY" },
+                    .{ .hypothesis, "--hypothesis TEXT" },
+                    .{ .rationale, "--rationale TEXT" },
+                };
+                for (required[0..if (c == .model_memory_add) required.len else 1]) |field| {
+                    if (st.spelled.get(field[0]) != null) continue;
+                    diag.arg = field[1];
+                    return error.MissingArgument;
+                }
+            },
+            .model_prompt_diff, .model_prompt_revert => {
+                for (args.targets[1..n], 0..) |raw, i| {
+                    diag.arg = raw;
+                    args.revisions[i] = std.fmt.parseUnsigned(u64, raw, 10) catch return error.InvalidOptionValue;
+                    if (c == .model_prompt_revert and args.revisions[i] == 0) return error.InvalidOptionValue;
+                }
             },
             .mcp_call => {
                 // Report usage errors before looking up a server or its environment.
@@ -498,13 +559,14 @@ fn helpTopic(rest: []const Text, diag: *Diag) Usage!Args {
         return .{ .action = .help, .topic = if (v == .help) .top else .{ .verb = v } };
     }
     const object = std.meta.stringToEnum(Object, rest[0]) orelse return error.UnknownCommand;
-    if (rest.len == 1) return .{ .action = .help, .topic = .{ .object = object } };
+    if (rest.len == 1 or (object == .model and rest.len == 2 and (eq(u8, rest[1], "memory") or eq(u8, rest[1], "prompt"))))
+        return .{ .action = .help, .topic = .{ .object = object } };
     diag.topic = .{ .object = object };
     diag.arg = rest[1];
-    const c = cli.commandOf(object, rest[1]) orelse return error.UnknownAction;
-    if (rest.len > 2) {
+    const c, const count = cli.commandOf(object, rest[1..]) orelse return error.UnknownAction;
+    if (rest.len > 1 + count) {
         diag.topic = .{ .command = c };
-        diag.arg = rest[2];
+        diag.arg = rest[1 + count];
         return error.UnexpectedArgument;
     }
     return .{ .action = .help, .topic = .{ .command = c } };
@@ -564,7 +626,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
             for (config.keys) |k| near = closer(d.arg, k.name, near);
         },
         error.UserOnlyKey => try w.print("error: '{s}' is a user-only key; .hanu/config.json cannot set it\n", .{d.arg}),
-        error.InvalidOptionValue => try w.print("error: invalid value for '{s}'\n", .{d.arg}),
+        error.InvalidOptionValue => try w.print("error: invalid value for '{f}'\n", .{output.safe(d.arg)}),
         error.InvalidFormat => {
             try w.print("error: invalid format '{f}' for '", .{output.safe(d.arg)});
             try commandName(w, d.topic);

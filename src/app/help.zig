@@ -73,6 +73,9 @@ fn usageLine(comptime c: Command) Text {
     var u: Text = "hanu " ++ @tagName(cli.path(c).object) ++ " " ++ cli.path(c).action;
     for (s.args) |arg| u = u ++ " " ++ arg;
     switch (c) {
+        .model_memory_add => return u ++ " --id ID --family FAMILY\n       --hypothesis TEXT --rationale TEXT [options]",
+        .model_memory_obsolete => return u ++ " --id ID [options]",
+        .model_list => u = u ++ " [--memory]",
         .feedback_add => return u ++ " --rating up|down|note [options]",
         .feedback_list => return u ++ " [--project|--all] [--open] [options]",
         .feedback_resolve => return u ++ " --status STATUS [options]",
@@ -83,7 +86,9 @@ fn usageLine(comptime c: Command) Text {
     if (s.older) u = u ++ " --older DURATION";
     if (s.formats.len != 0) u = u ++ " [-f " ++ join(s.formats, "|") ++ "]";
     if (s.columns.len != 0) u = u ++ " [-c COLUMN]...";
-    if (s.project) u = u ++ " [--project]";
+    if (cli.isPrompt(c)) u = u ++ "\n       [--role agent|advisor]";
+    if (s.project) u = u ++ (if (cli.isPrompt(c)) " [--project|--global]" else " [--project]");
+    if (cli.isPrompt(c) and s.formats.len == 0) u = u ++ " [options]";
     if (s.catalog) u = u ++ " [options]";
     return u;
 }
@@ -98,6 +103,17 @@ fn actionHelp(comptime c: Command) Text {
     }
     var opts: Text = "";
     switch (c) {
+        .model_list => opts = opts ++ pad("  --memory", 26) ++ "local routes, memory and bindings only;\n" ++
+            pad("", 26) ++ "no gateway options, refresh or columns\n",
+        .model_memory_add => opts = opts ++
+            pad("  --scope project|global", 26) ++ "assessment scope (default project)\n" ++
+            pad("  --samples N", 26) ++ "sample count (default 1)\n" ++
+            pad("  --ref REF", 26) ++ "supporting reference (repeat; default manual)\n" ++
+            pad("  --contrary REF", 26) ++ "contrary reference (repeatable)\n" ++
+            pad("  --project-ref KEY", 26) ++ "supporting project key (repeatable)\n",
+        .model_prompt_promote => opts = opts ++
+            pad("  --base-rev N", 26) ++ "require this effective baseline revision\n" ++
+            pad("  --receipt PATH", 26) ++ "require matching passing eval receipt\n",
         .feedback_add => opts = opts ++
             pad("  --rating up|down|note", 26) ++ "feedback rating (required)\n" ++
             pad("  --node ID", 26) ++ "published node ID (default: latest task)\n" ++
@@ -129,10 +145,17 @@ fn actionHelp(comptime c: Command) Text {
             pad("  --note TEXT", 26) ++ "resolution note (<= 1024 bytes)\n",
         else => {},
     }
+    if (cli.supportsRsi(c)) opts = opts ++ pad("  --rsi-mode off|manual", 26) ++ "override user RSI mode for this command\n";
+    if (cli.path(c).object == .model and !s.catalog) text = text ++ "MODEL is a model ID or a 64-hex route key. No gateway request is sent.\n";
+    if (cli.isPrompt(c)) {
+        opts = opts ++ pad("  --role agent|advisor", 26) ++ "prompt role (default agent)\n";
+        if (s.project) opts = opts ++ pad("  --project | --global", 26) ++ "binding scope (default project)\n";
+        if (s.formats.len == 0) opts = opts ++ pad("  --note TEXT", 26) ++ "record a note on the new revision\n";
+    }
     if (s.formats.len != 0) opts = opts ++ pad("  -f, --format " ++ join(s.formats, "|"), 26) ++ "output format (default " ++ @tagName(s.formats[0]) ++ ")\n";
     if (s.columns.len != 0) opts = opts ++ pad("  -c, --column COLUMN", 26) ++ "show this column; repeat to pick more\n";
     if (s.older) opts = opts ++ pad("  --older DURATION", 26) ++ "a whole number and s, m, h, d or w, like 30d\n";
-    if (s.project and cli.path(c).object != .feedback) opts = opts ++ pad("  --project", 26) ++ "write .hanu/config.json, not the user config\n";
+    if (c == .config_set) opts = opts ++ pad("  --project", 26) ++ "write .hanu/config.json, not the user config\n";
     if (s.catalog) opts = opts ++ pad("  --offline", 26) ++ "read the cache only; send no request\n" ++
         pad("  --refresh", 26) ++ "query the gateway now and update the cache\n" ++
         "  --base-url URL  --api-key-env NAME  --extra-headers JSON\n";
@@ -149,7 +172,7 @@ fn objectHelp(comptime o: Object) Text {
         var left: Text = "  " ++ cli.path(c).action;
         for (s.args) |arg| left = left ++ " " ++ arg;
         if (s.older) left = left ++ " --older DUR";
-        text = text ++ pad(left, 26) ++ s.brief ++ "\n";
+        text = text ++ pad(left, if (o == .model) 34 else 26) ++ s.brief ++ "\n";
     }
     return text ++ "\nRun 'hanu " ++ @tagName(o) ++ " <action> --help' for its options and columns.\n";
 }
@@ -197,6 +220,9 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\
     \\Models, skills, MCP and config
     \\  hanu model list | model show ID      gateway models with local metadata
+    \\  hanu model list --memory             local route and binding summaries
+    \\  hanu model memory show|add|obsolete|rebuild MODEL
+    \\  hanu model prompt show|diff|promote|pin-base|revert MODEL
     \\  hanu --model ID --effort high        choose the model and reasoning effort
     \\  hanu skill list | skill show NAME    the local skill index
     \\  hanu mcp ls                          run configured servers to list tools

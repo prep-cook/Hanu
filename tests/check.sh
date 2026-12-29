@@ -179,6 +179,7 @@ smoke "$tui"
 "$python" -IB tests/ci/user_agent.py "$headless"
 "$python" -IB tests/ci/feedback_cli.py "$headless"
 "$python" -IB tests/ci/feedback_mine_cli.py "$headless"
+"$python" -IB tests/ci/model_profile_cli.py "$headless"
 "$python" -IB tests/ci/eval_unit.py
 "$python" -IB tests/ci/eval_ab.py "$headless"
 if [[ -e .git ]]; then

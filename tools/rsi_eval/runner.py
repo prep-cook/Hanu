@@ -493,6 +493,8 @@ def _run_single_arm(
                     case.task_text,
                     "--json-events",
                     "--hard-limits",
+                    "--rsi-mode",
+                    "manual",
                     "--run-purpose",
                     "eval",
                     "--model",

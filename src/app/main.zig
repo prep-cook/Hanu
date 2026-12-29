@@ -231,6 +231,7 @@ test {
     _ = @import("cli_test.zig");
     _ = @import("output_test.zig");
     _ = @import("feedback_cmd_test.zig");
+    _ = @import("model_rsi_cmd_test.zig");
     if (@import("features").tui) {
         _ = @import("settings.zig");
         _ = @import("selection_test.zig");

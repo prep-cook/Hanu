@@ -69,9 +69,9 @@
 <a id="23-prompt-and-meter"></a>
 ## 2.3 提示词与计量
 
-运行时在创建会话或恢复时用 `model/prompt.zig` 构建一次头。请求复用 `r.prompt`。如果启动环境有变化，在下一条用户消息前插入宿主提示，不改动头。发布消息时，在节点和投影行中记录 `environment_notice:true`，并清除待发送标记。重试、工具调用后的请求和再次恢复会话时，提示的位置不变。Responses 使用开发者消息，Chat 使用系统消息，Messages 使用带 `Host:` 前缀的独立文本块。头顺序为：`start_dir`、`os`、`shell`、指令、Skills 索引。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 保留该根和原始 `prompt_hash`。版本或 Skills 变化可能改变头。头稳定不能保证命中上游缓存。
+运行时在创建会话、恢复会话或空闲时实际切换模型时，用 `model/prompt.zig` 构建头部快照。请求复用 `r.prompt`。如果启动环境有变化，在下一条用户消息前插入宿主提示，不改动头。发布消息时，在节点和投影行中记录 `environment_notice:true`，并清除待发送标记。重试、工具调用后的请求和再次恢复会话时，提示的位置不变。Responses 使用开发者消息，Chat 使用系统消息，Messages 使用带 `Host:` 前缀的独立文本块。头顺序为：`start_dir`、`os`、`shell`、指令、Skills 索引。`start_dir` 是根 `session_init.initial_shell.cwd`，不是当前目录。`--resume` 保留该根和原始 `prompt_hash`。版本或 Skills 变化可能改变头。头稳定不能保证命中上游缓存。
 
-`/model` 和 `/effort` 不修改 `session_init`、`r.prompt` 或投影。其余输入固定时，调整推理强度只能改变 `reasoning.effort`（Responses WS 和 SSE）、`reasoning_effort`（Chat）或 `output_config.effort`（Messages）的字符串值。请求体的其他字节必须完全一致。
+`/model` 和 `/effort` 都不改写 `session_init` 或投影。会话内只有模型 ID 改变时才会替换 `r.prompt`。其余输入固定时，调整推理强度只能改变 `reasoning.effort`（Responses WS 和 SSE）、`reasoning_effort`（Chat）或 `output_config.effort`（Messages）的字符串值。请求体的其他字节必须完全一致。
 
 Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。两者的提示词都在 `bash` 指令之后始终附上一句 `If you need Hanu subcommands (MCP tools, skills, models, sessions, config, or feedback), run hanu --help in Bash.` 服务列表不改变前缀，也不改变工具 schema。
 
@@ -81,7 +81,11 @@ Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。�
 
 在 agent 启动或恢复时，从 `start_dir` 向上搜索，直到最近的包含 `.git` 文件或目录的目录；不在任何 Git 工作树内时，只检查 `start_dir`。将找到的第一个真实路径严格位于该根目录内的普通文件 `AGENTS.md`（允许根内符号链接，忽略逃逸到根外的符号链接）追加到指令中、Skills 索引之前。超过 32 KiB 的文件按 UTF-8 边界截断并标记截断。查找或读取错误、空文件和无效 UTF-8 不添加段落。添加段落会改变恢复时的前缀。Advisor 跳过此查找。
 
-`model/prompt.zig` 暴露 `base_prompt_version`（`1`）和 `Options.overlay_rules`。当临时选项 [`--prompt-overlay FILE`](5.1-config.md#command-contracts) 提供非空规则时，`prompt.build` 紧接在角色/Advisor 说明之后、`AGENTS.md`（`opts.project`）与 Skills 索引之前，按数组顺序插入 `\nAdditional instructions:\n` 与逐条 `- <rule.text>\n`。当 `overlay_rules` 为空（未传覆盖文件或 `rules: []`）时，`prompt.build` 完全跳过该区块，使 Agent 和 Advisor 的组装结果与基线逐字节一致。`src/model/prompt_overlay.zig` 严格校验第 1 版覆盖文件 schema（拒绝 `core_mode` 等未知键、重复键、重复规则 ID 及不兼容的 `base_prompt_version` 或 `role`），并将 `profile_hash` 计算为紧凑 JSON `[version, base_prompt_version, role, [[id, text], ...]]` 的小写 64 位十六进制 SHA-256，排除 `evidence_refs`、文件路径、时间戳和提案 ID。运行时在发送前将 `profile_hash` 与 `effective_prompt_hash` 一并冻结并写入已发布的完整、未完成及中断 `ModelTurn` 记录，恢复会话时不修改 `session_init.prompt_hash`。
+`model/prompt.zig` 暴露 `base_prompt_version`（`1`）和 `Options.overlay_rules`。当已绑定的规则或临时选项 [`--prompt-overlay FILE`](5.1-config.md#command-contracts) 提供非空规则时，`prompt.build` 紧接在角色/Advisor 说明之后、`AGENTS.md`（`opts.project`）与 Skills 索引之前，按数组顺序插入 `\nAdditional instructions:\n` 与逐条 `- <rule.text>\n`。当 `overlay_rules` 为空（没有生效的规则配置或 `rules: []`）时，`prompt.build` 完全跳过该区块，使 Agent 和 Advisor 的组装结果与基线逐字节一致。`src/model/prompt_overlay.zig` 严格校验第 1 版覆盖文件 schema（拒绝 `core_mode` 等未知键、重复键、重复规则 ID 及不兼容的 `base_prompt_version` 或 `role`），并将 `profile_hash` 计算为紧凑 JSON `[version, base_prompt_version, role, [[id, text], ...]]` 的小写 64 位十六进制 SHA-256，排除 `evidence_refs`、文件路径、时间戳和提案 ID。手动模式下，运行时在发送前将 `profile_hash` 与 `effective_prompt_hash` 一并冻结并写入已发布的完整、未完成及中断 `ModelTurn` 记录，恢复会话时不修改 `session_init.prompt_hash`。
+
+第 4 阶段区分三种标识：`profile_hash` 标识不可变的规则内容，`effective_prompt_hash` 覆盖实际组装的指令，`rev` 记录每个 `(route_key, scope, role)` 的激活顺序。新修订可以复用旧内容。空规则配置有自己的标识，但生成的字节与基线相同。`model_profile.diffOverlays` 比较 ID、正文及相对顺序，不比较证据。
+
+`MemorySnapshot` 保存带作用域的假设、支持证据与反例；`ObservationsSnapshot` 保存可重建的计数与覆盖范围。两者都不参与提示词构建或路由决策。只有显式绑定才能选用已存规则；[关闭 RSI](5.1-config.md#model-memory-and-prompt-profiles) 后忽略所有绑定，不再为新轮次记录来源元数据。
 
 当[后台任务](5.1-config.md#background-commands)可用时，Advisor 在 Bash 中声明 `hanu task watch --timeout-s N -- 'ONE SHELL COMMAND'`、`hanu task ls [--cursor N]` 和 `hanu task cancel ID` 作为暂存命令。后台通知、归档和工具输出从不授予用户授权。每次请求都报告 `running: N`。用 `hanu task ls` 查看省略的通知。
 

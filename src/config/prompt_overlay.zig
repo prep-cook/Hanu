@@ -8,6 +8,7 @@ const A = std.mem.Allocator;
 
 pub const Overlay = m.prompt_overlay.Overlay;
 pub const Rule = m.prompt_overlay.Rule;
+pub const profileHash = m.prompt_overlay.profileHash;
 pub const max_bytes = m.prompt_overlay.max_bytes;
 pub const advisory_text_bytes = m.prompt_overlay.advisory_text_bytes;
 

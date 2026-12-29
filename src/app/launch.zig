@@ -155,6 +155,22 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const prior = if (resumed) |d| try runtime.inspectLaunch(init.gpa, arena, init.io, d, parsed.role) else null;
     const identity: runtime.Identity = if (prior) |r| r.identity else .{ .role = parsed.role orelse .agent };
     const last = if (prior) |r| r.last else null;
+    const gateway = config.gateway(arena, init.io, project, init.environ_map, parsed.flags, .{
+        .purpose = .run,
+        .diagnostic = config_diagnostic,
+        .last = last,
+        .interactive = interactive,
+    }, interactive or json or (prompt != null and control == null)) catch |err| {
+        if (err != error.ProviderRemoved) return err;
+        const msg = try arena.print("session {s}: provider for {f} changed or was removed; choose a model with --model", .{ session.?, output.safe(last.?.model) });
+        return reportFailure(json, out, err, msg);
+    };
+    const cfg = gateway.cfg;
+    const rsi_enabled = cfg.settings.rsi.mode != .off;
+    if (!rsi_enabled and parsed.prompt_overlay != null) {
+        const msg = "RSI is disabled (rsi.mode = off); enable rsi.mode=manual or pass --rsi-mode manual";
+        return reportFailure(json, out, error.RsiDisabled, if (json) msg else "RsiDisabled: " ++ msg);
+    }
     const prompt_overlay: ?config.prompt_overlay.Overlay = if (parsed.prompt_overlay) |overlay_path| blk: {
         const ov = config.prompt_overlay.load(arena, init.io, project, overlay_path, identity.role) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -183,17 +199,6 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         }
         break :blk ov;
     } else null;
-    const gateway = config.gateway(arena, init.io, project, init.environ_map, parsed.flags, .{
-        .purpose = .run,
-        .diagnostic = config_diagnostic,
-        .last = last,
-        .interactive = interactive,
-    }, interactive or json or (prompt != null and control == null)) catch |err| {
-        if (err != error.ProviderRemoved) return err;
-        const msg = try arena.print("session {s}: provider for {f} changed or was removed; choose a model with --model", .{ session.?, output.safe(last.?.model) });
-        return reportFailure(json, out, err, msg);
-    };
-    const cfg = gateway.cfg;
     const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch |err| {
         if (err == error.BudgetExhausted) return err;
         const msg = try arena.print("invalid value for {s}", .{@errorName(err)});
@@ -319,6 +324,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .project_key = project_key,
         .base_url = cfg.urls.base,
         .run_purpose = run_purpose,
+        .rsi_enabled = rsi_enabled,
         .prompt_overlay = prompt_overlay,
     };
     if (has_tui and interactive) {

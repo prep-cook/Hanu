@@ -11,7 +11,13 @@
 <data_root>/
 ├── feedback/<project_key>.jsonl   # 带校验和的 feedback、bind 与 resolution 记录（16 MiB 轮转）
 ├── feedback/_global.jsonl         # Hanu 全局宿主反馈
-├── models/<route_key>/route.json  # 一次写入的 route_key 可读反向映射（不含凭据和请求头）
+├── models/<route_key>/
+│   ├── route.json                 # 一次写入的 route_key 可读反向映射（不含凭据和请求头）
+│   ├── memory.json
+│   ├── observations.json
+│   ├── history.jsonl
+│   ├── profiles/<profile_hash>/{manifest.json,profile.json}
+│   └── bindings/<scope>/<role>.{json,intent.json,lock}
 └── sessions/<project_key>/<sid>/
     ├── session.jsonl                  # 单一写入者；带校验和的节点批次、turn_files 与 turn_end 注解
     ├── name                           # 可选显示名，来自 -n，创建时设置或之后重命名
@@ -59,10 +65,17 @@
 <a id="feedback-log-route-map-and-turn-end-annotations"></a>
 ### 反馈日志、路由映射与轮次结束注解
 
-- **轮次结束注解。** 前台轮次发布至少一个前台批次后，owner 追加一条带校验和的 `turn_end` 注解（`nodes:[]`，哈希对象为紧凑 JSON `{"turn_end":{…}}`），记录 `head`、`origin`（`human` 或 `auto`）和 `stop_reason`。每个已发布的前台 `head` 最多对应一条 `turn_end`，重复记录无法通过校验。与 `turn_files` 相同，`turn_end` 从不推进 `record_tip`，并在 `--fork` 时随已校验注解一并复制。
+- **轮次结束注解。** 手动模式下，前台轮次发布至少一个前台批次后，owner 追加一条带校验和的 `turn_end` 注解（`nodes:[]`，哈希对象为紧凑 JSON `{"turn_end":{…}}`），记录 `head`、`origin`（`human` 或 `auto`）和 `stop_reason`。每个已发布的前台 `head` 最多对应一条 `turn_end`，重复记录无法通过校验。与 `turn_files` 相同，`turn_end` 从不推进 `record_tip`，并在 `--fork` 时随已校验注解一并复制。
 - **反馈日志。** 项目反馈保存在数据根目录下的 `feedback/<project_key>.jsonl`（宿主级反馈保存在 `feedback/_global.jsonl`）。`feedback/` 目录权限为 `0700`，日志分段文件权限为 `0600`，所有已打开描述符都经 `hanu_ownership` 校验（归当前有效用户所有、单硬链接、不跟随符号链接）。每行是一条带版本和校验和的 JSONL 封套（编码后 `<= 4 KiB`，说明为 `<= 1,024 B` 且不含 NUL 的有效 UTF-8），承载 `feedback`、`bind` 或 `resolution` 负载。
 - **加锁、恢复与轮转。** 按日志独立的短写锁覆盖追加、幂等去重（相同提交 ID 与语义负载返回原回执；冲突复用被拒绝）以及 `16 MiB` 分段轮转，从不占用任何会话写锁。读取方忽略末尾半行；写入方在锁内修复残缺尾部，并拒绝内部损坏。所引用的会话被删除后，折叠后的反馈标记为 `missing_evidence`。
-- **路由反向映射。** 首次使用请求前计算的 `route_key` 时，运行时尽力一次写入 `models/<route_key>/route.json`（`0700`/`0600` 并经 `hanu_ownership` 校验），记录 `{version, route_key, normalized_base_url, api, profile?, wire_model}`，不含任何凭据或请求头。`ModelTurn` 可选携带请求前冻结的 `route_key`、`effective_prompt_hash`、`profile_hash` 和 `run_purpose`，以及响应后观察到的 `served_model` 和 `system_fingerprint`；JSON 序列化省略 `null` 字段以保持旧日志校验和不变。已发布轮次的叠加规则哈希 `profile_hash` 会传入反馈来源元数据（`show` 与导出）和挖掘出的逐条响应。仅当各响应的哈希一致时，任务片段才报告该共同值。
+- **路由反向映射。** 手动模式下，首次使用请求前计算的 `route_key` 时，运行时尽力一次写入 `models/<route_key>/route.json`（`0700`/`0600` 并经 `hanu_ownership` 校验），记录 `{version, route_key, normalized_base_url, api, profile?, wire_model}`，不含任何凭据或请求头。`ModelTurn` 可选携带请求前冻结的 `route_key`、`effective_prompt_hash`、`profile_hash` 和 `run_purpose`，以及响应后观察到的 `served_model` 和 `system_fingerprint`；JSON 序列化省略 `null` 字段以保持旧日志校验和不变。已发布轮次的叠加规则哈希 `profile_hash` 会传入反馈来源元数据（`show` 与导出）和挖掘出的逐条响应。仅当各响应的哈希一致时，任务片段才报告该共同值。
+
+<a id="model-profiles-and-bindings"></a>
+### 模型规则与绑定
+
+`models/<route_key>/` 下使用私有目录（`0700`）和文件（`0600`）。编辑记忆时原子替换 `memory.json` 并记录快照摘要。`observations.json` 由本地信号推导，可重新生成。两者都不会激活规则。`profiles/<profile_hash>/` 中的两个文件作为不可变整体发布，加载时校验清单、哈希、角色和基线版本。每个 `bindings/<scope>/<role>.json` 选用一份规则或固定基线；作用域为项目键或 `global`。
+
+写入方按目标绑定、继承的全局来源（如有）、历史日志的顺序加锁，不锁会话。发布时在锁内复核实际生效的修订号、作用域和哈希。先持久化切换意图，再**原子重命名绑定文件使其生效**，向 `history.jsonl` 追加带校验和的事件，最后清除意图。读取方只看绑定。下次写入时丢弃未提交的意图；若当前绑定的 `op_id` 和内容与意图一致，则幂等补写历史后再清除意图。回退分配新的本地修订号，不截断历史。
 
 <a id="read-only-episode-mining-and-implicit-bundle-export"></a>
 ### 只读任务挖掘与隐式组合导出
@@ -175,7 +188,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 WS 续传只发送新消息中的图片。base64 直接写入请求正文。
 
-在 `/model` 或 `/effort` 中确认选择时，连接不变。发送下一次请求前，`Session.budget` 比较本次与上次请求的模型 ID。ID 不同时重置连接，完整重放历史。仅调整推理强度，或从 A 切到 B 再切回 A 且期间没有发送请求，都能保留正常且未过期的 WS 前缀。
+在 `/model` 或 `/effort` 中确认选择时，连接不变。下次发送时，`Session.budget` 对比本次和上次请求的**模型 ID 与 `effective_prompt_hash`**。任一变化就重置连接并完整重放。仅调整推理强度、修订号变化但指令相同，或 A → B → A 期间未发送请求时，只有最终两项均相同，才能复用其他条件仍满足的 WS 前缀。
 
 转入后台即完成本次工具调用。按顺序执行已获准的其余调用，在下一次允许的 Responses 请求中依次发送结果，无需等待任务退出。不要重复发送启动通知或工具输出。同一条持久化的结算记录可以多次重放。
 

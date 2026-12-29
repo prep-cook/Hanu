@@ -9,7 +9,13 @@
 <data_root>/
 ├── feedback/<project_key>.jsonl   # Checksummed feedback, bind and resolution records (rotates at 16 MiB)
 ├── feedback/_global.jsonl         # Hanu-wide host feedback
-├── models/<route_key>/route.json  # Immutable write-once reverse map for route_key (no credentials/headers)
+├── models/<route_key>/
+│   ├── route.json                 # Immutable write-once reverse map for route_key (no credentials/headers)
+│   ├── memory.json
+│   ├── observations.json
+│   ├── history.jsonl
+│   ├── profiles/<profile_hash>/{manifest.json,profile.json}
+│   └── bindings/<scope>/<role>.{json,intent.json,lock}
 └── sessions/<project_key>/<sid>/
     ├── session.jsonl                  # Single writer; checksummed node batches, turn_files and turn_end annotations
     ├── name                           # Optional display name from -n, set at creation or renamed later
@@ -54,10 +60,16 @@ The store syncs the final foreground batch and publishes its head in `meta.json`
 
 ### Feedback log, route map and turn-end annotations
 
-- **Turn-end annotations.** After a foreground turn publishes at least one foreground batch, the owner appends one checksummed `turn_end` annotation (`nodes:[]`, hashed as compact JSON `{"turn_end":{…}}`) carrying `head`, `origin` (`human` or `auto`) and `stop_reason`. At most one `turn_end` annotates a given published foreground `head`; duplicate records fail verification. Like `turn_files`, `turn_end` never advances `record_tip` and is copied with verified annotations by `--fork`.
+- **Turn-end annotations.** In manual mode, after a foreground turn publishes at least one foreground batch, the owner appends one checksummed `turn_end` annotation (`nodes:[]`, hashed as compact JSON `{"turn_end":{…}}`) carrying `head`, `origin` (`human` or `auto`) and `stop_reason`. At most one `turn_end` annotates a given published foreground `head`; duplicate records fail verification. Like `turn_files`, `turn_end` never advances `record_tip` and is copied with verified annotations by `--fork`.
 - **Feedback logs.** Project feedback lives in `feedback/<project_key>.jsonl` (and host-wide feedback in `feedback/_global.jsonl`) under the data root. Create `feedback/` with mode `0700` and log segments with mode `0600`, verifying open descriptors via `hanu_ownership` (owned by effective user, single link, no symlinks). Each line is a versioned, checksummed JSONL envelope (`<= 4 KiB`, notes `<= 1,024 B` valid UTF-8 without NUL) carrying a `feedback`, `bind` or `resolution` payload.
 - **Locking, recovery and rotation.** A short per-log writer lock guards append, idempotent deduplication (same submission ID and semantic payload returns the original receipt; conflicting reuse fails) and rotation at `16 MiB` without taking any session writer lock. Readers ignore an incomplete final line; writers repair torn tails under the lock and refuse interior corruption. Deleting a referenced session leaves folded feedback marked `missing_evidence`.
-- **Route reverse map.** On first use of a pre-send `route_key`, the runtime best-effort writes `models/<route_key>/route.json` (`0700`/`0600`, verified via `hanu_ownership`) once with `{version, route_key, normalized_base_url, api, profile?, wire_model}` and no credentials or headers. `ModelTurn` optionally carries frozen pre-send `route_key`, `effective_prompt_hash`, `profile_hash` and `run_purpose` alongside post-response `served_model` and `system_fingerprint`, omitting `null` fields in JSON to preserve legacy checksums. The overlay `profile_hash` follows the published turn into feedback provenance (`show` and export) and mined responses. An episode reports a common hash only when its responses agree.
+- **Route reverse map.** In manual mode, on first use of a pre-send `route_key`, the runtime best-effort writes `models/<route_key>/route.json` (`0700`/`0600`, verified via `hanu_ownership`) once with `{version, route_key, normalized_base_url, api, profile?, wire_model}` and no credentials or headers. `ModelTurn` optionally carries frozen pre-send `route_key`, `effective_prompt_hash`, `profile_hash` and `run_purpose` alongside post-response `served_model` and `system_fingerprint`, omitting `null` fields in JSON to preserve legacy checksums. The overlay `profile_hash` follows the published turn into feedback provenance (`show` and export) and mined responses. An episode reports a common hash only when its responses agree.
+
+### Model profiles and bindings
+
+Under `models/<route_key>/`, keep private directories (`0700`) and files (`0600`). Memory updates atomically replace `memory.json` and log a snapshot digest. `observations.json` is replaceable, derived from local signals. Neither file activates rules. `profiles/<profile_hash>/` is published as an immutable pair: verify manifest, hash, role and base version on load. Each `bindings/<scope>/<role>.json` selects a profile or pins base; scope is the project key or `global`.
+
+Writers lock the target, then any inherited global source, then history, never a session. Promotion checks the effective revision, scope and hash under lock. Persist the switch intent, atomically rename the binding **to activate**, append the checksummed event to `history.jsonl`, then clear the intent. Readers use only the binding. On the next write, discard an uncommitted intent; if the binding matches its `op_id` and contents, complete the history append idempotently before clearing it. Revert creates a new local revision rather than truncating history.
 
 ### Read-only episode mining and implicit bundle export
 
@@ -163,7 +175,7 @@ A model without image input refuses the request. A refused new image does not en
 
 A WS continuation sends only the images in new messages. Write the base64 straight into the request body.
 
-Confirming `/model` or `/effort` leaves the link intact. Before the next request, `Session.budget` compares the requested model ID with the last request’s ID. A different ID resets the link and forces full replay. Changing only effort or switching A → B → A without sending preserves a healthy, unexpired WS prefix.
+Confirming `/model` or `/effort` leaves the link intact. At the next send `Session.budget` compares **model ID and `effective_prompt_hash`** with the last request. A change in either resets the link and forces full replay. Effort alone, a new revision with identical instructions, or A → B → A without an intervening send preserves an otherwise valid WS prefix only if both final values match.
 
 A move completes one tool call. Run remaining authorized siblings in order, then send their ordered results on the next legal Responses request without waiting for task exit. Do not emit a second start or tool output. One durable settlement can appear in multiple replays.
 

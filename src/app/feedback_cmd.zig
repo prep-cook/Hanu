@@ -19,7 +19,14 @@ const Text = []const u8;
 const Cell = output.Cell;
 const Context = objects.Context;
 
+pub fn rsiEnabled(cx: Context, args: cli.Args) !bool {
+    if (try config.rsiMode(cx.arena, cx.io, cx.project, cx.env, args.flags) != .off) return true;
+    try cx.err.writeAll("error: RsiDisabled: RSI is disabled (rsi.mode = off); set 'hanu config set rsi.mode manual' or HANU_RSI_MODE=manual to enable\n");
+    return false;
+}
+
 pub fn run(cx: Context, args: cli.Args, c: cli.Command) !u8 {
+    if (!try rsiEnabled(cx, args)) return 1;
     return switch (c) {
         .feedback_add => add(cx, args),
         .feedback_list => list(cx, args),
@@ -38,7 +45,7 @@ fn genId(a: A, io: Io, prefix: Text) !Text {
     return std.fmt.allocPrint(a, "{s}-{s}", .{ prefix, &hex });
 }
 
-fn openDataRootOptional(cx: Context) !?Io.Dir {
+pub fn openDataRootOptional(cx: Context) !?Io.Dir {
     const path = try config.dataRoot(cx.arena, cx.env) orelse return error.MissingDataHome;
     return fb.openDataRoot(cx.io, path, false) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -364,7 +371,7 @@ fn collectSettingsSecrets(a: A, settings: *const config.schema.Settings, secrets
     secrets.private_env_names = try settings.credentialNames(a, secrets.private_env_names);
 }
 
-fn collectRedactSecrets(a: A, cx: Context) !fb.RedactSecrets {
+pub fn collectRedactSecrets(a: A, cx: Context) !fb.RedactSecrets {
     var names: std.ArrayList(Text) = .empty;
     try names.appendSlice(a, &.{ "HANU_API_KEY", "HANU_WORKER_KEY", "HANU_EXTRA_HEADERS", config.schema.default_aa_env });
     for ([_]Text{ "HANU_API_KEY_ENV", "HANU_WORKER_API_KEY_ENV", "HANU_AA_API_KEY_ENV" }) |indirect| {

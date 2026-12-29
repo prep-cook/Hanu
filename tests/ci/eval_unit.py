@@ -941,6 +941,9 @@ def _write_fake_hanu(path: Path, *, mode: str = "fix") -> Path:
             print(json.dumps({{"id": "seed", "role": "agent", "complete": complete}}))
             sys.exit(0)
 
+        if MODE == "require_manual":
+            assert argv[argv.index("--rsi-mode") + 1] == "manual"
+
         # Parse flags passed by runner.
         sid = "eval-arm"
         overlay = None
@@ -1207,6 +1210,15 @@ class RunnerAndCliTests(unittest.TestCase):
                 seen = json.loads((art / "worktree/observed.json").read_bytes())
                 self.assertEqual(seen, expected if arm == "baseline" else dict(expected, overlay=overlay.raw_sha256))
                 self.assertFalse((art / "tmp").exists())
+
+    def test_explicit_eval_overrides_disabled_rsi_for_both_arms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hanu, plan, _ = self._setup_fixture(root, mode="require_manual", pairs_per_case=1, include_regression=False)
+            _write_json(root / "cfg/config.json", {"rsi": {"mode": "off"}})
+            receipt = runner.run_experiment(plan_path=plan, hanu_bin=hanu, out_path=root / "r.json", config_dir=root / "cfg")
+            self.assertEqual(len(receipt["pairs"]), 1)
+            self.assertEqual(receipt["verdict"], "pass")
 
     def test_drift_stops_before_next_arm_and_keeps_cost(self) -> None:
         for target in ("fake-hanu", "cases/ctx-01/checks/verify.py", "cases/ctx-01/initial-state/README.txt"):

@@ -426,7 +426,7 @@ fn serveCapturingBody(listener: *std.Io.net.Server, a: std.mem.Allocator, out_bo
     });
 }
 
-test "launch validates --prompt-overlay before creating sessions and propagates profile_hash and effective_prompt_hash" {
+test "launch gates overlays and provenance with rsi.mode=off and validates rules before creating sessions" {
     if (@import("features").tui) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{ .iterate = true });
@@ -482,7 +482,7 @@ test "launch validates --prompt-overlay before creating sessions and propagates 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "big.json", .data = big_bytes });
 
     // Every invalid overlay fails with exit 1, exact JSON start_error code, zero session created, zero gateway requests.
-    const bad_cases = [_]struct { path: []const u8, sid: []const u8, code: []const u8 }{
+    const bad_cases = [_]struct { path: []const u8, sid: []const u8, code: []const u8, mode: []const u8 = "manual" }{
         .{ .path = "core_mode.json", .sid = "no-sess-1", .code = "InvalidOverlay" },
         .{ .path = "old_ver.json", .sid = "no-sess-2", .code = "IncompatibleOverlayVersion" },
         .{ .path = "adv.json", .sid = "no-sess-3", .code = "OverlayRoleMismatch" },
@@ -491,6 +491,8 @@ test "launch validates --prompt-overlay before creating sessions and propagates 
         .{ .path = "../valid.json", .sid = "no-sess-6", .code = "UnsafePath" },
         .{ .path = "big.json", .sid = "no-sess-7", .code = "OverlayTooLarge" },
         .{ .path = "missing.json", .sid = "no-sess-8", .code = "FileNotFound" },
+        // Same missing file: the RSI gate must win before opening it.
+        .{ .path = "missing.json", .sid = "off-rejected", .code = "RsiDisabled", .mode = "off" },
     };
     const sessions = (try config.sessionRoot(a, t.io, tmp.dir, &env)).?;
     // Capture expected startup error/warning diagnostics through startup.held so std.testing does not fail on logged errors.
@@ -507,7 +509,7 @@ test "launch validates --prompt-overlay before creating sessions and propagates 
             .print_once = true,
             .json = true,
             .prompt_overlay = case.path,
-            .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+            .flags = &.{ "--base-url", base_url, "--transport", "sse", "--rsi-mode", case.mode },
         }, false, &out.writer, &err_w.writer, &launch, &diag);
         try t.expectEqual(@as(u8, 1), code);
         try t.expect(!launch.started);
@@ -574,15 +576,16 @@ test "launch validates --prompt-overlay before creating sessions and propagates 
     }
     startup.held = .{};
 
-    // Run baseline, empty overlay, and active overlay against the local mock gateway.
+    // A real off-mode turn omits both hashes even with an explicit run purpose.
     var base_prompt_hash: []const u8 = "";
     var empty_prompt_hash: []const u8 = "";
     var active_prompt_hash: []const u8 = "";
 
-    const runs = [_]struct { sid: []const u8, overlay: ?[]const u8 }{
+    const runs = [_]struct { sid: []const u8, overlay: ?[]const u8, mode: []const u8 = "manual" }{
         .{ .sid = "ov-base", .overlay = null },
         .{ .sid = "ov-empty", .overlay = "empty.json" },
         .{ .sid = "ov-active", .overlay = "valid.json" },
+        .{ .sid = "ov-off", .overlay = null, .mode = "off" },
     };
     for (runs, 0..) |r, idx| {
         var req_body: ?[]u8 = null;
@@ -598,7 +601,7 @@ test "launch validates --prompt-overlay before creating sessions and propagates 
             .print_once = true,
             .run_purpose = .eval,
             .prompt_overlay = r.overlay,
-            .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+            .flags = &.{ "--base-url", base_url, "--transport", "sse", "--rsi-mode", r.mode },
         }, false, &out.writer, &err_w.writer, &launch, &diag);
         try peer.await(t.io);
         try t.expectEqual(@as(u8, 0), code);
@@ -614,6 +617,10 @@ test "launch validates --prompt-overlay before creating sessions and propagates 
                 mt = step.node.kind.model_turn.effective_prompt_hash;
                 ph = step.node.kind.model_turn.profile_hash;
             }
+        }
+        if (std.mem.eql(u8, r.mode, "off")) {
+            try t.expect(mt != null and mt.? == null and ph == null);
+            continue;
         }
         try t.expect(mt != null and mt.? != null);
         if (idx == 0) {
