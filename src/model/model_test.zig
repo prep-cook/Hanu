@@ -582,13 +582,13 @@ test "Advisor core is fifteen lines; replacing it does not replace host facts" {
     try t.expect(std.mem.find(u8, replacement, "$HANU_CONTEXT_FILE") != null);
 }
 
-test "both roles get one fixed MCP discovery line after the Bash paragraph" {
+test "both roles get one fixed Hanu CLI discovery line after the Bash paragraph" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     for ([_]m.Role{ .agent, .advisor }) |role| {
         const p = try m.prompt.build(ar.allocator(), "/", "Linux", "bash", &.{}, .{ .role = role });
         try t.expectEqual(1, std.mem.count(u8, p, "MCP"));
-        try t.expect(std.mem.find(u8, p, "Inspect before repeating it.\nRun hanu mcp ls in Bash to discover available MCP servers and tools.\n") != null);
+        try t.expect(std.mem.find(u8, p, "Inspect before repeating it.\nIf you need Hanu subcommands (MCP tools, skills, models, sessions, config, or feedback), run hanu --help in Bash.\n") != null);
     }
 }
 

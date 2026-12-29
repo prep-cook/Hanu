@@ -66,7 +66,7 @@ The runtime builds the header once at session creation or resume with `model/pro
 
 `/model` and `/effort` leave `session_init`, `r.prompt` and the projection unchanged. With all other request inputs fixed, changing effort changes only the quoted value of `reasoning.effort` (Responses WS and SSE), `reasoning_effort` (Chat) or `output_config.effort` (Messages). All other request body bytes must match.
 
-Agent and Advisor expose only `bash(command, timeout_s?, cwd?, description?)`. Both prompts always follow the `bash` instructions with `Run hanu mcp ls in Bash to discover available MCP servers and tools.` The server list changes neither the prefix nor the tool schema.
+Agent and Advisor expose only `bash(command, timeout_s?, cwd?, description?)`. Both prompts always follow the `bash` instructions with `If you need Hanu subcommands (MCP tools, skills, models, sessions, config, or feedback), run hanu --help in Bash.` The server list changes neither the prefix nor the tool schema.
 
 For unattended headless runs, Hanu adds one line to the cached session prefix for Responses, Chat and Messages: `This run is unattended: no one will reply until it ends. Do the task now; do not stop to ask for approval.` Plain `-p` never reads stdin. With `--json-events`, Hanu includes the line for terminal stdin, `/dev/null` or a regular file. It omits the line in the TUI and for JSON pipes or sockets, which can carry live replies.
 
