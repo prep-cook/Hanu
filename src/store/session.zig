@@ -768,6 +768,7 @@ pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
 
 test {
     _ = Handoff;
+    _ = @import("private.zig");
     _ = model_profile;
     _ = @import("model_profile_test.zig");
     _ = feedback;

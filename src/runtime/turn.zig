@@ -99,7 +99,7 @@ pub fn Turn(comptime Runtime: type) type {
                 turn.model = r.opts.model;
                 turn.provider = r.opts.provider_name;
                 turn.effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?;
-                if (r.opts.rsi_enabled) {
+                if (r.opts.rsiEnabled()) {
                     turn.route_key = if (frozen) |p| &p.route_key else &r.route_key;
                     turn.effective_prompt_hash = if (frozen) |p| &p.effective_prompt_hash else &r.effective_prompt_hash;
                     turn.run_purpose = if (frozen) |p| p.run_purpose else r.opts.run_purpose;

@@ -329,6 +329,10 @@ pub fn PanelIO(comptime App: type) type {
         }
 
         pub fn openFeedback(s: *App) !bool {
+            if (!s.engine.opts.rsiEnabled()) {
+                try s.note(i18n.of(s.view.lang).feedback.disabled);
+                return false;
+            }
             if (try Worker.joinFinished(s) and s.worker == null) {
                 var ar = std.heap.ArenaAllocator.init(s.a);
                 defer ar.deinit();

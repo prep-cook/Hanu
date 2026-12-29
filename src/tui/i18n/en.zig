@@ -870,6 +870,7 @@ pub const strings: Strings = .{
         .saved_pending = "Feedback saved (binding on commit)",
         .deduplicated = "Feedback already saved",
         .queue_full = "Feedback queue full; try again",
+        .disabled = "RSI is disabled (rsi.mode = off)",
         .unavailable = "Feedback storage unavailable",
         .failed = "Feedback failed: N",
         .exit_prefix = "Warning: ",

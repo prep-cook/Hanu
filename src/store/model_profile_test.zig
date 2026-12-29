@@ -1,5 +1,6 @@
 const std = @import("std");
 const t = std.testing;
+const Io = std.Io;
 const m = @import("hanu_model");
 const S = @import("session.zig");
 const p = S.model_profile;
@@ -238,4 +239,154 @@ test "observations mine only everyday responses of the requested route" {
     try t.expect(!obs.drift_hint);
     try t.expect(try p.readObservations(a, t.io, tmp.dir, project) == null);
     try t.expectEqualDeep(obs, (try p.readObservations(a, t.io, tmp.dir, route)).?);
+}
+
+const pin_project: p.PinBaseRequest = .{ .route_key = route, .scope = project, .role = .agent };
+
+// Run the other writer with unhooked I/O at the exact open/stat boundary.
+// This exercises real renames and link counts without timing a thread race.
+const FileRace = struct {
+    const Action = enum { replace, unlink, rotate };
+    threadlocal var pending: ?Action = null;
+    threadlocal var root: Io.Dir = undefined;
+
+    fn stat(ctx: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
+        if (pending) |action| {
+            pending = null;
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            switch (action) {
+                .replace => _ = p.pinBase(t.allocator, a, t.io, root, pin_project) catch unreachable,
+                .unlink => root.deleteFile(t.io, project_binding) catch unreachable,
+                .rotate => {
+                    root.rename(model_path ++ "/history.jsonl", root, model_path ++ "/history.000001.jsonl", t.io) catch unreachable;
+                    _ = p.pinBase(t.allocator, a, t.io, root, pin_project) catch unreachable;
+                },
+            }
+        }
+        return t.io.vtable.fileStat(ctx, file);
+    }
+};
+
+test "atomic binding replacement retries unlinked descriptors but rejects hard links" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try p.pinBase(t.allocator, a, t.io, tmp.dir, pin_project);
+    var io = t.io;
+    var hooks = io.vtable.*;
+    hooks.fileStat = FileRace.stat;
+    io.vtable = &hooks;
+    FileRace.root = tmp.dir;
+    FileRace.pending = .replace;
+    const active = try p.resolveActive(t.allocator, a, io, tmp.dir, route, project, .agent);
+    try t.expect(active.warning == null and active.overlay == null);
+    try t.expectEqual(2, active.binding.?.rev);
+    try tmp.dir.hardLink(project_binding, tmp.dir, "copy", t.io, .{});
+    try t.expectError(error.UnsafeFile, p.readBinding(a, io, tmp.dir, route, project, .agent));
+    try tmp.dir.deleteFile(t.io, "copy");
+    FileRace.pending = .unlink;
+    try t.expect(try p.readBinding(a, io, tmp.dir, route, project, .agent) == null);
+}
+
+test "project pin before a racing global promotion blocks inheritance" {
+    const Race = struct {
+        var root: Io.Dir = undefined;
+        var fired = false;
+
+        fn open(ctx: ?*anyopaque, dir: Io.Dir, name: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (!fired and std.mem.eql(u8, name, "global")) {
+                fired = true;
+                var ar = std.heap.ArenaAllocator.init(t.allocator);
+                defer ar.deinit();
+                _ = p.pinBase(t.allocator, ar.allocator(), t.io, root, pin_project) catch unreachable;
+                _ = p.promote(t.allocator, ar.allocator(), t.io, root, initial) catch unreachable;
+            }
+            return t.io.vtable.dirOpenDir(ctx, dir, name, opts);
+        }
+    };
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bindings = try tmp.dir.createDirPathOpen(t.io, model_path ++ "/bindings", S.fs.create_dirs);
+    defer bindings.close(t.io);
+    var io = t.io;
+    var hooks = io.vtable.*;
+    hooks.dirOpenDir = Race.open;
+    io.vtable = &hooks;
+    Race.root = tmp.dir;
+    const active = try p.resolveActive(t.allocator, a, io, tmp.dir, route, project, .agent);
+    try t.expect(Race.fired and active.warning == null and active.overlay == null);
+    try t.expectEqualStrings(project, active.binding.?.scope);
+    try t.expect((try p.resolveActive(t.allocator, a, t.io, tmp.dir, route, null, .agent)).overlay != null);
+}
+
+test "history rotation during a scan retries without missing or duplicating events" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = try p.promote(t.allocator, a, t.io, tmp.dir, initial);
+    var io = t.io;
+    var hooks = io.vtable.*;
+    hooks.fileStat = FileRace.stat;
+    io.vtable = &hooks;
+    FileRace.root = tmp.dir;
+    FileRace.pending = .rotate;
+    const events = try p.readHistory(t.allocator, a, io, tmp.dir, route);
+    try t.expectEqual(2, events.len);
+    try t.expectEqualDeep(first, events[0].activation().?);
+    try t.expectEqualStrings(project, events[1].pin_base.scope);
+}
+
+test "memory intent recovers exactly committed updates after intent, snapshot and history crashes" {
+    const Crash = struct {
+        const Point = enum { intent, snapshot, history };
+        var point: Point = undefined;
+
+        fn rename(ctx: ?*anyopaque, from: Io.Dir, old: []const u8, to: Io.Dir, name: []const u8) Io.Dir.RenameError!void {
+            try t.io.vtable.dirRename(ctx, from, old, to, name);
+            if (point == .intent and std.mem.eql(u8, name, "memory.intent.json")) return error.Canceled;
+            if (point == .snapshot and std.mem.eql(u8, name, "memory.json")) return error.Canceled;
+        }
+
+        fn unlink(ctx: ?*anyopaque, dir: Io.Dir, name: []const u8) Io.Dir.DeleteFileError!void {
+            if (point == .history and std.mem.eql(u8, name, "memory.intent.json")) return error.Canceled;
+            return t.io.vtable.dirDeleteFile(ctx, dir, name);
+        }
+    };
+    var io = t.io;
+    var hooks = io.vtable.*;
+    hooks.dirRename = Crash.rename;
+    hooks.dirDeleteFile = Crash.unlink;
+    io.vtable = &hooks;
+    for (std.meta.tags(Crash.Point)) |point| {
+        var tmp = t.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const root = tmp.dir;
+        const path = model_path ++ "/memory.intent.json";
+        Crash.point = point;
+        const before = try p.setRoutingSummary(t.allocator, a, t.io, root, route, "before");
+        try t.expectError(error.Canceled, p.setRoutingSummary(t.allocator, a, io, root, route, "interrupted"));
+        const current = (try p.readMemory(a, t.io, root, route)).?;
+        try t.expectEqualStrings(if (point == .intent) "before" else "interrupted", current.routing_summary.?);
+        const pending = try schema.decode(schema.MemoryUpdate, a, try root.readFileAlloc(t.io, path, a, .limited(schema.max_history_record_bytes)));
+        try t.expectEqual(@as(usize, if (point == .history) 2 else 1), (try p.readHistory(t.allocator, a, t.io, root, route)).len);
+        const next = try p.setRoutingSummary(t.allocator, a, t.io, root, route, "after");
+        try t.expectError(error.FileNotFound, root.access(t.io, path, .{}));
+        const events = try p.readHistory(t.allocator, a, t.io, root, route);
+        try t.expectEqual(@as(usize, if (point == .intent) 2 else 3), events.len);
+        try t.expectEqualStrings(&m.BlobHash.of(try schema.encode(a, before)).hex(), events[0].memory_update.snapshot_hash);
+        if (point != .intent) try t.expectEqualDeep(pending, events[1].memory_update);
+        try t.expectEqualStrings(&m.BlobHash.of(try schema.encode(a, next)).hex(), events[events.len - 1].memory_update.snapshot_hash);
+    }
 }

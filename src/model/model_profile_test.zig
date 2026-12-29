@@ -18,6 +18,15 @@ const intent: p.SwitchIntent = .{
     .ts_ms = 10,
 };
 
+test "canonical digest keys require exactly 64 lowercase hex digits" {
+    const digest = m.BlobHash.of("test").hex();
+    try t.expect(m.BlobHash.validHex(&digest));
+    for ([_][]const u8{ digest[1..], route ++ "0", &@as([64]u8, @splat('A')), &@as([64]u8, @splat('g')), &@as([64]u8, @splat('/')) }) |bad| {
+        try t.expect(!m.BlobHash.validHex(bad));
+        try t.expect(!p.validHash(bad));
+    }
+}
+
 test "strict v1 manifests, bindings, and intents reject coercions and inconsistent states" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

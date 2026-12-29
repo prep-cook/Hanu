@@ -94,7 +94,7 @@ test "SSE and WebSocket errors redact gateway keys and headers" {
             .mode = mode,
         });
         defer session.deinit();
-        const req = try session.prepare(ar.allocator(), try session.budget(true, "alias", ""), .{ .model = "alias" });
+        const req = try session.prepare(ar.allocator(), try session.budget(true, "alias", null), .{ .model = "alias" });
         var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
         const data =
             \\{"type":"error","status":400,"error":{"message":"invalid test-secret proxy-value"}}
@@ -118,7 +118,7 @@ test "Chat drains all sealed calls before DONE over SSE" {
     try t.expect(!opts.supportsBackground());
     var session = try Session.init(t.allocator, t.io, opts);
     defer session.deinit();
-    const b = try session.budget(true, "alias", "");
+    const b = try session.budget(true, "alias", null);
     try t.expectEqual(.sse, b.mode);
     try t.expectEqual(.sse, b.wire);
     try t.expect(session.prefix(b) == null);
@@ -154,7 +154,7 @@ test "Messages stream overload retains usage and only a redacted excerpt" {
     try t.expect(!opts.supportsBackground() and opts.api.billsWrites());
     var session = try Session.init(t.allocator, t.io, opts);
     defer session.deinit();
-    const req = try session.prepare(ar.allocator(), try session.budget(true, "alias", ""), .{ .model = "alias" });
+    const req = try session.prepare(ar.allocator(), try session.budget(true, "alias", null), .{ .model = "alias" });
     var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     try x.feedSse(.{ .event = "message_start", .data =
         \\{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}
@@ -196,14 +196,14 @@ test "Messages Exchange keeps invalid usage null on unfinished drop and preserve
     const bad_start =
         \\{"type":"message_start","message":{"usage":{"input_tokens":-1,"output_tokens":1}}}
     ;
-    const req1 = try session.prepare(ar.allocator(), try session.budget(true, "alias", ""), .{ .model = "alias" });
+    const req1 = try session.prepare(ar.allocator(), try session.budget(true, "alias", null), .{ .model = "alias" });
     var dropped: Exchange = .{ .stream = req1.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     try dropped.feedSse(.{ .event = "message_start", .data = bad_start });
     dropped.fail(.{ .kind = .drop });
     try t.expect(!dropped.stream.messages.finished);
     try t.expect(try dropped.result.?.failed.usage == null);
 
-    const req2 = try session.prepare(ar.allocator(), try session.budget(true, "alias", ""), .{ .model = "alias" });
+    const req2 = try session.prepare(ar.allocator(), try session.budget(true, "alias", null), .{ .model = "alias" });
     var errored: Exchange = .{ .stream = req2.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     try errored.feedSse(.{ .event = "message_start", .data = bad_start });
     try errored.feedSse(.{ .event = "error", .data =
@@ -369,7 +369,7 @@ test "Chat and Messages error frames tolerate numeric codes and bare string erro
     }) |case| {
         var session = try Session.init(t.allocator, t.io, .{ .url = case.url, .key = "key", .api = case.api, .mode = .sse });
         defer session.deinit();
-        const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+        const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
         var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
         try x.feedSse(.{ .event = if (case.api == .messages) "error" else null, .data = case.payload });
         const why = x.result.?.failed.why;
@@ -452,7 +452,7 @@ test "connection diagnostics name the redacted gateway and preserve retry classi
         });
         defer s.deinit();
         var fence: tr.Fence = .{};
-        var b = try s.budget(true, "test", "");
+        var b = try s.budget(true, "test", null);
         try b.issue(.{});
         const req = try s.prepare(a, b, .{ .model = "test" });
         const f = (try s.attempt(req, fence.issue(), .{})).failed.why;
@@ -542,7 +542,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
 
         // Complete
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             try feedResp(&x, mode == .ws, "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-live\",\"system_fingerprint\":\"fp_resp_1\"}}");
             try feedResp(&x, mode == .ws, "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}");
@@ -552,7 +552,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
         }
         // Failed (remote incomplete with attempted secret reflection does not clobber valid observation)
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             try feedResp(&x, mode == .ws, "{\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"model\":\"gpt-live\",\"system_fingerprint\":\"fp_resp_2\"}}");
             try feedResp(&x, mode == .ws, "{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}");
@@ -565,7 +565,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
         }
         // Interrupted (cancel / drop after send)
         for ([_]seg.Failure{ .{ .kind = .canceled }, .{ .kind = .drop } }) |why| {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             x.phase = .sent;
             try feedResp(&x, mode == .ws, "{\"type\":\"response.created\",\"response\":{\"id\":\"r3\",\"model\":\"gpt-live\",\"system_fingerprint\":\"fp_resp_3\"}}");
@@ -593,7 +593,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
 
         // Remote error after metadata frame
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             try x.feedSse(.{ .event = null, .data = "{\"id\":\"c1\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat_fail\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}" });
             try x.feedSse(.{ .event = null, .data = "{\"error\":{\"code\":503,\"message\":\"busy\"}}" });
@@ -605,7 +605,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
         }
         // Incomplete finish_reason (length) preserves served_model and system_fingerprint
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             try x.feedSse(.{ .event = null, .data = "{\"id\":\"c1b\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat_len\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trunc\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}" });
             try x.feedSse(.{ .event = null, .data = "[DONE]" });
@@ -617,7 +617,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
         }
         // Interrupted after send
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             x.phase = .sent;
             try x.feedSse(.{ .event = null, .data = "{\"id\":\"c2\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat_int\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}" });
@@ -630,7 +630,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
         }
         // Reflected secrets stay null on failed outcome
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             x.phase = .sent;
             try x.feedSse(.{ .event = null, .data = "{\"id\":\"c3\",\"model\":\"api-secret\",\"system_fingerprint\":\"proxy-secret\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}" });
@@ -654,7 +654,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
 
         // Remote error after message_start
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"system_fingerprint\":\"fp_msg_err\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
             try x.feedSse(.{ .event = "error", .data = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}" });
@@ -665,7 +665,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
         }
         // Interrupted after send
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             x.phase = .sent;
             try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"system_fingerprint\":\"fp_msg_int\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
@@ -680,7 +680,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
         }
         // Absent system_fingerprint on Messages stays null on failed outcome
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             x.phase = .sent;
             try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
@@ -691,7 +691,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
         }
         // Incomplete stop reasons (max_tokens / refusal) preserve served_model & system_fingerprint, while reflected secrets stay null
         for ([_][]const u8{ "max_tokens", "refusal" }) |reason| {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"system_fingerprint\":\"fp_msg_inc\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
             try x.feedSse(.{ .event = "message_delta", .data = try a.print("{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}}}}", .{reason}) });
@@ -702,7 +702,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
             try t.expectEqualStrings("fp_msg_inc", f.system_fingerprint.name().?);
         }
         {
-            const req = try session.prepare(a, try session.budget(true, "alias", ""), .{ .model = "alias" });
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
             var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
             try x.feedSse(.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"api-secret\",\"system_fingerprint\":\"proxy-secret\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" });
             try x.feedSse(.{ .event = "error", .data = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}" });
@@ -713,7 +713,7 @@ test "Exchange preserves served_model and system_fingerprint across complete, fa
     }
 }
 
-fn withPrefix(model: []const u8, hash: []const u8) !Session {
+fn withPrefix(model: []const u8, hash: *const [64]u8) !Session {
     const t = std.testing;
     var s = try Session.init(t.allocator, t.io, .{ .mode = .ws, .url = "http://127.0.0.1:9/responses", .key = "" });
     errdefer s.deinit();
@@ -738,7 +738,7 @@ test "WS same model and prompt retain prefix across request boundaries" {
     const hash = m.BlobHash.of("same").hex();
     var s = try withPrefix("A", &hash);
     defer s.deinit();
-    try t.expectEqualStrings("prefix", s.prefix(try s.budget(false, "A", "")).?);
+    try t.expectEqualStrings("prefix", s.prefix(try s.budget(false, "A", null)).?);
     try t.expectEqualStrings("prefix", s.prefix(try s.budget(true, "A", &hash)).?);
 }
 

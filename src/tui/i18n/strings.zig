@@ -895,6 +895,7 @@ pub const Feedback = struct {
     saved_pending: []const u8,
     deduplicated: []const u8,
     queue_full: []const u8,
+    disabled: []const u8,
     unavailable: []const u8,
     failed: []const u8,
     exit_prefix: []const u8,

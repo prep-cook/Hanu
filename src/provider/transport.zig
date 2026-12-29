@@ -98,10 +98,9 @@ pub const Session = struct {
     }
 
     /// Compare only at the request boundary, never on an idle selection change.
-    pub fn budget(s: *Session, user: bool, model: []const u8, prompt_hash: []const u8) !seg.Budget {
+    pub fn budget(s: *Session, user: bool, model: []const u8, prompt_hash: ?*const [64]u8) !seg.Budget {
         const changed_model = s.last_model == null or !std.mem.eql(u8, s.last_model.?, model);
-        const changed_prompt = prompt_hash.len == 64 and
-            (s.last_prompt_hash == null or !std.mem.eql(u8, &s.last_prompt_hash.?, prompt_hash));
+        const changed_prompt = if (prompt_hash) |hash| s.last_prompt_hash == null or !std.mem.eql(u8, &s.last_prompt_hash.?, hash) else false;
         if (changed_model or changed_prompt) {
             if (changed_model) {
                 const name = try s.client.allocator.dupe(u8, model);
@@ -109,7 +108,7 @@ pub const Session = struct {
                 s.last_model = name;
             }
             s.reset();
-            s.last_prompt_hash = if (prompt_hash.len == 64) prompt_hash[0..64].* else null;
+            s.last_prompt_hash = if (prompt_hash) |hash| hash.* else null;
         }
         if (s.link) |l| if (l.isBroken()) s.reset();
         if (s.preferred == .ws and s.clock.roll(Io.Clock.boot.now(s.client.io).toMilliseconds(), if (user) .user else .tools)) s.reset();

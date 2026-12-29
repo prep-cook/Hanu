@@ -8,7 +8,7 @@ const eql = std.mem.eql;
 const m = @import("hanu_model");
 const ov = m.prompt_overlay;
 const fs = @import("files.zig");
-const fb = @import("feedback.zig");
+const private = @import("private.zig");
 const signals = @import("signals.zig");
 const journal = @import("journal.zig");
 pub const schema = m.model_profile;
@@ -20,28 +20,18 @@ const Memory = schema.MemorySnapshot;
 const Observations = schema.ObservationsSnapshot;
 const global = schema.global_scope;
 
-fn subdir(io: Io, parent: Io.Dir, name: Text, create: bool) !Io.Dir {
-    return if (create) fb.createPrivateDirIfMissing(io, parent, name) else fb.openPrivateDir(io, parent, name);
-}
-
-fn modelDir(io: Io, root: Io.Dir, route: Text, create: bool) !Io.Dir {
-    if (!schema.validHash(route)) return error.InvalidRouteKey;
-    const models = try subdir(io, root, "models", create);
-    defer models.close(io);
-    return subdir(io, models, route, create);
-}
-
-fn readBytes(a: A, io: Io, dir: Io.Dir, name: Text, limit: usize) !Text {
-    const file = try fb.openPrivateFd(io, dir, name, .read);
-    defer file.close(io);
-    return fs.readPrivate(a, io, file, 2, limit);
-}
-
 fn readJson(comptime T: type, a: A, io: Io, dir: Io.Dir, name: Text) !T {
     const limit = if (T == Memory) schema.max_memory_bytes else schema.max_history_record_bytes;
-    const bytes = try readBytes(a, io, dir, name, limit);
+    const bytes = try private.readBytes(a, io, dir, name, limit);
     defer a.free(bytes);
     return schema.decode(T, a, bytes);
+}
+
+fn readOptionalJson(comptime T: type, a: A, io: Io, dir: Io.Dir, name: Text) !?T {
+    return readJson(T, a, io, dir, name) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
 }
 
 fn newId(a: A, io: Io) !Text {
@@ -51,19 +41,24 @@ fn newId(a: A, io: Io) !Text {
 }
 
 const Target = struct {
-    route: Text,
+    route_key: Text,
     scope: Text,
     role: m.Role,
+    note: ?Text = null,
+
+    fn from(req: anytype) Target {
+        return .{ .route_key = req.route_key, .scope = req.scope, .role = req.role, .note = req.note };
+    }
 
     fn matches(self: Target, b: Binding) bool {
-        return self.role == b.role and eql(u8, self.route, b.route_key) and eql(u8, self.scope, b.scope);
+        return self.role == b.role and eql(u8, self.route_key, b.route_key) and eql(u8, self.scope, b.scope);
     }
 
     fn dir(self: Target, io: Io, model: Io.Dir, create: bool) !Io.Dir {
         if (!schema.validScope(self.scope)) return error.InvalidScope;
-        const bindings = try subdir(io, model, "bindings", create);
+        const bindings = try private.subdir(io, model, "bindings", create);
         defer bindings.close(io);
-        return subdir(io, bindings, self.scope, create);
+        return private.subdir(io, bindings, self.scope, create);
     }
 
     fn name(self: Target, comptime suffix: Text) Text {
@@ -73,10 +68,7 @@ const Target = struct {
     }
 
     fn current(self: Target, a: A, io: Io, dir_fd: Io.Dir) !?Binding {
-        const b = readJson(Binding, a, io, dir_fd, self.name(".json")) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
+        const b = try readOptionalJson(Binding, a, io, dir_fd, self.name(".json")) orelse return null;
         if (!self.matches(b)) return error.InvalidBinding;
         return b;
     }
@@ -84,8 +76,8 @@ const Target = struct {
 
 pub fn readBinding(a: A, io: Io, root: Io.Dir, route: Text, scope: Text, role: m.Role) !?Binding {
     if (!schema.validScope(scope)) return error.InvalidScope;
-    const target: Target = .{ .route = route, .scope = scope, .role = role };
-    const model = modelDir(io, root, route, false) catch |err| switch (err) {
+    const target: Target = .{ .route_key = route, .scope = scope, .role = role };
+    const model = private.modelDir(io, root, route, false) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -106,15 +98,15 @@ pub const ResolvedProfile = struct {
 
 fn loadProfile(gpa: A, a: A, io: Io, model: Io.Dir, hash: Text, role: m.Role) !ov.Overlay {
     if (!schema.validHash(hash)) return error.InvalidHash;
-    const profiles = try fb.openPrivateDir(io, model, "profiles");
+    const profiles = try private.openDir(io, model, "profiles");
     defer profiles.close(io);
-    const dir = try fb.openPrivateDir(io, profiles, hash);
+    const dir = try private.openDir(io, profiles, hash);
     defer dir.close(io);
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const manifest = try readJson(schema.ProfileManifest, tmp, io, dir, "manifest.json");
-    const bytes = try readBytes(tmp, io, dir, "profile.json", ov.max_bytes);
+    const bytes = try private.readBytes(tmp, io, dir, "profile.json", ov.max_bytes);
     const profile = try ov.parse(a, bytes);
     errdefer profile.deinit(a);
     if (!eql(u8, manifest.profile_hash, hash) or !eql(u8, &try ov.profileHash(tmp, profile), hash)) return error.ProfileHashMismatch;
@@ -125,7 +117,7 @@ fn loadProfile(gpa: A, a: A, io: Io, model: Io.Dir, hash: Text, role: m.Role) !o
 
 fn resolveBinding(gpa: A, a: A, io: Io, root: Io.Dir, b: Binding) !ResolvedProfile {
     const hash = b.profile_hash orelse return .{ .binding = b };
-    const model = try modelDir(io, root, b.route_key, false);
+    const model = try private.modelDir(io, root, b.route_key, false);
     defer model.close(io);
     return .{ .binding = b, .overlay = try loadProfile(gpa, a, io, model, hash, b.role) };
 }
@@ -142,12 +134,25 @@ fn fallback(a: A, err: anyerror) !ResolvedProfile {
 pub fn resolveActive(gpa: A, a: A, io: Io, root: Io.Dir, route: Text, project: ?Text, role: m.Role) !ResolvedProfile {
     if (!schema.validHash(route)) return error.InvalidRouteKey;
     if (project) |key| if (!schema.validHash(key)) return error.InvalidProjectKey;
-    for ([_]?Text{ project, global }) |maybe| {
-        const scope = maybe orelse continue;
-        const b = readBinding(a, io, root, route, scope, role) catch |err| return fallback(a, err);
-        if (b) |record| return resolveBinding(gpa, a, io, root, record) catch |err| return fallback(a, err);
+    for (0..4) |_| {
+        if (project) |key| {
+            const local = readBinding(a, io, root, route, key, role) catch |err| return fallback(a, err);
+            if (local) |b| return resolveBinding(gpa, a, io, root, b) catch |err| return fallback(a, err);
+        }
+        const inherited = readBinding(a, io, root, route, global, role) catch |err| return fallback(a, err);
+        const active = resolveBinding(gpa, a, io, root, inherited orelse return .{}) catch |err| return fallback(a, err);
+        // A pin can precede a concurrent global promotion. Inheritance is
+        // safe only if the project is still unbound after the global load.
+        if (project) |key| {
+            const local = readBinding(a, io, root, route, key, role) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => continue,
+            };
+            if (local != null) continue;
+        }
+        return active;
     }
-    return .{};
+    return fallback(a, error.BindingChanged);
 }
 
 /// Publish the pair as a unit. A concurrent writer may have won with other
@@ -165,12 +170,12 @@ fn saveProfile(gpa: A, a: A, io: Io, model: Io.Dir, req: PromoteRequest, op_id: 
         .note = req.note,
         .receipt_ref = req.receipt_id,
     });
-    const profiles = try fb.createPrivateDirIfMissing(io, model, "profiles");
+    const profiles = try private.createDirIfMissing(io, model, "profiles");
     defer profiles.close(io);
     const staging = try a.print(".tmp-{s}", .{op_id});
     try profiles.createDir(io, staging, @import("hanu_ownership").private_dir);
     defer profiles.deleteTree(io, staging) catch {};
-    const dir = try fb.openPrivateDir(io, profiles, staging);
+    const dir = try private.openDir(io, profiles, staging);
     defer dir.close(io);
     try fs.create(io, dir, "profile.json", bytes);
     try fs.create(io, dir, "manifest.json", manifest);
@@ -230,21 +235,40 @@ const HistoryScan = struct {
         return good;
     }
 
+    // Segments are sorted with the optional active log last. Its creation
+    // alone isn't a rotation; compare the count and high-water mark of sealed logs.
+    fn rotation(segments: []const private.SegmentInfo) struct { count: usize, max_seq: u64 } {
+        var count = segments.len;
+        if (count != 0 and segments[count - 1].seq == null) count -= 1;
+        return .{ .count = count, .max_seq = if (count == 0) 0 else segments[count - 1].seq.? };
+    }
+
     fn read(self: *HistoryScan, gpa: A, io: Io, root: Io.Dir) ![]const Event {
-        const model = modelDir(io, root, self.route, false) catch |err| switch (err) {
+        const model = private.modelDir(io, root, self.route, false) catch |err| switch (err) {
             error.FileNotFound => return &.{},
             else => return err,
         };
         defer model.close(io);
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
-        const segments = try fb.listSegmentsForStem(scratch.allocator(), io, model, "history");
-        for (segments) |seg| {
-            const file = try fb.openPrivateFd(io, model, seg.name, .read);
-            defer file.close(io);
-            _ = try self.scanFile(gpa, io, file, seg.seq == null);
+        const tmp = scratch.allocator();
+        attempt: for (0..4) |_| {
+            _ = scratch.reset(.retain_capacity);
+            self.events.clearRetainingCapacity();
+            const before = try private.listSegments(tmp, io, model, "history");
+            for (before) |seg| {
+                const file = private.openFd(io, model, seg.name, .read) catch |err| {
+                    // Between rename and recreation the active name can be absent.
+                    if (seg.seq == null and err == error.FileNotFound) continue :attempt;
+                    return err;
+                };
+                defer file.close(io);
+                _ = try self.scanFile(gpa, io, file, seg.seq == null);
+            }
+            const after = try private.listSegments(tmp, io, model, "history");
+            if (std.meta.eql(rotation(before), rotation(after))) return self.events.items;
         }
-        return self.events.items;
+        return error.HistoryChanged;
     }
 };
 
@@ -254,7 +278,7 @@ fn appendHistory(gpa: A, io: Io, model: Io.Dir, event: Event) !void {
     const tmp = scratch.allocator();
     const line = try Envelope.encode(tmp, event);
     var check: HistoryScan = .{ .route = event.routeKey(), .candidate = event };
-    try fb.appendSegmented(gpa, tmp, io, model, "history", line, schema.max_history_segment_bytes, &check);
+    try private.appendSegmented(gpa, tmp, io, model, "history", line, schema.max_history_segment_bytes, &check);
 }
 
 pub fn readHistory(gpa: A, a: A, io: Io, root: Io.Dir, route: Text) ![]const Event {
@@ -264,7 +288,7 @@ pub fn readHistory(gpa: A, a: A, io: Io, root: Io.Dir, route: Text) ![]const Eve
 
 pub fn loadRevision(gpa: A, a: A, io: Io, root: Io.Dir, route: Text, scope: Text, role: m.Role, rev: u64) !?ResolvedProfile {
     if (!schema.validScope(scope)) return error.InvalidScope;
-    var scan: HistoryScan = .{ .route = route, .arena = a, .target = .{ .route = route, .scope = scope, .role = role }, .rev = rev };
+    var scan: HistoryScan = .{ .route = route, .arena = a, .target = .{ .route_key = route, .scope = scope, .role = role }, .rev = rev };
     const events = try scan.read(gpa, io, root);
     if (events.len == 0) return null;
     return try resolveBinding(gpa, a, io, root, events[0].activation().?);
@@ -284,12 +308,7 @@ pub const PromoteRequest = struct {
     note: ?Text = null,
 };
 
-pub const PinBaseRequest = struct {
-    route_key: Text,
-    scope: Text,
-    role: m.Role,
-    note: ?Text = null,
-};
+pub const PinBaseRequest = Target;
 
 pub const RevertRequest = struct {
     route_key: Text,
@@ -313,8 +332,8 @@ pub fn revert(gpa: A, a: A, io: Io, root: Io.Dir, req: RevertRequest) !SwitchRec
     return switchProfile(gpa, a, io, root, req, null);
 }
 
-fn clearIntent(io: Io, dir: Io.Dir, target: Target) !void {
-    try dir.deleteFile(io, target.name(".intent.json"));
+fn clearIntent(io: Io, dir: Io.Dir, name: Text) !void {
+    try dir.deleteFile(io, name);
     try fs.syncDir(dir);
 }
 
@@ -322,16 +341,13 @@ fn clearIntent(io: Io, dir: Io.Dir, target: Target) !void {
 /// to finish bookkeeping or discard a prepared but uncommitted intent.
 fn recoverIntentLocked(gpa: A, a: A, io: Io, model: Io.Dir, dir: Io.Dir, target: Target) !?Binding {
     const current = try target.current(a, io, dir);
-    const intent = readJson(Intent, a, io, dir, target.name(".intent.json")) catch |err| switch (err) {
-        error.FileNotFound => return current,
-        else => return err,
-    };
+    const intent = try readOptionalJson(Intent, a, io, dir, target.name(".intent.json")) orelse return current;
     if (!target.matches(intent.binding())) return error.InvalidIntent;
     if (current) |b| if (eql(u8, b.op_id, intent.op_id)) {
         if (!eql(u8, try schema.encode(a, b), try schema.encode(a, intent.binding()))) return error.InvalidIntent;
         try appendHistory(gpa, io, model, intent.event());
     };
-    try clearIntent(io, dir, target);
+    try clearIntent(io, dir, target.name(".intent.json"));
     return current;
 }
 
@@ -349,13 +365,13 @@ fn checkBaseline(gpa: A, a: A, io: Io, model: Io.Dir, req: PromoteRequest, basel
 const CrashPoint = enum { intent, binding, history };
 
 fn switchProfile(gpa: A, a: A, io: Io, root: Io.Dir, req: anytype, comptime stop: ?CrashPoint) !SwitchReceipt {
-    const target: Target = .{ .route = req.route_key, .scope = req.scope, .role = req.role };
+    const target = Target.from(req);
     if (!schema.validScope(target.scope)) return error.InvalidScope;
-    const model = try modelDir(io, root, target.route, true);
+    const model = try private.modelDir(io, root, target.route_key, true);
     defer model.close(io);
     const dir = try target.dir(io, model, true);
     defer dir.close(io);
-    const lock = try fb.lockPrivate(io, dir, target.name(".lock"));
+    const lock = try private.lock(io, dir, target.name(".lock"));
     defer lock.close(io);
     defer lock.unlock(io);
     const current = try recoverIntentLocked(gpa, a, io, model, dir, target);
@@ -363,15 +379,15 @@ fn switchProfile(gpa: A, a: A, io: Io, root: Io.Dir, req: anytype, comptime stop
     var intent: Intent = .{
         .op_id = try newId(a, io),
         .action = .pin_base,
-        .route_key = req.route_key,
-        .scope = req.scope,
-        .role = req.role,
+        .route_key = target.route_key,
+        .scope = target.scope,
+        .role = target.role,
         .rev = try std.math.add(u64, prev_rev, 1),
         .prev_rev = prev_rev,
         .prev_kind = if (current) |b| b.kind else null,
         .prev_profile_hash = if (current) |b| b.profile_hash else null,
         .kind = .base,
-        .note = req.note,
+        .note = target.note,
         .ts_ms = Io.Clock.real.now(io).toMilliseconds(),
     };
     // Only project -> global -> history lock nesting is permitted. Keep an
@@ -384,10 +400,11 @@ fn switchProfile(gpa: A, a: A, io: Io, root: Io.Dir, req: anytype, comptime stop
     if (@TypeOf(req) == PromoteRequest) {
         var baseline = current;
         if (current == null and !eql(u8, target.scope, global)) {
-            const source: Target = .{ .route = target.route, .scope = global, .role = target.role };
+            var source = target;
+            source.scope = global;
             const src = try source.dir(io, model, true);
             defer src.close(io);
-            source_lock = try fb.lockPrivate(io, src, source.name(".lock"));
+            source_lock = try private.lock(io, src, source.name(".lock"));
             baseline = try recoverIntentLocked(gpa, a, io, model, src, source);
         }
         try checkBaseline(gpa, a, io, model, req, baseline);
@@ -397,7 +414,7 @@ fn switchProfile(gpa: A, a: A, io: Io, root: Io.Dir, req: anytype, comptime stop
         intent.profile_hash = try saveProfile(gpa, a, io, model, req, intent.op_id, intent.ts_ms);
     } else if (@TypeOf(req) == RevertRequest) {
         if (req.target_rev == 0 or req.target_rev > prev_rev) return error.RevisionNotFound;
-        const old = try loadRevision(gpa, a, io, root, target.route, target.scope, target.role, req.target_rev) orelse return error.RevisionNotFound;
+        const old = try loadRevision(gpa, a, io, root, target.route_key, target.scope, target.role, req.target_rev) orelse return error.RevisionNotFound;
         intent.action = .revert;
         intent.target_rev = req.target_rev;
         intent.kind = old.binding.?.kind;
@@ -413,22 +430,19 @@ fn switchProfile(gpa: A, a: A, io: Io, root: Io.Dir, req: anytype, comptime stop
     if (stop == .binding) return error.SimulatedCrash;
     try appendHistory(gpa, io, model, intent.event());
     if (stop == .history) return error.SimulatedCrash;
-    try clearIntent(io, dir, target);
+    try clearIntent(io, dir, target.name(".intent.json"));
     return next;
 }
 
 fn readSnapshot(comptime T: type, a: A, io: Io, model: Io.Dir, route: Text) !?T {
     const name = if (T == Memory) "memory.json" else "observations.json";
-    const result = readJson(T, a, io, model, name) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
+    const result = try readOptionalJson(T, a, io, model, name) orelse return null;
     if (!eql(u8, result.route_key, route)) return error.RouteMismatch;
     return result;
 }
 
 fn inspectSnapshot(comptime T: type, a: A, io: Io, root: Io.Dir, route: Text) !?T {
-    const model = modelDir(io, root, route, false) catch |err| switch (err) {
+    const model = private.modelDir(io, root, route, false) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -456,14 +470,34 @@ pub fn setRoutingSummary(gpa: A, a: A, io: Io, root: Io.Dir, route: Text, summar
 
 const MemoryEdit = union(schema.MemoryAction) { upsert: schema.MemoryEntry, obsolete: Text, routing_summary: ?Text };
 
+const memory_intent = "memory.intent.json";
+
+// The snapshot rename commits the edit. Never replay a prepared snapshot:
+// only finish its history entry if the bytes on disk match the intent.
+fn recoverMemoryLocked(gpa: A, a: A, io: Io, model: Io.Dir, route: Text) !void {
+    const intent = try readOptionalJson(schema.MemoryUpdate, a, io, model, memory_intent) orelse return;
+    if (!eql(u8, intent.route_key, route)) return error.InvalidIntent;
+    const bytes = private.readBytes(a, io, model, "memory.json", schema.max_memory_bytes) catch |err| switch (err) {
+        error.FileNotFound => return clearIntent(io, model, memory_intent),
+        else => return err,
+    };
+    defer a.free(bytes);
+    if (eql(u8, &m.BlobHash.of(bytes).hex(), intent.snapshot_hash)) {
+        try appendHistory(gpa, io, model, .{ .memory_update = intent });
+    }
+    try clearIntent(io, model, memory_intent);
+}
+
 fn editMemory(gpa: A, a: A, io: Io, root: Io.Dir, route: Text, edit: MemoryEdit) !Memory {
-    const model = try modelDir(io, root, route, true);
+    const model = try private.modelDir(io, root, route, true);
     defer model.close(io);
-    const lock = try fb.lockPrivate(io, model, "memory.lock");
+    const lock = try private.lock(io, model, "memory.lock");
     defer lock.close(io);
     defer lock.unlock(io);
+    try recoverMemoryLocked(gpa, a, io, model, route);
     var snapshot = try readSnapshot(Memory, a, io, model, route) orelse Memory{ .route_key = route, .updated_ts_ms = 0, .entries = &.{} };
-    snapshot.updated_ts_ms = Io.Clock.real.now(io).toMilliseconds();
+    // Even identical edits in one millisecond must have different commit hashes.
+    snapshot.updated_ts_ms = @max(Io.Clock.real.now(io).toMilliseconds(), try std.math.add(i64, snapshot.updated_ts_ms, 1));
     const id = switch (edit) {
         .upsert => |entry| entry.id,
         .obsolete => |key| key,
@@ -494,8 +528,11 @@ fn editMemory(gpa: A, a: A, io: Io, root: Io.Dir, route: Text, edit: MemoryEdit)
         .entry_id = id,
         .snapshot_hash = &digest,
     } };
+    a.free(try Envelope.encode(a, event));
+    try fs.atomic(io, model, memory_intent, try schema.encode(a, event.memory_update));
     try fs.atomic(io, model, "memory.json", bytes);
     try appendHistory(gpa, io, model, event);
+    try clearIntent(io, model, memory_intent);
     return snapshot;
 }
 
@@ -534,7 +571,7 @@ pub fn rebuildObservations(gpa: A, a: A, io: Io, root: Io.Dir, route: Text, secr
         snapshot.distinct_fingerprints = d.distinct_fingerprints.len;
         break;
     };
-    const model = try modelDir(io, root, route, true);
+    const model = try private.modelDir(io, root, route, true);
     defer model.close(io);
     try fs.atomic(io, model, "observations.json", try schema.encode(tmp, snapshot));
     return snapshot;
@@ -554,7 +591,7 @@ pub const ModelSummary = struct {
 };
 
 pub fn listModelSummaries(gpa: A, a: A, io: Io, root: Io.Dir) ![]const ModelSummary {
-    const models = fb.openPrivateDir(io, root, "models") catch |err| switch (err) {
+    const models = private.openDir(io, root, "models") catch |err| switch (err) {
         error.FileNotFound => return &.{},
         else => return err,
     };
@@ -569,7 +606,7 @@ pub fn listModelSummaries(gpa: A, a: A, io: Io, root: Io.Dir) ![]const ModelSumm
         const key = try a.dupe(u8, entry.name);
         var summary: ModelSummary = .{
             .route_key = key,
-            .route = try fb.readRoute(a, io, root, key),
+            .route = try private.readRoute(a, io, root, key),
             .observations = try readObservations(a, io, root, key),
         };
         if (try readMemory(scratch.allocator(), io, root, key)) |memory| {
@@ -601,7 +638,7 @@ test "intent recovery aborts before rename and commits history exactly once afte
         defer arena.deinit();
         const a = arena.allocator();
         try t.expectError(error.SimulatedCrash, switchProfile(t.allocator, a, t.io, tmp.dir, req, point));
-        const model = try modelDir(t.io, tmp.dir, route, false);
+        const model = try private.modelDir(t.io, tmp.dir, route, false);
         defer model.close(t.io);
         const path = "bindings/global/agent.intent.json";
         const active = try resolveActive(t.allocator, a, t.io, tmp.dir, route, null, .agent);
@@ -630,7 +667,7 @@ test "history repairs only torn active tails and deduplicates across rotation" {
     defer arena.deinit();
     const a = arena.allocator();
     const route = &@as([64]u8, @splat('b'));
-    const model = try modelDir(t.io, tmp.dir, route, true);
+    const model = try private.modelDir(t.io, tmp.dir, route, true);
     defer model.close(t.io);
     const event: Event = .{ .experiment = .{
         .op_id = "e1",
@@ -646,7 +683,7 @@ test "history repairs only torn active tails and deduplicates across rotation" {
     var second = event;
     second.experiment.op_id = "e2";
     var check: HistoryScan = .{ .route = route, .candidate = second };
-    try fb.appendSegmented(t.allocator, a, t.io, model, "history", try Envelope.encode(a, second), line.len + 1, &check);
+    try private.appendSegmented(t.allocator, a, t.io, model, "history", try Envelope.encode(a, second), line.len + 1, &check);
     try t.expectEqual(line.len + 1, (try model.statFile(t.io, "history.000001.jsonl", .{})).size);
     try appendHistory(t.allocator, t.io, model, event);
     const history = try readHistory(t.allocator, a, t.io, tmp.dir, route);

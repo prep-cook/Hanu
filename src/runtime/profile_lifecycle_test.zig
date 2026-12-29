@@ -26,8 +26,11 @@ const Case = struct {
     root: Io.Dir,
     arena: std.heap.ArenaAllocator,
     opts: Runtime.Options,
+    listener: ?Io.net.Server,
+    key: [64]u8,
+    other_key: [64]u8,
 
-    fn init(listener: ?*const Io.net.Server) !Case {
+    fn init(mode: enum { offline, sse, ws }) !Case {
         const sid = "profile-lifecycle";
         var env = try fixture.TestEnv.init(t.allocator, t.io, sid);
         errdefer env.deinit(t.allocator, t.io);
@@ -35,12 +38,19 @@ const Case = struct {
         try env.tmp.dir.writeFile(t.io, .{ .sub_path = "AGENTS.md", .data = "" });
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         errdefer arena.deinit();
+        var listener: ?Io.net.Server = if (mode == .offline) null else try loopback.listen(t.io, .{});
+        errdefer if (listener) |*l| l.deinit(t.io);
         const port = if (listener) |l| l.socket.address.getPort() else 9;
         const url = try arena.allocator().print("http://127.0.0.1:{d}/responses", .{port});
         var opts = env.options(url, sid, .normal);
-        opts.link.mode = .ws;
+        opts.link.mode = if (mode == .sse) .sse else .ws;
         opts.link.idle_timeout_ms = 3000;
+        var alt = opts;
+        alt.model = other;
         return .{
+            .listener = listener,
+            .key = try m.user_feedback.routeKey(t.allocator, Runtime.routeIdentity(opts)),
+            .other_key = try m.user_feedback.routeKey(t.allocator, Runtime.routeIdentity(alt)),
             .env = env,
             .opts = opts,
             .arena = arena,
@@ -49,6 +59,7 @@ const Case = struct {
     }
 
     fn deinit(c: *Case) void {
+        if (c.listener) |*l| l.deinit(t.io);
         c.root.close(t.io);
         c.arena.deinit();
         c.env.deinit(t.allocator, t.io);
@@ -56,12 +67,6 @@ const Case = struct {
 
     fn start(c: *Case, resuming: bool) !Runtime {
         return Runtime.init(t.allocator, t.io, c.env.session_dir, &c.env.base, c.env.cwd, c.opts, resuming, .{});
-    }
-
-    fn route(c: *Case, model: Text) ![64]u8 {
-        var opts = c.opts;
-        opts.model = model;
-        return m.user_feedback.routeKey(c.arena.allocator(), Runtime.routeIdentity(opts));
     }
 
     fn promote(c: *Case, key: Text, scope: Text, ov: m.prompt_overlay.Overlay, prev: ?profiles.SwitchReceipt) !profiles.SwitchReceipt {
@@ -79,6 +84,11 @@ const Case = struct {
 
 fn initHash(r: *Runtime) !m.BlobHash {
     return (try r.session.tree().get(.root)).kind.session_init.prompt_hash;
+}
+
+fn expectBase(r: *Runtime, base: Text) !void {
+    try t.expect(r.profile_hash == null);
+    try t.expectEqualStrings(base, r.prompt);
 }
 
 fn expectProfile(r: *Runtime, binding: profiles.SwitchReceipt, text: Text) !void {
@@ -103,76 +113,67 @@ fn runSse(r: *Runtime, listener: *Io.net.Server) !m.ModelTurn {
 }
 
 test "promoted empty rules preserve base bytes but stamp the profile on new turns" {
-    var listener = try loopback.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    var c = try Case.init(&listener);
+    var c = try Case.init(.sse);
     defer c.deinit();
-    c.opts.link.mode = .sse;
     const base = blk: {
         var r = try c.start(false);
         defer r.deinit();
         try t.expect(r.profile_hash == null);
         break :blk try c.arena.allocator().dupe(u8, r.prompt);
     };
-    const key = try c.route(c.opts.model);
-    const b = try c.promote(&key, global, empty, null);
+    const b = try c.promote(&c.key, global, empty, null);
     var r = try c.start(true);
     defer r.deinit();
     try t.expectEqualStrings(base, r.prompt);
     try t.expectEqualStrings(&m.BlobHash.of(base).hex(), r.currentPromptHash());
     try t.expectEqualStrings(b.profile_hash.?, r.currentProfileHash().?);
-    const turn = try runSse(&r, &listener);
+    const turn = try runSse(&r, &c.listener.?);
     try t.expectEqualStrings(b.profile_hash.?, turn.profile_hash.?);
     try t.expectEqualStrings(r.currentPromptHash(), turn.effective_prompt_hash.?);
     try Store.verify(t.allocator, t.io, c.env.session_dir);
 }
 
 test "project override, pin-base and broken binding all block global inheritance" {
-    var c = try Case.init(null);
+    var c = try Case.init(.offline);
     defer c.deinit();
     const a = c.arena.allocator();
-    const key = try c.route(c.opts.model);
-    const inherited = try c.promote(&key, global, rule("global", "GLOBAL_ONLY"), null);
+    const inherited = try c.promote(&c.key, global, rule("global", "GLOBAL_ONLY"), null);
     const base = blk: {
         var r = try c.start(false);
         defer r.deinit();
         try expectProfile(&r, inherited, "GLOBAL_ONLY");
         try r.install(.{ .model = other, .effort = .low });
         try t.expect(r.profile_hash == null);
-        const local = try c.promote(&key, project, rule("local", "PROJECT_ONLY"), inherited);
+        const local = try c.promote(&c.key, project, rule("local", "PROJECT_ONLY"), inherited);
         try r.install(.{ .model = c.opts.model, .effort = .low });
         try expectProfile(&r, local, "PROJECT_ONLY");
         try t.expect(std.mem.find(u8, r.prompt, "GLOBAL_ONLY") == null);
-        _ = try profiles.pinBase(t.allocator, a, t.io, c.root, .{ .route_key = &key, .scope = project, .role = .agent });
+        _ = try profiles.pinBase(t.allocator, a, t.io, c.root, .{ .route_key = &c.key, .scope = project, .role = .agent });
         try r.install(.{ .model = other, .effort = .low });
         const base = try a.dupe(u8, r.prompt);
         try r.install(.{ .model = c.opts.model, .effort = .low });
-        try t.expect(r.profile_hash == null);
-        try t.expectEqualStrings(base, r.prompt);
+        try expectBase(&r, base);
         break :blk base;
     };
 
-    const path = try a.print("models/{s}/bindings/{s}/agent.json", .{ &key, project });
+    const path = try a.print("models/{s}/bindings/{s}/agent.json", .{ &c.key, project });
     try c.root.writeFile(t.io, .{ .sub_path = path, .data = "{" });
     var r = try c.start(true);
     defer r.deinit();
-    try t.expect(r.profile_hash == null);
-    try t.expectEqualStrings(base, r.prompt);
+    try expectBase(&r, base);
     try r.install(.{ .model = other, .effort = .low });
     var prepared = try r.prepareSelection(.{ .model = c.opts.model, .effort = .high });
     defer r.finishSelection(&prepared);
     r.installPrepared(&prepared);
     try t.expect(prepared.instructions.?.warning != null);
-    try t.expectEqualStrings(base, r.prompt);
-    try t.expect(r.profile_hash == null);
+    try expectBase(&r, base);
 }
 
 test "explicit overlay stays pinned and failed preparation leaves every live setting intact" {
-    var c = try Case.init(null);
+    var c = try Case.init(.offline);
     defer c.deinit();
     const a = c.arena.allocator();
-    const key = try c.route(other);
-    _ = try c.promote(&key, global, rule("stored", "STORED"), null);
+    _ = try c.promote(&c.other_key, global, rule("stored", "STORED"), null);
     c.opts.prompt_overlay = rule("temporary", "TEMPORARY");
     var r = try c.start(false);
     defer r.deinit();
@@ -191,11 +192,11 @@ test "explicit overlay stays pinned and failed preparation leaves every live set
     var prepared = try r.prepareSelection(choice);
     try t.expectEqualDeep(before, r.selection());
     r.installPrepared(&prepared);
-    try t.expect((try Store.feedback.readRoute(a, t.io, c.root, &key)) == null);
+    try t.expect((try Store.feedback.readRoute(a, t.io, c.root, &c.other_key)) == null);
     r.finishSelection(&prepared);
-    try t.expect((try Store.feedback.readRoute(a, t.io, c.root, &key)) != null);
+    try t.expect((try Store.feedback.readRoute(a, t.io, c.root, &c.other_key)) != null);
     try t.expectEqualDeep(choice, r.selection());
-    try t.expectEqualStrings(&key, r.currentRouteKey());
+    try t.expectEqualStrings(&c.other_key, r.currentRouteKey());
     try t.expectEqualStrings(&frozen.profile_hash.?, r.currentProfileHash().?);
     try t.expectEqualStrings(&frozen.effective_prompt_hash, r.currentPromptHash());
     try t.expect(std.mem.find(u8, r.prompt, "TEMPORARY") != null);
@@ -247,15 +248,11 @@ fn roundTrip(r: *Runtime, model: Text, b: profiles.SwitchReceipt) !void {
 }
 
 test "WS tracks rendered A across memory edits, unsent A B A, revisions and effort, then replays changed A" {
-    var listener = try loopback.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    var c = try Case.init(&listener);
+    var c = try Case.init(.ws);
     defer c.deinit();
     const a = c.arena.allocator();
-    const key = try c.route(c.opts.model);
-    const other_key = try c.route(other);
-    const first = try c.promote(&key, global, rule("first", "A_ORIGINAL"), null);
-    const b = try c.promote(&other_key, global, rule("other", "B_ONLY"), null);
+    const first = try c.promote(&c.key, global, rule("first", "A_ORIGINAL"), null);
+    const b = try c.promote(&c.other_key, global, rule("other", "B_ONLY"), null);
     var r = try c.start(false);
     defer r.deinit();
     const original = try a.dupe(u8, r.prompt);
@@ -264,7 +261,7 @@ test "WS tracks rendered A across memory edits, unsent A B A, revisions and effo
     var frames: [5]Frame = @splat(.{});
     frames[4].reconnect = true;
     defer for (frames) |frame| t.allocator.free(frame.body);
-    var peer = try t.io.concurrent(serveWs, .{ &listener, &frames });
+    var peer = try t.io.concurrent(serveWs, .{ &c.listener.?, &frames });
     defer _ = peer.cancel(t.io) catch {};
     try r.run(.human, "first question");
     const seq = r.link.segment_seq;
@@ -283,10 +280,10 @@ test "WS tracks rendered A across memory edits, unsent A B A, revisions and effo
     };
     for (0..3) |i| {
         if (i == 2) {
-            _ = try profiles.obsoleteMemoryEntry(t.allocator, a, t.io, c.root, &key, entry.id);
+            _ = try profiles.obsoleteMemoryEntry(t.allocator, a, t.io, c.root, &c.key, entry.id);
         } else {
             if (i == 1) entry.hypothesis = "UPDATED_MEMORY_ONLY";
-            _ = try profiles.upsertMemoryEntry(t.allocator, a, t.io, c.root, &key, entry);
+            _ = try profiles.upsertMemoryEntry(t.allocator, a, t.io, c.root, &c.key, entry);
         }
         // Force a fresh binding resolution, not just an inspection of cached bytes.
         try roundTrip(&r, c.opts.model, b);
@@ -297,7 +294,7 @@ test "WS tracks rendered A across memory edits, unsent A B A, revisions and effo
     try r.run(.human, "after memory");
 
     // A changed rule ID changes the profile hash, not the rendered instructions.
-    const same = try c.promote(&key, global, rule("renamed", "A_ORIGINAL"), first);
+    const same = try c.promote(&c.key, global, rule("renamed", "A_ORIGINAL"), first);
     try t.expect(same.rev > first.rev and !std.mem.eql(u8, same.profile_hash.?, first.profile_hash.?));
     try roundTrip(&r, c.opts.model, b);
     try expectProfile(&r, same, "A_ORIGINAL");
@@ -306,7 +303,7 @@ test "WS tracks rendered A across memory edits, unsent A B A, revisions and effo
     const recorded = (try r.session.tree().get(r.position().head)).kind.model_turn;
     try t.expectEqualStrings(same.profile_hash.?, recorded.profile_hash.?);
 
-    const changed = try c.promote(&key, global, rule("renamed", "A_REPLACEMENT"), same);
+    const changed = try c.promote(&c.key, global, rule("renamed", "A_REPLACEMENT"), same);
     const ptr = r.prompt.ptr;
     try r.install(.{ .model = c.opts.model, .effort = .high });
     try t.expectEqual(ptr, r.prompt.ptr);
@@ -345,14 +342,11 @@ test "promotion during retry stays pinned through tool continuation; resume uses
             if (report == .retrying) self.promoted = try self.c.promote(self.first.route_key, global, rule("new", "AFTER_RESUME"), self.first);
         }
     };
-    var listener = try loopback.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    var c = try Case.init(&listener);
+    var c = try Case.init(.ws);
     defer c.deinit();
     c.opts.link.policy = .{ .initial_delay_ms = 0, .max_attempts = 2 };
     const a = c.arena.allocator();
-    const key = try c.route(c.opts.model);
-    const first = try c.promote(&key, global, rule("old", "PINNED"), null);
+    const first = try c.promote(&c.key, global, rule("old", "PINNED"), null);
     var hook: Hook = .{ .c = &c, .first = first };
     var frames = [_]Frame{
         .{ .reply =
@@ -365,7 +359,7 @@ test "promotion during retry stays pinned through tool continuation; resume uses
         .{ .reconnect = true },
     };
     defer for (frames) |frame| t.allocator.free(frame.body);
-    var peer = try t.io.concurrent(serveWs, .{ &listener, &frames });
+    var peer = try t.io.concurrent(serveWs, .{ &c.listener.?, &frames });
     defer _ = peer.cancel(t.io) catch {};
     const initial = blk: {
         var r = try c.start(false);
@@ -434,19 +428,14 @@ test "RSI off bypasses profile storage, omits journal metadata and refuses live 
             }
         }
     };
-    var listener = try loopback.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    var c = try Case.init(&listener);
+    var c = try Case.init(.sse);
     defer c.deinit();
     const a = c.arena.allocator();
-    c.opts.link.mode = .sse;
-    c.opts.rsi_enabled = false;
+    c.opts.rsi_mode = .off;
     c.opts.prompt_overlay = empty;
     try t.expectError(error.RsiDisabled, c.start(false));
     c.opts.prompt_overlay = null;
-    const key = try c.route(c.opts.model);
-    const other_key = try c.route(other);
-    for ([_]Text{ &key, &other_key }) |route| {
+    for ([_]Text{ &c.key, &c.other_key }) |route| {
         _ = try c.promote(route, project, rule("inactive", "MUST_NOT_LOAD"), null);
     }
     var hooks = t.io.vtable.*;
@@ -455,22 +444,21 @@ test "RSI off bypasses profile storage, omits journal metadata and refuses live 
     io.vtable = &hooks;
     var r = try Runtime.init(t.allocator, io, c.env.session_dir, &c.env.base, c.env.cwd, c.opts, false, .{});
     defer r.deinit();
+    try t.expectEqual(0, (try r.feedbackTargets(t.allocator)).len);
     const base = try m.prompt.build(a, c.env.cwd, Runtime.host_os, "bash", &.{}, .{ .mode = .unattended });
-    try t.expectEqualStrings(base, r.prompt);
-    try t.expect(r.profile_hash == null);
+    try expectBase(&r, base);
     try r.install(.{ .model = other, .effort = .high });
-    try t.expectEqualStrings(base, r.prompt);
-    try t.expect(r.profile_hash == null);
+    try expectBase(&r, base);
     var probe: Probe = .{ .r = &r };
     r.observer = .{ .ptr = &probe, .receive = Probe.receive };
-    const turn = try runSse(&r, &listener);
+    const turn = try runSse(&r, &c.listener.?);
     try t.expect(probe.refused);
     try t.expectEqualDeep(Runtime.FlushSummary{}, r.flushFeedback(100));
     try t.expect(r.feedback_writer.worker == null and r.pending_feedback.items.len == 0);
     try t.expectEqual(0, Probe.opens);
     try t.expectError(error.FileNotFound, c.root.access(t.io, "feedback", .{}));
-    try t.expect((try Store.feedback.readRoute(a, t.io, c.root, &key)) == null);
-    try t.expect((try Store.feedback.readRoute(a, t.io, c.root, &other_key)) == null);
+    try t.expect((try Store.feedback.readRoute(a, t.io, c.root, &c.key)) == null);
+    try t.expect((try Store.feedback.readRoute(a, t.io, c.root, &c.other_key)) == null);
     try t.expect(!r.session.hasTurnEnd(r.position().head));
     const bytes = try c.env.session_dir.readFileAlloc(t.io, "session.jsonl", a, .limited(64 * 1024));
     try t.expect(std.mem.find(u8, bytes, "\"turn_end\"") == null);
@@ -482,16 +470,15 @@ test "RSI off bypasses profile storage, omits journal metadata and refuses live 
 }
 
 test "crash residue does not activate a prepared profile; incompatible published revision warns and falls back" {
-    var c = try Case.init(null);
+    var c = try Case.init(.offline);
     defer c.deinit();
     const a = c.arena.allocator();
-    const key = try c.route(c.opts.model);
-    const first = try c.promote(&key, global, rule("old", "STILL_ACTIVE"), null);
+    const first = try c.promote(&c.key, global, rule("old", "STILL_ACTIVE"), null);
     // Model a newer binary that staged a valid profile for a different base version.
     var newer = rule("new", "INCOMPATIBLE");
     newer.base_prompt_version += 1;
     const hash = try m.prompt_overlay.profileHash(a, newer);
-    const dir = try c.root.createDirPathOpen(t.io, try a.print("models/{s}/profiles/{s}", .{ &key, &hash }), Store.fs.create_dirs);
+    const dir = try c.root.createDirPathOpen(t.io, try a.print("models/{s}/profiles/{s}", .{ &c.key, &hash }), Store.fs.create_dirs);
     defer dir.close(t.io);
     try Store.fs.create(t.io, dir, "profile.json", try std.json.Stringify.valueAlloc(a, newer, .{}));
     try Store.fs.create(t.io, dir, "manifest.json", try profiles.schema.encode(a, profiles.schema.ProfileManifest{
@@ -503,7 +490,7 @@ test "crash residue does not activate a prepared profile; incompatible published
     const intent: profiles.schema.SwitchIntent = .{
         .op_id = "crash",
         .action = .promote,
-        .route_key = &key,
+        .route_key = &c.key,
         .scope = global,
         .role = .agent,
         .prev_rev = first.rev,
@@ -514,7 +501,7 @@ test "crash residue does not activate a prepared profile; incompatible published
         .profile_hash = &hash,
         .ts_ms = 42,
     };
-    const bindings = try c.root.openDir(t.io, try a.print("models/{s}/bindings/global", .{&key}), .{ .iterate = true });
+    const bindings = try c.root.openDir(t.io, try a.print("models/{s}/bindings/global", .{&c.key}), .{ .iterate = true });
     defer bindings.close(t.io);
     try Store.fs.create(t.io, bindings, "agent.intent.json", try profiles.schema.encode(a, intent));
     {
@@ -537,8 +524,8 @@ test "crash residue does not activate a prepared profile; incompatible published
     defer r.finishSelection(&prepared);
     try t.expect(std.mem.find(u8, prepared.instructions.?.warning.?, "IncompatibleOverlayVersion") != null);
     try t.expect(r.profile_hash == null);
-    try t.expectEqual(1, (try profiles.readHistory(t.allocator, a, t.io, c.root, &key)).len);
-    _ = try profiles.pinBase(t.allocator, a, t.io, c.root, .{ .route_key = &key, .scope = global, .role = .agent });
-    try t.expectEqual(3, (try profiles.readHistory(t.allocator, a, t.io, c.root, &key)).len);
+    try t.expectEqual(1, (try profiles.readHistory(t.allocator, a, t.io, c.root, &c.key)).len);
+    _ = try profiles.pinBase(t.allocator, a, t.io, c.root, .{ .route_key = &c.key, .scope = global, .role = .agent });
+    try t.expectEqual(3, (try profiles.readHistory(t.allocator, a, t.io, c.root, &c.key)).len);
     try t.expectError(error.FileNotFound, bindings.access(t.io, "agent.intent.json", .{}));
 }

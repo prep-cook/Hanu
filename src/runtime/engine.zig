@@ -97,9 +97,13 @@ pub const Options = struct {
     data_root: ?[]const u8 = null,
     project_key: ?[]const u8 = null,
     base_url: []const u8 = "",
-    rsi_enabled: bool = true,
+    rsi_mode: m.RsiMode = .manual,
     run_purpose: m.RunPurpose = .normal,
     prompt_overlay: ?m.prompt_overlay.Overlay = null,
+
+    pub fn rsiEnabled(o: Options) bool {
+        return o.rsi_mode != .off;
+    }
 
     pub fn wireModel(o: *const Options) []const u8 {
         return m.wireModel(o.model, o.provider_name);
@@ -374,14 +378,14 @@ const Instructions = struct {
     warning: ?[]const u8,
 
     fn finish(ins: *const Instructions, gpa: A, io: Io, opts: Options) void {
-        if (!opts.rsi_enabled) return;
+        if (!opts.rsiEnabled()) return;
         if (ins.warning) |warning| std.log.warn("{s}", .{warning});
         ensureRouteBestEffort(gpa, io, opts, &ins.route_key);
     }
 };
 
 fn resolveOverlay(gpa: A, tmp: A, io: Io, opts: Options, route: []const u8) !profiles.ResolvedProfile {
-    if (!opts.rsi_enabled) return .{};
+    if (!opts.rsiEnabled()) return .{};
     if (opts.prompt_overlay) |ov| {
         try m.prompt_overlay.checkCompatibility(ov, opts.identity.role);
         return .{ .overlay = ov };
@@ -402,7 +406,10 @@ fn resolveInstructions(gpa: A, tmp: A, io: Io, opts: Options, cwd: []const u8, p
     const route_key = try m.user_feedback.routeKey(tmp, routeIdentity(opts));
     const active = try resolveOverlay(gpa, tmp, io, opts, &route_key);
     const overlay = if (active.warning == null) active.overlay else null;
-    const profile_hash = if (overlay) |ov| try m.prompt_overlay.profileHash(tmp, ov) else null;
+    const profile_hash: ?[64]u8 = if (overlay) |ov|
+        if (active.binding) |b| b.profile_hash.?[0..64].* else try m.prompt_overlay.profileHash(tmp, ov)
+    else
+        null;
     const prompt = try m.prompt.build(gpa, cwd, host_os, "bash", opts.skills, .{
         .mode = if (opts.interactive) .interactive else if (opts.live_steering) .steerable else .unattended,
         .project = project,
@@ -439,7 +446,7 @@ pub fn currentRouteKey(r: *const Runtime) []const u8 {
     return &r.route_key;
 }
 
-pub fn currentPromptHash(r: *const Runtime) []const u8 {
+pub fn currentPromptHash(r: *const Runtime) *const [64]u8 {
     return &r.effective_prompt_hash;
 }
 
@@ -457,7 +464,7 @@ pub fn freezeProvenance(r: *const Runtime) FrozenProvenance {
 }
 
 pub fn emitTurnEnd(r: *Runtime, stop_reason: m.StopReason) void {
-    if (!r.opts.rsi_enabled) return;
+    if (!r.opts.rsiEnabled()) return;
     const at = if (r.active_turn) |*v| v else return;
     const head = at.last_published_head orelse return;
     at.last_published_head = null;
@@ -470,7 +477,7 @@ pub fn emitTurnEnd(r: *Runtime, stop_reason: m.StopReason) void {
 }
 
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
-    if (!opts.rsi_enabled and opts.prompt_overlay != null) return error.RsiDisabled;
+    if (!opts.rsiEnabled() and opts.prompt_overlay != null) return error.RsiDisabled;
     const hash = try exec.snapshot.fingerprint(a, base);
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();

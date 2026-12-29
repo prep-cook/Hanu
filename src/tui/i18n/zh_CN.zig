@@ -884,6 +884,7 @@ pub const strings: Strings = .{
         .saved_pending = "已保存反馈（提交后绑定）",
         .deduplicated = "反馈已存在",
         .queue_full = "反馈队列已满 · 稍后重试",
+        .disabled = "RSI 已关闭（rsi.mode = off）",
         .unavailable = "反馈存储不可用",
         .failed = "反馈保存失败：N",
         .exit_prefix = "警告：",

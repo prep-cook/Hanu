@@ -13,133 +13,33 @@
 
 const std = @import("std");
 const Io = std.Io;
-const posix = std.posix;
 const mem = std.mem;
 const A = mem.Allocator;
 const m = @import("hanu_model");
-const owner = @import("hanu_ownership");
+const private = @import("private.zig");
 const fs = @import("files.zig");
 const journal = @import("journal.zig");
 const scan = @import("scan.zig");
 
 pub const uf = m.user_feedback;
 pub const global_stem = "_global";
-pub const max_route_bytes = 16 * 1024;
+pub const max_route_bytes = private.max_route_bytes;
 pub const redaction_marker = "[REDACTED]";
 
-pub fn validProjectKey(key: []const u8) bool {
-    return m.model_profile.validHash(key);
-}
-
-pub fn validRouteKey(key: []const u8) bool {
-    return validProjectKey(key);
-}
+pub const validProjectKey = m.BlobHash.validHex;
+pub const validRouteKey = m.BlobHash.validHex;
 
 pub fn validStem(stem: []const u8) bool {
     return mem.eql(u8, stem, global_stem) or validProjectKey(stem);
 }
 
-/// Open `<data_root>` (creating missing path components with `0700` when `create` is true).
-pub fn openDataRoot(io: Io, path: []const u8, create: bool) !Io.Dir {
-    if (create) {
-        return Io.Dir.cwd().createDirPathOpen(io, path, fs.create_dirs);
-    }
-    return Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
-}
-
-fn verifyDirFd(io: Io, dir: Io.Dir, ost: ?owner.Stat) !void {
-    const st = ost orelse return error.UnsafeDirectory;
-    if (st.uid != owner.euid()) return error.UnsafeDirectory;
-    if ((st.mode & 0o077) != 0) return error.UnsafeDirectory;
-    const fst = dir.stat(io) catch return error.UnsafeDirectory;
-    if (fst.kind != .directory) return error.UnsafeDirectory;
-    if ((fst.permissions.toMode() & 0o077) != 0) return error.UnsafeDirectory;
-}
-
-fn verifyFileFd(io: Io, file: Io.File, ost: ?owner.Stat) !void {
-    const st = ost orelse return error.UnsafeFile;
-    if (st.uid != owner.euid()) return error.UnsafeFile;
-    if ((st.mode & 0o7777) != owner.private_file.toMode()) return error.UnsafeFile;
-    const fst = file.stat(io) catch return error.UnsafeFile;
-    if (fst.kind != .file or fst.nlink != 1) return error.UnsafeFile;
-    if ((fst.permissions.toMode() & 0o7777) != owner.private_file.toMode()) return error.UnsafeFile;
-}
-
-pub fn openPrivateDir(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
-    const dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return error.FileNotFound,
-        error.SymLinkLoop, error.NotDir => return error.UnsafeDirectory,
-        error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.Canceled => return err,
-        else => return error.UnsafeDirectory,
-    };
-    errdefer dir.close(io);
-    try verifyDirFd(io, dir, owner.stat(dir.handle));
-    return dir;
-}
-
-pub fn createPrivateDirIfMissing(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
-    var created = true;
-    parent.createDir(io, name, owner.private_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => created = false,
-        else => return err,
-    };
-    const dir = try openPrivateDir(io, parent, name);
-    errdefer dir.close(io);
-    if (created) {
-        const sync_parent = try parent.openDir(io, ".", .{ .iterate = true });
-        defer sync_parent.close(io);
-        try owner.syncDir(sync_parent);
-    }
-    return dir;
-}
-
-pub fn openPrivateFd(io: Io, dir: Io.Dir, name: []const u8, mode: enum { read, write, create }) !Io.File {
-    const create = mode == .create;
-    const flags: posix.O = .{
-        .ACCMODE = if (mode == .read) .RDONLY else .RDWR,
-        .CREAT = create,
-        .EXCL = create,
-        .NOFOLLOW = true,
-        .NONBLOCK = !create,
-        .CLOEXEC = true,
-    };
-    const fd = posix.openat(dir.handle, name, flags, if (create) owner.private_file.toMode() else 0) catch |err| switch (err) {
-        error.FileNotFound => return if (create) error.OpenFailed else err,
-        error.PathAlreadyExists => return if (create) err else error.OpenFailed,
-        error.NameTooLong, error.AccessDenied, error.PermissionDenied => return err,
-        error.SymLinkLoop, error.IsDir, error.NotDir => return error.UnsafeFile,
-        else => return error.OpenFailed,
-    };
-    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = mode == .read } };
-    errdefer file.close(io);
-    try verifyFileFd(io, file, owner.stat(fd));
-    if (create) try owner.syncDir(dir);
-    return file;
-}
-
-/// Retry once if rotation wins the race between exclusive creation and open.
-fn openForAppend(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
-    for (0..2) |_| {
-        return openPrivateFd(io, dir, name, .create) catch |err| switch (err) {
-            error.PathAlreadyExists => openPrivateFd(io, dir, name, .write) catch |open_err| switch (open_err) {
-                error.FileNotFound => continue,
-                else => return open_err,
-            },
-            else => return err,
-        };
-    }
-    return error.OpenFailed;
-}
-
-/// Store-internal lock on a permanent private file. Recheck metadata after waiting.
-pub fn lockPrivate(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
-    const file = try openForAppend(io, dir, name);
-    errdefer file.close(io);
-    try file.lock(io, .exclusive);
-    errdefer file.unlock(io);
-    try verifyFileFd(io, file, owner.stat(file.handle));
-    return file;
-}
+pub const openDataRoot = private.openDataRoot;
+const openPrivateDir = private.openDir;
+const createPrivateDirIfMissing = private.createDirIfMissing;
+const openPrivateFd = private.openFd;
+const SegmentInfo = private.SegmentInfo;
+const listSegmentsForStem = private.listSegments;
+const appendSegmented = private.appendSegmented;
 
 /// Receipt returned only after `file.sync()` (or idempotent duplicate match).
 pub const Receipt = struct {
@@ -165,35 +65,6 @@ fn receiptFor(payload: uf.Payload, deduplicated: bool) Receipt {
     };
 }
 
-pub const SegmentInfo = struct {
-    name: []const u8,
-    /// `null` for the active `<stem>.jsonl` segment; 1-based sequence for rotated `<stem>.NNNNNN.jsonl`.
-    seq: ?u64,
-
-    fn older(_: void, x: SegmentInfo, y: SegmentInfo) bool {
-        const xs = x.seq orelse std.math.maxInt(u64);
-        const ys = y.seq orelse std.math.maxInt(u64);
-        if (xs != ys) return xs < ys;
-        return mem.lessThan(u8, x.name, y.name);
-    }
-};
-
-/// Parse `<stem>.jsonl` (returns `seq = null`) or `<stem>.NNNNNN.jsonl` (`seq >= 1`).
-fn parseSegmentForStem(stem: []const u8, filename: []const u8) ?SegmentInfo {
-    if (!mem.endsWith(u8, filename, ".jsonl")) return null;
-    const base = filename[0 .. filename.len - ".jsonl".len];
-    if (mem.eql(u8, base, stem)) return .{ .name = filename, .seq = null };
-    if (!mem.startsWith(u8, base, stem)) return null;
-    if (base.len <= stem.len + 1 or base[stem.len] != '.') return null;
-    const digits = base[stem.len + 1 ..];
-    if (digits.len < 6) return null;
-    for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
-    const seq = std.fmt.parseUnsigned(u64, digits, 10) catch return null;
-    if (seq == 0) return null;
-    if (digits.len > 6 and digits[0] == '0') return null;
-    return .{ .name = filename, .seq = seq };
-}
-
 /// Extract stem from any `<stem>.jsonl` or `<stem>.NNNNNN.jsonl` entry name.
 fn parseStemFromSegment(filename: []const u8) ?[]const u8 {
     if (!mem.endsWith(u8, filename, ".jsonl")) return null;
@@ -202,22 +73,8 @@ fn parseStemFromSegment(filename: []const u8) ?[]const u8 {
     const dot = mem.findScalarLast(u8, base, '.') orelse return null;
     const stem = base[0..dot];
     if (!validStem(stem)) return null;
-    if (parseSegmentForStem(stem, filename) == null) return null;
+    if (private.parseSegment(stem, filename) == null) return null;
     return stem;
-}
-
-pub fn listSegmentsForStem(a: A, io: Io, fb_dir: Io.Dir, stem: []const u8) ![]SegmentInfo {
-    var list: std.ArrayList(SegmentInfo) = .empty;
-    var it = fb_dir.iterate();
-    while (try it.next(io)) |entry| {
-        const parsed = parseSegmentForStem(stem, entry.name) orelse continue;
-        try list.append(a, .{
-            .name = try a.dupe(u8, entry.name),
-            .seq = parsed.seq,
-        });
-    }
-    mem.sort(SegmentInfo, list.items, {}, SegmentInfo.older);
-    return list.items;
 }
 
 fn listStems(a: A, io: Io, fb_dir: Io.Dir) ![]const []const u8 {
@@ -237,12 +94,6 @@ fn listStems(a: A, io: Io, fb_dir: Io.Dir) ![]const []const u8 {
         }
     }.less);
     return out.items;
-}
-
-fn writeRecordLine(io: Io, file: Io.File, line: []const u8, offset: u64) !void {
-    try file.writePositionalAll(io, line, offset);
-    try file.writePositionalAll(io, "\n", offset + line.len);
-    try file.sync(io);
 }
 
 /// Only a torn EOF may be repaired on the active log. Rotated logs are
@@ -303,64 +154,6 @@ const FeedbackCheck = struct {
     }
 };
 
-/// Store-internal JSONL publication. The schema-specific scan validates records,
-/// detects duplicates and returns the byte length of the last complete prefix.
-pub fn appendSegmented(gpa: A, tmp: A, io: Io, fb_dir: Io.Dir, stem: []const u8, line: []const u8, max_seg_bytes: u64, check: anytype) !void {
-    const lock_file = try lockPrivate(io, fb_dir, try tmp.print("{s}.lock", .{stem}));
-    defer lock_file.close(io);
-    defer lock_file.unlock(io);
-
-    const segments = try listSegmentsForStem(tmp, io, fb_dir, stem);
-    const active_name = try std.fmt.allocPrint(tmp, "{s}.jsonl", .{stem});
-    var active_file = try openForAppend(io, fb_dir, active_name);
-    var active_open = true;
-    defer if (active_open) active_file.close(io);
-
-    var good = try check.scanFile(gpa, io, active_file, true);
-    var max_seq: u64 = 0;
-    for (segments) |seg| {
-        max_seq = @max(max_seq, seg.seq orelse continue);
-        const rot = try openPrivateFd(io, fb_dir, seg.name, .read);
-        defer rot.close(io);
-        _ = try check.scanFile(gpa, io, rot, false);
-    }
-
-    // Repair torn EOF tail on the active segment under lock before returning or appending.
-    const file_len = try active_file.length(io);
-    if (file_len > good) {
-        try active_file.setLength(io, good);
-        try active_file.sync(io);
-    }
-
-    if (check.duplicate != null) return;
-
-    // Rotate active segment when `good > 0` and adding this record would exceed `max_seg_bytes`.
-    if (good > 0 and good + line.len + 1 > max_seg_bytes) {
-        const next_seq = try std.math.add(u64, max_seq, 1);
-        const rotated_name = try std.fmt.allocPrint(tmp, "{s}.{d:0>6}.jsonl", .{ stem, next_seq });
-        if (fb_dir.statFile(io, rotated_name, .{ .follow_symlinks = false })) |_| {
-            return error.UnsafeFile;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-        try fb_dir.rename(active_name, fb_dir, rotated_name, io);
-        try owner.syncDir(fb_dir);
-        active_file.close(io);
-        active_open = false;
-        active_file = try openPrivateFd(io, fb_dir, active_name, .create);
-        active_open = true;
-        good = 0;
-    }
-
-    // Append `line + "\n"` and sync; roll back on write/sync failure so `saved` is reported only post-sync.
-    writeRecordLine(io, active_file, line, good) catch |err| {
-        active_file.setLength(io, good) catch {};
-        active_file.sync(io) catch {};
-        return err;
-    };
-}
-
 pub fn appendFeedback(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, record: uf.FeedbackRecord) !Receipt {
     return appendPayload(gpa, io, data_root, stem, .{ .feedback = record }, uf.max_segment_bytes);
 }
@@ -382,9 +175,7 @@ pub fn ensureRoute(gpa: A, io: Io, data_root: Io.Dir, descriptor: uf.RouteDescri
     const tmp = ar.allocator();
     try descriptor.verify(tmp);
 
-    const models_dir = try createPrivateDirIfMissing(io, data_root, "models");
-    defer models_dir.close(io);
-    const route_dir = try createPrivateDirIfMissing(io, models_dir, descriptor.route_key);
+    const route_dir = try private.modelDir(io, data_root, descriptor.route_key, true);
     defer route_dir.close(io);
 
     if (openPrivateFd(io, route_dir, "route.json", .read)) |existing| {
@@ -407,34 +198,7 @@ pub fn ensureRoute(gpa: A, io: Io, data_root: Io.Dir, descriptor: uf.RouteDescri
     };
 }
 
-/// Read and verify `models/<route_key>/route.json`, or return `null` if absent.
-/// Decoded strings live in `a` (pass an arena).
-pub fn readRoute(a: A, io: Io, data_root: Io.Dir, route_key: []const u8) !?uf.RouteDescriptor {
-    if (!validRouteKey(route_key)) return error.InvalidRouteKey;
-    const models_dir = openPrivateDir(io, data_root, "models") catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer models_dir.close(io);
-    const route_dir = openPrivateDir(io, models_dir, route_key) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer route_dir.close(io);
-    const file = openPrivateFd(io, route_dir, "route.json", .read) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer file.close(io);
-    const bytes = try fs.readPrivate(a, io, file, 2, max_route_bytes);
-    const desc = std.json.parseFromSliceLeaky(uf.RouteDescriptor, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return error.InvalidRouteDescriptor;
-    };
-    if (!mem.eql(u8, desc.route_key, route_key)) return error.InvalidRouteDescriptor;
-    try desc.verify(a);
-    return desc;
-}
+pub const readRoute = private.readRoute;
 
 pub const Scope = union(enum) {
     /// One specific log stem (`<project_key>` 64-hex or `"_global"`).
@@ -1613,35 +1377,6 @@ pub fn renderExportMarkdown(w: *Io.Writer, res: ExportResult) !void {
         return;
     }
     for (res.records) |rec| try renderExportRecordMarkdown(w, rec);
-}
-
-// White-box unit tests for internal descriptor ownership and small-threshold rotation boundaries
-// (keeping public API free of `*_with` test hooks per DESIGN §0).
-
-test "feedback internal: foreign owner rejected for files and directories" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    const dir = try createPrivateDirIfMissing(t.io, tmp.dir, "feedback");
-    defer dir.close(t.io);
-    const file = try openForAppend(t.io, dir, "_global.jsonl");
-    defer file.close(t.io);
-
-    try verifyDirFd(t.io, dir, owner.stat(dir.handle));
-    try verifyFileFd(t.io, file, owner.stat(file.handle));
-
-    const foreign = owner.euid() +% 1;
-    try t.expectError(error.UnsafeDirectory, verifyDirFd(t.io, dir, .{ .uid = foreign, .gid = 0, .mode = 0o040700 }));
-    try t.expectError(error.UnsafeDirectory, verifyDirFd(t.io, dir, null));
-    try t.expectError(error.UnsafeFile, verifyFileFd(t.io, file, .{ .uid = foreign, .gid = 0, .mode = 0o100600 }));
-    try t.expectError(error.UnsafeFile, verifyFileFd(t.io, file, null));
-
-    if (owner.euid() != 0) {
-        const root = try Io.Dir.openDirAbsolute(t.io, "/", .{});
-        defer root.close(t.io);
-        try t.expectError(error.UnsafeDirectory, verifyDirFd(t.io, root, owner.stat(root.handle)));
-    }
 }
 
 test "feedback internal: exact rotation boundary preserves IDs, dedup, binds and resolutions across segments" {

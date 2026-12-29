@@ -884,6 +884,7 @@ pub const strings: Strings = .{
         .saved_pending = "已儲存回饋（提交後繫結）",
         .deduplicated = "回饋已存在",
         .queue_full = "回饋佇列已滿 · 稍後重試",
+        .disabled = "RSI 已關閉（rsi.mode = off）",
         .unavailable = "無法使用回饋儲存空間",
         .failed = "回饋儲存失敗：N",
         .exit_prefix = "警告：",

@@ -324,7 +324,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .project_key = project_key,
         .base_url = cfg.urls.base,
         .run_purpose = run_purpose,
-        .rsi_enabled = rsi_enabled,
+        .rsi_mode = cfg.settings.rsi.mode,
         .prompt_overlay = prompt_overlay,
     };
     if (has_tui and interactive) {

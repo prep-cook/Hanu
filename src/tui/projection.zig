@@ -725,6 +725,7 @@ pub fn feedbackAckMessage(a: A, lang: m.Language, ack: rt.FeedbackAck) ![]const 
     const err_name = ack.@"error" orelse "WriteFailed";
     if (mem.eql(u8, err_name, "FeedbackQueueFull") or mem.eql(u8, err_name, "QueueFull"))
         return a.dupe(u8, words.queue_full);
+    if (mem.eql(u8, err_name, "RsiDisabled")) return a.dupe(u8, words.disabled);
     if (mem.eql(u8, err_name, "FeedbackUnavailable") or mem.eql(u8, err_name, "FeedbackWriterUnavailable"))
         return a.dupe(u8, words.unavailable);
     if (mem.eql(u8, err_name, "NoteTooLarge"))

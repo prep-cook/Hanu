@@ -6666,6 +6666,31 @@ test "/fb quick forms and /feedback alias submit non-blocking while idle and dur
     try t.expectEqual(cases.len + 1, count);
 }
 
+test "RSI off refuses /fb with a localized notice and no picker" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = edit_opts;
+    opts.rsi_mode = .off;
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    r.observer = Worker.observer(&s);
+    const disabled = i18n.of(s.view.lang).feedback.disabled;
+    try s.editor.set(s.a, "/fb");
+    try Commands.submit(&s, "/fb");
+    try t.expect(s.overlay == null);
+    try t.expectEqualStrings(disabled, s.view.hint.items);
+    try t.expectEqualStrings("/fb", s.editor.bytes.items);
+    try s.editor.set(s.a, "/fb + good");
+    try Commands.submit(&s, "/fb + good");
+    try t.expectEqualStrings(disabled, s.view.feedback.items);
+    try t.expectEqualStrings("/fb + good", s.editor.bytes.items);
+}
+
 test "/fb refusals (invalid usage, oversized or invalid note, queue full, unavailable) keep draft intact" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

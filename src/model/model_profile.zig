@@ -15,11 +15,7 @@ pub const max_history_segment_bytes = 16 * 1024 * 1024;
 pub const max_history_record_bytes = 8 * 1024;
 pub const global_scope = "global";
 
-pub fn validHash(s: Text) bool {
-    if (s.len != 64) return false;
-    for (s) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
-    return true;
-}
+pub const validHash = m.BlobHash.validHex;
 
 pub fn validScope(s: Text) bool {
     return eql(u8, s, global_scope) or validHash(s);
@@ -229,6 +225,10 @@ pub const MemoryUpdate = struct {
     snapshot_hash: Text,
 
     pub const jsonStringify = uf.writeNonNullFields;
+
+    pub fn validate(self: MemoryUpdate) !void {
+        try (HistoryPayload{ .memory_update = self }).validate();
+    }
 };
 
 pub const Experiment = struct {

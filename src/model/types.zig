@@ -168,6 +168,12 @@ pub const BlobHash = struct {
         return std.fmt.bytesToHex(h.digest, .lower);
     }
 
+    pub fn validHex(s: []const u8) bool {
+        if (s.len != 64) return false;
+        for (s) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+        return true;
+    }
+
     pub fn parse(text: []const u8) !BlobHash {
         var h: BlobHash = undefined;
         if (text.len != 64) return error.InvalidHash;
