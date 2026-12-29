@@ -98,7 +98,8 @@ test "acceptance is accepted only on session and episode targets" {
         } };
         try t.expectError(error.AcceptanceRequiresTaskTarget, uf.validatePayload(bad));
         try t.expectError(error.AcceptanceRequiresTaskTarget, uf.Envelope.encode(a, bad));
-        try t.expectError(error.AcceptanceRequiresTaskTarget, uf.Envelope.seal(a, bad));
+        const invalid = try std.json.Stringify.valueAlloc(a, uf.Envelope{ .hash = "", .payload = bad }, .{});
+        try t.expectError(error.AcceptanceRequiresTaskTarget, uf.Envelope.decode(a, invalid));
 
         const ok_without_acceptance: uf.Payload = .{ .feedback = .{
             .id = "fb-plain",
@@ -137,7 +138,6 @@ test "encoded envelopes over 4 KiB and notes over 1024 B are rejected" {
         .target = .{ .type = .host },
     } };
     try t.expectError(error.RecordTooLarge, uf.Envelope.encode(a, oversized));
-    try t.expectError(error.RecordTooLarge, uf.Envelope.seal(a, oversized));
 
     // A 1024-byte plain ASCII note stays comfortably under 4096 B and round-trips.
     const ok_1024 = &@as([1024]u8, @splat('a'));
@@ -155,7 +155,7 @@ test "encoded envelopes over 4 KiB and notes over 1024 B are rejected" {
     const padded = try a.alloc(u8, uf.max_record_bytes + 1);
     @memset(padded, ' ');
     @memcpy(padded[0..line.len], line);
-    try t.expectError(error.RecordTooLarge, uf.Envelope.parse(a, padded));
+    try t.expectError(error.RecordTooLarge, uf.Envelope.decode(a, padded));
 }
 
 test "envelope JSON round-trips feedback, bind and resolution with canonical checksums" {
@@ -252,7 +252,10 @@ test "envelope JSON round-trips feedback, bind and resolution with canonical che
         .target = .{ .type = .host },
         .binding = .bound,
     } };
-    const hash = (try uf.Envelope.computeHash(a, 1, fb)).hex();
+    // Pin field order and omission against the legacy checksum input, not the encoder under test.
+    const hash = m.BlobHash.of(
+        \\{"v":1,"payload":{"type":"feedback","id":"fb-order","ts_ms":7,"source":"eval","rating":"note","kind":"other","target":{"type":"host"},"binding":"bound"}}
+    ).hex();
     const reordered = try a.print(
         "{{\"payload\":{{\"binding\":\"bound\",\"target\":{{\"type\":\"host\"}},\"kind\":\"other\",\"rating\":\"note\",\"source\":\"eval\",\"ts_ms\":7,\"id\":\"fb-order\",\"type\":\"feedback\"}},\"hash\":\"{s}\",\"v\":1}}",
         .{&hash},
@@ -419,6 +422,14 @@ test "fold reduces pending, bind and open/closed resolution transitions in appen
         .{ .resolution = .{ .id = "res-4", .fb_id = "fb-1", .ts_ms = 60, .status = .wontfix, .note = "obsolete" } },
     };
 
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var decoded: [records.len]uf.Payload = undefined;
+    for (records, &decoded) |record, *dst| {
+        dst.* = (try uf.Envelope.decode(a, try uf.Envelope.encode(a, record))).payload;
+    }
+
     // Prefix checks verify every open/closed transition on fb-1.
     const stages = [_]struct { len: usize, status: ?uf.ResolutionStatus, open: bool }{
         .{ .len = 6, .status = null, .open = true },
@@ -428,7 +439,7 @@ test "fold reduces pending, bind and open/closed resolution transitions in appen
         .{ .len = 11, .status = .wontfix, .open = false },
     };
     for (stages) |st| {
-        const folded = try uf.fold(t.allocator, records[0..st.len]);
+        const folded = try uf.fold(t.allocator, decoded[0..st.len]);
         defer uf.freeFolded(t.allocator, folded);
         try t.expectEqual(@as(usize, 2), folded.len);
         try t.expectEqualStrings("fb-1", folded[0].feedback.id);
@@ -440,7 +451,7 @@ test "fold reduces pending, bind and open/closed resolution transitions in appen
     }
 
     // Check full folded state of both entries.
-    const full = try uf.fold(t.allocator, &records);
+    const full = try uf.fold(t.allocator, &decoded);
     defer uf.freeFolded(t.allocator, full);
     try t.expectEqual(uf.BindState.bound, full[0].binding);
     try t.expectEqual(@as(?u64, 3), full[0].target.start_node);

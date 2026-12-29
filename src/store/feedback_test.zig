@@ -395,6 +395,17 @@ test "feedback: torn tail ignored by readers and repaired by writers; interior c
     const ex = try fb.exportExplicit(t.allocator, a, t.io, tmp.dir, .{ .scope = .{ .stem = fb.global_stem } });
     try t.expectEqual(@as(usize, 1), ex.skipped_corrupt);
     try t.expectEqual(@as(usize, 3), ex.included_records);
+
+    // Rotated corruption does not hide later IDs or permit rewriting history.
+    try fb_dir.rename("_global.jsonl", fb_dir, "_global.000001.jsonl", t.io);
+    var retry = (try uf.Envelope.decode(a, fb3_line)).payload.feedback;
+    retry.ts_ms = 999;
+    const dup = try fb.appendFeedback(t.allocator, t.io, tmp.dir, fb.global_stem, retry);
+    try t.expect(dup.deduplicated);
+    try t.expectEqual(300, dup.ts_ms);
+    retry.rating = .down;
+    try t.expectError(error.ConflictingSubmissionId, fb.appendFeedback(t.allocator, t.io, tmp.dir, fb.global_stem, retry));
+    try t.expectEqualStrings(corrupt_data, try fb_dir.readFileAlloc(t.io, "_global.000001.jsonl", a, .unlimited));
 }
 
 test "feedback: 16 MiB active segment rotation keeps .lock inode and preserves dedup and resolutions" {
@@ -467,8 +478,10 @@ test "feedback: 16 MiB active segment rotation keeps .lock inode and preserves d
     active.close(t.io);
     try t.expect(offset <= uf.max_segment_bytes and offset + 1200 > uf.max_segment_bytes);
 
+    // Both the active scan and the rotated retry must fit well below one segment.
+    var scratch: std.heap.FixedBufferAllocator = .init(try a.alloc(u8, 1024 * 1024));
     // One more 1 KiB feedback record pushes past 16 MiB and triggers real rotation.
-    const r_rot = try fb.appendFeedback(t.allocator, t.io, tmp.dir, &proj_a, .{
+    const r_rot = try fb.appendFeedback(scratch.allocator(), t.io, tmp.dir, &proj_a, .{
         .id = "fb-16m-trigger",
         .ts_ms = 99999,
         .rating = .up,
@@ -490,7 +503,8 @@ test "feedback: 16 MiB active segment rotation keeps .lock inode and preserves d
     try t.expectEqual(lock_inode_before, (try tmp.dir.statFile(t.io, lock_path, .{ .follow_symlinks = false })).inode);
 
     // Dedup & conflict still catch `fb-16m-first` inside `.000001.jsonl`, and resolution folds across segments.
-    const dup = try fb.appendFeedback(t.allocator, t.io, tmp.dir, &proj_a, .{
+    scratch.reset();
+    const dup = try fb.appendFeedback(scratch.allocator(), t.io, tmp.dir, &proj_a, .{
         .id = "fb-16m-first",
         .ts_ms = 55555,
         .rating = .down,
@@ -959,18 +973,18 @@ test "feedback: export redacts private_env keys/values, active secrets and extra
         line_count += 1;
     }
     try t.expectEqual(@as(usize, 3), line_count);
+}
 
-    // Exported file helper writes 0600, verifies ownership, refuses existing symlink or clobber.
-    const out_dir = try tmp.dir.createDirPathOpen(t.io, "exports", .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
-    defer out_dir.close(t.io);
-    try fb.writeExportFile(t.io, out_dir, "report.jsonl", res.jsonl);
-    const est = try out_dir.statFile(t.io, "report.jsonl", .{ .follow_symlinks = false });
-    try t.expectEqual(@as(u32, 0o600), est.permissions.toMode() & 0o7777);
-    try t.expectEqual(@as(u64, 1), est.nlink);
-    try t.expectError(error.PathAlreadyExists, fb.writeExportFile(t.io, out_dir, "report.jsonl", res.jsonl));
-    try out_dir.symLink(t.io, "target.jsonl", "link.jsonl", .{});
-    try t.expectError(error.PathAlreadyExists, fb.writeExportFile(t.io, out_dir, "link.jsonl", res.jsonl));
-    try t.expectError(error.FileNotFound, out_dir.statFile(t.io, "target.jsonl", .{}));
+test "feedback: segments and drift share the body budget without consuming export_meta space" {
+    var budget: fb.ExportBudget = .{};
+    const limit = uf.max_export_bytes - 512;
+    try t.expect(!budget.takeSegment(limit + 1));
+    try t.expect(budget.takeSegment(limit - 1));
+    try t.expect(!budget.takeBytes(2));
+    try t.expect(budget.takeBytes(1));
+    try t.expect(!budget.takeSegment(1));
+    try t.expectEqual(limit, budget.bytes);
+    try t.expectEqual(1, budget.segments);
 }
 
 test "feedback: export enforces 200-segment cap and 1 MiB byte cap with whole-segment truncation metadata" {
@@ -1044,7 +1058,7 @@ test "feedback: export enforces 200-segment cap and 1 MiB byte cap with whole-se
 
         const res = try fb.exportExplicit(t.allocator, a, t.io, tmp.dir, .{ .scope = .{ .stem = &proj_b } });
         try t.expect(res.truncated);
-        try t.expect(res.jsonl.len <= uf.max_export_bytes);
+        try t.expect(res.jsonl.len + 512 <= uf.max_export_bytes);
         try t.expectEqual(@as(usize, 3), res.included_segments);
         try t.expectEqual(@as(usize, 3 * per_seg), res.included_records);
         try t.expectEqual(@as(usize, 2), res.omitted_segments);

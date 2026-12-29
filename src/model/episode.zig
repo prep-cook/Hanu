@@ -170,23 +170,6 @@ pub const EpisodePurpose = enum {
     }
 };
 
-pub const PurposeSummary = struct {
-    purpose: EpisodePurpose = .unknown,
-    mixed: bool = false,
-};
-
-/// Fold episode purposes conservatively (`eval > rsi > normal > unknown`), flagging any mix.
-pub fn mergePurposes(purposes: []const EpisodePurpose) PurposeSummary {
-    if (purposes.len == 0) return .{};
-    var best = purposes[0];
-    var mixed = false;
-    for (purposes[1..]) |p| {
-        if (p != purposes[0]) mixed = true;
-        best = best.merge(p);
-    }
-    return .{ .purpose = best, .mixed = mixed };
-}
-
 pub const ResponseStatus = enum {
     completed,
     incomplete,
@@ -432,15 +415,6 @@ pub const EpisodeOutcome = struct {
     }
 };
 
-pub const FoldedAcceptance = struct {
-    state: AcceptanceState = .unknown,
-    evidence: []const AcceptanceEvidence = &.{},
-
-    pub fn deinit(f: FoldedAcceptance, a: A) void {
-        if (f.evidence.len != 0) a.free(f.evidence);
-    }
-};
-
 /// Compute acceptance state from collected explicit acceptance evidence.
 pub fn acceptanceState(evidence: []const AcceptanceEvidence) AcceptanceState {
     var has_accepted = false;
@@ -455,35 +429,6 @@ pub fn acceptanceState(evidence: []const AcceptanceEvidence) AcceptanceState {
     if (has_accepted) return .accepted;
     if (has_rejected) return .rejected;
     return .unknown;
-}
-
-/// Fold explicit task-level acceptance ONLY from bound `episode`-targeted feedback records.
-/// Preserves all sources and conflicts (`accepted` + `rejected` -> `.mixed`).
-pub fn foldAcceptance(a: A, entries: []const uf.FoldedEntry) !FoldedAcceptance {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(a);
-    var evs: std.ArrayList(AcceptanceEvidence) = .empty;
-    errdefer evs.deinit(a);
-
-    for (entries) |entry| {
-        if (entry.binding != .bound) continue;
-        if (entry.target.type != .episode) continue;
-        const acc = entry.feedback.acceptance orelse continue;
-        const gop = try seen.getOrPut(a, entry.feedback.id);
-        if (gop.found_existing) continue;
-        try evs.append(a, .{
-            .fb_id = entry.feedback.id,
-            .source = entry.feedback.source,
-            .value = acc,
-            .ts_ms = entry.feedback.ts_ms,
-        });
-    }
-
-    const slice = try evs.toOwnedSlice(a);
-    return .{
-        .state = acceptanceState(slice),
-        .evidence = slice,
-    };
 }
 
 /// Fold bound feedback attached to one episode into `EpisodeOutcome`.
@@ -754,23 +699,6 @@ pub const EpisodeCost = struct {
     missing_cost_responses: u64 = 0,
     missing_duration_responses: u64 = 0,
 
-    pub fn isEmpty(c: EpisodeCost) bool {
-        return c.responses_total == 0 and
-            c.responses_completed == 0 and
-            c.tool_calls_total == 0 and
-            c.human_interventions == 0 and
-            c.known_input_tokens == 0 and
-            c.known_cached_tokens == 0 and
-            c.known_output_tokens == 0 and
-            c.known_cost_microusd == 0 and
-            !c.cost_estimated and
-            c.known_duration_ms == 0 and
-            c.duration_wall_ms == null and
-            c.missing_tokens_responses == 0 and
-            c.missing_cost_responses == 0 and
-            c.missing_duration_responses == 0;
-    }
-
     /// Index the unfiltered path: elapsed_s is cumulative within runWithImages,
     /// even when the previous response belongs to another stratum or fork.
     pub fn includeResponse(c: *EpisodeCost, responses: []const ResponseRecord, index: usize) void {
@@ -829,32 +757,6 @@ pub const EpisodeCost = struct {
         return c.known_duration_ms;
     }
 };
-
-/// Combine two `EpisodeCost` records, propagating missing counts and `duration_wall_ms` gaps honestly.
-/// An empty zero `EpisodeCost{}` acts as the monoid identity.
-pub fn mergeCost(a: EpisodeCost, b: EpisodeCost) EpisodeCost {
-    if (a.isEmpty()) return b;
-    if (b.isEmpty()) return a;
-    return .{
-        .responses_total = a.responses_total +| b.responses_total,
-        .responses_completed = a.responses_completed +| b.responses_completed,
-        .tool_calls_total = a.tool_calls_total +| b.tool_calls_total,
-        .human_interventions = a.human_interventions +| b.human_interventions,
-        .known_input_tokens = a.known_input_tokens +| b.known_input_tokens,
-        .known_cached_tokens = a.known_cached_tokens +| b.known_cached_tokens,
-        .known_output_tokens = a.known_output_tokens +| b.known_output_tokens,
-        .known_cost_microusd = a.known_cost_microusd +| b.known_cost_microusd,
-        .cost_estimated = a.cost_estimated or b.cost_estimated,
-        .known_duration_ms = a.known_duration_ms +| b.known_duration_ms,
-        .duration_wall_ms = if (a.duration_wall_ms != null and b.duration_wall_ms != null)
-            a.duration_wall_ms.? +| b.duration_wall_ms.?
-        else
-            null,
-        .missing_tokens_responses = a.missing_tokens_responses +| b.missing_tokens_responses,
-        .missing_cost_responses = a.missing_cost_responses +| b.missing_cost_responses,
-        .missing_duration_responses = a.missing_duration_responses +| b.missing_duration_responses,
-    };
-}
 
 /// Rebuildable view of one user task (or separated autonomous wake) segment (RFC v2 §3.3).
 pub const Episode = struct {

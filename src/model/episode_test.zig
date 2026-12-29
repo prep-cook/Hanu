@@ -109,26 +109,22 @@ test "EpisodePurpose conservative merge priority and mixed response configuratio
     try t.expectEqual(ep.EpisodePurpose.eval, ep.EpisodePurpose.fromRunPurpose(.eval));
     try t.expectEqual(ep.EpisodePurpose.rsi, ep.EpisodePurpose.fromRunPurpose(.rsi));
 
-    // Conservative priority: eval > rsi > normal > unknown.
-    const m_empty = ep.mergePurposes(&.{});
-    try t.expectEqual(ep.EpisodePurpose.unknown, m_empty.purpose);
-    try t.expect(!m_empty.mixed);
-
-    const m_same = ep.mergePurposes(&.{ .normal, .normal });
-    try t.expectEqual(ep.EpisodePurpose.normal, m_same.purpose);
-    try t.expect(!m_same.mixed);
-
-    const m_legacy_normal = ep.mergePurposes(&.{ .unknown, .normal });
-    try t.expectEqual(ep.EpisodePurpose.normal, m_legacy_normal.purpose);
-    try t.expect(m_legacy_normal.mixed);
-
-    const m_normal_rsi = ep.mergePurposes(&.{ .normal, .rsi });
-    try t.expectEqual(ep.EpisodePurpose.rsi, m_normal_rsi.purpose);
-    try t.expect(m_normal_rsi.mixed);
-
-    const m_rsi_eval = ep.mergePurposes(&.{ .rsi, .eval, .normal });
-    try t.expectEqual(ep.EpisodePurpose.eval, m_rsi_eval.purpose);
-    try t.expect(m_rsi_eval.mixed);
+    // Exercise the same conservative merge used for journal provenance.
+    const normal: m.ModelTurn = .{ .model = "m", .run_purpose = .normal };
+    const legacy: m.ModelTurn = .{ .model = "m" };
+    const rsi: m.ModelTurn = .{ .model = "m", .run_purpose = .rsi };
+    const eval: m.ModelTurn = .{ .model = "m", .run_purpose = .eval };
+    for ([_]struct { turns: []const m.ModelTurn, purpose: ep.EpisodePurpose, mixed: bool }{
+        .{ .turns = &.{}, .purpose = .unknown, .mixed = false },
+        .{ .turns = &.{ normal, normal }, .purpose = .normal, .mixed = false },
+        .{ .turns = &.{ legacy, normal }, .purpose = .normal, .mixed = true },
+        .{ .turns = &.{ normal, rsi }, .purpose = .rsi, .mixed = true },
+        .{ .turns = &.{ rsi, eval, normal }, .purpose = .eval, .mixed = true },
+    }) |case| {
+        const cfg = ep.summarizeTurns(case.turns);
+        try t.expectEqual(case.purpose, cfg.run_purpose);
+        try t.expectEqual(case.mixed, cfg.mixed_run_purpose);
+    }
 
     // summarizeResponses preserves single config and clears episode-level model/route/effort when mixed.
     const r1: ep.ResponseRecord = .{
@@ -244,24 +240,16 @@ test "outcome, friction, and ratings stay strictly separated with conflict prese
         boundEpisodeEntry("fb-2", .eval, .down, .rejected, 2000),
         boundEpisodeEntry("fb-3", .advisor, .note, .accepted, 3000),
     };
-    const folded_acc = try ep.foldAcceptance(t.allocator, &conflict_entries);
-    defer folded_acc.deinit(t.allocator);
-    try t.expectEqual(ep.AcceptanceState.mixed, folded_acc.state);
-    try t.expectEqual(@as(usize, 3), folded_acc.evidence.len);
-    try t.expectEqualStrings("fb-1", folded_acc.evidence[0].fb_id);
-    try t.expectEqual(uf.Source.human, folded_acc.evidence[0].source);
-    try t.expectEqual(uf.Acceptance.accepted, folded_acc.evidence[0].value);
-    try t.expectEqualStrings("fb-2", folded_acc.evidence[1].fb_id);
-    try t.expectEqual(uf.Source.eval, folded_acc.evidence[1].source);
-    try t.expectEqual(uf.Acceptance.rejected, folded_acc.evidence[1].value);
-    try t.expectEqualStrings("fb-3", folded_acc.evidence[2].fb_id);
-    try t.expectEqual(uf.Source.advisor, folded_acc.evidence[2].source);
-
     const conflict_outcome = try ep.foldEpisodeOutcome(t.allocator, &conflict_entries);
     defer conflict_outcome.deinit(t.allocator);
     try t.expectEqual(ep.Verification.unknown, conflict_outcome.verification);
     try t.expectEqual(ep.AcceptanceState.mixed, conflict_outcome.acceptance);
-    try t.expectEqual(@as(usize, 3), conflict_outcome.acceptance_evidence.len);
+    try t.expectEqual(@as(usize, 3), conflict_outcome.feedback_ids.len);
+    try t.expectEqualDeep(@as([]const ep.AcceptanceEvidence, &.{
+        .{ .fb_id = "fb-1", .source = .human, .value = .accepted, .ts_ms = 1000 },
+        .{ .fb_id = "fb-2", .source = .eval, .value = .rejected, .ts_ms = 2000 },
+        .{ .fb_id = "fb-3", .source = .advisor, .value = .accepted, .ts_ms = 3000 },
+    }), conflict_outcome.acceptance_evidence);
     try t.expectEqual(@as(u64, 1), conflict_outcome.ratings.up);
     try t.expectEqual(@as(u64, 1), conflict_outcome.ratings.down);
     try t.expectEqual(@as(u64, 1), conflict_outcome.ratings.note);
@@ -367,20 +355,20 @@ test "cost honesty preserves missing gaps as null and never zero-fills incomplet
     try t.expectEqual(@as(?u64, null), c_gap.completeDurationMs());
     try t.expectEqual(@as(?u64, 9000), c_gap.completeCostMicrousd());
 
-    // mergeCost preserves monoid identity with empty EpisodeCost and propagates gaps honestly.
-    const id_left = ep.mergeCost(.{}, c_complete);
-    try t.expectEqualDeep(c_complete, id_left);
-    const id_right = ep.mergeCost(c_complete, .{});
-    try t.expectEqualDeep(c_complete, id_right);
-
-    const both_wall = ep.mergeCost(c_complete, c_unpriced);
+    // Incremental attribution starts empty and agrees with folding the full path.
+    try t.expectEqualDeep(ep.EpisodeCost{}, ep.EpisodeCost.fromResponses(&.{}, 0, null));
+    const pair = [_]ep.ResponseRecord{ r_ok, r_unpriced };
+    var both_wall: ep.EpisodeCost = .{ .human_interventions = 2, .duration_wall_ms = 7200 };
+    for (0..pair.len) |i| both_wall.includeResponse(&pair, i);
+    try t.expectEqualDeep(ep.EpisodeCost.fromResponses(&pair, 2, 7200), both_wall);
+    try t.expect(both_wall.cost_estimated);
     try t.expectEqual(@as(?u64, 7200), both_wall.duration_wall_ms);
     try t.expectEqual(@as(u64, 4500), both_wall.known_cost_microusd);
     try t.expectEqual(@as(u64, 1), both_wall.missing_cost_responses);
     try t.expectEqual(@as(?u64, null), both_wall.completeCostMicrousd());
     try t.expectEqual(@as(?u64, 2600), both_wall.completeTokens());
 
-    const wall_gap = ep.mergeCost(c_complete, c_gap);
+    const wall_gap = ep.EpisodeCost.fromResponses(&.{ r_ok, r_ok, r_partial_tok }, 3, null);
     try t.expectEqual(@as(?u64, null), wall_gap.duration_wall_ms);
     try t.expectEqual(@as(?u64, null), wall_gap.completeTokens());
     try t.expectEqual(@as(?u64, null), wall_gap.completeDurationMs());

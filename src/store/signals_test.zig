@@ -583,6 +583,34 @@ test "signals: mixed-model fixture splits per-response spend, isolates mixed out
     }
 }
 
+test "signals: mixed-purpose spend stays excluded including normal and legacy responses" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var jb: JournalBuilder = .{ .a = a };
+    try jb.appendBatch(&.{rootNode("m", &.{})});
+    try jb.appendBatch(&.{ promptNode(1, 0, 100, "p"), modelTurnNode(2, 1, 200, .{ .cost_microusd = 10 }) });
+    try jb.appendBatch(&.{modelTurnNode(3, 2, 300, .{ .run_purpose = null, .cost_microusd = 20 })});
+    try jb.appendBatch(&.{modelTurnNode(4, 3, 400, .{ .run_purpose = .eval, .cost_microusd = 30 })});
+    try jb.appendTurnEnd(4, .human, .done);
+    const dir = try writeSessionFiles(a, tmp.dir, &proj_a, "mixed-purpose", jb.buf.items, .{ .head = 4 });
+    dir.close(t.io);
+
+    const rep = try sig.mine(t.allocator, a, t.io, tmp.dir, .{ .scope = .all });
+    try t.expectEqual(0, rep.strata.len);
+    try t.expectEqual(0, rep.everyday.cost.responses_total);
+    try t.expectEqual(2, rep.excluded_strata.len);
+    const normal, const eval = rep.excluded_strata[0..2].*;
+    try t.expectEqual(ep.EpisodePurpose.normal, normal.run_purpose);
+    try t.expectEqual(10, normal.cost.known_cost_microusd);
+    try t.expectEqual(@as(?u64, null), normal.cost.duration_wall_ms);
+    try t.expectEqual(ep.EpisodePurpose.eval, eval.run_purpose);
+    try t.expectEqual(50, eval.cost.known_cost_microusd);
+    try t.expectEqual(@as(?u64, 300), eval.cost.duration_wall_ms);
+}
+
 test "signals: missing annotations, legacy turns, turn_files coverage, and retained handoff host reports" {
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -862,6 +890,42 @@ test "signals: corrupt meta, corrupt interior line, corrupt turn_end, torn EOF t
             return error.UnexpectedEpisode;
         }
     }
+}
+
+test "signals: bundle reads each feedback log once and counts corruption once" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try tmp.dir.createDirPathOpen(t.io, "feedback", .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
+    defer dir.close(t.io);
+    const line = try uf.Envelope.encode(a, .{ .feedback = .{ .id = "fb-only", .ts_ms = 42, .rating = .up, .target = .{ .type = .host } } });
+    try fs.atomic(t.io, dir, "_global.jsonl", try a.print("corrupt\n{s}\ntorn", .{line}));
+
+    // With no sessions or routes, the only regular file is the feedback log.
+    const Probe = struct {
+        threaded: Io.Threaded,
+        starts: usize = 0,
+
+        fn read(ctx: ?*anyopaque, file: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
+            const threaded: *Io.Threaded = @ptrCast(@alignCast(ctx));
+            const self: *@This() = @fieldParentPtr("threaded", threaded);
+            if (offset == 0) self.starts += 1;
+            return file.readPositional(t.io, data, offset);
+        }
+    };
+    var probe: Probe = .{ .threaded = .init(t.allocator, .{}) };
+    defer probe.threaded.deinit();
+    var io = probe.threaded.io();
+    var ops = io.vtable.*;
+    ops.fileReadPositional = Probe.read;
+    io.vtable = &ops;
+    const bundle = try sig.exportBundle(t.allocator, a, io, tmp.dir, .{ .scope = .all });
+    try t.expectEqual(1, probe.starts);
+    try t.expectEqual(1, bundle.skipped_corrupt);
+    try t.expectEqual(1, bundle.explicit_records.len);
+    try t.expectEqualStrings("fb-only", bundle.explicit_records[0].payload.id());
 }
 
 test "signals: lock-free mine and exportBundle succeed while live Store.create holds exclusive session.jsonl lock" {
@@ -1346,7 +1410,7 @@ test "signals: 200-segment cap, out-of-window fork ancestor dedup, and 1 MiB who
         try t.expectEqual(@as(usize, 197), bundle.episodes.len);
         try t.expectEqual(@as(?i64, 9000), bundle.coverage_start_ms);
         try t.expectEqual(@as(?i64, 208_000), bundle.coverage_end_ms);
-        try t.expect(bundle.jsonl.len <= sig.max_export_bytes);
+        try t.expect(bundle.jsonl.len + 512 <= sig.max_export_bytes);
     }
 
     // Part 2: 5 implicit sessions totaling > 1 MiB JSONL -> whole-segment truncation strictly under 1 MiB.
@@ -1381,7 +1445,7 @@ test "signals: 200-segment cap, out-of-window fork ancestor dedup, and 1 MiB who
 
         const bundle = try sig.exportBundle(t.allocator, a, t.io, tmp.dir, .{ .scope = .{ .stem = &proj_b } });
         try t.expect(bundle.truncated);
-        try t.expect(bundle.jsonl.len <= sig.max_export_bytes);
+        try t.expect(bundle.jsonl.len + 512 <= sig.max_export_bytes);
         try t.expect(bundle.included_segments >= 1 and bundle.included_segments < 5);
         try t.expectEqual(@as(usize, 5) - bundle.included_segments, bundle.omitted_segments);
         try t.expectEqual(bundle.included_segments * eps_per_session, bundle.episodes.len);
@@ -1547,6 +1611,14 @@ test "signals: empty data root, bash_handover origin attribution, derived signal
     try t.expectEqual(@as(u32, 1), e.derived.context_edit_rejected_hint_count);
     try t.expect(!e.derived.low_friction_episode);
 
+    // An open rating before the export window still contributes to the episode.
+    _ = try fb.appendFeedback(t.allocator, t.io, tmp.dir, &proj_a, .{
+        .id = "fb-old",
+        .ts_ms = 4900,
+        .rating = .down,
+        .target = .{ .type = .episode, .project_key = &proj_a, .session_id = "sess-ho", .start_node = 4, .end_node = 11 },
+    });
+
     // exportBundle with open_only = true exports only fb-open in explicit_records, while preserving closed fb-closed's acceptance on the episode!
     const bundle = try sig.exportBundle(t.allocator, a, t.io, tmp.dir, .{
         .scope = .{ .stem = &proj_a },
@@ -1557,6 +1629,7 @@ test "signals: empty data root, bash_handover origin attribution, derived signal
     try t.expectEqualStrings("fb-open", bundle.explicit_records[0].payload.id());
     try t.expectEqual(@as(usize, 1), bundle.episodes.len);
     try t.expectEqual(ep.AcceptanceState.accepted, bundle.episodes[0].outcome.acceptance);
+    try t.expectEqual(1, bundle.episodes[0].outcome.ratings.down);
 }
 
 test "secret-bearing IDs stay distinct and join across explicit, implicit and mine exports" {

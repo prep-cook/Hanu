@@ -97,66 +97,40 @@ fn createPrivateDirIfMissing(io: Io, parent: Io.Dir, name: []const u8) !Io.Dir {
     return dir;
 }
 
-fn openPrivateRead(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
-    const flags: posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
-    const fd = posix.openat(dir.handle, name, flags, 0) catch |err| switch (err) {
-        error.FileNotFound, error.NameTooLong, error.AccessDenied, error.PermissionDenied => return err,
-        error.SymLinkLoop, error.IsDir, error.NotDir => return error.UnsafeFile,
-        else => return error.OpenFailed,
-    };
-    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    errdefer file.close(io);
-    try verifyFileFd(io, file, owner.stat(file.handle));
-    return file;
-}
-
-fn createExclusivePrivateRw(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
+fn openPrivateFd(io: Io, dir: Io.Dir, name: []const u8, mode: enum { read, write, create }) !Io.File {
+    const create = mode == .create;
     const flags: posix.O = .{
-        .ACCMODE = .RDWR,
-        .CREAT = true,
-        .EXCL = true,
+        .ACCMODE = if (mode == .read) .RDONLY else .RDWR,
+        .CREAT = create,
+        .EXCL = create,
         .NOFOLLOW = true,
+        .NONBLOCK = !create,
         .CLOEXEC = true,
     };
-    const fd = posix.openat(dir.handle, name, flags, owner.private_file.toMode()) catch |err| switch (err) {
-        error.PathAlreadyExists, error.NameTooLong, error.AccessDenied, error.PermissionDenied => return err,
+    const fd = posix.openat(dir.handle, name, flags, if (create) owner.private_file.toMode() else 0) catch |err| switch (err) {
+        error.FileNotFound => return if (create) error.OpenFailed else err,
+        error.PathAlreadyExists => return if (create) err else error.OpenFailed,
+        error.NameTooLong, error.AccessDenied, error.PermissionDenied => return err,
         error.SymLinkLoop, error.IsDir, error.NotDir => return error.UnsafeFile,
         else => return error.OpenFailed,
     };
-    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = mode == .read } };
     errdefer file.close(io);
-    try verifyFileFd(io, file, owner.stat(file.handle));
+    try verifyFileFd(io, file, owner.stat(fd));
+    if (create) try owner.syncDir(dir);
     return file;
 }
 
-fn openOrCreatePrivateRw(io: Io, dir: Io.Dir, name: []const u8, created: *bool) !Io.File {
-    var attempts: usize = 0;
-    while (attempts < 2) : (attempts += 1) {
-        if (createExclusivePrivateRw(io, dir, name)) |file| {
-            created.* = true;
-            return file;
-        } else |err| switch (err) {
-            error.PathAlreadyExists => {
-                created.* = false;
-                const flags: posix.O = .{
-                    .ACCMODE = .RDWR,
-                    .NOFOLLOW = true,
-                    .NONBLOCK = true,
-                    .CLOEXEC = true,
-                };
-                const fd = posix.openat(dir.handle, name, flags, 0) catch |oerr| switch (oerr) {
-                    error.FileNotFound => continue,
-                    error.NameTooLong, error.AccessDenied, error.PermissionDenied => return oerr,
-                    error.SymLinkLoop, error.IsDir, error.NotDir => return error.UnsafeFile,
-                    else => return error.OpenFailed,
-                };
-                const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-                errdefer file.close(io);
-                try verifyFileFd(io, file, owner.stat(file.handle));
-                return file;
+/// Retry once if rotation wins the race between exclusive creation and open.
+fn openForAppend(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
+    for (0..2) |_| {
+        return openPrivateFd(io, dir, name, .create) catch |err| switch (err) {
+            error.PathAlreadyExists => openPrivateFd(io, dir, name, .write) catch |open_err| switch (open_err) {
+                error.FileNotFound => continue,
+                else => return open_err,
             },
             else => return err,
-        }
+        };
     }
     return error.OpenFailed;
 }
@@ -265,6 +239,38 @@ fn writeRecordLine(io: Io, file: Io.File, line: []const u8, offset: u64) !void {
     try file.sync(io);
 }
 
+/// Only a torn EOF may be repaired on the active log. Rotated logs are
+/// immutable: salvage later IDs after a corrupt record, but never repair them.
+fn scanForAppend(gpa: A, io: Io, file: Io.File, kind: enum { active, rotated }, payload: uf.Payload, duplicate: *?Receipt) !u64 {
+    var lines: journal.Lines = .{ .file = file };
+    defer lines.scratch.deinit(gpa);
+    var rec = std.heap.ArenaAllocator.init(gpa);
+    defer rec.deinit();
+    var good: u64 = 0;
+    while (true) {
+        _ = rec.reset(.retain_capacity);
+        const raw = lines.next(gpa, io) catch |err| switch (err) {
+            error.RecordTooLarge => {
+                if (!try lines.skip(io)) break;
+                if (kind == .active) return error.CorruptFeedbackLog;
+                continue;
+            },
+            else => return err,
+        } orelse break;
+        const env = uf.Envelope.decode(rec.allocator(), raw) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (kind == .active) return error.CorruptFeedbackLog;
+            continue;
+        };
+        good += raw.len + 1;
+        if (!mem.eql(u8, env.payload.id(), payload.id())) continue;
+        if (!uf.eqlPayload(env.payload, payload)) return error.ConflictingSubmissionId;
+        // Keep only the original scalar receipt across scratch resets.
+        if (duplicate.* == null) duplicate.* = receiptFor(env.payload, true);
+    }
+    return good;
+}
+
 fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: uf.Payload, max_seg_bytes: u64) !Receipt {
     if (!validStem(stem)) return error.InvalidStem;
     var ar = std.heap.ArenaAllocator.init(gpa);
@@ -278,10 +284,8 @@ fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: u
     defer fb_dir.close(io);
 
     const lock_name = try std.fmt.allocPrint(tmp, "{s}.lock", .{stem});
-    var lock_created = false;
-    const lock_file = try openOrCreatePrivateRw(io, fb_dir, lock_name, &lock_created);
+    const lock_file = try openForAppend(io, fb_dir, lock_name);
     defer lock_file.close(io);
-    if (lock_created) try owner.syncDir(fb_dir);
 
     try lock_file.lock(io, .exclusive);
     defer lock_file.unlock(io);
@@ -289,68 +293,19 @@ fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: u
     try verifyFileFd(io, lock_file, owner.stat(lock_file.handle));
 
     const segments = try listSegmentsForStem(tmp, io, fb_dir, stem);
-    var max_seq: u64 = 0;
-    for (segments) |seg| {
-        if (seg.seq) |s| max_seq = @max(max_seq, s);
-    }
-
     const active_name = try std.fmt.allocPrint(tmp, "{s}.jsonl", .{stem});
-    var active_created = false;
-    var active_file = try openOrCreatePrivateRw(io, fb_dir, active_name, &active_created);
+    var active_file = try openForAppend(io, fb_dir, active_name);
     var active_open = true;
     defer if (active_open) active_file.close(io);
-    if (active_created) try owner.syncDir(fb_dir);
 
-    // 1. Scan active segment: detect interior corruption, torn EOF tail, and active dedup/conflict.
-    var good: u64 = 0;
-    var dup_match: ?uf.Payload = null;
-    {
-        var lines: journal.Lines = .{ .file = active_file };
-        defer lines.scratch.deinit(tmp);
-        while (true) {
-            const raw = lines.next(tmp, io) catch |err| switch (err) {
-                error.RecordTooLarge => {
-                    if (try lines.skip(io)) return error.CorruptFeedbackLog;
-                    break;
-                },
-                else => return err,
-            } orelse break;
-            const env = uf.Envelope.decode(tmp, raw) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                return error.CorruptFeedbackLog;
-            };
-            if (mem.eql(u8, env.payload.id(), payload.id())) {
-                if (!uf.eqlPayload(env.payload, payload)) return error.ConflictingSubmissionId;
-                if (dup_match == null) dup_match = env.payload;
-            }
-            good += raw.len + 1;
-        }
-    }
-
-    // 2. Scan rotated segments of `<stem>` for idempotency / conflicting ID reuse.
+    var duplicate: ?Receipt = null;
+    var good = try scanForAppend(gpa, io, active_file, .active, payload, &duplicate);
+    var max_seq: u64 = 0;
     for (segments) |seg| {
-        if (seg.seq == null) continue;
-        const rot = try openPrivateRead(io, fb_dir, seg.name);
+        max_seq = @max(max_seq, seg.seq orelse continue);
+        const rot = try openPrivateFd(io, fb_dir, seg.name, .read);
         defer rot.close(io);
-        var lines: journal.Lines = .{ .file = rot };
-        defer lines.scratch.deinit(tmp);
-        while (true) {
-            const raw = lines.next(tmp, io) catch |err| switch (err) {
-                error.RecordTooLarge => {
-                    if (!try lines.skip(io)) break;
-                    continue;
-                },
-                else => return err,
-            } orelse break;
-            const env = uf.Envelope.decode(tmp, raw) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                continue;
-            };
-            if (mem.eql(u8, env.payload.id(), payload.id())) {
-                if (!uf.eqlPayload(env.payload, payload)) return error.ConflictingSubmissionId;
-                if (dup_match == null) dup_match = env.payload;
-            }
-        }
+        _ = try scanForAppend(gpa, io, rot, .rotated, payload, &duplicate);
     }
 
     // Repair torn EOF tail on the active segment under lock before returning or appending.
@@ -360,11 +315,9 @@ fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: u
         try active_file.sync(io);
     }
 
-    if (dup_match) |existing| {
-        return receiptFor(existing, true);
-    }
+    if (duplicate) |receipt| return receipt;
 
-    // 3. Rotate active segment when `good > 0` and adding this record would exceed `max_seg_bytes`.
+    // Rotate active segment when `good > 0` and adding this record would exceed `max_seg_bytes`.
     if (good > 0 and good + line.len + 1 > max_seg_bytes) {
         const next_seq = max_seq + 1;
         const rotated_name = try std.fmt.allocPrint(tmp, "{s}.{d:0>6}.jsonl", .{ stem, next_seq });
@@ -378,13 +331,12 @@ fn appendPayload(gpa: A, io: Io, data_root: Io.Dir, stem: []const u8, payload: u
         try owner.syncDir(fb_dir);
         active_file.close(io);
         active_open = false;
-        active_file = try createExclusivePrivateRw(io, fb_dir, active_name);
+        active_file = try openPrivateFd(io, fb_dir, active_name, .create);
         active_open = true;
-        try owner.syncDir(fb_dir);
         good = 0;
     }
 
-    // 4. Append `line + "\n"` and sync; roll back on write/sync failure so `saved` is reported only post-sync.
+    // Append `line + "\n"` and sync; roll back on write/sync failure so `saved` is reported only post-sync.
     writeRecordLine(io, active_file, line, good) catch |err| {
         active_file.setLength(io, good) catch {};
         active_file.sync(io) catch {};
@@ -420,7 +372,7 @@ pub fn ensureRoute(gpa: A, io: Io, data_root: Io.Dir, descriptor: uf.RouteDescri
     const route_dir = try createPrivateDirIfMissing(io, models_dir, descriptor.route_key);
     defer route_dir.close(io);
 
-    if (openPrivateRead(io, route_dir, "route.json")) |existing| {
+    if (openPrivateFd(io, route_dir, "route.json", .read)) |existing| {
         existing.close(io);
         return;
     } else |err| switch (err) {
@@ -432,7 +384,7 @@ pub fn ensureRoute(gpa: A, io: Io, data_root: Io.Dir, descriptor: uf.RouteDescri
     if (bytes.len > max_route_bytes) return error.RecordTooLarge;
     fs.create(io, route_dir, "route.json", bytes) catch |err| switch (err) {
         error.PathAlreadyExists => {
-            const winner = try openPrivateRead(io, route_dir, "route.json");
+            const winner = try openPrivateFd(io, route_dir, "route.json", .read);
             winner.close(io);
             return;
         },
@@ -454,7 +406,7 @@ pub fn readRoute(a: A, io: Io, data_root: Io.Dir, route_key: []const u8) !?uf.Ro
         else => return err,
     };
     defer route_dir.close(io);
-    const file = openPrivateRead(io, route_dir, "route.json") catch |err| switch (err) {
+    const file = openPrivateFd(io, route_dir, "route.json", .read) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -480,6 +432,11 @@ pub const QueryOptions = struct {
     scope: Scope,
     since_ms: ?i64 = null,
     open_only: bool = false,
+
+    fn includes(opts: QueryOptions, fe: uf.FoldedEntry) bool {
+        if (opts.since_ms) |since| if (fe.feedback.ts_ms < since) return false;
+        return !opts.open_only or fe.isOpen();
+    }
 };
 
 /// Resolve a CLI target from a read-only inventory snapshot. Prefer the selected
@@ -597,6 +554,24 @@ const CachedSession = struct {
     nodes: std.AutoHashMapUnmanaged(u64, *const m.EventNode) = .empty,
 };
 
+pub const RouteCache = struct {
+    a: A,
+    io: Io,
+    data_root: Io.Dir,
+    map: std.StringHashMapUnmanaged(?uf.RouteDescriptor) = .empty,
+
+    pub fn get(rc: *RouteCache, route_key: []const u8) !?uf.RouteDescriptor {
+        if (!validRouteKey(route_key)) return null;
+        if (rc.map.get(route_key)) |hit| return hit;
+        const desc = readRoute(rc.a, rc.io, rc.data_root, route_key) catch |err| switch (err) {
+            error.InvalidRouteDescriptor, error.UnsupportedSchemaVersion => null,
+            else => return err,
+        };
+        try rc.map.put(rc.a, try rc.a.dupe(u8, route_key), desc);
+        return desc;
+    }
+};
+
 const SessionCache = struct {
     a: A,
     io: Io,
@@ -604,7 +579,7 @@ const SessionCache = struct {
     sessions_dir: ?Io.Dir = null,
     sessions_checked: bool = false,
     map: std.StringHashMapUnmanaged(CachedSession) = .empty,
-    routes: std.StringHashMapUnmanaged(?uf.RouteDescriptor) = .empty,
+    routes: *RouteCache,
 
     fn deinit(sc: *SessionCache) void {
         if (sc.sessions_dir) |d| d.close(sc.io);
@@ -648,17 +623,6 @@ const SessionCache = struct {
         const gop = try sc.map.getOrPut(sc.a, cache_key);
         gop.value_ptr.* = entry;
         return gop.value_ptr;
-    }
-
-    fn getRoute(sc: *SessionCache, route_key: []const u8) !?uf.RouteDescriptor {
-        if (!validRouteKey(route_key)) return null;
-        if (sc.routes.get(route_key)) |hit| return hit;
-        const desc = readRoute(sc.a, sc.io, sc.data_root, route_key) catch |err| switch (err) {
-            error.InvalidRouteDescriptor, error.UnsupportedSchemaVersion => null,
-            else => return err,
-        };
-        try sc.routes.put(sc.a, try sc.a.dupe(u8, route_key), desc);
-        return desc;
     }
 };
 
@@ -781,7 +745,7 @@ fn resolveEvidence(tmp: A, sc: *SessionCache, stem: []const u8, entry: uf.Folded
     }
 
     if (prov.route_key) |rk| {
-        prov.route = try sc.getRoute(rk);
+        prov.route = try sc.routes.get(rk);
     }
 
     return .{ .binding = .bound, .provenance = prov };
@@ -791,50 +755,32 @@ fn dupeOptStr(a: A, s: ?[]const u8) !?[]const u8 {
     return if (s) |v| try a.dupe(u8, v) else null;
 }
 
-fn dupeObserved(a: A, obs: ?uf.Observed) !?uf.Observed {
-    const o = obs orelse return null;
-    return .{
-        .head = o.head,
-        .branch = try dupeOptStr(a, o.branch),
-    };
-}
-
 fn dupeFeedbackRecord(a: A, fb: uf.FeedbackRecord) !uf.FeedbackRecord {
-    return .{
-        .id = try a.dupe(u8, fb.id),
-        .ts_ms = fb.ts_ms,
-        .source = fb.source,
-        .rating = fb.rating,
-        .kind = fb.kind,
-        .note = try dupeOptStr(a, fb.note),
-        .acceptance = fb.acceptance,
-        .target = try fb.target.clone(a),
-        .observed = try dupeObserved(a, fb.observed),
-        .binding = fb.binding,
-    };
+    var out = fb;
+    out.id = try a.dupe(u8, fb.id);
+    out.note = try dupeOptStr(a, fb.note);
+    out.target = try fb.target.clone(a);
+    if (out.observed) |*obs| obs.branch = try dupeOptStr(a, obs.branch);
+    return out;
 }
 
 fn dupeBindRecord(a: A, b: uf.BindRecord) !uf.BindRecord {
-    return .{
-        .id = try a.dupe(u8, b.id),
-        .fb_id = try a.dupe(u8, b.fb_id),
-        .ts_ms = b.ts_ms,
-        .status = b.status,
-        .target = if (b.target) |t| try t.clone(a) else null,
-        .reason = try dupeOptStr(a, b.reason),
-    };
+    var out = b;
+    out.id = try a.dupe(u8, b.id);
+    out.fb_id = try a.dupe(u8, b.fb_id);
+    if (b.target) |target| out.target = try target.clone(a);
+    out.reason = try dupeOptStr(a, b.reason);
+    return out;
 }
 
 fn dupeResolutionRecord(a: A, r: uf.ResolutionRecord) !uf.ResolutionRecord {
-    return .{
-        .id = try a.dupe(u8, r.id),
-        .fb_id = try a.dupe(u8, r.fb_id),
-        .ts_ms = r.ts_ms,
-        .status = r.status,
-        .proposal_id = try dupeOptStr(a, r.proposal_id),
-        .ref = try dupeOptStr(a, r.ref),
-        .note = try dupeOptStr(a, r.note),
-    };
+    var out = r;
+    out.id = try a.dupe(u8, r.id);
+    out.fb_id = try a.dupe(u8, r.fb_id);
+    out.proposal_id = try dupeOptStr(a, r.proposal_id);
+    out.ref = try dupeOptStr(a, r.ref);
+    out.note = try dupeOptStr(a, r.note);
+    return out;
 }
 
 fn dupePayload(a: A, p: uf.Payload) !uf.Payload {
@@ -857,35 +803,28 @@ pub fn dupeRouteDescriptor(a: A, d: uf.RouteDescriptor) !uf.RouteDescriptor {
 }
 
 fn dupeProvenance(a: A, p: Provenance) !Provenance {
-    return .{
-        .model = try dupeOptStr(a, p.model),
-        .route_key = try dupeOptStr(a, p.route_key),
-        .served_model = try dupeOptStr(a, p.served_model),
-        .system_fingerprint = try dupeOptStr(a, p.system_fingerprint),
-        .effective_prompt_hash = try dupeOptStr(a, p.effective_prompt_hash),
-        .profile_hash = try dupeOptStr(a, p.profile_hash),
-        .run_purpose = p.run_purpose,
-        .effort = p.effort,
-        .mixed_models = p.mixed_models,
-        .route = if (p.route) |r| try dupeRouteDescriptor(a, r) else null,
-    };
+    var out = p;
+    out.model = try dupeOptStr(a, p.model);
+    out.route_key = try dupeOptStr(a, p.route_key);
+    out.served_model = try dupeOptStr(a, p.served_model);
+    out.system_fingerprint = try dupeOptStr(a, p.system_fingerprint);
+    out.effective_prompt_hash = try dupeOptStr(a, p.effective_prompt_hash);
+    out.profile_hash = try dupeOptStr(a, p.profile_hash);
+    if (p.route) |r| out.route = try dupeRouteDescriptor(a, r);
+    return out;
 }
 
 fn dupeEntryView(a: A, v: EntryView) !EntryView {
+    var out = v;
+    out.stem = try a.dupe(u8, v.stem);
+    out.provenance = try dupeProvenance(a, v.provenance);
+    out.folded.feedback = try dupeFeedbackRecord(a, v.folded.feedback);
+    out.folded.target = try v.folded.target.clone(a);
+    if (v.folded.latest_bind) |b| out.folded.latest_bind = try dupeBindRecord(a, b);
     const res = try a.alloc(uf.ResolutionRecord, v.folded.resolutions.len);
     for (v.folded.resolutions, res) |src, *dst| dst.* = try dupeResolutionRecord(a, src);
-    return .{
-        .stem = try a.dupe(u8, v.stem),
-        .folded = .{
-            .feedback = try dupeFeedbackRecord(a, v.folded.feedback),
-            .binding = v.folded.binding,
-            .target = try v.folded.target.clone(a),
-            .latest_bind = if (v.folded.latest_bind) |b| try dupeBindRecord(a, b) else null,
-            .resolutions = res,
-        },
-        .binding = v.binding,
-        .provenance = try dupeProvenance(a, v.provenance),
-    };
+    out.folded.resolutions = res;
+    return out;
 }
 
 const LoadedSegment = struct {
@@ -896,14 +835,13 @@ const LoadedSegment = struct {
 };
 
 const LoadedStem = struct {
-    stem: []const u8,
     segments: []const LoadedSegment,
     folded: []const uf.FoldedEntry,
     skipped_corrupt: usize,
 };
 
 fn readSegmentFile(a: A, io: Io, fb_dir: Io.Dir, stem: []const u8, seg: SegmentInfo, skipped_corrupt: *usize) !LoadedSegment {
-    const file = try openPrivateRead(io, fb_dir, seg.name);
+    const file = try openPrivateFd(io, fb_dir, seg.name, .read);
     defer file.close(io);
     const fst = try file.stat(io);
     var payloads: std.ArrayList(uf.Payload) = .empty;
@@ -948,7 +886,6 @@ fn loadStem(a: A, io: Io, fb_dir: Io.Dir, stem: []const u8) !LoadedStem {
         try loaded.append(a, seg);
     }
     return .{
-        .stem = stem,
         .segments = loaded.items,
         .folded = try folder.finish(a),
         .skipped_corrupt = skipped,
@@ -973,52 +910,75 @@ fn resolveScopeStems(a: A, io: Io, fb_dir: Io.Dir, scope: Scope) ![]const []cons
     };
 }
 
-/// Lock-free read-only query across rotated + active segments of the requested scope.
-/// Returned entries live in `arena`; temporary buffers use `gpa`.
-pub fn query(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: QueryOptions) !QueryResult {
-    switch (opts.scope) {
-        .stem => |s| if (!validStem(s)) return error.InvalidStem,
-        .all => {},
-    }
-    const fb_dir = openPrivateDir(io, data_root, "feedback") catch |err| switch (err) {
-        error.FileNotFound => return .{ .entries = &.{} },
+/// One lock-free read of the requested logs. The sorted entries and original
+/// append-order segments borrow the same decoded payloads in `tmp`.
+pub const ExplicitSnapshot = struct {
+    result: QueryResult = .{ .entries = &.{} },
+    segments: []const LoadedSegment = &.{},
+};
+
+pub const ExportKeys = struct {
+    redactor: *Redactor,
+    env: ?*const std.process.Environ.Map,
+};
+
+pub fn loadExplicit(tmp: A, routes: *RouteCache, opts: QueryOptions, keys: ?ExportKeys) !ExplicitSnapshot {
+    if (opts.scope == .stem and !validStem(opts.scope.stem)) return error.InvalidStem;
+    const io = routes.io;
+    const fb_dir = openPrivateDir(io, routes.data_root, "feedback") catch |err| switch (err) {
+        error.FileNotFound => return .{},
         else => return err,
     };
     defer fb_dir.close(io);
 
+    var sc: SessionCache = .{ .a = tmp, .io = io, .data_root = routes.data_root, .routes = routes };
+    defer sc.deinit();
+    var out: std.ArrayList(EntryView) = .empty;
+    var segments: std.ArrayList(LoadedSegment) = .empty;
+    var skipped: usize = 0;
+    for (try resolveScopeStems(tmp, io, fb_dir, opts.scope)) |stem| {
+        const loaded = try loadStem(tmp, io, fb_dir, stem);
+        skipped += loaded.skipped_corrupt;
+        if (keys != null) try segments.appendSlice(tmp, loaded.segments);
+        for (loaded.folded) |fe| {
+            if (!opts.includes(fe)) continue;
+            // Even pending/unbound records may name a session with private keys.
+            if (keys != null and fe.binding != .bound) {
+                if (fe.target.session_id) |sid| {
+                    const pkey = fe.target.project_key orelse (if (validProjectKey(stem)) stem else null);
+                    if (pkey) |pk| _ = try sc.get(pk, sid);
+                }
+            }
+            const ev = try resolveEvidence(tmp, &sc, stem, fe);
+            try out.append(tmp, .{ .stem = stem, .folded = fe, .binding = ev.binding, .provenance = ev.provenance });
+        }
+    }
+    if (keys) |k| {
+        var it = sc.map.valueIterator();
+        while (it.next()) |cached| {
+            if (cached.salvage.root()) |root| {
+                for (root.key_names) |name| try k.redactor.addKey(name, k.env);
+            }
+            if (cached.salvage.meta) |meta| {
+                for (meta.private_env) |name| try k.redactor.addKey(name, k.env);
+            }
+        }
+    }
+    mem.sort(EntryView, out.items, {}, entryNewer);
+    return .{ .result = .{ .entries = out.items, .skipped_corrupt = skipped }, .segments = segments.items };
+}
+
+/// Lock-free read-only query across rotated + active segments of the requested scope.
+/// Returned entries live in `arena`; temporary buffers use `gpa`.
+pub fn query(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: QueryOptions) !QueryResult {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const tmp = scratch.allocator();
-
-    const stems = try resolveScopeStems(tmp, io, fb_dir, opts.scope);
-    var sc: SessionCache = .{ .a = tmp, .io = io, .data_root = data_root };
-    defer sc.deinit();
-
-    var out: std.ArrayList(EntryView) = .empty;
-    var skipped: usize = 0;
-
-    for (stems) |stem| {
-        const loaded = try loadStem(tmp, io, fb_dir, stem);
-        skipped += loaded.skipped_corrupt;
-        for (loaded.folded) |fe| {
-            if (opts.since_ms) |since| if (fe.feedback.ts_ms < since) continue;
-            if (opts.open_only and !fe.isOpen()) continue;
-            const ev = try resolveEvidence(tmp, &sc, stem, fe);
-            const view: EntryView = .{
-                .stem = stem,
-                .folded = fe,
-                .binding = ev.binding,
-                .provenance = ev.provenance,
-            };
-            try out.append(arena, try dupeEntryView(arena, view));
-        }
-    }
-
-    mem.sort(EntryView, out.items, {}, entryNewer);
-    return .{
-        .entries = out.items,
-        .skipped_corrupt = skipped,
-    };
+    var routes: RouteCache = .{ .a = tmp, .io = io, .data_root = data_root };
+    const res = (try loadExplicit(tmp, &routes, opts, null)).result;
+    const entries = try arena.alloc(EntryView, res.entries.len);
+    for (res.entries, entries) |v, *dst| dst.* = try dupeEntryView(arena, v);
+    return .{ .entries = entries, .skipped_corrupt = res.skipped_corrupt };
 }
 
 /// Build the search order for `show` / `findStem`: `project_key` (if valid) -> `_global` -> remaining stems.
@@ -1057,7 +1017,8 @@ pub fn show(gpa: A, arena: A, io: Io, data_root: Io.Dir, project_key: ?[]const u
     defer scratch.deinit();
     const tmp = scratch.allocator();
 
-    var sc: SessionCache = .{ .a = tmp, .io = io, .data_root = data_root };
+    var routes: RouteCache = .{ .a = tmp, .io = io, .data_root = data_root };
+    var sc: SessionCache = .{ .a = tmp, .io = io, .data_root = data_root, .routes = &routes };
     defer sc.deinit();
 
     var skipped: usize = 0;
@@ -1136,17 +1097,7 @@ pub const ExportRecord = struct {
     open: ?bool = null,
     provenance: ?Provenance = null,
 
-    pub fn jsonStringify(r: ExportRecord, j: *std.json.Stringify) !void {
-        try j.beginObject();
-        inline for (@typeInfo(ExportRecord).@"struct".field_names) |name| {
-            const field = @field(r, name);
-            if (@typeInfo(@TypeOf(field)) != .optional or field != null) {
-                try j.objectField(name);
-                try j.write(field);
-            }
-        }
-        try j.endObject();
-    }
+    pub const jsonStringify = uf.writeNonNullFields;
 };
 
 pub const ExportResult = struct {
@@ -1428,163 +1379,99 @@ pub const ExportSegment = struct {
     }
 };
 
-pub const ExplicitSegments = struct {
-    segments: []ExportSegment,
-    skipped_corrupt: usize = 0,
-};
-
 pub fn dupeExportRecord(a: A, r: ExportRecord) !ExportRecord {
-    return .{
-        .v = r.v,
-        .stem = try a.dupe(u8, r.stem),
-        .payload = try dupePayload(a, r.payload),
-        .effective_binding = r.effective_binding,
-        .effective_status = r.effective_status,
-        .open = r.open,
-        .provenance = if (r.provenance) |p| try dupeProvenance(a, p) else null,
-    };
+    var out = r;
+    out.stem = try a.dupe(u8, r.stem);
+    out.payload = try dupePayload(a, r.payload);
+    if (r.provenance) |prov| out.provenance = try dupeProvenance(a, prov);
+    return out;
 }
 
-/// Collect and render redacted explicit feedback segments into `tmp` using the caller's
-/// `redactor` (augmenting it with `key_names`/`private_env` from every peeked session and
-/// finalizing it before rendering). Shared by `exportExplicit` and `signals.exportBundle`.
-pub fn collectExplicitSegments(tmp: A, io: Io, data_root: Io.Dir, opts: ExportOptions, redactor: *Redactor) !ExplicitSegments {
-    switch (opts.scope) {
-        .stem => |s| if (!validStem(s)) return error.InvalidStem,
-        .all => {},
-    }
-    const fb_dir = openPrivateDir(io, data_root, "feedback") catch |err| switch (err) {
-        error.FileNotFound => {
-            redactor.finalize();
-            return .{ .segments = &.{} };
-        },
-        else => return err,
-    };
-    defer fb_dir.close(io);
-
-    const stems = try resolveScopeStems(tmp, io, fb_dir, opts.scope);
-    var sc: SessionCache = .{ .a = tmp, .io = io, .data_root = data_root };
-    defer sc.deinit();
-
-    const FoldedMeta = struct {
-        included: bool,
-        binding: uf.BindState,
-        status: ?uf.ResolutionStatus,
-        open: bool,
-        provenance: Provenance,
-    };
-
-    var loaded_stems: std.ArrayList(LoadedStem) = .empty;
-    var stem_maps: std.ArrayList(std.StringHashMapUnmanaged(FoldedMeta)) = .empty;
-    var skipped: usize = 0;
-
-    for (stems) |stem| {
-        const loaded = try loadStem(tmp, io, fb_dir, stem);
-        skipped += loaded.skipped_corrupt;
-        var map: std.StringHashMapUnmanaged(FoldedMeta) = .empty;
-        for (loaded.folded) |fe| {
-            var included = true;
-            if (opts.since_ms) |since| if (fe.feedback.ts_ms < since) {
-                included = false;
-            };
-            if (opts.open_only and !fe.isOpen()) included = false;
-            const ev = if (included) blk: {
-                // Also harvest session private_env/key_names for pending/unbound records that name a session.
-                if (fe.binding != .bound) {
-                    if (fe.target.session_id) |sid| {
-                        const pkey = fe.target.project_key orelse (if (validProjectKey(stem)) stem else null);
-                        if (pkey) |pk| _ = try sc.get(pk, sid);
-                    }
-                }
-                break :blk try resolveEvidence(tmp, &sc, stem, fe);
-            } else EvidenceOutcome{ .binding = fe.binding };
-            try map.put(tmp, fe.feedback.id, .{
-                .included = included,
-                .binding = ev.binding,
-                .status = fe.status(),
-                .open = fe.isOpen(),
-                .provenance = ev.provenance,
-            });
-        }
-        try loaded_stems.append(tmp, loaded);
-        try stem_maps.append(tmp, map);
-    }
-
-    // Collect `key_names` and `private_env` from every peeked session for redaction.
-    var sess_it = sc.map.valueIterator();
-    while (sess_it.next()) |cached| {
-        if (cached.salvage.root()) |root| {
-            for (root.key_names) |name| try redactor.addKey(name, opts.secrets.env);
-        }
-        if (cached.salvage.meta) |meta| {
-            for (meta.private_env) |name| try redactor.addKey(name, opts.secrets.env);
-        }
-    }
+/// Apply export-only filters after session joining. Feedback IDs are local to a
+/// stem. Finalize only once both explicit and implicit redaction keys are known.
+pub fn renderExplicit(tmp: A, snapshot: ExplicitSnapshot, opts: QueryOptions, redactor: *Redactor) ![]ExportSegment {
     redactor.finalize();
-
-    // Render redacted JSONL per segment.
+    const Index = std.StringHashMapUnmanaged(*const EntryView);
+    var by_stem: std.StringHashMapUnmanaged(Index) = .empty;
+    for (snapshot.result.entries) |*view| {
+        if (!opts.includes(view.folded)) continue;
+        const gop = try by_stem.getOrPut(tmp, view.stem);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.put(tmp, view.folded.feedback.id, view);
+    }
     var segs: std.ArrayList(ExportSegment) = .empty;
-    for (loaded_stems.items, stem_maps.items) |loaded, *map| {
-        for (loaded.segments) |seg| {
-            var recs: std.ArrayList(ExportRecord) = .empty;
-            var buf: Io.Writer.Allocating = .init(tmp);
-            var min_ts: i64 = std.math.maxInt(i64);
-            var max_ts: i64 = std.math.minInt(i64);
+    for (snapshot.segments) |seg| {
+        const map = by_stem.getPtr(seg.stem);
+        var recs: std.ArrayList(ExportRecord) = .empty;
+        var buf: Io.Writer.Allocating = .init(tmp);
+        var min_ts: i64 = std.math.maxInt(i64);
+        var max_ts: i64 = std.math.minInt(i64);
 
-            for (seg.payloads) |payload| {
-                const fb_id = switch (payload) {
-                    .feedback => |fb| fb.id,
-                    .bind => |b| b.fb_id,
-                    .resolution => |r| r.fb_id,
-                };
-                const meta = map.get(fb_id);
+        for (seg.payloads) |payload| {
+            const fb_id = switch (payload) {
+                .feedback => |fb| fb.id,
+                .bind => |b| b.fb_id,
+                .resolution => |r| r.fb_id,
+            };
+            const meta = if (map) |ids| ids.get(fb_id) else null;
+            // Preserve orphan bind/resolution records only on unfiltered exports.
+            if (meta == null and (opts.since_ms != null or opts.open_only)) continue;
+
+            const redacted_payload = try redactor.redactPayload(tmp, payload);
+            var rec: ExportRecord = .{
+                .stem = seg.stem,
+                .payload = redacted_payload,
+            };
+            if (payload == .feedback) {
                 if (meta) |info| {
-                    if (!info.included) continue;
-                } else if (opts.since_ms != null or opts.open_only) {
-                    continue;
+                    rec.effective_binding = info.binding;
+                    rec.effective_status = info.folded.status();
+                    rec.open = info.folded.isOpen();
+                    const rp = try redactor.redactProvenance(tmp, info.provenance);
+                    if (!rp.isEmpty()) rec.provenance = rp;
                 }
-
-                const redacted_payload = try redactor.redactPayload(tmp, payload);
-                var rec: ExportRecord = .{
-                    .stem = loaded.stem,
-                    .payload = redacted_payload,
-                };
-                if (payload == .feedback) {
-                    if (meta) |info| {
-                        rec.effective_binding = info.binding;
-                        rec.effective_status = info.status;
-                        rec.open = info.open;
-                        const rp = try redactor.redactProvenance(tmp, info.provenance);
-                        if (!rp.isEmpty()) rec.provenance = rp;
-                    }
-                }
-
-                try std.json.Stringify.value(rec, .{}, &buf.writer);
-                try buf.writer.writeByte('\n');
-                try recs.append(tmp, rec);
-                const ts = payload.tsMs();
-                min_ts = @min(min_ts, ts);
-                max_ts = @max(max_ts, ts);
             }
 
-            if (recs.items.len == 0) continue;
-            try segs.append(tmp, .{
-                .stem = loaded.stem,
-                .seq = seg.seq,
-                .mtime_ns = seg.mtime_ns,
-                .min_ts_ms = min_ts,
-                .max_ts_ms = max_ts,
-                .records = recs.items,
-                .jsonl = buf.written(),
-            });
+            try std.json.Stringify.value(rec, .{}, &buf.writer);
+            try buf.writer.writeByte('\n');
+            try recs.append(tmp, rec);
+            const ts = payload.tsMs();
+            min_ts = @min(min_ts, ts);
+            max_ts = @max(max_ts, ts);
         }
+
+        if (recs.items.len == 0) continue;
+        try segs.append(tmp, .{
+            .stem = seg.stem,
+            .seq = seg.seq,
+            .mtime_ns = seg.mtime_ns,
+            .min_ts_ms = min_ts,
+            .max_ts_ms = max_ts,
+            .records = recs.items,
+            .jsonl = buf.written(),
+        });
+    }
+    return segs.items;
+}
+
+/// Reserve room for the CLI's export_meta line, including its newline.
+pub const ExportBudget = struct {
+    const body_limit = uf.max_export_bytes - 512;
+    segments: usize = 0,
+    bytes: usize = 0,
+
+    pub fn takeSegment(b: *ExportBudget, len: usize) bool {
+        if (b.segments >= uf.max_export_segments or !b.takeBytes(len)) return false;
+        b.segments += 1;
+        return true;
     }
 
-    return .{
-        .segments = segs.items,
-        .skipped_corrupt = skipped,
-    };
-}
+    pub fn takeBytes(b: *ExportBudget, len: usize) bool {
+        if (len > body_limit - b.bytes) return false;
+        b.bytes += len;
+        return true;
+    }
+};
 
 /// Lock-free explicit feedback export with redaction and whole-segment truncation.
 /// Enforces RFC v2 §8 bounds (`<= 200` newest segments, `<= 1 MiB` JSONL) and never reads `blobs/` or `credentials`.
@@ -1595,29 +1482,26 @@ pub fn exportExplicit(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: ExportO
 
     var redactor: Redactor = .{ .a = tmp };
     try redactor.addSecrets(opts.secrets);
-    const collected = try collectExplicitSegments(tmp, io, data_root, opts, &redactor);
-    const segs = collected.segments;
-    const skipped = collected.skipped_corrupt;
-
+    var routes: RouteCache = .{ .a = tmp, .io = io, .data_root = data_root };
+    const filter: QueryOptions = .{ .scope = opts.scope, .since_ms = opts.since_ms, .open_only = opts.open_only };
+    const snapshot = try loadExplicit(tmp, &routes, filter, .{ .redactor = &redactor, .env = opts.secrets.env });
+    const segs = try renderExplicit(tmp, snapshot, filter, &redactor);
     mem.sort(ExportSegment, segs, {}, ExportSegment.newestFirst);
 
-    // Whole-segment truncation: select contiguous newest prefix fitting <= 200 segments and <= 1 MiB.
-    var take: usize = 0;
-    var total_bytes: usize = 0;
+    var budget: ExportBudget = .{};
     var total_records: usize = 0;
     for (segs) |seg| {
-        if (take >= uf.max_export_segments or total_bytes + seg.jsonl.len > uf.max_export_bytes) break;
-        take += 1;
-        total_bytes += seg.jsonl.len;
+        if (!budget.takeSegment(seg.jsonl.len)) break;
         total_records += seg.records.len;
     }
 
+    const take = budget.segments;
     const truncated = take < segs.len;
     const omitted_segments = segs.len - take;
     var omitted_records: usize = 0;
     for (segs[take..]) |seg| omitted_records += seg.records.len;
 
-    const jsonl_out = try arena.alloc(u8, total_bytes);
+    const jsonl_out = try arena.alloc(u8, budget.bytes);
     const records_out = try arena.alloc(ExportRecord, total_records);
     var jsonl_pos: usize = 0;
     var rec_pos: usize = 0;
@@ -1649,7 +1533,7 @@ pub fn exportExplicit(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: ExportO
         .coverage_end_ms = cov_end,
         .omitted_segments = omitted_segments,
         .omitted_records = omitted_records,
-        .skipped_corrupt = skipped,
+        .skipped_corrupt = snapshot.result.skipped_corrupt,
     };
 }
 
@@ -1716,39 +1600,6 @@ pub fn renderExportMarkdown(w: *Io.Writer, res: ExportResult) !void {
     for (res.records) |rec| try renderExportRecordMarkdown(w, rec);
 }
 
-/// Atomically create a new `0600` export file without following symlinks or clobbering
-/// an existing entry, and verify the descriptor through `hanu_ownership`.
-pub fn writeExportFile(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
-    if (name.len == 0 or mem.findScalar(u8, name, '/') != null or mem.eql(u8, name, ".") or mem.eql(u8, name, "..")) {
-        return error.InvalidPath;
-    }
-    if (!owner.owned(dir.handle)) return error.UnsafeDirectory;
-    const sync_dir = try dir.openDir(io, ".", .{ .iterate = true });
-    defer sync_dir.close(io);
-    try fs.create(io, sync_dir, name, bytes);
-    const f = try openPrivateRead(io, sync_dir, name);
-    f.close(io);
-}
-
-/// Write an exported payload to `path` (`0600`, no symlink following, no clobber, ownership-checked).
-pub fn writeExportPath(io: Io, path: []const u8, bytes: []const u8) !void {
-    if (path.len == 0) return error.InvalidPath;
-    const base = Io.Dir.path.basename(path);
-    const parent_path = Io.Dir.path.dirname(path) orelse ".";
-    const parent = if (Io.Dir.path.isAbsolute(parent_path))
-        Io.Dir.openDirAbsolute(io, parent_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-            error.SymLinkLoop, error.NotDir => return error.UnsafeDirectory,
-            else => return err,
-        }
-    else
-        Io.Dir.cwd().openDir(io, parent_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-            error.SymLinkLoop, error.NotDir => return error.UnsafeDirectory,
-            else => return err,
-        };
-    defer parent.close(io);
-    try writeExportFile(io, parent, base, bytes);
-}
-
 // White-box unit tests for internal descriptor ownership and small-threshold rotation boundaries
 // (keeping public API free of `*_with` test hooks per DESIGN §0).
 
@@ -1759,8 +1610,7 @@ test "feedback internal: foreign owner rejected for files and directories" {
 
     const dir = try createPrivateDirIfMissing(t.io, tmp.dir, "feedback");
     defer dir.close(t.io);
-    var created = false;
-    const file = try openOrCreatePrivateRw(t.io, dir, "_global.jsonl", &created);
+    const file = try openForAppend(t.io, dir, "_global.jsonl");
     defer file.close(t.io);
 
     try verifyDirFd(t.io, dir, owner.stat(dir.handle));

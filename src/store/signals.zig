@@ -392,7 +392,6 @@ fn loadValidTree(
 
     const project_digest = m.BlobHash.of(project_key);
     var valid_batches: std.ArrayList(ValidBatch) = .empty;
-    var node_to_batch: std.AutoHashMapUnmanaged(u64, usize) = .empty;
     var node_map: std.AutoHashMapUnmanaged(u64, NodeEntry) = .empty;
     var unpublished_batches: usize = 0;
 
@@ -417,7 +416,7 @@ fn loadValidTree(
             const pid = first.parent_id orelse continue;
             const pid_u64 = @backingInt(pid);
             if (pid_u64 >= first_id) continue;
-            const parent_batch_idx = node_to_batch.get(pid_u64) orelse continue;
+            const parent = node_map.get(pid_u64) orelse continue;
             if (node_map.contains(first_id)) continue;
 
             var ok_chain = true;
@@ -431,7 +430,7 @@ fn loadValidTree(
             }
             if (!ok_chain) continue;
 
-            chain_digest = m.BlobHash.of(&(valid_batches.items[parent_batch_idx].chain_digest.digest ++ b.hash[0..hash_len].*));
+            chain_digest = m.BlobHash.of(&(valid_batches.items[parent.batch_idx].chain_digest.digest ++ b.hash[0..hash_len].*));
         }
 
         const chain_hex = chain_digest.hex();
@@ -449,7 +448,6 @@ fn loadValidTree(
 
         for (b.nodes) |*n| {
             const nid = @backingInt(n.id);
-            try node_to_batch.put(tmp, nid, b_idx);
             try node_map.put(tmp, nid, .{ .node = n, .batch_idx = b_idx });
             if (n.parent_id) |pid| {
                 if (node_map.getPtr(@backingInt(pid))) |pentry| {
@@ -622,13 +620,12 @@ const RawIntervention = struct {
 
 const OpenEpisode = struct {
     start_node: u64,
-    end_node: u64,
+    end_node: u64 = 0,
     start_ts_ms: i64,
-    end_ts_ms: i64,
+    end_ts_ms: i64 = 0,
     initial_origin: ep.EpisodeOrigin,
-    all_inherited: bool,
-    any_inherited: bool,
-    human_interventions: u64 = 0,
+    all_inherited: bool = true,
+    any_inherited: bool = false,
     interventions: std.ArrayList(RawIntervention) = .empty,
     node_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
     origin_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -639,30 +636,17 @@ const OpenEpisode = struct {
     friction: ep.NodeFrictionFacts = .{},
     tf_tracker: TurnFilesTracker = .{},
 
-    fn init(a: A, node: *const m.EventNode, origin: ep.EpisodeOrigin, inherited: bool) !OpenEpisode {
-        const nid = @backingInt(node.id);
-        var oe: OpenEpisode = .{
-            .start_node = nid,
-            .end_node = nid,
-            .start_ts_ms = node.ts_ms,
-            .end_ts_ms = node.ts_ms,
-            .initial_origin = origin,
-            .all_inherited = inherited,
-            .any_inherited = inherited,
-        };
-        try oe.node_ids.put(a, nid, {});
+    fn addOrigin(oe: *OpenEpisode, a: A, nid: u64, inherited: bool) !void {
+        oe.all_inherited = oe.all_inherited and inherited;
+        oe.any_inherited = oe.any_inherited or inherited;
         try oe.origin_ids.put(a, nid, {});
-        return oe;
     }
 
     fn extend(oe: *OpenEpisode, a: A, node: *const m.EventNode, inherited: bool) !void {
-        const nid = @backingInt(node.id);
-        oe.end_node = nid;
+        oe.end_node = @backingInt(node.id);
         if (node.ts_ms != 0) oe.end_ts_ms = node.ts_ms;
-        oe.all_inherited = oe.all_inherited and inherited;
-        oe.any_inherited = oe.any_inherited or inherited;
-        try oe.node_ids.put(a, nid, {});
-        try oe.origin_ids.put(a, nid, {});
+        try oe.node_ids.put(a, oe.end_node, {});
+        try oe.addOrigin(a, oe.end_node, inherited);
     }
 
     fn recordSpawnedTask(oe: *OpenEpisode, a: A, task_id: []const u8) !void {
@@ -721,7 +705,7 @@ const SessionMineResult = struct {
     ambiguous_nodes: usize,
 };
 
-fn batchHasTaskId(nodes: []const *const m.EventNode, task_id: []const u8) bool {
+fn batchHasTaskId(nodes: []const m.EventNode, task_id: []const u8) bool {
     for (nodes) |n| {
         if (n.kind == .tool_exec) {
             if (n.kind.tool_exec.task_id) |tid| {
@@ -732,131 +716,273 @@ fn batchHasTaskId(nodes: []const *const m.EventNode, task_id: []const u8) bool {
     return false;
 }
 
-fn closeOpenEpisode(
+const CloseReason = union(ep.Boundary) {
+    recorded: uf.TurnEnd,
+    inferred: void,
+    open: ep.Cutoff,
+};
+
+/// Shared by all tips of one session. Ranges and shared prefixes are counted
+/// once even when a later tip revisits the same branch point.
+const SessionMiner = struct {
     tmp: A,
-    project_key: []const u8,
-    sid: []const u8,
-    open: *OpenEpisode,
-    boundary: ep.Boundary,
-    origin: ep.EpisodeOrigin,
-    stop_reason: ?m.StopReason,
-    cutoff: ?ep.Cutoff,
-    on_selected: *const std.AutoHashMapUnmanaged(u64, void),
+    cand: SessionCandidate,
     handoffs: []const RetainedHandoff,
-    emitted_ranges: *std.AutoHashMapUnmanaged(RangeKey, usize),
-    skipped_inherited_ranges: *std.AutoHashMapUnmanaged(RangeKey, void),
-    inherited_origin_nodes: *std.AutoHashMapUnmanaged(u64, void),
-    session_seen_response_chains: *std.StringHashMapUnmanaged(void),
-    session_seen_interventions: *std.AutoHashMapUnmanaged(ResponseDedupKey, void),
-    built_eps: *std.ArrayList(BuiltEpisode),
-    path_episodes: *std.ArrayList(PathEpRef),
-    deduped_fork_episodes: *usize,
-) !void {
-    const rkey: RangeKey = .{ .start = open.start_node, .end = open.end_node };
+    on_selected: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    emitted_ranges: std.AutoHashMapUnmanaged(RangeKey, usize) = .empty,
+    skipped_inherited_ranges: std.AutoHashMapUnmanaged(RangeKey, void) = .empty,
+    inherited_origin_nodes: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    seen_response_chains: std.AutoHashMapUnmanaged([hash_len]u8, void) = .empty,
+    seen_interventions: std.AutoHashMapUnmanaged(ResponseDedupKey, void) = .empty,
+    ambiguous_bg: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    built: std.ArrayList(BuiltEpisode) = .empty,
 
-    if (open.all_inherited) {
-        var oit = open.origin_ids.keyIterator();
-        while (oit.next()) |k| try inherited_origin_nodes.put(tmp, k.*, {});
-        try path_episodes.append(tmp, .{ .ep_idx = null, .origin_ids = open.origin_ids });
-        const sgop = try skipped_inherited_ranges.getOrPut(tmp, rkey);
-        if (!sgop.found_existing) deduped_fork_episodes.* += 1;
-        return;
-    }
-
-    if (emitted_ranges.get(rkey)) |existing_idx| {
-        try path_episodes.append(tmp, .{ .ep_idx = existing_idx, .origin_ids = built_eps.items[existing_idx].origin_ids });
-        return;
-    }
-
-    // Build per-response records, marking mid-episode shared prefixes within this session.
-    const responses = try tmp.alloc(ep.ResponseRecord, open.raw_responses.items.len);
-    for (open.raw_responses.items, responses) |rr, *dst| {
-        const shared_prefix = !rr.inherited and session_seen_response_chains.contains(&rr.batch_chain);
-        dst.* = ep.ResponseRecord.fromModelTurn(rr.node_id, rr.batch_chain, rr.ts_ms, rr.mt, rr.inherited, shared_prefix);
-        if (!session_seen_response_chains.contains(&rr.batch_chain)) {
-            const owned = try tmp.dupe(u8, &rr.batch_chain);
-            try session_seen_response_chains.put(tmp, owned, {});
+    fn findEpisode(sm: *const SessionMiner, target: uf.Target) ?usize {
+        if (target.type == .session or target.type == .host) return null;
+        if (target.type == .episode) {
+            if (target.start_node) |start| {
+                if (target.end_node) |end| {
+                    if (sm.emitted_ranges.get(.{ .start = start, .end = end })) |idx| return idx;
+                }
+                // A live target can end mid-turn. Prefer the first matching path
+                // (selected head first) only after ruling out an exact range.
+                for (sm.built.items, 0..) |*be, i| {
+                    if (be.episode.id.start_node != start) continue;
+                    if (target.end_node == null or be.node_ids.contains(target.end_node.?)) return i;
+                }
+                return null;
+            }
         }
+        const nid = target.node_id orelse return null;
+        for (sm.built.items, 0..) |*be, i| if (be.node_ids.contains(nid)) return i;
+        return null;
     }
+};
 
-    var friction = open.friction;
-    const tf_meas = open.tf_tracker.finish();
-    friction.turn_files_state = tf_meas.state;
-    friction.changed_files_count = tf_meas.changed_files_count;
+/// Episode boundaries, background attribution and handovers follow one path.
+const PathState = struct {
+    miner: *SessionMiner,
+    episodes: std.ArrayList(PathEpRef) = .empty,
+    open: ?OpenEpisode = null,
+    pending_handovers: std.ArrayList(PendingHandover) = .empty,
 
-    if (stop_reason == .stream_dropped_after_tool) {
-        friction.stream_dropped_after_tool = true;
-    }
+    fn close(path: *PathState, reason: CloseReason) !void {
+        const sm = path.miner;
+        const tmp = sm.tmp;
+        if (path.open == null) return;
+        const open = &path.open.?;
+        defer path.open = null;
+        const rkey: RangeKey = .{ .start = open.start_node, .end = open.end_node };
 
-    // Apply retained handoff/*.json host reports matching this episode.
-    for (handoffs) |h| {
-        const head_match = h.head == open.end_node or
-            (open.node_ids.contains(h.head) and (h.start_head == null or h.start_head.? <= open.start_node));
-        if (!head_match) continue;
-        if (h.stop_reason == .stream_dropped_after_tool) friction.stream_dropped_after_tool = true;
-        if (h.effects_unknown) friction.effects_unknown_reported = true;
-    }
-
-    // Deduplicate human interventions across mid-episode shared prefixes and forks for aggregates.
-    var own_interventions: u64 = 0;
-    for (open.interventions.items) |iv| {
-        if (iv.inherited) continue;
-        const dkey: ResponseDedupKey = .{ .chain = iv.batch_chain, .node_id = iv.node_id };
-        if (!(try session_seen_interventions.getOrPut(tmp, dkey)).found_existing) {
-            own_interventions +|= 1;
+        if (open.all_inherited) {
+            var oit = open.origin_ids.keyIterator();
+            while (oit.next()) |k| try sm.inherited_origin_nodes.put(tmp, k.*, {});
+            try path.episodes.append(tmp, .{ .ep_idx = null, .origin_ids = open.origin_ids });
+            try sm.skipped_inherited_ranges.put(tmp, rkey, {});
+            return;
         }
-    }
 
-    const cfg = ep.summarizeResponses(responses);
-    const wall_ms: ?u64 = if ((open.start_ts_ms != 0 or open.end_ts_ms != 0) and open.end_ts_ms >= open.start_ts_ms)
-        @intCast(open.end_ts_ms - open.start_ts_ms)
-    else
-        null;
-    const cost = ep.EpisodeCost.fromResponses(responses, open.human_interventions, wall_ms);
-    const off_lineage = !on_selected.contains(open.end_node);
+        if (sm.emitted_ranges.get(rkey)) |existing_idx| {
+            try path.episodes.append(tmp, .{ .ep_idx = existing_idx, .origin_ids = sm.built.items[existing_idx].origin_ids });
+            return;
+        }
 
-    const new_idx = built_eps.items.len;
-    try built_eps.append(tmp, .{
-        .episode = .{
-            .id = .{
-                .project_key = project_key,
-                .session_id = sid,
-                .start_node = open.start_node,
-                .end_node = open.end_node,
-                .cutoff = cutoff,
+        // Build per-response records, marking mid-episode shared prefixes within this session.
+        const responses = try tmp.alloc(ep.ResponseRecord, open.raw_responses.items.len);
+        for (open.raw_responses.items, responses) |rr, *dst| {
+            const seen = try sm.seen_response_chains.getOrPut(tmp, rr.batch_chain);
+            const shared_prefix = !rr.inherited and seen.found_existing;
+            dst.* = ep.ResponseRecord.fromModelTurn(rr.node_id, rr.batch_chain, rr.ts_ms, rr.mt, rr.inherited, shared_prefix);
+        }
+
+        var friction = open.friction;
+        const tf_meas = open.tf_tracker.finish();
+        friction.turn_files_state = tf_meas.state;
+        friction.changed_files_count = tf_meas.changed_files_count;
+
+        const stop_reason: ?m.StopReason = if (reason == .recorded) reason.recorded.stop_reason else null;
+        if (stop_reason == .stream_dropped_after_tool) {
+            friction.stream_dropped_after_tool = true;
+        }
+
+        // Apply retained handoff/*.json host reports matching this episode.
+        for (sm.handoffs) |h| {
+            const head_match = h.head == open.end_node or
+                (open.node_ids.contains(h.head) and (h.start_head == null or h.start_head.? <= open.start_node));
+            if (!head_match) continue;
+            if (h.stop_reason == .stream_dropped_after_tool) friction.stream_dropped_after_tool = true;
+            if (h.effects_unknown) friction.effects_unknown_reported = true;
+        }
+
+        // Deduplicate human interventions across mid-episode shared prefixes and forks for aggregates.
+        var own_interventions: u64 = 0;
+        for (open.interventions.items) |iv| {
+            if (iv.inherited) continue;
+            const dkey: ResponseDedupKey = .{ .chain = iv.batch_chain, .node_id = iv.node_id };
+            if (!(try sm.seen_interventions.getOrPut(tmp, dkey)).found_existing) {
+                own_interventions +|= 1;
+            }
+        }
+
+        const cfg = ep.summarizeResponses(responses);
+        const wall_ms: ?u64 = if ((open.start_ts_ms != 0 or open.end_ts_ms != 0) and open.end_ts_ms >= open.start_ts_ms)
+            @intCast(open.end_ts_ms - open.start_ts_ms)
+        else
+            null;
+        const cost = ep.EpisodeCost.fromResponses(responses, open.interventions.items.len, wall_ms);
+        const off_lineage = !sm.on_selected.contains(open.end_node);
+
+        const new_idx = sm.built.items.len;
+        try sm.built.append(tmp, .{
+            .episode = .{
+                .id = .{
+                    .project_key = sm.cand.project_key,
+                    .session_id = sm.cand.sid,
+                    .start_node = open.start_node,
+                    .end_node = open.end_node,
+                    .cutoff = if (reason == .open) reason.open else null,
+                },
+                .boundary = reason,
+                .origin = if (reason == .recorded) ep.EpisodeOrigin.fromTurnOrigin(reason.recorded.origin) else open.initial_origin,
+                .run_purpose = cfg.run_purpose,
+                .mixed_run_purpose = cfg.mixed_run_purpose,
+                .stop_reason = stop_reason,
+                .mixed_models = cfg.mixed_models,
+                .mixed_efforts = cfg.mixed_efforts,
+                .mixed_prompts = cfg.mixed_prompts,
+                .mixed_profiles = cfg.mixed_profiles,
+                .profile_hash = cfg.profile_hash,
+                .route_key = cfg.route_key,
+                .model = cfg.model,
+                .effort = cfg.effort,
+                .start_ts_ms = open.start_ts_ms,
+                .end_ts_ms = open.end_ts_ms,
+                .inherited_prefix = open.any_inherited,
+                .responses = responses,
+                .outcome = .{},
+                .friction = friction,
+                .derived = .{ .off_lineage = off_lineage },
+                .cost = cost,
             },
-            .boundary = boundary,
-            .origin = origin,
-            .run_purpose = cfg.run_purpose,
-            .mixed_run_purpose = cfg.mixed_run_purpose,
-            .stop_reason = stop_reason,
-            .mixed_models = cfg.mixed_models,
-            .mixed_efforts = cfg.mixed_efforts,
-            .mixed_prompts = cfg.mixed_prompts,
-            .mixed_profiles = cfg.mixed_profiles,
-            .profile_hash = cfg.profile_hash,
-            .route_key = cfg.route_key,
-            .model = cfg.model,
-            .effort = cfg.effort,
-            .start_ts_ms = open.start_ts_ms,
-            .end_ts_ms = open.end_ts_ms,
-            .inherited_prefix = open.any_inherited,
-            .responses = responses,
-            .outcome = .{},
-            .friction = friction,
-            .derived = .{ .off_lineage = off_lineage },
-            .cost = cost,
-        },
-        .own_human_interventions = own_interventions,
-        .node_ids = open.node_ids,
-        .origin_ids = open.origin_ids,
-        .spawned_tasks = open.spawned_tasks,
-        .bg_seen = open.bg_seen,
-        .model_tools = open.model_tools.items,
-    });
-    try emitted_ranges.put(tmp, rkey, new_idx);
-    try path_episodes.append(tmp, .{ .ep_idx = new_idx, .origin_ids = built_eps.items[new_idx].origin_ids });
-}
+            .own_human_interventions = own_interventions,
+            .node_ids = open.node_ids,
+            .origin_ids = open.origin_ids,
+            .spawned_tasks = open.spawned_tasks,
+            .bg_seen = open.bg_seen,
+            .model_tools = open.model_tools.items,
+        });
+        try sm.emitted_ranges.put(tmp, rkey, new_idx);
+        try path.episodes.append(tmp, .{ .ep_idx = new_idx, .origin_ids = sm.built.items[new_idx].origin_ids });
+    }
+
+    fn background(path: *PathState, node: *const m.EventNode, inherited: bool) !void {
+        const sm = path.miner;
+        const bg = node.kind.background_result;
+        const origin_id = @backingInt(bg.origin_head);
+        if (path.open) |*oe| {
+            if (oe.origin_ids.contains(origin_id)) return oe.recordBg(sm.tmp, bg);
+        }
+        var i = path.episodes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const ref = path.episodes.items[i];
+            if (!ref.origin_ids.contains(origin_id)) continue;
+            if (ref.ep_idx) |idx| try sm.built.items[idx].recordBg(sm.tmp, bg);
+            return;
+        }
+        if (!inherited and !sm.inherited_origin_nodes.contains(origin_id)) {
+            try sm.ambiguous_bg.put(sm.tmp, @backingInt(node.id), {});
+        }
+    }
+
+    fn visitBatch(path: *PathState, vb: *const ValidBatch, nodes: []const m.EventNode) !void {
+        const tmp = path.miner.tmp;
+        const first = &nodes[0];
+        switch (first.kind) {
+            .session_init => return,
+            .background_result => {
+                for (nodes) |*node| try path.background(node, vb.inherited);
+                return;
+            },
+            .bash_handover => |h| {
+                if (path.open) |*oe| {
+                    try oe.extend(tmp, first, vb.inherited);
+                    try oe.recordSpawnedTask(tmp, h.task_id);
+                } else {
+                    try path.pending_handovers.append(tmp, .{
+                        .node_id = @backingInt(first.id),
+                        .task_id = h.task_id,
+                        .inherited = vb.inherited,
+                    });
+                }
+                return;
+            },
+            else => {},
+        }
+
+        var foreground = false;
+        var recorded: ?uf.TurnEnd = null;
+        for (nodes) |*n| {
+            const step = ep.PathStep.classify(n, vb.turn_end);
+            if (step == .skip) continue;
+            foreground = true;
+            if (vb.turn_end) |te| if (te.head == n.id) {
+                recorded = te;
+            };
+            if (n.kind == .bash_handover) continue;
+            if (step == .start) try path.close(.inferred);
+            if (path.open == null) {
+                path.open = .{
+                    .start_node = @backingInt(n.id),
+                    .start_ts_ms = n.ts_ms,
+                    .initial_origin = if (step == .start) .human else .unknown,
+                };
+                if (step == .start or n.kind == .model_turn) {
+                    for (path.pending_handovers.items) |ph| {
+                        if (!batchHasTaskId(nodes, ph.task_id)) continue;
+                        try path.open.?.addOrigin(tmp, ph.node_id, ph.inherited);
+                        try path.open.?.recordSpawnedTask(tmp, ph.task_id);
+                    }
+                    path.pending_handovers.clearRetainingCapacity();
+                }
+            }
+            const oe = &path.open.?;
+            try oe.extend(tmp, n, vb.inherited);
+            switch (n.kind) {
+                .user_message => {
+                    if (step != .start) oe.friction.steer_messages +|= 1;
+                    try oe.interventions.append(tmp, .{ .node_id = @backingInt(n.id), .batch_chain = vb.chain_hex, .inherited = vb.inherited });
+                },
+                .context_edit => oe.friction.context_edits +|= 1,
+                .model_turn => |mt| {
+                    try oe.raw_responses.append(tmp, .{
+                        .node_id = @backingInt(n.id),
+                        .batch_chain = vb.chain_hex,
+                        .ts_ms = n.ts_ms,
+                        .mt = mt,
+                        .inherited = vb.inherited,
+                    });
+                    switch (mt.status) {
+                        .completed => {},
+                        .interrupted => oe.friction.interrupted_turns +|= 1,
+                        .incomplete => oe.friction.incomplete_turns +|= 1,
+                    }
+                },
+                .tool_exec => |tool| {
+                    oe.friction.recordToolExec(tool);
+                    try oe.model_tools.append(tmp, tool);
+                    if (tool.task_id) |tid| try oe.recordSpawnedTask(tmp, tid);
+                },
+                .session_init, .bash_handover, .background_result => {},
+            }
+        }
+        if (!foreground) return; // Standalone `!` receipts do not consume pending handovers.
+        path.pending_handovers.clearRetainingCapacity();
+        if (path.open == null or nodes.len != vb.nodes.len) return; // Forked before the annotated head.
+        if (vb.turn_files) |tf| try path.open.?.tf_tracker.add(tmp, tf);
+        if (recorded) |te| try path.close(.{ .recorded = te });
+    }
+};
 
 fn mineSession(
     tmp: A,
@@ -865,7 +991,7 @@ fn mineSession(
     cand: SessionCandidate,
     params: ep.SignalParams,
     since_ms: ?i64,
-    bound_feedback: []const fb.EntryView,
+    bound_feedback: []const *const uf.FoldedEntry,
     seen_batch_chains: *std.StringHashMapUnmanaged(void),
     redactor: *fb.Redactor,
     env: ?*const std.process.Environ.Map,
@@ -891,12 +1017,16 @@ fn mineSession(
     };
 
     // Mark selected lineage (`meta.head` and all ancestors).
-    var on_selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var miner: SessionMiner = .{
+        .tmp = tmp,
+        .cand = cand,
+        .handoffs = try readHandoffReports(tmp, io, sdir, cand.sid),
+    };
     {
         var cur: ?u64 = @backingInt(tree.meta.head);
         while (cur) |id| {
             const entry = tree.nodes.get(id) orelse break;
-            try on_selected.put(tmp, id, {});
+            try miner.on_selected.put(tmp, id, {});
             const pid = entry.node.parent_id orelse break;
             if (@backingInt(pid) >= id) break;
             cur = @backingInt(pid);
@@ -926,18 +1056,6 @@ fn mineSession(
     }.less);
     try tips.appendSlice(tmp, extra_leaves.items);
 
-    const handoffs = try readHandoffReports(tmp, io, sdir, cand.sid);
-
-    var emitted_ranges: std.AutoHashMapUnmanaged(RangeKey, usize) = .empty;
-    var skipped_inherited_ranges: std.AutoHashMapUnmanaged(RangeKey, void) = .empty;
-    var inherited_origin_nodes: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    var session_seen_response_chains: std.StringHashMapUnmanaged(void) = .empty;
-    var session_seen_interventions: std.AutoHashMapUnmanaged(ResponseDedupKey, void) = .empty;
-    var counted_ambiguous_bg: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    var built_eps: std.ArrayList(BuiltEpisode) = .empty;
-    var deduped_fork_episodes: usize = 0;
-    var ambiguous_nodes: usize = 0;
-
     for (tips.items) |tip_id| {
         try io.checkCancel();
         var path_entries: std.ArrayList(NodeEntry) = .empty;
@@ -952,237 +1070,18 @@ fn mineSession(
         mem.reverse(NodeEntry, path_entries.items);
         if (path_entries.items.len == 0) continue;
 
-        var path_episodes: std.ArrayList(PathEpRef) = .empty;
-        var open: ?OpenEpisode = null;
-        var pending_handovers: std.ArrayList(PendingHandover) = .empty;
-
+        var path: PathState = .{ .miner = &miner };
         var idx: usize = 0;
         while (idx < path_entries.items.len) {
+            const start = idx;
             const b_idx = path_entries.items[idx].batch_idx;
+            while (idx < path_entries.items.len and path_entries.items[idx].batch_idx == b_idx) idx += 1;
+            // Validated batches are linear: a branch visits a whole batch or its prefix.
             const vb = &tree.batches[b_idx];
-            var batch_nodes: std.ArrayList(*const m.EventNode) = .empty;
-            while (idx < path_entries.items.len and path_entries.items[idx].batch_idx == b_idx) : (idx += 1) {
-                try batch_nodes.append(tmp, path_entries.items[idx].node);
-            }
-            const pnodes = batch_nodes.items;
-            if (pnodes.len == 0) continue;
-
-            if (pnodes[0].kind == .session_init) continue;
-
-            if (pnodes[0].kind == .background_result) {
-                for (pnodes) |n| {
-                    const bg = n.kind.background_result;
-                    const origin_id = @backingInt(bg.origin_head);
-                    if (open) |*oe| {
-                        if (oe.origin_ids.contains(origin_id)) {
-                            try oe.recordBg(tmp, bg);
-                            continue;
-                        }
-                    }
-                    var matched = false;
-                    var pi = path_episodes.items.len;
-                    while (pi > 0) {
-                        pi -= 1;
-                        const pref = path_episodes.items[pi];
-                        if (pref.origin_ids.contains(origin_id)) {
-                            if (pref.ep_idx) |eidx| {
-                                try built_eps.items[eidx].recordBg(tmp, bg);
-                            }
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (!matched and !vb.inherited and !inherited_origin_nodes.contains(origin_id)) {
-                        const agop = try counted_ambiguous_bg.getOrPut(tmp, @backingInt(n.id));
-                        if (!agop.found_existing) ambiguous_nodes += 1;
-                    }
-                }
-                continue;
-            }
-
-            if (pnodes[0].kind == .bash_handover) {
-                const h = pnodes[0].kind.bash_handover;
-                if (open) |*oe| {
-                    try oe.extend(tmp, pnodes[0], vb.inherited);
-                    try oe.recordSpawnedTask(tmp, h.task_id);
-                } else {
-                    try pending_handovers.append(tmp, .{
-                        .node_id = @backingInt(pnodes[0].id),
-                        .task_id = h.task_id,
-                        .inherited = vb.inherited,
-                    });
-                }
-                continue;
-            }
-
-            var attached_handovers = false;
-            var foreground = false;
-            var recorded: ?uf.TurnEnd = null;
-            for (pnodes) |n| {
-                const step = ep.PathStep.classify(n, vb.turn_end);
-                if (step == .skip) continue;
-                foreground = true;
-                if (vb.turn_end) |te| if (te.head == n.id) {
-                    recorded = te;
-                };
-                switch (n.kind) {
-                    .user_message => {
-                        if (step == .start) {
-                            if (open) |*oe| {
-                                try closeOpenEpisode(
-                                    tmp,
-                                    cand.project_key,
-                                    cand.sid,
-                                    oe,
-                                    .inferred,
-                                    oe.initial_origin,
-                                    null,
-                                    null,
-                                    &on_selected,
-                                    handoffs,
-                                    &emitted_ranges,
-                                    &skipped_inherited_ranges,
-                                    &inherited_origin_nodes,
-                                    &session_seen_response_chains,
-                                    &session_seen_interventions,
-                                    &built_eps,
-                                    &path_episodes,
-                                    &deduped_fork_episodes,
-                                );
-                            }
-                            open = try OpenEpisode.init(tmp, n, .human, vb.inherited);
-                            open.?.human_interventions +|= 1;
-                            try open.?.interventions.append(tmp, .{ .node_id = @backingInt(n.id), .batch_chain = vb.chain_hex, .inherited = vb.inherited });
-                            if (!attached_handovers and pending_handovers.items.len != 0) {
-                                for (pending_handovers.items) |ph| {
-                                    if (batchHasTaskId(pnodes, ph.task_id)) {
-                                        try open.?.origin_ids.put(tmp, ph.node_id, {});
-                                        try open.?.recordSpawnedTask(tmp, ph.task_id);
-                                        open.?.all_inherited = open.?.all_inherited and ph.inherited;
-                                        open.?.any_inherited = open.?.any_inherited or ph.inherited;
-                                    }
-                                }
-                                attached_handovers = true;
-                            }
-                        } else {
-                            if (open == null) {
-                                open = try OpenEpisode.init(tmp, n, .unknown, vb.inherited);
-                            } else {
-                                try open.?.extend(tmp, n, vb.inherited);
-                            }
-                            open.?.friction.steer_messages +|= 1;
-                            open.?.human_interventions +|= 1;
-                            try open.?.interventions.append(tmp, .{ .node_id = @backingInt(n.id), .batch_chain = vb.chain_hex, .inherited = vb.inherited });
-                        }
-                    },
-                    .context_edit => {
-                        if (open == null) {
-                            open = try OpenEpisode.init(tmp, n, .unknown, vb.inherited);
-                        } else {
-                            try open.?.extend(tmp, n, vb.inherited);
-                        }
-                        open.?.friction.context_edits +|= 1;
-                    },
-                    .model_turn => |mt| {
-                        if (open == null) {
-                            open = try OpenEpisode.init(tmp, n, .unknown, vb.inherited);
-                            if (!attached_handovers and pending_handovers.items.len != 0) {
-                                for (pending_handovers.items) |ph| {
-                                    if (batchHasTaskId(pnodes, ph.task_id)) {
-                                        try open.?.origin_ids.put(tmp, ph.node_id, {});
-                                        try open.?.recordSpawnedTask(tmp, ph.task_id);
-                                        open.?.all_inherited = open.?.all_inherited and ph.inherited;
-                                        open.?.any_inherited = open.?.any_inherited or ph.inherited;
-                                    }
-                                }
-                                attached_handovers = true;
-                            }
-                        } else {
-                            try open.?.extend(tmp, n, vb.inherited);
-                        }
-                        try open.?.raw_responses.append(tmp, .{
-                            .node_id = @backingInt(n.id),
-                            .batch_chain = vb.chain_hex,
-                            .ts_ms = n.ts_ms,
-                            .mt = mt,
-                            .inherited = vb.inherited,
-                        });
-                        switch (mt.status) {
-                            .completed => {},
-                            .interrupted => open.?.friction.interrupted_turns +|= 1,
-                            .incomplete => open.?.friction.incomplete_turns +|= 1,
-                        }
-                    },
-                    .tool_exec => |tool| {
-                        if (open == null) {
-                            open = try OpenEpisode.init(tmp, n, .unknown, vb.inherited);
-                        } else {
-                            try open.?.extend(tmp, n, vb.inherited);
-                        }
-                        open.?.friction.recordToolExec(tool);
-                        try open.?.model_tools.append(tmp, tool);
-                        if (tool.task_id) |tid| try open.?.recordSpawnedTask(tmp, tid);
-                    },
-                    .session_init, .bash_handover, .background_result => {},
-                }
-            }
-            if (!foreground) continue; // Standalone `!` receipts do not consume pending handovers.
-            pending_handovers.clearRetainingCapacity();
-
-            const reached_batch_end = pnodes[pnodes.len - 1].id == vb.nodes[vb.nodes.len - 1].id;
-            if (open != null and reached_batch_end) {
-                if (vb.turn_files) |tf| {
-                    try open.?.tf_tracker.add(tmp, tf);
-                }
-                if (recorded) |te| {
-                    try closeOpenEpisode(
-                        tmp,
-                        cand.project_key,
-                        cand.sid,
-                        &open.?,
-                        .recorded,
-                        ep.EpisodeOrigin.fromTurnOrigin(te.origin),
-                        te.stop_reason,
-                        null,
-                        &on_selected,
-                        handoffs,
-                        &emitted_ranges,
-                        &skipped_inherited_ranges,
-                        &inherited_origin_nodes,
-                        &session_seen_response_chains,
-                        &session_seen_interventions,
-                        &built_eps,
-                        &path_episodes,
-                        &deduped_fork_episodes,
-                    );
-                    open = null;
-                }
-            }
+            try path.visitBatch(vb, vb.nodes[0 .. idx - start]);
         }
-
-        if (open) |*oe| {
-            const tip_node = path_entries.items[path_entries.items.len - 1].node;
-            try closeOpenEpisode(
-                tmp,
-                cand.project_key,
-                cand.sid,
-                oe,
-                .open,
-                oe.initial_origin,
-                null,
-                .{ .head = @backingInt(tip_node.id), .ts_ms = tip_node.ts_ms },
-                &on_selected,
-                handoffs,
-                &emitted_ranges,
-                &skipped_inherited_ranges,
-                &inherited_origin_nodes,
-                &session_seen_response_chains,
-                &session_seen_interventions,
-                &built_eps,
-                &path_episodes,
-                &deduped_fork_episodes,
-            );
-        }
+        const tip = path_entries.items[path_entries.items.len - 1].node;
+        try path.close(.{ .open = .{ .head = @backingInt(tip.id), .ts_ms = tip.ts_ms } });
     }
 
     // Populate `seen_batch_chains` with every valid published batch from this session
@@ -1195,68 +1094,14 @@ fn mineSession(
     }
 
     // Match bound explicit feedback to reconstructed episodes of this session.
-    for (bound_feedback) |ev| {
-        const tgt = ev.folded.target;
-        var matched_idx: ?usize = null;
-        switch (tgt.type) {
-            .episode => {
-                if (tgt.start_node != null and tgt.end_node != null) {
-                    const s_id = tgt.start_node.?;
-                    const e_id = tgt.end_node.?;
-                    // Prefer exact (start_node, end_node) match first.
-                    for (built_eps.items, 0..) |*be, i| {
-                        if (be.episode.id.start_node == s_id and be.episode.id.end_node == e_id) {
-                            matched_idx = i;
-                            break;
-                        }
-                    }
-                    // Fall back to mid-turn Phase 1 target where end_node lies inside the full episode.
-                    if (matched_idx == null) {
-                        for (built_eps.items, 0..) |*be, i| {
-                            if (be.episode.id.start_node == s_id and be.node_ids.contains(e_id)) {
-                                matched_idx = i;
-                                break;
-                            }
-                        }
-                    }
-                } else if (tgt.start_node) |s_id| {
-                    for (built_eps.items, 0..) |*be, i| {
-                        if (be.episode.id.start_node == s_id) {
-                            matched_idx = i;
-                            break;
-                        }
-                    }
-                } else if (tgt.node_id) |nid| {
-                    for (built_eps.items, 0..) |*be, i| {
-                        if (be.node_ids.contains(nid)) {
-                            matched_idx = i;
-                            break;
-                        }
-                    }
-                }
-            },
-            .model_turn, .tool_call => {
-                if (tgt.node_id) |nid| {
-                    for (built_eps.items, 0..) |*be, i| {
-                        if (be.node_ids.contains(nid)) {
-                            matched_idx = i;
-                            break;
-                        }
-                    }
-                }
-            },
-            .session, .host => {},
-        }
-        if (matched_idx) |i| {
-            var folded = ev.folded;
-            folded.binding = .bound;
-            try built_eps.items[i].feedback.append(tmp, folded);
-        }
+    for (bound_feedback) |entry| {
+        const idx = miner.findEpisode(entry.target) orelse continue;
+        try miner.built.items[idx].feedback.append(tmp, entry.*);
     }
 
     // Finalize outcome & derived signals (derived runs AFTER background results and feedback!).
     var final_eps: std.ArrayList(MinedEpisode) = .empty;
-    for (built_eps.items) |*be| {
+    for (miner.built.items) |*be| {
         if (since_ms) |since| {
             if (be.episode.end_ts_ms < since and be.episode.start_ts_ms < since) continue;
         }
@@ -1286,32 +1131,14 @@ fn mineSession(
         .episodes = final_eps.items,
         .corrupt_lines = tree.corrupt_lines,
         .unpublished_batches = tree.unpublished_batches,
-        .deduped_fork_episodes = deduped_fork_episodes,
-        .ambiguous_nodes = ambiguous_nodes,
+        .deduped_fork_episodes = miner.skipped_inherited_ranges.count(),
+        .ambiguous_nodes = miner.ambiguous_bg.count(),
     };
 }
 
 // ---------------------------------------------------------------------------
-// Route cache, model filtering, redaction & deep-duping into caller's arena
+// Model filtering, redaction & deep-duping into caller's arena
 // ---------------------------------------------------------------------------
-
-const RouteCache = struct {
-    a: A,
-    io: Io,
-    data_root: Io.Dir,
-    map: std.StringHashMapUnmanaged(?uf.RouteDescriptor) = .empty,
-
-    fn get(rc: *RouteCache, route_key: []const u8) !?uf.RouteDescriptor {
-        if (!fb.validRouteKey(route_key)) return null;
-        if (rc.map.get(route_key)) |hit| return hit;
-        const desc = fb.readRoute(rc.a, rc.io, rc.data_root, route_key) catch |err| switch (err) {
-            error.InvalidRouteDescriptor, error.UnsupportedSchemaVersion => null,
-            else => return err,
-        };
-        try rc.map.put(rc.a, try rc.a.dupe(u8, route_key), desc);
-        return desc;
-    }
-};
 
 fn matchesModelFilter(
     filter: []const u8,
@@ -1341,18 +1168,14 @@ fn redactEpisode(r: *const fb.Redactor, a: A, src: ep.Episode) !ep.Episode {
     for (evidence) |*ev| ev.fb_id = try r.redactId(a, ev.fb_id);
     out.outcome.acceptance_evidence = evidence;
     out.model = try r.redactOpt(a, src.model);
-    if (src.responses.len != 0) {
-        const resps = try a.alloc(ep.ResponseRecord, src.responses.len);
-        for (src.responses, resps) |rr, *dst| {
-            var copy = rr;
-            copy.model = try r.redactText(a, rr.model);
-            copy.provider = try r.redactOpt(a, rr.provider);
-            copy.served_model = try r.redactOpt(a, rr.served_model);
-            copy.system_fingerprint = try r.redactOpt(a, rr.system_fingerprint);
-            dst.* = copy;
-        }
-        out.responses = resps;
+    const resps = try a.dupe(ep.ResponseRecord, src.responses);
+    for (resps) |*rr| {
+        rr.model = try r.redactText(a, rr.model);
+        rr.provider = try r.redactOpt(a, rr.provider);
+        rr.served_model = try r.redactOpt(a, rr.served_model);
+        rr.system_fingerprint = try r.redactOpt(a, rr.system_fingerprint);
     }
+    out.responses = resps;
     return out;
 }
 
@@ -1361,132 +1184,55 @@ fn dupeOptStr(a: A, s: ?[]const u8) !?[]const u8 {
 }
 
 fn dupeEpisode(a: A, src: ep.Episode) !ep.Episode {
-    const resps = try a.alloc(ep.ResponseRecord, src.responses.len);
-    for (src.responses, resps) |r, *dst| {
-        dst.* = .{
-            .node_id = r.node_id,
-            .batch_chain = r.batch_chain,
-            .ts_ms = r.ts_ms,
-            .model = try a.dupe(u8, r.model),
-            .provider = try dupeOptStr(a, r.provider),
-            .effort = r.effort,
-            .status = r.status,
-            .route_key = try dupeOptStr(a, r.route_key),
-            .effective_prompt_hash = try dupeOptStr(a, r.effective_prompt_hash),
-            .profile_hash = try dupeOptStr(a, r.profile_hash),
-            .run_purpose = r.run_purpose,
-            .served_model = try dupeOptStr(a, r.served_model),
-            .system_fingerprint = try dupeOptStr(a, r.system_fingerprint),
-            .input_tokens = r.input_tokens,
-            .cached_tokens = r.cached_tokens,
-            .output_tokens = r.output_tokens,
-            .cost_microusd = r.cost_microusd,
-            .cost_estimated = r.cost_estimated,
-            .elapsed_s = r.elapsed_s,
-            .tool_calls_count = r.tool_calls_count,
-            .inherited_from_fork = r.inherited_from_fork,
-            .shared_prefix = r.shared_prefix,
-        };
+    var out = src;
+    out.id.project_key = try a.dupe(u8, src.id.project_key);
+    out.id.session_id = try a.dupe(u8, src.id.session_id);
+    out.profile_hash = try dupeOptStr(a, src.profile_hash);
+    out.route_key = try dupeOptStr(a, src.route_key);
+    out.model = try dupeOptStr(a, src.model);
+
+    const resps = try a.dupe(ep.ResponseRecord, src.responses);
+    for (resps) |*r| {
+        r.model = try a.dupe(u8, r.model);
+        r.provider = try dupeOptStr(a, r.provider);
+        r.route_key = try dupeOptStr(a, r.route_key);
+        r.effective_prompt_hash = try dupeOptStr(a, r.effective_prompt_hash);
+        r.profile_hash = try dupeOptStr(a, r.profile_hash);
+        r.served_model = try dupeOptStr(a, r.served_model);
+        r.system_fingerprint = try dupeOptStr(a, r.system_fingerprint);
     }
-
-    const evs = try a.alloc(ep.AcceptanceEvidence, src.outcome.acceptance_evidence.len);
-    for (src.outcome.acceptance_evidence, evs) |ev, *dst| {
-        dst.* = .{
-            .fb_id = try a.dupe(u8, ev.fb_id),
-            .source = ev.source,
-            .value = ev.value,
-            .ts_ms = ev.ts_ms,
-        };
-    }
-
-    const fb_ids = try a.alloc([]const u8, src.outcome.feedback_ids.len);
-    for (src.outcome.feedback_ids, fb_ids) |id, *dst| dst.* = try a.dupe(u8, id);
-
-    return .{
-        .id = .{
-            .project_key = try a.dupe(u8, src.id.project_key),
-            .session_id = try a.dupe(u8, src.id.session_id),
-            .start_node = src.id.start_node,
-            .end_node = src.id.end_node,
-            .cutoff = src.id.cutoff,
-        },
-        .boundary = src.boundary,
-        .origin = src.origin,
-        .run_purpose = src.run_purpose,
-        .mixed_run_purpose = src.mixed_run_purpose,
-        .stop_reason = src.stop_reason,
-        .mixed_models = src.mixed_models,
-        .mixed_efforts = src.mixed_efforts,
-        .mixed_prompts = src.mixed_prompts,
-        .mixed_profiles = src.mixed_profiles,
-        .profile_hash = try dupeOptStr(a, src.profile_hash),
-        .route_key = try dupeOptStr(a, src.route_key),
-        .model = try dupeOptStr(a, src.model),
-        .effort = src.effort,
-        .start_ts_ms = src.start_ts_ms,
-        .end_ts_ms = src.end_ts_ms,
-        .inherited_prefix = src.inherited_prefix,
-        .responses = resps,
-        .outcome = .{
-            .verification = src.outcome.verification,
-            .acceptance = src.outcome.acceptance,
-            .acceptance_evidence = evs,
-            .ratings = src.outcome.ratings,
-            .feedback_ids = fb_ids,
-        },
-        .friction = src.friction,
-        .derived = src.derived,
-        .cost = src.cost,
-    };
+    out.responses = resps;
+    const evidence = try a.dupe(ep.AcceptanceEvidence, src.outcome.acceptance_evidence);
+    for (evidence) |*ev| ev.fb_id = try a.dupe(u8, ev.fb_id);
+    out.outcome.acceptance_evidence = evidence;
+    const ids = try a.dupe([]const u8, src.outcome.feedback_ids);
+    for (ids) |*id| id.* = try a.dupe(u8, id.*);
+    out.outcome.feedback_ids = ids;
+    return out;
 }
 
 fn dupeDriftSummary(a: A, d: ep.DriftSummary) !ep.DriftSummary {
-    const distinct = try a.alloc(ep.FingerprintCount, d.distinct_fingerprints.len);
-    for (d.distinct_fingerprints, distinct) |fc, *dst| {
-        dst.* = .{
-            .fingerprint = try a.dupe(u8, fc.fingerprint),
-            .count = fc.count,
-            .first_ts_ms = fc.first_ts_ms,
-            .last_ts_ms = fc.last_ts_ms,
-        };
+    var out = d;
+    out.route_key = try a.dupe(u8, d.route_key);
+    const distinct = try a.dupe(ep.FingerprintCount, d.distinct_fingerprints);
+    for (distinct) |*fc| fc.fingerprint = try a.dupe(u8, fc.fingerprint);
+    out.distinct_fingerprints = distinct;
+    const transitions = try a.dupe(ep.FingerprintTransition, d.transitions);
+    for (transitions) |*tr| {
+        tr.from = try a.dupe(u8, tr.from);
+        tr.to = try a.dupe(u8, tr.to);
     }
-    const transitions = try a.alloc(ep.FingerprintTransition, d.transitions.len);
-    for (d.transitions, transitions) |tr, *dst| {
-        dst.* = .{
-            .from = try a.dupe(u8, tr.from),
-            .to = try a.dupe(u8, tr.to),
-            .ts_ms = tr.ts_ms,
-        };
-    }
-    return .{
-        .route_key = try a.dupe(u8, d.route_key),
-        .total_responses = d.total_responses,
-        .observed_fingerprint_count = d.observed_fingerprint_count,
-        .missing_fingerprint_count = d.missing_fingerprint_count,
-        .distinct_fingerprints = distinct,
-        .transitions = transitions,
-        .oscillation_detected = d.oscillation_detected,
-        .drift_hint = d.drift_hint,
-        .drift_hint_count = d.drift_hint_count,
-        .window_start_ms = d.window_start_ms,
-        .window_end_ms = d.window_end_ms,
-    };
+    out.transitions = transitions;
+    return out;
 }
 
 fn dupeStratumRow(a: A, row: StratumRow) !StratumRow {
-    return .{
-        .route_key = try dupeOptStr(a, row.route_key),
-        .model = try dupeOptStr(a, row.model),
-        .project_key = try a.dupe(u8, row.project_key),
-        .effort = row.effort,
-        .run_purpose = row.run_purpose,
-        .mixed_models = row.mixed_models,
-        .route = if (row.route) |rt| try fb.dupeRouteDescriptor(a, rt) else null,
-        .outcome = row.outcome,
-        .friction = row.friction,
-        .cost = row.cost,
-        .drift_hint = row.drift_hint,
-    };
+    var out = row;
+    out.route_key = try dupeOptStr(a, row.route_key);
+    out.model = try dupeOptStr(a, row.model);
+    out.project_key = try a.dupe(u8, row.project_key);
+    if (row.route) |rt| out.route = try fb.dupeRouteDescriptor(a, rt);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1517,59 +1263,45 @@ const StratumAccum = struct {
     wall: WallTracker = .{},
 };
 
-fn stratumMapKey(
-    tmp: A,
-    mixed_models: bool,
-    route_key: ?[]const u8,
-    model: ?[]const u8,
-    project_key: []const u8,
-    effort: ?m.Effort,
-    purpose: ep.EpisodePurpose,
-) ![]const u8 {
-    const eff_name: []const u8 = if (effort) |e| @tagName(e) else "-";
-    if (mixed_models) {
-        return std.fmt.allocPrint(tmp, "M\x00{s}\x00{s}\x00{s}", .{ project_key, eff_name, @tagName(purpose) });
+const Strata = std.StringArrayHashMapUnmanaged(StratumAccum);
+
+fn getOrPutStratum(tmp: A, map: *Strata, row: StratumRow) !*StratumAccum {
+    const effort: []const u8 = if (row.effort) |e| @tagName(e) else "-";
+    const purpose = @tagName(row.run_purpose);
+    const key = if (row.mixed_models)
+        try tmp.print("M\x00{s}\x00{s}\x00{s}", .{ row.project_key, effort, purpose })
+    else if (row.route_key) |rk|
+        try tmp.print("R\x00{s}\x00{s}\x00{s}\x00{s}", .{ rk, row.project_key, effort, purpose })
+    else
+        try tmp.print("L\x00{s}\x00{s}\x00{s}\x00{s}", .{ row.model orelse "", row.project_key, effort, purpose });
+    const gop = try map.getOrPut(tmp, key);
+    const st = gop.value_ptr;
+    if (!gop.found_existing) {
+        st.* = .{ .row = row };
+        if (row.mixed_models) {
+            st.row.route_key = "mixed";
+            st.row.model = "mixed";
+        }
+    } else {
+        if (st.row.model == null) st.row.model = row.model;
+        if (st.row.route == null) st.row.route = row.route;
     }
-    if (route_key) |rk| {
-        return std.fmt.allocPrint(tmp, "R\x00{s}\x00{s}\x00{s}\x00{s}", .{ rk, project_key, eff_name, @tagName(purpose) });
-    }
-    return std.fmt.allocPrint(tmp, "L\x00{s}\x00{s}\x00{s}\x00{s}", .{ model orelse "", project_key, eff_name, @tagName(purpose) });
+    return st;
 }
 
-fn getOrPutStratum(
-    tmp: A,
-    map: *std.StringArrayHashMapUnmanaged(StratumAccum),
-    mixed_models: bool,
-    route_key: ?[]const u8,
-    model: ?[]const u8,
-    project_key: []const u8,
-    effort: ?m.Effort,
-    purpose: ep.EpisodePurpose,
-    route: ?uf.RouteDescriptor,
-) !*StratumAccum {
-    const key = try stratumMapKey(tmp, mixed_models, route_key, model, project_key, effort, purpose);
-    const gop = try map.getOrPut(tmp, key);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{
-            .row = .{
-                .route_key = if (mixed_models) "mixed" else route_key,
-                .model = if (mixed_models) "mixed" else model,
-                .project_key = project_key,
-                .effort = effort,
-                .run_purpose = purpose,
-                .mixed_models = mixed_models,
-                .route = route,
-            },
-        };
-    } else {
-        if (gop.value_ptr.row.model == null and model != null and !mixed_models) {
-            gop.value_ptr.row.model = model;
-        }
-        if (gop.value_ptr.row.route == null and route != null) {
-            gop.value_ptr.row.route = route;
+fn finishStrata(a: A, map: *Strata, hints: ?*const std.StringHashMapUnmanaged(bool)) ![]StratumRow {
+    const rows = try a.alloc(StratumRow, map.count());
+    for (map.values(), rows) |acc, *row| {
+        row.* = try dupeStratumRow(a, acc.row);
+        row.cost.duration_wall_ms = acc.wall.value();
+        if (hints) |drift| {
+            if (!row.mixed_models and row.run_purpose == .normal and row.route_key != null) {
+                row.drift_hint = drift.get(row.route_key.?) orelse false;
+            }
         }
     }
-    return gop.value_ptr;
+    mem.sort(StratumRow, rows, {}, stratumRowLess);
+    return rows;
 }
 
 fn purposeOrder(p: ep.EpisodePurpose) u8 {
@@ -1629,7 +1361,7 @@ const MinedCorpus = struct {
 };
 
 fn scanCorpus(
-    gpa: A,
+    fb_res: fb.QueryResult,
     tmp: A,
     io: Io,
     data_root: Io.Dir,
@@ -1639,21 +1371,9 @@ fn scanCorpus(
     redactor: *fb.Redactor,
     env: ?*const std.process.Environ.Map,
 ) !MinedCorpus {
-    switch (scope) {
-        .stem => |s| if (!fb.validStem(s)) return error.InvalidStem,
-        .all => {},
-    }
-
-    // 1. Load explicit feedback lock-free for joining and exclusion accounting.
-    const fb_res = try fb.query(gpa, tmp, io, data_root, .{
-        .scope = scope,
-        .since_ms = null,
-        .open_only = false,
-    });
-
     var exclusions: Exclusions = .{};
-    var bound_by_session: std.StringHashMapUnmanaged(std.ArrayList(fb.EntryView)) = .empty;
-    for (fb_res.entries) |ev| {
+    var bound_by_session: std.StringHashMapUnmanaged(std.ArrayList(*const uf.FoldedEntry)) = .empty;
+    for (fb_res.entries) |*ev| {
         const in_window = if (since_ms) |since| ev.folded.feedback.ts_ms >= since else true;
         switch (ev.binding) {
             .unbound => if (in_window) {
@@ -1676,7 +1396,7 @@ fn scanCorpus(
                 const skey = try std.fmt.allocPrint(tmp, "{s}/{s}", .{ pkey, sid });
                 const gop = try bound_by_session.getOrPut(tmp, skey);
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
-                try gop.value_ptr.append(tmp, ev);
+                try gop.value_ptr.append(tmp, &ev.folded);
             },
         }
     }
@@ -1739,7 +1459,7 @@ fn scanCorpus(
 
             if (selected_map.get(path_key)) |sel_idx| {
                 const cand = disc.selected[sel_idx];
-                const session_fb: []const fb.EntryView = if (bound_by_session.get(cand.key)) |list| list.items else &.{};
+                const session_fb: []const *const uf.FoldedEntry = if (bound_by_session.get(cand.key)) |list| list.items else &.{};
                 if (try mineSession(
                     tmp,
                     io,
@@ -1814,10 +1534,10 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
     var redactor: fb.Redactor = .{ .a = tmp };
     try redactor.addSecrets(opts.secrets);
 
-    var corpus = try scanCorpus(gpa, tmp, io, data_root, opts.scope, opts.since_ms, opts.params, &redactor, opts.secrets.env);
+    var routes: fb.RouteCache = .{ .a = tmp, .io = io, .data_root = data_root };
+    const explicit = try fb.loadExplicit(tmp, &routes, .{ .scope = opts.scope }, null);
+    var corpus = try scanCorpus(explicit.result, tmp, io, data_root, opts.scope, opts.since_ms, opts.params, &redactor, opts.secrets.env);
     redactor.finalize();
-
-    var routes: RouteCache = .{ .a = tmp, .io = io, .data_root = data_root };
 
     var all_raw_eps: std.ArrayList(MinedEpisode) = .empty;
     for (corpus.sessions) |sess| {
@@ -1827,8 +1547,8 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
 
     var everyday: AggregateSummary = .{};
     var everyday_wall: WallTracker = .{};
-    var strata_map: std.StringArrayHashMapUnmanaged(StratumAccum) = .empty;
-    var excluded_map: std.StringArrayHashMapUnmanaged(StratumAccum) = .empty;
+    var strata_map: Strata = .empty;
+    var excluded_map: Strata = .empty;
     var drift_obs: std.StringArrayHashMapUnmanaged(std.ArrayList(ep.DriftObservation)) = .empty;
     var seen_agg_resps: std.AutoHashMapUnmanaged(ResponseDedupKey, void) = .empty;
     var seen_legacy_resps: std.AutoHashMapUnmanaged(ResponseDedupKey, void) = .empty;
@@ -1866,33 +1586,27 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
             any_resp_matches_model = true;
         }
 
-        const relevant_to_filter = ep_matches_model or any_resp_matches_model;
-
-        // Update coverage timestamps for relevant episodes.
-        if (relevant_to_filter) {
-            if (raw_ep.start_ts_ms != 0 or raw_ep.end_ts_ms != 0) {
-                cov_start = if (cov_start) |cur| @min(cur, raw_ep.start_ts_ms) else raw_ep.start_ts_ms;
-                cov_end = if (cov_end) |cur| @max(cur, raw_ep.end_ts_ms) else raw_ep.end_ts_ms;
-            }
+        if (!ep_matches_model and !any_resp_matches_model) continue;
+        if (raw_ep.start_ts_ms != 0 or raw_ep.end_ts_ms != 0) {
+            cov_start = if (cov_start) |cur| @min(cur, raw_ep.start_ts_ms) else raw_ep.start_ts_ms;
+            cov_end = if (cov_end) |cur| @max(cur, raw_ep.end_ts_ms) else raw_ep.end_ts_ms;
         }
 
-        // Legacy coverage counters (over relevant non-inherited episodes).
-        if (relevant_to_filter) {
-            if (raw_ep.boundary != .recorded) legacy.missing_turn_end_episodes += 1;
-            if (raw_ep.origin == .unknown) legacy.unknown_origin_episodes += 1;
-            if (raw_ep.run_purpose == .unknown) legacy.unknown_run_purpose_episodes += 1;
-            if (raw_ep.friction.turn_files_state == .missing) legacy.missing_turn_files_episodes += 1;
-            if (raw_ep.friction.turn_files_state == .partial) legacy.partial_turn_files_episodes += 1;
-            for (raw_ep.responses) |r| {
-                if (r.inherited_from_fork or r.shared_prefix) continue;
-                if (opts.model) |mf| {
-                    const rr = if (r.route_key) |rk| try routes.get(rk) else null;
-                    if (!matchesModelFilter(mf, r.model, r.route_key, rr)) continue;
-                }
-                const dkey: ResponseDedupKey = .{ .chain = r.batch_chain, .node_id = r.node_id };
-                if (!(try seen_legacy_resps.getOrPut(tmp, dkey)).found_existing) {
-                    if (r.route_key == null) legacy.missing_route_key_turns += 1;
-                }
+        // Legacy coverage includes relevant auto and unknown-origin episodes too.
+        if (raw_ep.boundary != .recorded) legacy.missing_turn_end_episodes += 1;
+        if (raw_ep.origin == .unknown) legacy.unknown_origin_episodes += 1;
+        if (raw_ep.run_purpose == .unknown) legacy.unknown_run_purpose_episodes += 1;
+        if (raw_ep.friction.turn_files_state == .missing) legacy.missing_turn_files_episodes += 1;
+        if (raw_ep.friction.turn_files_state == .partial) legacy.partial_turn_files_episodes += 1;
+        for (raw_ep.responses) |r| {
+            if (r.inherited_from_fork or r.shared_prefix) continue;
+            if (opts.model) |mf| {
+                const rr = if (r.route_key) |rk| try routes.get(rk) else null;
+                if (!matchesModelFilter(mf, r.model, r.route_key, rr)) continue;
+            }
+            const dkey: ResponseDedupKey = .{ .chain = r.batch_chain, .node_id = r.node_id };
+            if (!(try seen_legacy_resps.getOrPut(tmp, dkey)).found_existing) {
+                if (r.route_key == null) legacy.missing_route_key_turns += 1;
             }
         }
 
@@ -1901,82 +1615,28 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
             try emitted_eps.append(tmp, red_ep);
         }
 
-        // Classify eval / rsi vs auto / unknown-origin vs everyday / legacy human.
-        if (raw_ep.run_purpose.isExcludedFromEveryday()) {
-            if (relevant_to_filter) {
-                if (raw_ep.run_purpose == .eval) corpus.exclusions.eval_episodes += 1 else corpus.exclusions.rsi_episodes += 1;
-                if (raw_ep.origin == .auto) corpus.exclusions.auto_episodes += 1;
-            }
-            if (ep_matches_model) {
-                const st = try getOrPutStratum(
-                    tmp,
-                    &excluded_map,
-                    raw_ep.mixed_models,
-                    red_ep.route_key,
-                    red_ep.model,
-                    red_ep.id.project_key,
-                    red_ep.effort,
-                    red_ep.run_purpose,
-                    ep_red_route,
-                );
-                st.row.outcome.include(red_ep.outcome);
-                st.row.friction.includeEpisode(red_ep);
-                st.row.cost.human_interventions +|= own_interventions;
-                st.wall.add(red_ep.cost.duration_wall_ms);
-            } else if (raw_ep.mixed_models and any_resp_matches_model) {
-                corpus.exclusions.mixed_model_episodes_excluded += 1;
-            }
-            // Attribute per-response spend into excluded_strata without double counting.
-            for (raw_ep.responses, red_ep.responses, 0..) |r_raw, r_red, index| {
-                if (r_raw.inherited_from_fork or r_raw.shared_prefix) continue;
-                const rr_raw = if (r_raw.route_key) |rk| try routes.get(rk) else null;
-                if (opts.model) |mf| {
-                    if (!matchesModelFilter(mf, r_raw.model, r_raw.route_key, rr_raw)) continue;
-                }
-                const dkey: ResponseDedupKey = .{ .chain = r_raw.batch_chain, .node_id = r_raw.node_id };
-                if ((try seen_agg_resps.getOrPut(tmp, dkey)).found_existing) continue;
-                const rr_red = if (rr_raw) |rt| try redactor.redactRoute(tmp, rt) else null;
-                const r_purpose = if (r_raw.run_purpose) |rp| ep.EpisodePurpose.fromRunPurpose(rp) else raw_ep.run_purpose;
-                const st = try getOrPutStratum(
-                    tmp,
-                    &excluded_map,
-                    false,
-                    r_red.route_key,
-                    r_red.model,
-                    red_ep.id.project_key,
-                    r_red.effort,
-                    r_purpose,
-                    rr_red,
-                );
-                st.row.cost.includeResponse(raw_ep.responses, index);
-            }
+        // An eval/rsi episode keeps all of its spend in excluded strata, even
+        // for normal or legacy responses in a mixed-purpose path.
+        const excluded = raw_ep.run_purpose.isExcludedFromEveryday();
+        if (raw_ep.origin == .auto) corpus.exclusions.auto_episodes += 1;
+        if (excluded) {
+            if (raw_ep.run_purpose == .eval) corpus.exclusions.eval_episodes += 1 else corpus.exclusions.rsi_episodes += 1;
+        } else if (raw_ep.origin != .human) {
+            if (raw_ep.origin == .unknown) corpus.exclusions.unknown_origin_episodes += 1;
             continue;
         }
-
-        if (raw_ep.origin == .auto) {
-            if (relevant_to_filter) corpus.exclusions.auto_episodes += 1;
-            continue;
-        }
-        if (raw_ep.origin == .unknown) {
-            if (relevant_to_filter) corpus.exclusions.unknown_origin_episodes += 1;
-            continue;
-        }
-
-        // Human episode with run_purpose == .normal (everyday) or .unknown (legacy).
         const is_everyday = raw_ep.isEveryday();
-
+        const episode_map = if (excluded) &excluded_map else &strata_map;
         if (ep_matches_model) {
-            const st = try getOrPutStratum(
-                tmp,
-                &strata_map,
-                raw_ep.mixed_models,
-                red_ep.route_key,
-                red_ep.model,
-                red_ep.id.project_key,
-                red_ep.effort,
-                red_ep.run_purpose,
-                ep_red_route,
-            );
+            const st = try getOrPutStratum(tmp, episode_map, .{
+                .mixed_models = red_ep.mixed_models,
+                .route_key = red_ep.route_key,
+                .model = red_ep.model,
+                .project_key = red_ep.id.project_key,
+                .effort = red_ep.effort,
+                .run_purpose = red_ep.run_purpose,
+                .route = ep_red_route,
+            });
             st.row.outcome.include(red_ep.outcome);
             st.row.friction.includeEpisode(red_ep);
             st.row.cost.human_interventions +|= own_interventions;
@@ -2003,19 +1663,19 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
             if ((try seen_agg_resps.getOrPut(tmp, dkey)).found_existing) continue;
 
             const rr_red = if (rr_raw) |rt| try redactor.redactRoute(tmp, rt) else null;
-            const r_purpose = ep.EpisodePurpose.fromRunPurpose(r_raw.run_purpose);
-            const target_map = if (r_purpose.isExcludedFromEveryday()) &excluded_map else &strata_map;
-            const st = try getOrPutStratum(
-                tmp,
-                target_map,
-                false,
-                r_red.route_key,
-                r_red.model,
-                red_ep.id.project_key,
-                r_red.effort,
-                r_purpose,
-                rr_red,
-            );
+            const r_purpose = if (excluded and r_raw.run_purpose == null)
+                raw_ep.run_purpose
+            else
+                ep.EpisodePurpose.fromRunPurpose(r_raw.run_purpose);
+            const target_map = if (excluded or r_purpose.isExcludedFromEveryday()) &excluded_map else &strata_map;
+            const st = try getOrPutStratum(tmp, target_map, .{
+                .route_key = r_red.route_key,
+                .model = r_red.model,
+                .project_key = red_ep.id.project_key,
+                .effort = r_red.effort,
+                .run_purpose = r_purpose,
+                .route = rr_red,
+            });
             st.row.cost.includeResponse(raw_ep.responses, index);
 
             if (is_everyday) {
@@ -2040,35 +1700,8 @@ pub fn mine(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: MineOptions) !Min
         try drift_hint_map.put(tmp, d.route_key, d.drift_hint);
     }
 
-    // Finalize strata & excluded_strata.
-    const tmp_strata = try tmp.alloc(StratumRow, strata_map.count());
-    for (strata_map.values(), tmp_strata) |acc, *dst| {
-        var row = acc.row;
-        row.cost.duration_wall_ms = acc.wall.value();
-        if (!row.mixed_models and row.run_purpose == .normal) {
-            if (row.route_key) |rk| {
-                row.drift_hint = drift_hint_map.get(rk) orelse false;
-            }
-        }
-        dst.* = row;
-    }
-    mem.sort(StratumRow, tmp_strata, {}, stratumRowLess);
-
-    const tmp_excluded = try tmp.alloc(StratumRow, excluded_map.count());
-    for (excluded_map.values(), tmp_excluded) |acc, *dst| {
-        var row = acc.row;
-        row.cost.duration_wall_ms = acc.wall.value();
-        dst.* = row;
-    }
-    mem.sort(StratumRow, tmp_excluded, {}, stratumRowLess);
-
-    // Copy final report into caller's `arena`.
-    const strata_out = try arena.alloc(StratumRow, tmp_strata.len);
-    for (tmp_strata, strata_out) |row, *dst| dst.* = try dupeStratumRow(arena, row);
-
-    const excluded_out = try arena.alloc(StratumRow, tmp_excluded.len);
-    for (tmp_excluded, excluded_out) |row, *dst| dst.* = try dupeStratumRow(arena, row);
-
+    const strata_out = try finishStrata(arena, &strata_map, &drift_hint_map);
+    const excluded_out = try finishStrata(arena, &excluded_map, null);
     const drift_out = try arena.alloc(ep.DriftSummary, tmp_drift.len);
     for (tmp_drift, drift_out) |d, *dst| dst.* = try dupeDriftSummary(arena, d);
 
@@ -2154,21 +1787,19 @@ pub fn exportBundle(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: BundleExp
     var redactor: fb.Redactor = .{ .a = tmp };
     try redactor.addSecrets(opts.secrets);
 
-    // 1. Scan implicit sessions first so every session's `key_names` and `private_env`
-    // enter `redactor` before explicit segments are rendered.
-    const corpus = try scanCorpus(gpa, tmp, io, data_root, opts.scope, opts.since_ms, opts.params, &redactor, opts.secrets.env);
-
-    // 2. Collect explicit segments (augments `redactor` with any extra peeked sessions and finalizes it).
-    const explicit = try fb.collectExplicitSegments(tmp, io, data_root, .{
+    // Join the complete snapshot, including closed and pre-window evidence.
+    var routes: fb.RouteCache = .{ .a = tmp, .io = io, .data_root = data_root };
+    const snapshot = try fb.loadExplicit(tmp, &routes, .{ .scope = opts.scope }, .{ .redactor = &redactor, .env = opts.secrets.env });
+    const corpus = try scanCorpus(snapshot.result, tmp, io, data_root, opts.scope, opts.since_ms, opts.params, &redactor, opts.secrets.env);
+    const explicit = try fb.renderExplicit(tmp, snapshot, .{
         .scope = opts.scope,
         .since_ms = opts.since_ms,
         .open_only = opts.open_only,
-        .secrets = opts.secrets,
     }, &redactor);
 
-    // 3. Build unified candidate segment list (explicit segments + 1 implicit segment per non-empty session).
+    // Build unified candidate segment list (explicit segments + 1 implicit segment per non-empty session).
     var segs: std.ArrayList(BundleSegment) = .empty;
-    for (explicit.segments) |es| {
+    for (explicit) |es| {
         try segs.append(tmp, .{
             .kind = .explicit,
             .sort_key = es.stem,
@@ -2218,28 +1849,25 @@ pub fn exportBundle(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: BundleExp
 
     mem.sort(BundleSegment, segs.items, {}, BundleSegment.newestFirst);
 
-    // 4. Whole-segment truncation: newest prefix fitting <= 200 segments and <= 1 MiB JSONL.
-    var take: usize = 0;
-    var total_bytes: usize = 0;
+    // Keep a contiguous newest prefix of whole segments.
+    var budget: fb.ExportBudget = .{};
     var explicit_count: usize = 0;
     var episode_count: usize = 0;
     for (segs.items) |seg| {
-        if (take >= max_segments or total_bytes + seg.jsonl.len > max_export_bytes) break;
-        take += 1;
-        total_bytes += seg.jsonl.len;
+        if (!budget.takeSegment(seg.jsonl.len)) break;
         switch (seg.kind) {
             .explicit => explicit_count += seg.explicit_records.len,
             .implicit_session => episode_count += seg.episodes.len,
         }
     }
 
-    const dropped_rendered_segments = segs.items.len - take;
-    var omitted_segments = dropped_rendered_segments + corpus.omitted_segments;
+    const take = budget.segments;
+    const omitted_segments = segs.items.len - take + corpus.omitted_segments;
     var omitted_records: usize = 0;
     for (segs.items[take..]) |seg| omitted_records += seg.recordCount();
     var truncated = omitted_segments > 0;
 
-    // 5. Compute per-route drift over INCLUDED everyday normal responses (deduped by batch_chain).
+    // Compute per-route drift over INCLUDED everyday normal responses (deduped by batch_chain).
     var drift_obs: std.StringArrayHashMapUnmanaged(std.ArrayList(ep.DriftObservation)) = .empty;
     var seen_drift_resps: std.AutoHashMapUnmanaged(ResponseDedupKey, void) = .empty;
     {
@@ -2267,7 +1895,6 @@ pub fn exportBundle(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: BundleExp
     const candidate_drift = try computeRouteDrift(tmp, &drift_obs);
     var included_drift: std.ArrayList(ep.DriftSummary) = .empty;
     var drift_jsonl_lines: std.ArrayList([]const u8) = .empty;
-    var drift_bytes: usize = 0;
 
     for (candidate_drift) |d| {
         var line_buf: Io.Writer.Allocating = .init(tmp);
@@ -2280,18 +1907,17 @@ pub fn exportBundle(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: BundleExp
         try std.json.Stringify.value(rec, .{}, &line_buf.writer);
         try line_buf.writer.writeByte('\n');
         const line = line_buf.written();
-        if (total_bytes + drift_bytes + line.len <= max_export_bytes) {
+        if (budget.takeBytes(line.len)) {
             try included_drift.append(tmp, d);
             try drift_jsonl_lines.append(tmp, line);
-            drift_bytes += line.len;
         } else {
             truncated = true;
             omitted_records += 1;
         }
     }
 
-    // 6. Emit oldest-included to newest-included into caller's `arena`, then append drift summaries.
-    const jsonl_out = try arena.alloc(u8, total_bytes + drift_bytes);
+    // Emit oldest-included to newest-included into caller's `arena`, then append drift summaries.
+    const jsonl_out = try arena.alloc(u8, budget.bytes);
     const explicit_out = try arena.alloc(fb.ExportRecord, explicit_count);
     const episodes_out = try arena.alloc(ep.Episode, episode_count);
     const drift_out = try arena.alloc(ep.DriftSummary, included_drift.items.len);
@@ -2332,12 +1958,7 @@ pub fn exportBundle(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: BundleExp
         dst.* = try dupeDriftSummary(arena, d);
     }
 
-    // Notice: `corpus.skipped_corrupt` already includes explicit `fb.query` skipped corrupt lines
-    // once; use `explicit.skipped_corrupt` (identical log scan) only once by subtracting duplicate.
-    const implicit_corrupt = corpus.skipped_corrupt -| explicit.skipped_corrupt;
-    const total_skipped_corrupt = explicit.skipped_corrupt + implicit_corrupt;
     const implicit_records = episodes_out.len + drift_out.len;
-    _ = &omitted_segments;
 
     return .{
         .jsonl = jsonl_out,
@@ -2353,7 +1974,7 @@ pub fn exportBundle(gpa: A, arena: A, io: Io, data_root: Io.Dir, opts: BundleExp
         .coverage_end_ms = cov_end,
         .omitted_segments = omitted_segments,
         .omitted_records = omitted_records,
-        .skipped_corrupt = total_skipped_corrupt,
+        .skipped_corrupt = corpus.skipped_corrupt,
         .skipped_unpublished = corpus.skipped_unpublished,
     };
 }

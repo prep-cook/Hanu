@@ -116,9 +116,15 @@ pub const TurnEnd = struct {
     stop_reason: m.StopReason,
 };
 
-fn writeNonNullFields(value: anytype, j: *std.json.Stringify) !void {
-    const ptr = if (@typeInfo(@TypeOf(value)) == .pointer) value else &value;
+/// Preserve declaration order and omit absent fields in checksum inputs.
+pub fn writeNonNullFields(value: anytype, j: *std.json.Stringify) !void {
     try j.beginObject();
+    try writeMembers(value, j);
+    try j.endObject();
+}
+
+fn writeMembers(value: anytype, j: *std.json.Stringify) !void {
+    const ptr = if (@typeInfo(@TypeOf(value)) == .pointer) value else &value;
     inline for (@typeInfo(@TypeOf(ptr.*)).@"struct".field_names) |name| {
         const field = @field(ptr.*, name);
         if (@typeInfo(@TypeOf(field)) != .optional or field != null) {
@@ -126,7 +132,6 @@ fn writeNonNullFields(value: anytype, j: *std.json.Stringify) !void {
             try j.write(field);
         }
     }
-    try j.endObject();
 }
 
 fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -374,15 +379,7 @@ pub const Payload = union(enum) {
         try j.objectField("type");
         try j.write(@tagName(payload));
         switch (payload) {
-            inline else => |rec| {
-                inline for (@typeInfo(@TypeOf(rec)).@"struct".field_names) |name| {
-                    const field = @field(rec, name);
-                    if (@typeInfo(@TypeOf(field)) != .optional or field != null) {
-                        try j.objectField(name);
-                        try j.write(field);
-                    }
-                }
-            },
+            inline else => |rec| try writeMembers(rec, j),
         }
         try j.endObject();
     }
@@ -440,20 +437,6 @@ pub const Envelope = struct {
         errdefer a.free(line);
         if (line.len > max_record_bytes) return error.RecordTooLarge;
         return line;
-    }
-
-    /// Validate `payload`, check encoded size against `max_record_bytes`, and return
-    /// a sealed `Envelope` whose `hash` is allocated in `a`.
-    pub fn seal(a: A, payload: Payload) !Envelope {
-        try validatePayload(payload);
-        const digest = try computeHash(a, schema_version, payload);
-        const hex = try a.dupe(u8, &digest.hex());
-        errdefer a.free(hex);
-        const env: Envelope = .{ .v = schema_version, .hash = hex, .payload = payload };
-        const encoded = try std.json.Stringify.valueAlloc(a, env, .{});
-        defer a.free(encoded);
-        if (encoded.len > max_record_bytes) return error.RecordTooLarge;
-        return env;
     }
 
     /// Parse one JSONL line (without trailing `\n`) into an `Envelope`.
@@ -697,14 +680,6 @@ pub fn fold(a: A, records: []const Payload) ![]FoldedEntry {
     var folder: Folder = .{};
     defer folder.deinit(a);
     for (records) |rec| try folder.apply(a, rec);
-    return folder.finish(a);
-}
-
-/// Fold verified envelopes in append order into one `FoldedEntry` per feedback ID.
-pub fn foldEnvelopes(a: A, envelopes: []const Envelope) ![]FoldedEntry {
-    var folder: Folder = .{};
-    defer folder.deinit(a);
-    for (envelopes) |env| try folder.apply(a, env.payload);
     return folder.finish(a);
 }
 
