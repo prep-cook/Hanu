@@ -75,12 +75,17 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     defer alias.close(t.io);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(try a.print("{s}/" ++ name, .{home}), &digest, .{});
-    const suffix = try a.print("/hanu/sessions/{s}", .{std.fmt.bytesToHex(digest, .lower)});
+    const key = std.fmt.bytesToHex(digest, .lower);
+    const suffix = try a.print("/hanu/sessions/{s}", .{key});
+    const k_real = try config.projectKey(t.allocator, t.io, project);
+    try t.expectEqualStrings(&key, &k_real);
+    try t.expectEqualStrings(&k_real, &(try config.projectKey(t.allocator, t.io, alias)));
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"theme\":\"moon\"}" });
     try project.createDirPath(t.io, "custom/hanu");
     try project.writeFile(t.io, .{ .sub_path = "custom/hanu/config.json", .data = "{\"theme\":\"mist\"}" });
     var env = std.process.Environ.Map.init(a);
+    try t.expect(try config.dataRoot(a, &env) == null and try config.sessionRoot(a, t.io, project, &env) == null);
     try env.put("HOME", home);
     try env.put("XDG_CONFIG_HOME", "custom");
     try env.put("XDG_DATA_HOME", "data");
@@ -91,11 +96,12 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     try t.expectEqualStrings(try a.print("{s}/.cache/hanu", .{home}), try fallback_cache.realPathFileAlloc(t.io, ".", a));
     try t.expectEqualStrings("moon", fallback.settings.theme);
     try t.expectEqualStrings(try a.print("{s}/.config/hanu", .{home}), fallback.config_dir.?);
+    try t.expectEqualStrings(try a.print("{s}/.local/share/hanu", .{home}), (try config.dataRoot(a, &env)).?);
     try t.expectEqualStrings(try a.print("{s}/.local/share{s}", .{ home, suffix }), fallback.session_root.?);
     try t.expectEqualStrings(fallback.session_root.?, (try config.sessionRoot(a, t.io, project, &env)).?);
     _ = env.swapRemove("HOME");
     const none = try config.resolve(a, t.io, project, &env, &.{}, .run);
-    try t.expect(none.session_root == null and none.home.len == 0 and none.config_dir == null);
+    try t.expect(none.session_root == null and none.home.len == 0 and none.config_dir == null and try config.dataRoot(a, &env) == null);
     try t.expect(try none.openCacheDir(t.io) == null);
     try t.expectEqualStrings("auto", none.settings.theme);
     try env.put("XDG_CONFIG_HOME", try project.realPathFileAlloc(t.io, "custom", a));
@@ -113,7 +119,9 @@ test "XDG roots require absolute paths and work independently without HOME; sess
     try t.expectEqual(0o700, (try cache.stat(t.io)).permissions.toMode() & 0o777);
     try t.expectEqualStrings("auto", data.settings.theme);
     try t.expect(data.config_dir == null);
+    try t.expectEqualStrings(try a.print("{s}/data/hanu", .{home}), (try config.dataRoot(a, &env)).?);
     try t.expectEqualStrings(try a.print("{s}/data{s}", .{ home, suffix }), data.session_root.?);
+    try t.expectEqualStrings(data.session_root.?, (try config.sessionRoot(a, t.io, project, &env)).?);
 }
 
 test "theme: auto by default, then user, project, HANU_THEME and CLI; names only" {
@@ -338,7 +346,7 @@ test "worker source cannot alias credentials or reserved launch names" {
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("HANU_AA_API_KEY_ENV", "AA");
-    for ([_][]const u8{ "", "A=B", "PARENT", "AA", config.schema.default_aa_env, "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_TASK_X", "HANU_NOTE_FILE", "HANU_AGENT_X", "HANU_MAX_X", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| {
+    for ([_][]const u8{ "", "A=B", "PARENT", "AA", config.schema.default_aa_env, "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_CONTEXT_FILE", "HANU_TASK_X", "HANU_NOTE_FILE", "HANU_AGENT_X", "HANU_MAX_X", "HANU_TIMEOUT", "HANU_HARD_LIMITS", "HANU_RUN_PURPOSE" }) |name| {
         try env.put("HANU_WORKER_API_KEY_ENV", name);
         try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{ "--api-key-env", "PARENT" }, .run));
     }
@@ -1704,14 +1712,14 @@ test "effort choices retain unknown support but never override API restrictions"
     try t.expect(limited.allowedEfforts().count() == 1 and limited.allowedEfforts().contains(.low));
 }
 
-test "all eleven user-only keys reject a project reset before publication" {
+test "all user-only keys reject a project reset before publication" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const env = std.process.Environ.Map.init(a);
-    const names = [_][]const u8{ "providers", "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "mcp_servers", "extra_headers", "tui", "symbols", "notify", "store" };
+    const names = [_][]const u8{ "providers", "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "rsi.mode", "mcp_servers", "extra_headers", "tui", "symbols", "notify", "store" };
     var found: usize = 0;
     for (config.keys) |key| {
         if (!key.user_only) continue;
@@ -1721,4 +1729,73 @@ test "all eleven user-only keys reject a project reset before publication" {
     try t.expectEqual(names.len, found);
     for (names) |name| try t.expect(config.schema.findKey(name).?.user_only);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu", .{}));
+}
+
+test "runPurpose follows CLI > HANU_RUN_PURPOSE > normal and is never read from config.json" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    try t.expectEqual(config.RunPurpose.normal, try config.parseRunPurpose("normal"));
+    try t.expectEqual(config.RunPurpose.eval, try config.parseRunPurpose("eval"));
+    try t.expectEqual(config.RunPurpose.rsi, try config.parseRunPurpose("rsi"));
+    for ([_][]const u8{ "", "NORMAL", "Eval", "0", "1", "test" }) |bad| {
+        try t.expectError(error.InvalidRunPurpose, config.parseRunPurpose(bad));
+    }
+
+    var env = std.process.Environ.Map.init(a);
+    try t.expectEqual(config.RunPurpose.normal, try config.runPurpose(&env, null));
+    try t.expectEqual(config.RunPurpose.eval, try config.runPurpose(&env, .eval));
+
+    try env.put("HANU_RUN_PURPOSE", "rsi");
+    try t.expectEqual(config.RunPurpose.rsi, try config.runPurpose(&env, null));
+    try t.expectEqual(config.RunPurpose.eval, try config.runPurpose(&env, .eval));
+    try t.expectEqual(config.RunPurpose.normal, try config.runPurpose(&env, .normal));
+
+    try env.put("HANU_RUN_PURPOSE", "invalid");
+    try t.expectError(error.InvalidRunPurpose, config.runPurpose(&env, null));
+    // Explicit CLI overrides even an invalid env value, matching runLimits precedence.
+    try t.expectEqual(config.RunPurpose.rsi, try config.runPurpose(&env, .rsi));
+
+    // config.json must not accept run_purpose.
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"run_purpose\":\"eval\"}" });
+    try t.expectError(error.UnknownField, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+}
+
+test "rsi.mode is user-only, strict, and readable offline without provider settings" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const index = comptime config.schema.keyIndex("rsi.mode");
+    try t.expectEqual(.manual, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "rsi.mode", .text = "auto" }}));
+    try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "rsi.mode", .text = "off" }});
+    try t.expectEqual(.off, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try env.put("HANU_RSI_MODE", "manual");
+    const items = try config.explain(a, t.io, tmp.dir, &env, .{});
+    try t.expectEqualStrings("env", items[index].source);
+    try t.expectEqualStrings("\"manual\"", items[index].value);
+    const flags = &.{ "--rsi-mode", "off" };
+    const cfg = try config.resolve(a, t.io, tmp.dir, &env, flags, .run);
+    try t.expectEqual(.off, cfg.settings.rsi.mode);
+    try t.expectEqual(.flag, cfg.settings.sources[index]);
+    try env.put("HANU_RSI_MODE", "auto");
+    try t.expectError(error.InvalidConfig, config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try env.put("HANU_RSI_MODE", "manual");
+    try env.put("HANU_EXTRA_HEADERS", "not JSON");
+    try t.expectEqual(.off, try config.rsiMode(a, t.io, tmp.dir, &env, flags));
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    for ([_][]const u8{ "\"off\"", "\"manual\"", "1", "\"1\"" }) |mode| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = try a.print("{{\"rsi\":{{\"mode\":{s}}}}}", .{mode}) });
+        try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, flags, .run));
+        try t.expectError(error.InvalidConfig, config.rsiMode(a, t.io, tmp.dir, &env, flags));
+    }
 }

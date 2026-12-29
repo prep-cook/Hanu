@@ -3742,3 +3742,74 @@ test "interrupted answer replaces previews and has one localized caption live an
         }
     }
 }
+
+test "feedback_ack updates localized feedback without masking errors, retries, pending effects or incomplete turns" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    for (std.enums.values(m.Language)) |lang| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        const words = &@import("i18n.zig").of(lang).feedback;
+
+        try projection.update(&view, .{ .feedback_ack = .{ .id = "fb-1", .saved = true, .binding = .bound } });
+        try t.expectEqualStrings(words.saved, view.feedback.items);
+
+        try projection.update(&view, .{ .feedback_ack = .{ .id = "fb-2", .saved = true, .binding = .pending } });
+        try t.expectEqualStrings(words.saved_pending, view.feedback.items);
+
+        try projection.update(&view, .{ .feedback_ack = .{ .id = "fb-3", .saved = true, .deduplicated = true } });
+        try t.expectEqualStrings(words.deduplicated, view.feedback.items);
+
+        try projection.update(&view, .{ .feedback_ack = .{ .id = "fb-4", .saved = false, .@"error" = "FeedbackQueueFull" } });
+        try t.expectEqualStrings(words.queue_full, view.feedback.items);
+
+        try projection.update(&view, .{ .feedback_ack = .{ .id = "fb-5", .saved = false, .@"error" = "FeedbackUnavailable" } });
+        try t.expectEqualStrings(words.unavailable, view.feedback.items);
+
+        try projection.update(&view, .{ .feedback_ack = .{ .id = "fb-6", .saved = false, .@"error" = "DiskFull" } });
+        const want_fail = try @import("turn_status.zig").substitute(a, words.failed, "DiskFull");
+        try t.expectEqualStrings(want_fail, view.feedback.items);
+
+        // Status line must never let feedback_ack mask errors, retry waits, or unknown effects.
+        try projection.update(&view, .{ .feedback_ack = .{ .id = "fb-7", .saved = true, .binding = .bound } });
+
+        // 1. Error status stays visible ahead of feedback.
+        view.status = .@"error";
+        view.problem.clearRetainingCapacity();
+        try view.problem.appendSlice(a, "ProviderDown");
+        const w = try testWindow(a, 80, 4);
+        try chrome.statusLine(&view, a, w, 0, 1000, .{}, .{});
+        const err_row = try rowText(a, w, 0);
+        try t.expect(mem.find(u8, err_row, "ProviderDown") != null);
+
+        // 2. Retry wait stays visible ahead of feedback.
+        view.status = .working;
+        view.retry_at = 6000;
+        view.retry_n = 1;
+        view.retry_max = 3;
+        view.retry_reason.clearRetainingCapacity();
+        try view.retry_reason.appendSlice(a, "RateLimit");
+        try chrome.statusLine(&view, a, w, 1, 1000, .{}, .{});
+        const retry_row = try rowText(a, w, 1);
+        try t.expect(mem.find(u8, retry_row, "1/3") != null);
+        try t.expect(mem.find(u8, retry_row, "RateLimit") != null);
+
+        // 3. Pending effects warning stays visible ahead of feedback.
+        view.retry_at = 0;
+        view.status = .idle;
+        view.unknown_effects = 2;
+        try chrome.statusLine(&view, a, w, 2, 1000, .{}, .{});
+        const eff_row = try rowText(a, w, 2);
+        try t.expect(mem.find(u8, eff_row, "/ack-effects") != null);
+
+        // 4. Incomplete turn marker in the transcript stays intact after feedback_ack.
+        try projection.restoreNode(&view, a, .{ .model_turn = .{ .status = .incomplete, .assistant_text = "partial answer" } });
+        try projection.update(&view, .{ .published = @fromBackingInt(2) });
+        try projection.update(&view, .{ .feedback_ack = .{ .id = "fb-8", .saved = true, .binding = .bound } });
+        const committed = try mem.join(a, "\n", try committedRows(a, &view, 80));
+        try t.expect(mem.find(u8, committed, "partial answer") != null);
+        try t.expect(mem.find(u8, committed, @import("i18n.zig").of(lang).chat.incomplete) != null);
+    }
+}

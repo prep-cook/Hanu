@@ -166,11 +166,51 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         return reportFailure(json, out, err, msg);
     };
     const cfg = gateway.cfg;
+    const rsi_enabled = cfg.settings.rsi.mode != .off;
+    if (!rsi_enabled and parsed.prompt_overlay != null) {
+        const msg = "RSI is disabled (rsi.mode = off); enable rsi.mode=manual or pass --rsi-mode manual";
+        return reportFailure(json, out, error.RsiDisabled, if (json) msg else "RsiDisabled: " ++ msg);
+    }
+    const prompt_overlay: ?config.prompt_overlay.Overlay = if (parsed.prompt_overlay) |overlay_path| blk: {
+        const ov = config.prompt_overlay.load(arena, init.io, project, overlay_path, identity.role) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const why = switch (err) {
+                error.UnsafePath => "unsafe path (empty, NUL, or '..' is forbidden)",
+                error.UnsafeFile => "not a safe regular file (symlinks, special files, and escaping paths are forbidden)",
+                error.FileNotFound => "file not found",
+                error.FileChanged => "file changed while being read",
+                error.OverlayTooLarge => "exceeds 8 KiB limit",
+                error.UnsupportedOverlayVersion => "unsupported overlay schema version (expected 1)",
+                error.IncompatibleOverlayVersion => "base_prompt_version does not match this Hanu build",
+                error.OverlayRoleMismatch => "overlay role does not match the active session role",
+                error.DuplicateOverlayRuleId => "duplicate rule id",
+                error.InvalidOverlay => "invalid prompt overlay JSON or schema",
+                else => @errorName(err),
+            };
+            const msg = try arena.print("prompt overlay '{f}': {s}", .{ output.safe(overlay_path), why });
+            return reportFailure(json, out, err, try sourceMessage(arena, parsed, session, msg));
+        };
+        if (ov.exceedsAdvisoryLimit()) {
+            startup.log(.warn, .default, "prompt overlay '{f}' rule text is {d} bytes (advisory target <= {d} bytes)", .{
+                output.safe(overlay_path),
+                ov.textBytes(),
+                config.prompt_overlay.advisory_text_bytes,
+            });
+        }
+        break :blk ov;
+    } else null;
     const limits: config.Limits = if (parsed.print_once or json) config.runLimits(init.environ_map, parsed.limits) catch |err| {
         if (err == error.BudgetExhausted) return err;
         const msg = try arena.print("invalid value for {s}", .{@errorName(err)});
         return reportFailure(json, out, error.InvalidRunLimit, try sourceMessage(arena, parsed, session, msg));
     } else .{};
+    const run_purpose = config.runPurpose(init.environ_map, parsed.run_purpose) catch |err| {
+        const msg = "invalid value for HANU_RUN_PURPOSE: use normal, eval or rsi";
+        return reportFailure(json, out, err, try sourceMessage(arena, parsed, session, msg));
+    };
+    const data_root = try config.dataRoot(arena, init.environ_map);
+    const project_key_buf = try config.projectKey(arena, init.io, project);
+    const project_key = try arena.dupe(u8, &project_key_buf);
     const entry = cfg.directory.get(cfg.settings.model) orelse config.models.Entry{};
     const price = launch_model.startupPrice(cfg.api, entry.price, limits) catch |err| {
         const field = if (entry.price == null) "price" else "price.cache_write";
@@ -280,6 +320,12 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         },
         .advisor_text = advisor.text,
         .replace_advisor = advisor.replace,
+        .data_root = data_root,
+        .project_key = project_key,
+        .base_url = cfg.urls.base,
+        .run_purpose = run_purpose,
+        .rsi_mode = cfg.settings.rsi.mode,
+        .prompt_overlay = prompt_overlay,
     };
     if (has_tui and interactive) {
         const cache_dir = try cfg.openCacheDir(init.io);
@@ -392,7 +438,7 @@ pub fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out:
 }
 
 pub fn reportFailure(json: bool, out: *std.Io.Writer, err: anyerror, msg: []const u8) !u8 {
-    std.log.err("{s}", .{msg});
+    startup.log(.err, .default, "{s}", .{msg});
     if (json) try headless.writeStartMessage(out, err, msg);
     return headless.startCode(err);
 }

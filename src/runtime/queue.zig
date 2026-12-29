@@ -3,11 +3,14 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const p = @import("hanu_provider");
+const fb = @import("feedback.zig");
 const Io = std.Io;
 const Q = @This();
 
+pub const FeedbackInput = fb.FeedbackInput;
+
 pub const steering_bound = 16;
-pub const CommandMode = enum { all, live, steering, controls, window, any_input };
+pub const CommandMode = enum { all, live, steering, controls, window, any_input, feedback };
 
 pub const Inspect = enum { tree, context };
 pub const Background = union(enum) { list, all, cancel: m.task.Id };
@@ -36,6 +39,8 @@ pub const Command = union(enum) {
     enqueue: Input,
     recall: struct { tail: u64, request: u64 },
     retry: ?bool,
+    feedback: FeedbackInput,
+    feedback_targets,
 };
 
 pub const Kind = enum { model, exec, timer };
@@ -160,6 +165,17 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
                 v.* = try (try e.arena(a)).dupe(u8, v.*);
             },
             .branch => |*v| v.name = try (try e.arena(a)).dupe(u8, v.name),
+            .feedback => |*v| {
+                if ((v.id orelse @as([]const u8, "")).len > fb.max_mailbox_bytes or
+                    (v.note orelse @as([]const u8, "")).len > fb.max_mailbox_bytes or
+                    (v.call_id orelse @as([]const u8, "")).len > fb.max_mailbox_bytes) return error.MessageTooLong;
+                if (v.id != null or v.note != null or v.call_id != null) {
+                    const g = try e.arena(a);
+                    if (v.id) |s| v.id = try g.dupe(u8, s);
+                    if (v.note) |s| v.note = try g.dupe(u8, s);
+                    if (v.call_id) |s| v.call_id = try g.dupe(u8, s);
+                }
+            },
             else => {},
         },
         .preview => |*notice| switch (notice.*) {
@@ -262,8 +278,9 @@ pub fn commandIndex(q: *Q, mode: CommandMode) ?usize {
             .all => return i,
             .window => if (cmd == .task_window) return i,
             .any_input => if (cmd == .steer or cmd == .enqueue) return i,
+            .feedback => if (cmd == .feedback) return i,
             .steering => switch (cmd) {
-                .task_window => continue,
+                .task_window, .feedback, .feedback_targets => continue,
                 .steer, .enqueue => return i,
                 else => return null,
             },
@@ -284,11 +301,21 @@ pub fn commandIndex(q: *Q, mode: CommandMode) ?usize {
 
 fn commandLocked(q: *Q, mode: CommandMode) ?Event {
     if (q.cancel_pending) {
-        if (mode == .steering) return null;
+        if (mode == .steering or mode == .feedback) return null;
         q.cancel_pending = false;
         return .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .{ .command = .cancel } };
     }
     return if (q.commandIndex(mode)) |i| q.remove(i) else null;
+}
+
+pub fn countFeedback(q: *Q, io: Io) usize {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    var n: usize = 0;
+    for (q.items[0..q.len]) |e| {
+        if (e.data == .command and e.data.command == .feedback) n += 1;
+    }
+    return n;
 }
 
 // A notification is not a receipt: leave the level intact for collect.

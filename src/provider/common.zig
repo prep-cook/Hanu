@@ -234,20 +234,45 @@ pub const ServedModel = struct {
     }
 };
 
+pub const fingerprint_limit = 128;
+
+pub fn validSystemFingerprint(s: []const u8) bool {
+    if (s.len == 0 or s.len > fingerprint_limit) return false;
+    for (s) |b| if (b < 0x20 or b > 0x7e) return false;
+    return !m.isBlank(s);
+}
+
+/// Provider-reported backend fingerprint. Neither frame scratch nor the attempt arena survives a tool continuation.
+pub const SystemFingerprint = struct {
+    bytes: [fingerprint_limit]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn observe(self: *SystemFingerprint, value: std.json.Value, secrets: Secrets) void {
+        if (value != .string or !validSystemFingerprint(value.string) or secrets.reflected(value.string)) return;
+        self.len = @intCast(value.string.len);
+        @memcpy(self.bytes[0..self.len], value.string);
+    }
+
+    pub fn name(self: *const SystemFingerprint) ?[]const u8 {
+        return if (self.len == 0) null else self.bytes[0..self.len];
+    }
+};
+
 pub const Complete = struct {
     served_model: ServedModel = .{},
+    system_fingerprint: SystemFingerprint = .{},
     model: m.ModelTurn,
     blobs: []const m.context.ResolvedBlob,
     /// Null means no valid report, not a report of zero tokens.
     usage: ?Usage,
 
-    pub fn init(a: A, model: m.ModelTurn, blobs: []const Blob, usage: ?Usage, served_model: ServedModel) !Complete {
+    pub fn init(a: A, model: m.ModelTurn, blobs: []const Blob, usage: ?Usage, served_model: ServedModel, system_fingerprint: SystemFingerprint) !Complete {
         const hashes = try a.alloc(m.BlobHash, blobs.len);
         for (hashes, blobs) |*h, b| h.* = b.hash;
         var turn = model;
         turn.opaque_blobs = hashes;
         if (usage) |u| turn.usage = u.snapshot();
-        return .{ .served_model = served_model, .model = turn, .blobs = blobs, .usage = usage };
+        return .{ .served_model = served_model, .system_fingerprint = system_fingerprint, .model = turn, .blobs = blobs, .usage = usage };
     }
 };
 pub const Notice = union(enum) { text: []const u8, reasoning: []const u8, ready: m.Call };
@@ -377,10 +402,10 @@ pub const Producer = struct {
     }
 
     /// Chat and Messages seal one replay blob for the entire assistant turn.
-    pub fn complete(p: Producer, a: A, model: m.ModelTurn, usage: ?Usage, served_model: ServedModel, item: anytype) !Update {
+    pub fn complete(p: Producer, a: A, model: m.ModelTurn, usage: ?Usage, served_model: ServedModel, system_fingerprint: SystemFingerprint, item: anytype) !Update {
         const blobs = try a.alloc(Blob, 1);
         blobs[0] = try p.bind(a, item);
-        return .{ .completed = try Complete.init(a, model, blobs, usage, served_model) };
+        return .{ .completed = try Complete.init(a, model, blobs, usage, served_model, system_fingerprint) };
     }
 
     pub fn replay(p: Producer, comptime T: type, a: A, ref: []const u8, blobs: []const Blob) !?T {

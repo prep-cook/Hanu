@@ -777,3 +777,34 @@ test "Messages invalid usage stays null until terminal completion and overrides 
     );
     try t.expectEqual(4, (try recovered.latest_usage).?.output_tokens);
 }
+
+test "Messages captures optional system_fingerprint on message_start and leaves absent or invalid values null" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const secrets: c.Secrets = .{ .key = "msg-secret", .headers = &.{ .{ .name = "X-Empty", .value = "" }, .{ .name = "X-Proxy", .value = "msg-hdr" } } };
+
+    // Valid system_fingerprint on message_start propagates on normal completion and probe completion.
+    inline for (.{ false, true }) |is_probe| {
+        var req = try msg.encode(a, endpoint, .{ .model = model, .probe = is_probe, .messages = &.{.{ .text = "go" }} });
+        req.stream.secrets = secrets;
+        _ = try feed(&req.stream,
+            \\{"type":"message_start","message":{"type":"message","role":"assistant","model":"claude-served","system_fingerprint":"fp_msg_1","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}
+        );
+        const done = (try finish(&req.stream, "end_turn")).completed;
+        try t.expectEqualStrings("claude-served", done.served_model.name().?);
+        try t.expectEqualStrings("fp_msg_1", done.system_fingerprint.name().?);
+    }
+
+    // Absent, invalid, and reflected values stay null.
+    for ([_][]const u8{
+        start,
+        "{\"type\":\"message_start\",\"message\":{\"system_fingerprint\":\"fp_界\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}",
+        "{\"type\":\"message_start\",\"message\":{\"system_fingerprint\":\"leak-msg-hdr\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}",
+    }) |bad_start| {
+        var s = try request(a);
+        s.secrets = secrets;
+        _ = try feed(&s, bad_start);
+        try t.expect((try finish(&s, "end_turn")).completed.system_fingerprint.name() == null);
+    }
+}

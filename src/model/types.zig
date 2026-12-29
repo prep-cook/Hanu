@@ -3,10 +3,14 @@
 const std = @import("std");
 
 pub const context = @import("context.zig");
+pub const episode = @import("episode.zig");
 pub const feedback = @import("feedback.zig");
 pub const prompt = @import("prompt.zig");
+pub const model_profile = @import("model_profile.zig");
+pub const prompt_overlay = @import("prompt_overlay.zig");
 pub const Refusal = @import("refusal.zig").Refusal;
 pub const task = @import("task.zig");
+pub const user_feedback = @import("user_feedback.zig");
 
 pub const BackgroundResult = task.Result;
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
@@ -19,6 +23,7 @@ pub const Language = enum {
     @"zh-CN",
 
     pub const jsonParse = ByName(Language).jsonParse;
+    pub const jsonParseFromValue = ByName(Language).jsonParseFromValue;
 };
 /// The symbols the TUI draws with. `auto` follows the terminal.
 pub const Symbols = enum {
@@ -28,6 +33,7 @@ pub const Symbols = enum {
     ascii,
 
     pub const jsonParse = ByName(Symbols).jsonParse;
+    pub const jsonParseFromValue = ByName(Symbols).jsonParseFromValue;
 };
 
 /// How the TUI tells an absent user that a turn has ended or needs them.
@@ -37,15 +43,39 @@ pub const Notify = enum {
     off,
 
     pub const jsonParse = ByName(Notify).jsonParse;
+    pub const jsonParseFromValue = ByName(Notify).jsonParseFromValue;
+};
+
+pub const RsiMode = enum {
+    off,
+    manual,
+
+    pub const jsonParse = ByName(RsiMode).jsonParse;
+    pub const jsonParseFromValue = ByName(RsiMode).jsonParseFromValue;
+};
+
+/// Classification of a run so evaluation and RSI traffic stay separate from everyday work.
+pub const RunPurpose = enum {
+    normal,
+    eval,
+    rsi,
+
+    pub const jsonParse = ByName(RunPurpose).jsonParse;
+    pub const jsonParseFromValue = ByName(RunPurpose).jsonParseFromValue;
 };
 
 /// The exact name only: std.json alone would also read `1` or `"1"` as `zh-TW`.
-fn ByName(comptime T: type) type {
+pub fn ByName(comptime T: type) type {
     return struct {
-        fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !T {
+        pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !T {
             if (try source.peekNextTokenType() != .string) return error.InvalidEnumTag;
             const name = try std.json.innerParse([]const u8, a, source, options);
             return std.meta.stringToEnum(T, name) orelse error.InvalidEnumTag;
+        }
+
+        pub fn jsonParseFromValue(_: std.mem.Allocator, source: std.json.Value, _: std.json.ParseOptions) !T {
+            if (source != .string) return error.InvalidEnumTag;
+            return std.meta.stringToEnum(T, source.string) orelse error.InvalidEnumTag;
         }
     };
 }
@@ -138,6 +168,12 @@ pub const BlobHash = struct {
         return std.fmt.bytesToHex(h.digest, .lower);
     }
 
+    pub fn validHex(s: []const u8) bool {
+        if (s.len != 64) return false;
+        for (s) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+        return true;
+    }
+
     pub fn parse(text: []const u8) !BlobHash {
         var h: BlobHash = undefined;
         if (text.len != 64) return error.InvalidHash;
@@ -156,11 +192,22 @@ pub const ShellSnapshot = struct { cwd: []const u8, env_delta: []const EnvEntry 
 pub fn reservedEnv(key: []const u8, private: []const []const u8) bool {
     for (private) |name| if (std.mem.eql(u8, key, name)) return true;
     for ([_][]const u8{ "HANU_TASK_", "HANU_AGENT_", "HANU_MAX_" }) |prefix| if (std.mem.startsWith(u8, key, prefix)) return true;
-    for ([_][]const u8{ "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_EXTRA_HEADERS", "HANU_CONTEXT_FILE", "HANU_TODO_FILE", "HANU_NOTE_FILE", "HANU_TIMEOUT", "HANU_HARD_LIMITS" }) |name| if (std.mem.eql(u8, key, name)) return true;
+    for ([_][]const u8{ "HANU_WORKER_KEY", "HANU_API_KEY_ENV", "HANU_EXTRA_HEADERS", "HANU_CONTEXT_FILE", "HANU_TODO_FILE", "HANU_NOTE_FILE", "HANU_TIMEOUT", "HANU_HARD_LIMITS", "HANU_RUN_PURPOSE" }) |name| if (std.mem.eql(u8, key, name)) return true;
     return false;
 }
 
-pub const StopReason = enum { done, turn_limit, cost_limit, timeout, cancelled, stream_dropped_after_tool, @"error" };
+pub const StopReason = enum {
+    done,
+    turn_limit,
+    cost_limit,
+    timeout,
+    cancelled,
+    stream_dropped_after_tool,
+    @"error",
+
+    pub const jsonParse = ByName(StopReason).jsonParse;
+    pub const jsonParseFromValue = ByName(StopReason).jsonParseFromValue;
+};
 
 pub const GitLaunch = struct {
     git_branch: []const u8 = "",
@@ -562,6 +609,12 @@ pub const ModelTurn = struct {
     opaque_blobs: []const BlobHash = &.{},
     usage: MeterSnapshot = .{},
     status: enum { completed, incomplete, interrupted } = .completed,
+    route_key: ?[]const u8 = null,
+    effective_prompt_hash: ?[]const u8 = null,
+    run_purpose: ?RunPurpose = null,
+    served_model: ?[]const u8 = null,
+    system_fingerprint: ?[]const u8 = null,
+    profile_hash: ?[]const u8 = null,
 
     pub fn projectedText(turn: ModelTurn, a: std.mem.Allocator) ![]const u8 {
         const suffix = "\n\n[The user interrupted this response here.]";
@@ -735,7 +788,17 @@ pub const NodeKind = union(enum) {
     }
 };
 
-pub const EventNode = struct { id: NodeId, parent_id: ?NodeId, kind: NodeKind, ts_ms: i64 = 0 };
+pub const EventNode = struct {
+    id: NodeId,
+    parent_id: ?NodeId,
+    kind: NodeKind,
+    ts_ms: i64 = 0,
+
+    pub fn isTaskStart(node: *const EventNode) bool {
+        return node.kind == .user_message and node.kind.user_message.source == .prompt and
+            node.kind.user_message.shell == null;
+    }
+};
 
 pub const EventTree = struct {
     nodes: []const EventNode,
@@ -775,7 +838,15 @@ pub const EventTree = struct {
 
 test {
     _ = context;
+    _ = episode;
+    _ = model_profile;
+    _ = @import("model_profile_test.zig");
+    _ = prompt_overlay;
     _ = task;
+    _ = user_feedback;
+    _ = @import("episode_test.zig");
     _ = @import("model_test.zig");
+    _ = @import("prompt_overlay_test.zig");
     _ = @import("task_test.zig");
+    _ = @import("user_feedback_test.zig");
 }

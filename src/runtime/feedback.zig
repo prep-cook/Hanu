@@ -1,0 +1,829 @@
+//! Runtime feedback targeting, live pending-bind tracking and bounded async FIFO writer.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const m = @import("hanu_model");
+const Store = @import("hanu_store");
+const uf = m.user_feedback;
+const Io = std.Io;
+const A = std.mem.Allocator;
+
+/// Maximum user feedback items queued in the async writer before rejecting with `FeedbackQueueFull`.
+pub const queue_cap: usize = 32;
+/// Ring buffer capacity: reserves room for matching follow-up `bind` records alongside `queue_cap` user items.
+const ring_cap: usize = queue_cap * 2;
+/// Maximum input string size accepted by the mailbox before returning `error.MessageTooLong`.
+pub const max_mailbox_bytes: usize = 65536;
+
+/// Non-urgent feedback command submitted by TUI or headless clients.
+pub const FeedbackInput = struct {
+    /// Optional caller-supplied submission ID (e.g. headless idempotency key).
+    /// When `null`, the runtime generates a unique valid ID.
+    id: ?[]const u8 = null,
+    source: uf.Source = .human,
+    rating: uf.Rating,
+    kind: uf.Kind = .unknown,
+    note: ?[]const u8 = null,
+    acceptance: ?uf.Acceptance = null,
+    /// Explicit target type. When `null`, inferred from `node_id` or resolved via live/idle rules.
+    target_type: ?uf.TargetType = null,
+    /// Explicit node target (for `.model_turn`, `.tool_call`, or node-inferred targets).
+    node_id: ?u64 = null,
+    /// Explicit episode start/end node bounds (e.g. from TUI `/fb` picker).
+    start_node: ?u64 = null,
+    end_node: ?u64 = null,
+    /// Optional call ID verification for explicit `.tool_call` targets (or active call).
+    call_id: ?[]const u8 = null,
+};
+
+/// Post-sync (or immediate refusal) acknowledgment emitted on `Report.feedback_ack`.
+pub const FeedbackAck = struct {
+    id: []const u8,
+    saved: bool,
+    binding: ?uf.BindState = null,
+    deduplicated: bool = false,
+    @"error": ?[]const u8 = null,
+
+    pub fn jsonStringify(ack: FeedbackAck, j: *std.json.Stringify) !void {
+        try j.beginObject();
+        try j.objectField("id");
+        try j.write(ack.id);
+        try j.objectField("saved");
+        try j.write(ack.saved);
+        if (ack.binding) |b| {
+            try j.objectField("binding");
+            try j.write(b);
+        }
+        try j.objectField("deduplicated");
+        try j.write(ack.deduplicated);
+        if (ack.@"error") |err| {
+            try j.objectField("error");
+            try j.write(err);
+        }
+        try j.endObject();
+    }
+};
+
+/// Result returned by `Runtime.flushFeedback(timeout_ms)`.
+pub const FlushSummary = struct {
+    unsaved: usize = 0,
+    failed: usize = 0,
+};
+
+/// Candidate target returned by `Runtime.feedbackTargets` for the TUI `/fb` picker.
+pub const FeedbackTargetChoice = struct {
+    label: []const u8,
+    live: bool = false,
+    target_type: uf.TargetType,
+    node_id: ?u64 = null,
+    start_node: ?u64 = null,
+    end_node: ?u64 = null,
+    call_id: ?[]const u8 = null,
+};
+
+/// Per-foreground-turn live state owned by `Runtime` while `runWithImages` is active.
+pub const ActiveTurn = struct {
+    turn_seq: u64,
+    origin: uf.TurnOrigin,
+    start_head: m.NodeId,
+    first_node: usize,
+    last_published_head: ?m.NodeId = null,
+    current_call_id: ?[]const u8 = null,
+    current_call_cmd: ?[]const u8 = null,
+    prompt_preview: ?[]const u8 = null,
+    incomplete_reason: ?m.StopReason = null,
+};
+
+/// Pending live feedback waiting for commit or turn end to emit its follow-up `bind`.
+pub const PendingBind = struct {
+    fb_id: []u8,
+    stem: []u8,
+    project_key: []u8,
+    data_root: []u8,
+    turn_seq: u64,
+    target_type: uf.TargetType,
+    call_id: ?[]u8 = null,
+
+    pub fn deinit(pb: PendingBind, a: A) void {
+        a.free(pb.fb_id);
+        a.free(pb.stem);
+        a.free(pb.project_key);
+        a.free(pb.data_root);
+        if (pb.call_id) |c| a.free(c);
+    }
+};
+
+const WriteJob = struct {
+    arena: *std.heap.ArenaAllocator,
+    data_root: []const u8,
+    stem: []const u8,
+    payload: uf.Payload,
+
+    fn deinit(j: WriteJob, gpa: A) void {
+        j.arena.deinit();
+        gpa.destroy(j.arena);
+    }
+};
+
+pub const Writer = struct {
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    ring: [ring_cap]WriteJob = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    user_queued: usize = 0,
+    busy: bool = false,
+    closing: bool = false,
+    timed_out: bool = false,
+    failed: usize = 0,
+    /// Only the FIFO worker touches this set until shutdown joins it.
+    failed_ids: std.StringHashMapUnmanaged(void) = .empty,
+    worker: ?Io.Future(void) = null,
+    test_pause: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
+    test_entered: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
+
+    fn popLocked(w: *Writer) WriteJob {
+        const job = w.ring[w.head];
+        w.head = (w.head + 1) % ring_cap;
+        w.count -= 1;
+        if (job.payload == .feedback) w.user_queued -= 1;
+        return job;
+    }
+
+    fn countFailure(w: *Writer, io: Io) void {
+        w.mutex.lockUncancelable(io);
+        defer w.mutex.unlock(io);
+        w.failed += 1;
+    }
+
+    fn rememberFailedId(w: *Writer, gpa: A, fb_id: []const u8) void {
+        if (w.failed_ids.contains(fb_id)) return;
+        const copy = gpa.dupe(u8, fb_id) catch return;
+        w.failed_ids.put(gpa, copy, {}) catch gpa.free(copy);
+    }
+
+    fn clearFailedIds(w: *Writer, gpa: A) void {
+        var it = w.failed_ids.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        w.failed_ids.deinit(gpa);
+        w.failed_ids = .empty;
+    }
+};
+
+fn singleLine(a: A, raw: []const u8, max_bytes: usize) ![]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var prev_space = false;
+    for (trimmed) |b| {
+        const c: u8 = if (b == '\n' or b == '\r' or b == '\t') ' ' else b;
+        if (c == ' ') {
+            if (prev_space) continue;
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        try out.append(a, c);
+        if (out.items.len >= max_bytes + 4) break;
+    }
+    const end = m.utf8PrefixEnd(out.items, max_bytes);
+    return a.dupe(u8, out.items[0..end]);
+}
+
+pub fn Feedback(comptime Runtime: type) type {
+    return struct {
+        fn genId(io: Io, prefix: []const u8, buf: []u8) []const u8 {
+            var nonce: [8]u8 = undefined;
+            io.random(&nonce);
+            const hex = std.fmt.bytesToHex(nonce, .lower);
+            return std.fmt.bufPrint(buf, "{s}-{s}", .{ prefix, &hex }) catch unreachable;
+        }
+
+        fn emitRefusal(r: *Runtime, id: []const u8, err_name: []const u8, count_failure: bool) !void {
+            if (count_failure) r.feedback_writer.countFailure(r.io);
+            try r.report(.{ .feedback_ack = .{
+                .id = id,
+                .saved = false,
+                .@"error" = err_name,
+            } });
+        }
+
+        /// Look up a node by ID only if it belongs to a published batch in `r.session`.
+        fn publishedNode(r: *const Runtime, nid: u64) ?*const m.EventNode {
+            const id: m.NodeId = @fromBackingInt(nid);
+            const node = r.session.tree().get(id) catch return null;
+            const ends = r.session.ends.items;
+            var lo: usize = 0;
+            var hi: usize = ends.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (@backingInt(ends[mid]) < nid) lo = mid + 1 else hi = mid;
+            }
+            if (lo >= ends.len) return null;
+            if (!r.session.meta.published(ends[lo])) return null;
+            return node;
+        }
+
+        const Task = struct { start: u64, end: u64 };
+
+        fn taskOnPath(r: *const Runtime, head: m.NodeId, wanted: ?u64) ?Task {
+            var walk = r.session.tree().ancestors(head);
+            var cursor: m.episode.TaskCursor = .{};
+            while (walk.next() catch return null) |node| {
+                const id = @backingInt(node.id);
+                if (wanted != null and id < wanted.?) break;
+                const end = cursor.visit(node, r.session.turnEnd(node.id)) orelse continue;
+                if (wanted == null or wanted == id) return .{ .start = id, .end = end };
+            }
+            return null;
+        }
+
+        fn episodeEnd(r: *const Runtime, start: u64) u64 {
+            const meta = r.session.meta;
+            if (taskOnPath(r, meta.head, start)) |task| return task.end;
+            for (meta.branches) |branch| {
+                if (branch.head == meta.head) continue;
+                if (taskOnPath(r, branch.head, start)) |task| return task.end;
+            }
+            return start;
+        }
+
+        fn batchNodesFor(r: *const Runtime, head: m.NodeId) ?[]const m.EventNode {
+            const ends = r.session.ends.items;
+            const target = @backingInt(head);
+            var lo: usize = 0;
+            var hi: usize = ends.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (@backingInt(ends[mid]) < target) lo = mid + 1 else hi = mid;
+            }
+            if (lo >= ends.len or ends[lo] != head) return null;
+            const start = if (lo == 0) 0 else @backingInt(ends[lo - 1]) + 1;
+            const nodes = r.session.tree().nodes;
+            if (target >= nodes.len or start > target) return null;
+            return nodes[start .. target + 1];
+        }
+
+        fn enqueueJob(r: *Runtime, job: WriteJob) enum { ok, queue_full, spawn_failed } {
+            const w = &r.feedback_writer;
+            w.mutex.lockUncancelable(r.io);
+            defer w.mutex.unlock(r.io);
+            if (w.closing or w.timed_out) return .spawn_failed;
+            const is_user = job.payload == .feedback;
+            if (w.count >= ring_cap or (is_user and w.user_queued >= queue_cap)) return .queue_full;
+            if (w.worker == null) w.worker = r.io.concurrent(writerLoop, .{r}) catch return .spawn_failed;
+            const slot = (w.head + w.count) % ring_cap;
+            w.ring[slot] = job;
+            w.count += 1;
+            if (is_user) w.user_queued += 1;
+            w.cond.signal(r.io);
+            return .ok;
+        }
+
+        fn writerLoop(r: *Runtime) void {
+            const w = &r.feedback_writer;
+            while (true) {
+                const picked = blk: {
+                    w.mutex.lockUncancelable(r.io);
+                    defer w.mutex.unlock(r.io);
+                    if (w.timed_out) return;
+                    while (w.count == 0) {
+                        if (w.closing) return;
+                        w.cond.wait(r.io, &w.mutex) catch return;
+                        if (w.timed_out) return;
+                    }
+                    w.busy = true;
+                    break :blk .{
+                        .job = w.popLocked(),
+                        .entered = if (builtin.is_test) w.test_entered else {},
+                        .pause = if (builtin.is_test) w.test_pause else {},
+                    };
+                };
+                defer {
+                    picked.job.deinit(r.gpa);
+                    w.mutex.lockUncancelable(r.io);
+                    w.busy = false;
+                    w.cond.broadcast(r.io);
+                    w.mutex.unlock(r.io);
+                }
+
+                if (builtin.is_test) {
+                    if (picked.entered) |ev| ev.set(r.io);
+                    if (picked.pause) |gate| gate.wait(r.io) catch return;
+                }
+
+                appendJob(r, picked.job) catch |err| switch (picked.job.payload) {
+                    .feedback => |fb| {
+                        // Conflicting reuse must not suppress the original submission's bind.
+                        if (err != error.ConflictingSubmissionId) w.rememberFailedId(r.gpa, fb.id);
+                        emitRefusal(r, fb.id, @errorName(err), true) catch {};
+                    },
+                    .bind => {
+                        w.countFailure(r.io);
+                        std.log.warn("feedback bind: {t}", .{err});
+                    },
+                    .resolution => unreachable,
+                };
+            }
+        }
+
+        fn appendJob(r: *Runtime, job: WriteJob) !void {
+            const failed = &r.feedback_writer.failed_ids;
+            if (job.payload == .bind and failed.contains(job.payload.bind.fb_id)) return;
+            const dir = try Store.feedback.openDataRoot(r.io, job.data_root, true);
+            defer dir.close(r.io);
+            switch (job.payload) {
+                .feedback => |fb| {
+                    const receipt = try Store.feedback.appendFeedback(r.gpa, r.io, dir, job.stem, fb);
+                    if (failed.fetchRemove(fb.id)) |kv| r.gpa.free(kv.key);
+                    r.report(.{ .feedback_ack = .{
+                        .id = fb.id,
+                        .saved = receipt.saved,
+                        .binding = receipt.binding,
+                        .deduplicated = receipt.deduplicated,
+                    } }) catch {};
+                },
+                .bind => |b| _ = try Store.feedback.appendBind(r.gpa, r.io, dir, job.stem, b),
+                .resolution => unreachable,
+            }
+        }
+
+        /// Owner-only handler for `Command.feedback`. Never cancels or blocks the active turn.
+        pub fn submit(r: *Runtime, input: FeedbackInput) !void {
+            var gen_buf: [32]u8 = undefined;
+            const fb_id = input.id orelse genId(r.io, "fb", &gen_buf);
+            if (!r.opts.rsiEnabled()) return emitRefusal(r, fb_id, "RsiDisabled", false);
+            if (!uf.validId(fb_id)) return emitRefusal(r, fb_id, "InvalidFeedbackId", false);
+            if (input.note) |note| uf.validateNote(note) catch |err| {
+                return emitRefusal(r, fb_id, @errorName(err), false);
+            };
+            const data_root = r.opts.data_root orelse return emitRefusal(r, fb_id, "FeedbackUnavailable", true);
+
+            const Resolved = struct {
+                stem: []const u8,
+                target: uf.Target,
+                binding: uf.BindState,
+            };
+
+            const resolved: Resolved = resolve: {
+                const is_host = input.target_type == .host;
+                if (is_host) {
+                    if (input.acceptance != null) return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
+                    if (input.node_id != null or input.start_node != null or input.end_node != null or input.call_id != null) {
+                        return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    }
+                    break :resolve .{
+                        .stem = Store.feedback.global_stem,
+                        .target = .{ .type = .host },
+                        .binding = .bound,
+                    };
+                }
+
+                const pkey = r.opts.project_key orelse return emitRefusal(r, fb_id, "FeedbackUnavailable", true);
+                if (!Store.feedback.validProjectKey(pkey)) return emitRefusal(r, fb_id, "InvalidProjectKey", true);
+                const sid = r.opts.session_id;
+
+                if (input.target_type == .session) {
+                    if (input.node_id != null or input.start_node != null or input.end_node != null or input.call_id != null) {
+                        return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    }
+                    break :resolve .{
+                        .stem = pkey,
+                        .target = .{ .type = .session, .project_key = pkey, .session_id = sid },
+                        .binding = .bound,
+                    };
+                }
+
+                if (input.start_node != null or input.end_node != null) {
+                    if ((input.target_type != null and input.target_type != .episode) or input.node_id != null or input.call_id != null) {
+                        return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    }
+                    const start = input.start_node orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    const end = input.end_node orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    if (start > end) return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    if (publishedNode(r, start) == null or publishedNode(r, end) == null) {
+                        return emitRefusal(r, fb_id, "TargetNotFound", false);
+                    }
+                    // A picker snapshot may be older than head, but may not span tasks,
+                    // cross a recorded end or include trailing background/shell receipts.
+                    const task = taskOnPath(r, @fromBackingInt(end), null) orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    if (task.start != start or task.end != end) return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    break :resolve .{
+                        .stem = pkey,
+                        .target = .{ .type = .episode, .project_key = pkey, .session_id = sid, .start_node = start, .end_node = end },
+                        .binding = .bound,
+                    };
+                }
+
+                if (input.node_id) |nid| {
+                    const node = publishedNode(r, nid) orelse return emitRefusal(r, fb_id, "TargetNotFound", false);
+                    var target = uf.Target.fromNode(node, pkey, sid) catch return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    if (input.target_type) |wanted| {
+                        if (wanted != target.type) return emitRefusal(r, fb_id, "InvalidTarget", false);
+                    }
+                    if (input.acceptance != null and !target.type.allowsAcceptance()) {
+                        return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
+                    }
+                    if (input.call_id) |wanted| {
+                        const actual = target.call_id orelse return emitRefusal(r, fb_id, "InvalidTarget", false);
+                        if (!std.mem.eql(u8, actual, wanted)) return emitRefusal(r, fb_id, "CallIdMismatch", false);
+                    }
+                    if (target.type == .episode) target.end_node = episodeEnd(r, nid);
+                    break :resolve .{ .stem = pkey, .target = target, .binding = .bound };
+                }
+
+                if (input.target_type == .model_turn or (input.call_id != null and input.target_type != .tool_call)) {
+                    return emitRefusal(r, fb_id, "InvalidTarget", false);
+                }
+                if (r.active_turn) |at| {
+                    const kind: uf.TargetType = input.target_type orelse if (at.current_call_id != null) .tool_call else .episode;
+                    if (input.acceptance != null and !kind.allowsAcceptance()) {
+                        return emitRefusal(r, fb_id, "AcceptanceRequiresTaskTarget", false);
+                    }
+                    const call_id = if (kind == .tool_call)
+                        at.current_call_id orelse return emitRefusal(r, fb_id, "TargetNotFound", false)
+                    else
+                        null;
+                    if (input.call_id) |wanted| {
+                        if (!std.mem.eql(u8, call_id.?, wanted)) return emitRefusal(r, fb_id, "CallIdMismatch", false);
+                    }
+                    break :resolve .{
+                        .stem = pkey,
+                        .target = .{
+                            .type = kind,
+                            .project_key = pkey,
+                            .session_id = sid,
+                            .call_id = call_id,
+                            .run_id = &r.run_id,
+                            .turn_seq = at.turn_seq,
+                        },
+                        .binding = .pending,
+                    };
+                }
+
+                if (input.target_type == .tool_call) return emitRefusal(r, fb_id, "InvalidTarget", false);
+                if (taskOnPath(r, r.session.meta.head, null)) |task| {
+                    break :resolve .{
+                        .stem = pkey,
+                        .target = .{ .type = .episode, .project_key = pkey, .session_id = sid, .start_node = task.start, .end_node = task.end },
+                        .binding = .bound,
+                    };
+                }
+                if (input.target_type == .episode) {
+                    return emitRefusal(r, fb_id, "TargetNotFound", false);
+                }
+                break :resolve .{
+                    .stem = pkey,
+                    .target = .{
+                        .type = .session,
+                        .project_key = pkey,
+                        .session_id = sid,
+                    },
+                    .binding = .bound,
+                };
+            };
+
+            const now_ms = Io.Clock.real.now(r.io).toMilliseconds();
+            const job_arena = try r.gpa.create(std.heap.ArenaAllocator);
+            job_arena.* = .init(r.gpa);
+            var job_owned = true;
+            defer if (job_owned) {
+                job_arena.deinit();
+                r.gpa.destroy(job_arena);
+            };
+            const ja = job_arena.allocator();
+
+            const record: uf.FeedbackRecord = .{
+                .id = try ja.dupe(u8, fb_id),
+                .ts_ms = now_ms,
+                .source = input.source,
+                .rating = input.rating,
+                .kind = input.kind,
+                .note = if (input.note) |n| try ja.dupe(u8, n) else null,
+                .acceptance = input.acceptance,
+                .target = try resolved.target.clone(ja),
+                .observed = .{
+                    .head = @backingInt(r.session.meta.head),
+                    .branch = try ja.dupe(u8, r.session.meta.branch),
+                },
+                .binding = resolved.binding,
+            };
+
+            // Validate encoded envelope size before enqueueing so oversized records fail synchronously.
+            const check_line = uf.Envelope.encode(ja, .{ .feedback = record }) catch |err| {
+                return emitRefusal(r, fb_id, @errorName(err), false);
+            };
+            ja.free(check_line);
+
+            // Pre-allocate PendingBind before enqueueing so OOM never leaves an orphaned pending record.
+            var pending_entry: ?PendingBind = null;
+            defer if (pending_entry) |pb| pb.deinit(r.gpa);
+            if (resolved.target.turn_seq) |tseq| {
+                const already_pending = for (r.pending_feedback.items) |existing| {
+                    if (existing.turn_seq == tseq and std.mem.eql(u8, existing.fb_id, fb_id)) break true;
+                } else false;
+                if (!already_pending) {
+                    try r.pending_feedback.ensureUnusedCapacity(r.gpa, 1);
+                    const pb_fb_id = try r.gpa.dupe(u8, fb_id);
+                    errdefer r.gpa.free(pb_fb_id);
+                    const pb_stem = try r.gpa.dupe(u8, resolved.stem);
+                    errdefer r.gpa.free(pb_stem);
+                    const pb_pkey = try r.gpa.dupe(u8, resolved.target.project_key.?);
+                    errdefer r.gpa.free(pb_pkey);
+                    const pb_root = try r.gpa.dupe(u8, data_root);
+                    errdefer r.gpa.free(pb_root);
+                    const pb_cid = if (resolved.target.call_id) |cid| try r.gpa.dupe(u8, cid) else null;
+                    pending_entry = .{
+                        .fb_id = pb_fb_id,
+                        .stem = pb_stem,
+                        .project_key = pb_pkey,
+                        .data_root = pb_root,
+                        .turn_seq = tseq,
+                        .target_type = resolved.target.type,
+                        .call_id = pb_cid,
+                    };
+                }
+            }
+
+            const job: WriteJob = .{
+                .arena = job_arena,
+                .data_root = try ja.dupe(u8, data_root),
+                .stem = try ja.dupe(u8, resolved.stem),
+                .payload = .{ .feedback = record },
+            };
+
+            switch (enqueueJob(r, job)) {
+                .ok => {
+                    job_owned = false;
+                    if (pending_entry) |pb| {
+                        r.pending_feedback.appendAssumeCapacity(pb);
+                        pending_entry = null;
+                    }
+                },
+                .queue_full => return emitRefusal(r, fb_id, "FeedbackQueueFull", true),
+                .spawn_failed => return emitRefusal(r, fb_id, "FeedbackWriterUnavailable", true),
+            }
+        }
+
+        fn buildBindJob(r: *Runtime, pb: PendingBind, status: uf.BindStatus, target: ?uf.Target, reason: ?[]const u8) !WriteJob {
+            const job_arena = try r.gpa.create(std.heap.ArenaAllocator);
+            errdefer r.gpa.destroy(job_arena);
+            job_arena.* = .init(r.gpa);
+            errdefer job_arena.deinit();
+            const ja = job_arena.allocator();
+
+            var id_buf: [32]u8 = undefined;
+            const bind_id = genId(r.io, "bind", &id_buf);
+            const rec: uf.BindRecord = .{
+                .id = try ja.dupe(u8, bind_id),
+                .fb_id = try ja.dupe(u8, pb.fb_id),
+                .ts_ms = Io.Clock.real.now(r.io).toMilliseconds(),
+                .status = status,
+                .target = if (target) |tgt| try tgt.clone(ja) else null,
+                .reason = if (reason) |why| try ja.dupe(u8, why) else null,
+            };
+
+            return .{
+                .arena = job_arena,
+                .data_root = try ja.dupe(u8, pb.data_root),
+                .stem = try ja.dupe(u8, pb.stem),
+                .payload = .{ .bind = rec },
+            };
+        }
+
+        fn enqueueBind(r: *Runtime, pb: PendingBind, status: uf.BindStatus, target: ?uf.Target, reason: ?[]const u8) void {
+            const job = buildBindJob(r, pb, status, target, reason) catch return r.feedback_writer.countFailure(r.io);
+            if (enqueueJob(r, job) != .ok) {
+                job.deinit(r.gpa);
+                r.feedback_writer.countFailure(r.io);
+            }
+        }
+
+        /// Match pending live feedback for `turn_seq` against committed batch nodes ending at `head`.
+        pub fn onCommit(r: *Runtime, turn_seq: u64, head: m.NodeId) void {
+            if (r.pending_feedback.items.len == 0) return;
+            const batch_nodes = batchNodesFor(r, head) orelse return;
+            var i: usize = 0;
+            while (i < r.pending_feedback.items.len) {
+                const pb = r.pending_feedback.items[i];
+                if (pb.turn_seq != turn_seq) {
+                    i += 1;
+                    continue;
+                }
+                if (pb.target_type == .tool_call) {
+                    const want_cid = pb.call_id orelse {
+                        i += 1;
+                        continue;
+                    };
+                    const matched: ?*const m.EventNode = for (batch_nodes) |*node| {
+                        if (node.kind.ran()) |ran| {
+                            if (std.mem.eql(u8, ran.call_id, want_cid)) break node;
+                        }
+                    } else null;
+                    if (matched) |node| {
+                        enqueueBind(r, pb, .bound, .{
+                            .type = .tool_call,
+                            .project_key = pb.project_key,
+                            .session_id = r.opts.session_id,
+                            .node_id = @backingInt(node.id),
+                            .call_id = want_cid,
+                            .run_id = &r.run_id,
+                            .turn_seq = pb.turn_seq,
+                        }, null);
+                        _ = r.pending_feedback.orderedRemove(i);
+                        pb.deinit(r.gpa);
+                        continue;
+                    }
+                    i += 1;
+                } else {
+                    const task = taskOnPath(r, head, null);
+                    const start_id = if (task != null and task.?.end == @backingInt(head)) task.?.start else @backingInt(batch_nodes[0].id);
+                    enqueueBind(r, pb, .bound, .{
+                        .type = .episode,
+                        .project_key = pb.project_key,
+                        .session_id = r.opts.session_id,
+                        .start_node = start_id,
+                        .end_node = @backingInt(head),
+                        .run_id = &r.run_id,
+                        .turn_seq = pb.turn_seq,
+                    }, null);
+                    _ = r.pending_feedback.orderedRemove(i);
+                    pb.deinit(r.gpa);
+                }
+            }
+        }
+
+        /// Resolve remaining pending feedback as `unbound` (never guessing `head`).
+        /// When `turn_seq` is `null`, resolves all remaining pending entries.
+        pub fn abandonPending(r: *Runtime, turn_seq: ?u64, reason: []const u8) void {
+            var i: usize = 0;
+            while (i < r.pending_feedback.items.len) {
+                const pb = r.pending_feedback.items[i];
+                if (turn_seq) |want| {
+                    if (pb.turn_seq != want) {
+                        i += 1;
+                        continue;
+                    }
+                }
+                enqueueBind(r, pb, .unbound, null, reason);
+                _ = r.pending_feedback.orderedRemove(i);
+                pb.deinit(r.gpa);
+            }
+        }
+
+        /// Resolve any lingering pending feedback as `unbound`, drain queued mailbox
+        /// feedback commands (when `timeout_ms > 0`), and drain the FIFO writer
+        /// up to `timeout_ms`. Safe to call multiple times.
+        pub fn flushFeedback(r: *Runtime, timeout_ms: u64) FlushSummary {
+            if (timeout_ms > 0) {
+                while (r.queue.popCommandMatching(r.io, .feedback)) |ev| {
+                    defer ev.release(r.gpa);
+                    submit(r, ev.data.command.feedback) catch r.feedback_writer.countFailure(r.io);
+                }
+            }
+            abandonPending(r, null, "shutdown");
+            const queued_mail = if (timeout_ms == 0) r.queue.countFeedback(r.io) else 0;
+            const w = &r.feedback_writer;
+            w.mutex.lockUncancelable(r.io);
+            defer w.mutex.unlock(r.io);
+            const now_ms = Io.Clock.awake.now(r.io).toMilliseconds();
+            const deadline_ms = now_ms + @as(i64, @intCast(@min(timeout_ms, @as(u64, std.math.maxInt(i64) / 2))));
+            const until: Io.Clock.Timestamp = .{
+                .clock = .awake,
+                .raw = .fromNanoseconds(@as(i96, deadline_ms) * std.time.ns_per_ms),
+            };
+            while (w.count > 0 or w.busy) {
+                if (timeout_ms == 0) break;
+                w.cond.waitTimeout(r.io, &w.mutex, .{ .deadline = until }) catch |err| switch (err) {
+                    error.Timeout, error.Canceled => break,
+                };
+            }
+            const remaining = w.count + @intFromBool(w.busy) + queued_mail;
+            if (remaining > 0) {
+                w.timed_out = true;
+                w.cond.broadcast(r.io);
+            }
+            return .{ .unsaved = remaining, .failed = w.failed };
+        }
+
+        /// Owner teardown: join or cancel the writer and release all feedback buffers.
+        pub fn shutdownFeedback(r: *Runtime) void {
+            const w = &r.feedback_writer;
+            const timed_out = blk: {
+                w.mutex.lockUncancelable(r.io);
+                defer w.mutex.unlock(r.io);
+                break :blk w.timed_out;
+            };
+            if (!timed_out) abandonPending(r, null, "shutdown");
+            const worker = blk: {
+                w.mutex.lockUncancelable(r.io);
+                defer w.mutex.unlock(r.io);
+                w.closing = true;
+                w.cond.broadcast(r.io);
+                const f = w.worker;
+                w.worker = null;
+                break :blk f;
+            };
+            if (worker) |f| {
+                var job = f;
+                if (timed_out) job.cancel(r.io) else job.await(r.io);
+            }
+            w.mutex.lockUncancelable(r.io);
+            while (w.count > 0) w.popLocked().deinit(r.gpa);
+            w.mutex.unlock(r.io);
+            w.clearFailedIds(r.gpa);
+            for (r.pending_feedback.items) |pb| pb.deinit(r.gpa);
+            r.pending_feedback.deinit(r.gpa);
+            r.pending_feedback = .empty;
+        }
+
+        /// Owner-thread snapshot of selectable feedback targets for the TUI `/fb` picker.
+        /// Index 0 is the default pre-selected target (live call/turn when active, latest episode
+        /// when idle, or session when empty). All slices are allocated in `a`.
+        pub fn feedbackTargets(r: *const Runtime, a: A) ![]const FeedbackTargetChoice {
+            if (!r.opts.rsiEnabled()) return &.{};
+            var out: std.ArrayList(FeedbackTargetChoice) = .empty;
+            errdefer out.deinit(a);
+
+            if (r.active_turn) |at| {
+                if (at.current_call_id) |cid| {
+                    const cmd_label = if (at.current_call_cmd) |cmd| try singleLine(a, cmd, 96) else "";
+                    try out.append(a, .{
+                        .label = if (cmd_label.len != 0) cmd_label else try a.dupe(u8, cid),
+                        .live = true,
+                        .target_type = .tool_call,
+                        .call_id = try a.dupe(u8, cid),
+                    });
+                }
+                const prompt_label = if (at.prompt_preview) |p| try singleLine(a, p, 96) else "";
+                try out.append(a, .{
+                    .label = if (prompt_label.len != 0) prompt_label else try a.dupe(u8, "Current turn"),
+                    .live = true,
+                    .target_type = .episode,
+                });
+            }
+
+            // Collect published episodes on the current lineage, newest first (max 16).
+            var cursor: m.episode.TaskCursor = .{};
+            var walk = r.session.tree().ancestors(r.session.meta.head);
+            var ep_added: usize = 0;
+            while (ep_added < 16) {
+                const node = try walk.next() orelse break;
+                const end = cursor.visit(node, r.session.turnEnd(node.id)) orelse continue;
+                const start = @backingInt(node.id);
+                const label = try singleLine(a, node.kind.user_message.text, 96);
+                try out.append(a, .{
+                    .label = if (label.len != 0) label else try std.fmt.allocPrint(a, "Task #{d}..#{d}", .{ start, end }),
+                    .target_type = .episode,
+                    .start_node = start,
+                    .end_node = end,
+                });
+                ep_added += 1;
+            }
+
+            // Collect recent calls (including `!`) and model turns, newest first (max 24).
+            walk = r.session.tree().ancestors(r.session.meta.head);
+            var node_added: usize = 0;
+            while (node_added < 24) {
+                const node = try walk.next() orelse break;
+                if (node.kind.ran()) |tool| {
+                    const label = try singleLine(a, tool.command, 96);
+                    try out.append(a, .{
+                        .label = if (label.len != 0) label else try a.dupe(u8, tool.call_id),
+                        .target_type = .tool_call,
+                        .node_id = @backingInt(node.id),
+                        .call_id = try a.dupe(u8, tool.call_id),
+                    });
+                } else if (node.kind == .model_turn) {
+                    const turn = node.kind.model_turn;
+                    const text_preview = try singleLine(a, turn.assistant_text, 96);
+                    const label = if (text_preview.len != 0)
+                        text_preview
+                    else if (turn.model.len != 0)
+                        try a.dupe(u8, turn.model)
+                    else
+                        try std.fmt.allocPrint(a, "Model turn #{d}", .{@backingInt(node.id)});
+                    try out.append(a, .{
+                        .label = label,
+                        .target_type = .model_turn,
+                        .node_id = @backingInt(node.id),
+                    });
+                } else continue;
+                node_added += 1;
+            }
+
+            // Session and Host targets are always selectable.
+            try out.append(a, .{
+                .label = try a.dupe(u8, r.opts.session_id),
+                .target_type = .session,
+            });
+            try out.append(a, .{
+                .label = try a.dupe(u8, "Hanu (host)"),
+                .target_type = .host,
+            });
+
+            return out.items;
+        }
+    };
+}

@@ -17,6 +17,7 @@ pub fn Turn(comptime Runtime: type) type {
         const Tasks = @import("tasks.zig").Tasks(Runtime);
         const Files = @import("files.zig").Files(Runtime);
         const Accounting = @import("accounting.zig").Accounting(Runtime);
+        const Feedback = @import("feedback.zig").Feedback(Runtime);
         pub const Batch = struct {
             plan: bg.Plan = .{},
             starts: []const m.task.Start = &.{},
@@ -85,6 +86,10 @@ pub fn Turn(comptime Runtime: type) type {
         }
 
         pub fn charge(r: *Runtime, job: *ModelJob) void {
+            chargeWith(r, job, null);
+        }
+
+        fn chargeWith(r: *Runtime, job: *ModelJob, frozen: ?*const Runtime.FrozenProvenance) void {
             const usage = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price);
             const completion: ?Runtime.ServedModel = if (job.out) |*out| blk: {
                 const turn = switch (out.*) {
@@ -94,9 +99,25 @@ pub fn Turn(comptime Runtime: type) type {
                 turn.model = r.opts.model;
                 turn.provider = r.opts.provider_name;
                 turn.effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?;
-                if (out.* != .complete) break :blk null;
-                turn.usage = usage.?;
-                break :blk out.complete.served_model;
+                if (r.opts.rsiEnabled()) {
+                    turn.route_key = if (frozen) |p| &p.route_key else &r.route_key;
+                    turn.effective_prompt_hash = if (frozen) |p| &p.effective_prompt_hash else &r.effective_prompt_hash;
+                    turn.run_purpose = if (frozen) |p| p.run_purpose else r.opts.run_purpose;
+                    turn.profile_hash = if (frozen) |p| (if (p.profile_hash) |*h| h else null) else if (r.profile_hash) |*h| h else null;
+                    switch (out.*) {
+                        inline else => |*v| {
+                            turn.served_model = v.served_model.name();
+                            turn.system_fingerprint = v.system_fingerprint.name();
+                        },
+                    }
+                }
+                switch (out.*) {
+                    .complete => |*v| {
+                        turn.usage = usage.?;
+                        break :blk v.served_model;
+                    },
+                    .failed => break :blk null,
+                }
             } else |_| null;
             const u = usage orelse return;
             r.spend.include(u, completion != null);
@@ -173,7 +194,7 @@ pub fn Turn(comptime Runtime: type) type {
                             continue;
                         }
                         try Controls.liveCommand(r, cmd);
-                        if (cmd == .task_window) continue;
+                        if (cmd == .task_window or cmd == .feedback or cmd == .feedback_targets) continue;
                         if (r.target != null and k != .exec) f.cancel(r.io);
                         if (k == .timer and !r.link.opts.policy.enabled) {
                             r.fence.invalidate();
@@ -254,6 +275,14 @@ pub fn Turn(comptime Runtime: type) type {
                 defer if (!transferred) job.destroy();
                 defer if (private != null) r.queue.closeMove(r.io, r.gpa, token, call.call_id);
                 const cwd = try exec.effectiveCwd(a, b.shell, call.args);
+                if (r.active_turn) |*at| {
+                    at.current_call_id = call.call_id;
+                    at.current_call_cmd = call.args.command;
+                }
+                defer if (r.active_turn) |*at| {
+                    at.current_call_id = null;
+                    at.current_call_cmd = null;
+                };
                 try r.report(.{ .tool_call = call });
                 try r.report(.{ .tool_started = call.call_id });
                 var f = try r.io.concurrent(ExecJob.run, .{job});
@@ -397,6 +426,10 @@ pub fn Turn(comptime Runtime: type) type {
 
         pub fn reportCommit(r: *Runtime, result: Store.Commit) !void {
             r.budget = result.budget.configured(r.opts.context_window, r.opts.context_budget);
+            if (r.active_turn) |*at| {
+                at.last_published_head = result.head;
+                Feedback.onCommit(r, at.turn_seq, result.head);
+            }
             if (result.edit) |summary| {
                 r.link.reset();
                 try r.report(.{ .context_edited = summary });
@@ -414,7 +447,19 @@ pub fn Turn(comptime Runtime: type) type {
                 .failed => |f| if (f.why.kind == .canceled) f.partial else return null,
             };
             if (m.isBlank(turn.assistant_text)) return null;
-            return .{ .status = .interrupted, .assistant_text = turn.assistant_text, .model = turn.model, .provider = turn.provider, .effort = turn.effort };
+            return .{
+                .status = .interrupted,
+                .assistant_text = turn.assistant_text,
+                .model = turn.model,
+                .provider = turn.provider,
+                .effort = turn.effort,
+                .route_key = turn.route_key,
+                .effective_prompt_hash = turn.effective_prompt_hash,
+                .run_purpose = turn.run_purpose,
+                .served_model = turn.served_model,
+                .system_fingerprint = turn.system_fingerprint,
+                .profile_hash = turn.profile_hash,
+            };
         }
 
         fn loop(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8, files: []const []const u8) !void {
@@ -523,7 +568,7 @@ pub fn Turn(comptime Runtime: type) type {
                 Controls.publishSteering(r, false);
                 try r.report(.{ .steering_count = 0 });
                 for (msgs.items[carried..]) |msg| try r.report(if (msg.images.len == 0) .{ .user = msg.text } else .{ .user_images = .{ .text = msg.text, .images = msg.images } });
-                var budget = try r.link.budget(msgs.items.len != 0, r.opts.wireModel());
+                var budget = try r.link.budget(msgs.items.len != 0, r.opts.wireModel(), r.currentPromptHash());
                 const live = try Tasks.archiveNotices(r, a);
                 const sample: ?m.task.Facts = if (!r.opts.canTask()) null else if (starts.len != 0) starts[0].facts else Tasks.backgroundFacts(r);
                 var ticket = r.fence.issue();
@@ -536,6 +581,7 @@ pub fn Turn(comptime Runtime: type) type {
                     const key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
                     const tmp = attempt_ar.allocator();
                     const full = r.link.prefix(budget) == null;
+                    const frozen = r.freezeProvenance();
                     const request = try prepare(r, tmp, budget, snap, if (full) null else new_outputs, msgs.items, sample, starts, live);
                     try budget.issue(r.link.opts.policy);
                     try r.report(.{ .connecting = @tagName(budget.wire) });
@@ -543,7 +589,7 @@ pub fn Turn(comptime Runtime: type) type {
                     var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .request = request, .t = ticket };
                     {
                         var f = try r.io.concurrent(ModelJob.run, .{&job});
-                        defer charge(r, &job);
+                        defer chargeWith(r, &job, &frozen);
                         _ = try wait(r, key, .model, &f);
                     }
                     try r.observeLimits(false);
@@ -598,12 +644,14 @@ pub fn Turn(comptime Runtime: type) type {
                                         try reportCommit(r, try r.session.commit(g, nodes.items[carried..], Io.Clock.real.now(r.io).toMilliseconds()));
                                         const dropped_after_tool = summary.total != 0 and failure.why.partial and
                                             (failure.why.kind == .drop or failure.why.kind == .closed);
+                                        const incomplete_stop: m.StopReason = if (r.retry_expired) .timeout else if (dropped_after_tool) .stream_dropped_after_tool else .@"error";
+                                        if (r.active_turn) |*at| at.incomplete_reason = incomplete_stop;
                                         try r.report(.{ .turn_incomplete = .{
                                             .text = failure.partial.assistant_text,
                                             .reasoning = failure.partial.reasoning_summary,
                                             .calls = failure.partial.tool_calls,
                                             .reason = r.provider_error.?,
-                                            .stop_reason = if (r.retry_expired) .timeout else if (dropped_after_tool) .stream_dropped_after_tool else .@"error",
+                                            .stop_reason = incomplete_stop,
                                         } });
                                     }
                                     return error.ProviderFailed;
@@ -690,6 +738,11 @@ pub fn Turn(comptime Runtime: type) type {
                 msg = if (msg) |issues| try a.print("{s} · {s}", .{ why, issues }) else why;
             }
             try r.session.setStatus(.done);
+            r.emitTurnEnd(.done);
+            if (r.active_turn) |at| {
+                r.active_turn = null;
+                Feedback.abandonPending(r, at.turn_seq, "no_publication");
+            }
             // The TUI can act on done before this worker runs its cleanup defers.
             endTurn(r, ended);
             try r.report(.{ .status = .{ .done = .{ .msg = msg } } });
@@ -697,6 +750,14 @@ pub fn Turn(comptime Runtime: type) type {
 
         pub fn run(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8) !void {
             return runWithImages(r, origin, prompt, &.{});
+        }
+
+        fn closeTurn(r: *Runtime, stop_reason: m.StopReason, unbound_reason: []const u8) void {
+            r.emitTurnEnd(stop_reason);
+            if (r.active_turn) |at| {
+                r.active_turn = null;
+                Feedback.abandonPending(r, at.turn_seq, unbound_reason);
+            }
         }
 
         /// `files` holds the bytes of the images that belong to `prompt`.
@@ -707,8 +768,34 @@ pub fn Turn(comptime Runtime: type) type {
             r.provider_error = null;
             r.stop.store(false, .release);
             defer if (r.session.unknown() or !r.session.usable or r.exiting.load(.acquire)) r.clearInputs();
+            r.turn_seq += 1;
+            r.active_turn = .{
+                .turn_seq = r.turn_seq,
+                .origin = if (origin == .background) .auto else .human,
+                .start_head = r.session.meta.head,
+                .first_node = r.session.tree().nodes.len,
+                .prompt_preview = if (m.isBlank(prompt orelse "")) null else prompt,
+            };
+            defer closeTurn(r, .@"error", "turn_failed");
             loop(r, origin, prompt, files) catch |err| {
                 Tasks.disarm(r);
+                const incomplete_reason = if (r.active_turn) |at| at.incomplete_reason else null;
+                const stop_reason: m.StopReason = switch (err) {
+                    error.LimitReached => switch (r.limit_hit.?) {
+                        .turns => .turn_limit,
+                        .cost => .cost_limit,
+                        .time => .timeout,
+                    },
+                    error.Reconciled, error.Canceled => .cancelled,
+                    error.ProviderFailed => if (r.retry_expired) .timeout else incomplete_reason orelse .@"error",
+                    else => .@"error",
+                };
+                const unbound_reason: []const u8 = switch (err) {
+                    error.LimitReached => "limit_reached",
+                    error.Reconciled, error.Canceled => "cancelled",
+                    else => "turn_failed",
+                };
+                closeTurn(r, stop_reason, unbound_reason);
                 if (err == error.LimitReached) {
                     r.clearInputs();
                     _ = try r.drainBackground();
@@ -744,6 +831,8 @@ pub fn Turn(comptime Runtime: type) type {
                 try r.set(.{ .@"error" = .{ .msg = r.provider_error orelse @errorName(err) } });
                 return err;
             };
+            const exiting = r.exiting.load(.acquire);
+            closeTurn(r, if (exiting) .cancelled else .done, if (exiting) "cancelled" else "no_publication");
             _ = try r.drainBackground();
         }
 

@@ -15,3 +15,7 @@
 | §6 | [6-invariants.md](design/6-invariants.md) | Resource limits, failures and recovery rules |
 | §7 | [7-source-layout.md](design/7-source-layout.md) | Source layout |
 | §8 | [8-future.md](design/8-future.md) | M4 proposals for plugins, hooks and RPC |
+
+## Review drafts (not current contracts)
+
+- [Feedback and recursive self-improvement (RFC v2)](rfc/feedback-rsi-v2.md)

@@ -111,7 +111,7 @@ test "a WS continuation carries a pending image without the earlier history" {
     const a = rig.arena.allocator();
     try rig.commit(png);
     const snap = try rig.r.session.snapshot(a);
-    var budget = try rig.r.link.budget(true, "local");
+    var budget = try rig.r.link.budget(true, "local", rig.r.currentPromptHash());
     rig.r.link.previous = try t.allocator.dupe(u8, "prefix");
     const Turn = @import("turn.zig").Turn(R);
     const msgs = [_]@import("hanu_provider").Message{.{ .text = "look", .images = snap.images }};
@@ -178,7 +178,7 @@ test "images past 16 MiB are refused before the turn, and again before a replay 
     var room: [64 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&room);
     const snap = try rig.r.session.snapshot(rig.arena.allocator());
-    try t.expectError(error.TooManyImageBytes, @import("turn.zig").Turn(R).prepare(&rig.r, fixed.allocator(), try rig.r.link.budget(true, "local"), snap, null, &.{}, null, &.{}, &.{}));
+    try t.expectError(error.TooManyImageBytes, @import("turn.zig").Turn(R).prepare(&rig.r, fixed.allocator(), try rig.r.link.budget(true, "local", rig.r.currentPromptHash()), snap, null, &.{}, null, &.{}, &.{}));
 }
 
 test "a missing or damaged image stops only the history that holds it" {

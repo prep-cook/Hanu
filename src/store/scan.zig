@@ -45,13 +45,14 @@ pub fn validId(id: []const u8) bool {
 /// A journal line that could not be verified, with its 1-based line number.
 pub const Bad = struct { line: u64, reason: []const u8 };
 
-const Batch = struct {
+pub const Batch = struct {
     line: u64,
     nodes: []const m.EventNode,
     hash: []const u8 = "",
     verified: bool,
     published: bool,
     turn_files: ?log.TurnFiles = null,
+    turn_end: ?m.user_feedback.TurnEnd = null,
 };
 
 /// The verifiable part of a session. Every batch checks its own record hash; a bad
@@ -249,6 +250,10 @@ const Index = struct {
             const slot = index.heads.getPtr(f.head).?;
             if (index.batches) |bs| bs.items[slot.batch].turn_files = f;
             slot.end.annotated = true;
+        } else if (r.turn_end) |te| {
+            const slot = index.heads.getPtr(te.head).?;
+            if (index.batches) |bs| bs.items[slot.batch].turn_end = te;
+            slot.end.turn_ended = true;
         } else {
             const end = log.BatchEnd.init(r.nodes);
             if (end.foreground or (index.meta != null and index.meta.?.unpublished.len != 0)) {

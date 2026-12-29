@@ -280,6 +280,7 @@ fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
             if (v.models.pending) try a.print(" · {s}", .{try v.models.plain(a)}) else "",
         }),
         .limit => |l| if (l.kind == .cost and !l.known) "[limit] cost unknown" else try a.print("[limit] {t} reached", .{l.kind}),
+        .feedback_ack => |ack| if (ack.saved) return else try a.print("[warning] feedback {s}: {s}", .{ ack.id, ack.@"error" orelse "failed" }),
         .diagnostic => |msg| {
             std.log.warn("{s}", .{try proto.printable(a, msg)});
             return v.heartbeat.wrote(v.io);

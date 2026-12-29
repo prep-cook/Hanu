@@ -8,20 +8,31 @@
 - 会话位于 `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`。若 `XDG_DATA_HOME` 缺失或为相对路径，则使用绝对 `HOME` 下的 `.local/share`。两个绝对根都不可用时，创建和恢复会话以 `MissingDataHome` 失败。
 
 ```text
-<sid>/
-├── session.jsonl                  # 单一写入者；带校验和的节点批次和可选的 turn_files 记录
-├── name                           # 可选显示名，来自 -n，创建时设置或之后重命名
-├── meta.json                      # 原子发布 head、分支、epoch、context_hash、intents、pending_bg 与遥测
-├── working/context.jsonl          # 闭合投影；执行期间指向本代草稿 edit-<epoch>.jsonl
-├── working/context.jsonl.rejected # 最近一次保存的拒绝草稿
-├── working/todo.md                # 模型计划（$HANU_TODO_FILE），仅由 TUI 读取
-├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # 临时交接，恢复时忽略
-├── handoff/<nonce>-t<turn>.{json,md}  # 每个停止轮次的宿主导出
-├── handoff/<nonce>-note.md            # 每次运行的可选模型说明
-├── agents/<parent_run>/<child_run>.json  # 每个 worker 进程的最新用量
-├── artifacts/bg/<epoch>-<sha256(id)>.log
-├── blobs/<sha256>                 # 由编辑基线、图片和私有重放 blob 共用
-└── artifacts/<epoch>-<sha256(call_id)>.log
+<data_root>/
+├── feedback/<project_key>.jsonl   # 带校验和的 feedback、bind 与 resolution 记录（16 MiB 轮转）
+├── feedback/_global.jsonl         # Hanu 全局宿主反馈
+├── models/<route_key>/
+│   ├── route.json                 # 一次写入的 route_key 可读反向映射（不含凭据和请求头）
+│   ├── memory.json
+│   ├── memory.intent.json
+│   ├── observations.json
+│   ├── history.jsonl
+│   ├── profiles/<profile_hash>/{manifest.json,profile.json}
+│   └── bindings/<scope>/<role>.{json,intent.json,lock}
+└── sessions/<project_key>/<sid>/
+    ├── session.jsonl                  # 单一写入者；带校验和的节点批次、turn_files 与 turn_end 注解
+    ├── name                           # 可选显示名，来自 -n，创建时设置或之后重命名
+    ├── meta.json                      # 原子发布 head、分支、epoch、context_hash、intents、pending_bg 与遥测
+    ├── working/context.jsonl          # 闭合投影；执行期间指向本代草稿 edit-<epoch>.jsonl
+    ├── working/context.jsonl.rejected # 最近一次保存的拒绝草稿
+    ├── working/todo.md                # 模型计划（$HANU_TODO_FILE），仅由 TUI 读取
+    ├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # 临时交接，恢复时忽略
+    ├── handoff/<nonce>-t<turn>.{json,md}  # 每个停止轮次的宿主导出
+    ├── handoff/<nonce>-note.md            # 每次运行的可选模型说明
+    ├── agents/<parent_run>/<child_run>.json  # 每个 worker 进程的最新用量
+    ├── artifacts/bg/<epoch>-<sha256(id)>.log
+    ├── blobs/<sha256>                 # 由编辑基线、图片和私有重放 blob 共用
+    └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
 
 始终传播 `session.jsonl`、`meta.json` 和 `working/context.jsonl` 的写入与同步错误。移除已退役的 `edit-<epoch>.jsonl` 文件和保存 `working/context.jsonl.rejected` 都是尽力而为。这两种操作都不得递归删除目录。失败不得阻塞发布或恢复，也不得使已发布状态失效。
@@ -51,6 +62,40 @@
 - 无文件变更的轮次使用 `state:"ok"`、`truncated:false` 和 `files:[]`。`unavailable` 和 `not_git` 状态给出原因，而不是变更列表。
 - 读取方校验哈希、上限、严格路径顺序和此前发布的前台边界。拒绝同一 head 的第二条记录。摄取日志期间，会话按位置和整行摘要为每条已校验记录建立索引。`Session.turnFiles` 读取某个 head 的记录，只接受这些确切字节。payload 留在磁盘上，前端从不重新扫描日志。
 - 注解从不推进 `record_tip`、增加批次边界，也不影响投影或用量。若追加失败，存储截断到之前的偏移并同步。修复失败需要恢复流程。运行时发出警告，但不重试命令，也不改变轮次结果。
+
+<a id="feedback-log-route-map-and-turn-end-annotations"></a>
+### 反馈日志、路由映射与轮次结束注解
+
+- **轮次结束注解。** 手动模式下，前台轮次发布至少一个前台批次后，owner 追加一条带校验和的 `turn_end` 注解（`nodes:[]`，哈希对象为紧凑 JSON `{"turn_end":{…}}`），记录 `head`、`origin`（`human` 或 `auto`）和 `stop_reason`。每个已发布的前台 `head` 最多对应一条 `turn_end`，重复记录无法通过校验。与 `turn_files` 相同，`turn_end` 从不推进 `record_tip`，并在 `--fork` 时随已校验注解一并复制。
+- **反馈日志。** 项目反馈保存在数据根目录下的 `feedback/<project_key>.jsonl`（宿主级反馈保存在 `feedback/_global.jsonl`）。`feedback/` 目录权限为 `0700`，日志分段文件权限为 `0600`，所有已打开描述符都经 `hanu_ownership` 校验（归当前有效用户所有、单硬链接、不跟随符号链接）。每行是一条带版本和校验和的 JSONL 封套（编码后 `<= 4 KiB`，说明为 `<= 1,024 B` 且不含 NUL 的有效 UTF-8），承载 `feedback`、`bind` 或 `resolution` 负载。
+- **加锁、恢复与轮转。** 按日志独立的短写锁覆盖追加、幂等去重（相同提交 ID 与语义负载返回原回执；冲突复用被拒绝）以及 `16 MiB` 分段轮转，从不占用任何会话写锁。读取方忽略末尾半行；写入方在锁内修复残缺尾部，并拒绝内部损坏。所引用的会话被删除后，折叠后的反馈标记为 `missing_evidence`。
+- **路由反向映射。** 手动模式下，首次使用请求前计算的 `route_key` 时，运行时尽力一次写入 `models/<route_key>/route.json`（`0700`/`0600` 并经 `hanu_ownership` 校验），记录 `{version, route_key, normalized_base_url, api, profile?, wire_model}`，不含任何凭据或请求头。`ModelTurn` 可选携带请求前冻结的 `route_key`、`effective_prompt_hash`、`profile_hash` 和 `run_purpose`，以及响应后观察到的 `served_model` 和 `system_fingerprint`；JSON 序列化省略 `null` 字段以保持旧日志校验和不变。已发布轮次的叠加规则哈希 `profile_hash` 会传入反馈来源元数据（`show` 与导出）和挖掘出的逐条响应。仅当各响应的哈希一致时，任务片段才报告该共同值。
+
+<a id="model-profiles-and-bindings"></a>
+### 模型规则与绑定
+
+反馈和模型存储共用 `src/store/private.zig` 的描述符校验、锁和分段追加逻辑。`models/<route_key>/` 下创建私有目录（`0700`）和普通文件（`0600`），校验所有权，不跟随符号链接。拒绝多重硬链接。若原子替换在打开和取文件状态之间移除了旧文件的链接（`nlink == 0`），仅允许读取方按原名重开，总共最多尝试四次。路径确实不存在时仍返回 `FileNotFound`。
+
+`profiles/<profile_hash>/` 中的两个文件作为不可变整体发布，加载时校验清单、哈希、角色和基线版本。每个 `bindings/<scope>/<role>.json` 选用一份规则或固定基线；作用域为项目键或 `global`。仅当项目绑定不存在时才允许继承。`resolveActive` 加载全局绑定后再次检查项目，若已有本地绑定则重试，避免漏掉并发写入的基线固定操作。绑定损坏或持续变动时警告并使用基线，不选用全局规则。
+
+写入方按目标绑定、继承的全局来源（如有）、历史日志的顺序加锁，不锁会话。发布时在锁内复核实际生效的修订号、作用域和哈希。先持久化切换意图，再**原子重命名绑定文件使其生效**，向 `history.jsonl` 追加带校验和的事件，最后清除意图。读取方只看绑定。下次写入时丢弃未提交的意图；若当前绑定的 `op_id` 和内容与意图一致，则幂等补写历史后再清除意图。回退分配新的本地修订号，不截断历史。
+
+无锁读取历史时，扫描前后比较已封存分段的数量和最大序号。若任一值发生变化，或已列出的活动文件 `history.jsonl` 在轮转时消失，则重新扫描（总共最多尝试四次，之后返回 `HistoryChanged`）。仅创建活动文件不算轮转。
+
+持有 `memory.lock` 时，先将新快照摘要写入 `memory.intent.json`，再**原子替换 `memory.json` 以提交**，随后追加历史事件并清除意图。下次编辑前，仅在磁盘字节与摘要相符时幂等补写历史。快照缺失或不同则丢弃意图，绝不将其重放到 `memory.json`。`observations.json` 由本地信号推导，可重新生成。两种快照都不会激活规则。
+
+<a id="read-only-episode-mining-and-implicit-bundle-export"></a>
+### 只读任务挖掘与隐式组合导出
+
+`src/store/signals.zig`（仅通过 `hanu_runtime.signals` 向 L3 暴露）以完全只读、无锁的方式重建任务片段、聚合分层质量/摩擦/成本/漂移摘要，并生成显式与隐式组合导出：
+
+- **无锁有界扫描与分叉去重。** 通过 `scan`（`follow_symlinks = false`）遍历 `<data_root>/sessions/<project_key>/<sid>`，绝不获取 `session.jsonl` 写锁，也绝不打开 `blobs/` 或 `credentials`。默认将扫描上限限制为最新的 `200` 个会话分段（按 `session.jsonl` 修改时间降序，并以 `project_key`、`sid` 打破平局），报告 `included_segments`、`omitted_segments`、`truncated`、`coverage_start_ms` 与 `coverage_end_ms`。按防环拓扑顺序先处理源会话再处理分叉会话（即使源会话落在最新 `200` 个之外，也仅遍历其祖先链以填充 `seen_batch_chains`）。每个已校验的已发布批次计算树祖先哈希链 `chain(root) = sha256(sha256(project_key) || B.hash)`、`chain(B) = sha256(chain(parent_batch(B)) || B.hash)`，确保复制的分叉前缀和片段内分支绝不重复统计片段、响应、token、费用或漂移。
+- **损坏与未发布排除。** `meta.json` 或 `session_init` 缺失或损坏时跳过整个会话（计入 `skipped_corrupt`）。静默忽略末尾残缺行，保证并发写入不导致扫描失败。内部损坏行及其依赖节点被排除（`skipped_corrupt`）；损坏的 `turn_end` 被排除，使片段回退为 `inferred`/`open`。超出 `meta.record_tip` 或位于 `meta.unpublished` 的未发布批次被排除（`skipped_unpublished`）。
+- **片段重建与分层聚合。** 标记 `meta.head` 的祖先为 `on_selected_lineage`，遍历所有已校验的已发布根到叶路径（`{leaves} ∪ {meta.head}`）。人类任务从已发布的 `user_message(source=.prompt, shell=null)` 开始；若某批以 `!` 命令回执开头并紧跟新提示，则先关闭前一个未闭合片段，且 `!` 回执绝不开启任务，也不计入模型 `tool_exec` 失败或震荡次数。`background_result` 节点按 `origin_head` 归属至来源片段而不并入下一任务（孤立来源计入 `exclusions.ambiguous_nodes`）。没有开放片段的独立前台 `model_turn` 若由 `turn_end(origin=.auto)` 闭合则记为 `origin=auto`，否则记为 `unknown`。`stream_dropped_after_tool` 仅读取自 `turn_end.stop_reason` 或有界只读的 `handoff/*.json`（`<= 1 MiB` 普通文件、`O_NOFOLLOW`），`effects_unknown_reported` 仅读取自匹配的保留 `handoff/*.json`（`effects_unknown == true`），绝不从 `incomplete` 或实时 `meta.intents` 推断。仅关联 `feedback.loadExplicit` 快照中 `binding == .bound` 的显式反馈（`unbound`/`pending`/`missing_evidence` 计入 `exclusions`）。跨模型片段的逐条响应花费、token 与漂移分别计入各自响应的分层，而混合片段的结果与摩擦保留在专用 `mixed` 分层中。`everyday` 严格只汇总 `run_purpose == .normal and origin == .human`，`eval`/`rsi` 分层单独列于 `excluded_strata`，旧记录缺口报告在 `legacy_coverage`。
+- **项目范围。** `feedback mine --all` 的默认表格在 `model` 后插入 `project_key`，区分其他字段相同的分层。`feedback list --all` 同样在 `id` 后插入 `project`。单项目表格、显式 `-c` 选列及 JSON 的列或结构不变。
+- **每次导出只加载一次显式反馈。** `feedback.loadExplicit` 一次读取并折叠日志。指定 `--include-implicit` 时，`signals.exportBundle` 使用包含已关闭及时间窗口前证据的完整快照关联任务片段。随后 `feedback.renderExplicit` 对显式输出应用 `--open` 和 `--since`，不重读日志。组合导出还包括按会话组织的 `episode` 分段和按路由生成的 `drift_summary` 记录。
+- **脱敏。** 挖掘与导出排除 `blobs/` 和 `credentials`。共用的 `Redactor` 对 `private_env` 键名与值、生效凭据、worker 密钥及非空 `extra_headers` 值脱敏。JSON、JSONL 和 Markdown 中，同一敏感 ID 及其引用使用相同的稳定化名 `redacted-<32hex>`，避免用统一的文本标记混淆不同 ID。其他 ID 不变。
+- **导出上限。** 两种导出模式均由 `ExportBudget` 在 `1 MiB` 的 JSONL 总预算内为首行 `export_meta`（含换行符）预留 `512 B`。从新到旧选取最多 `200` 个完整分段，按从旧到新顺序输出，漂移记录使用剩余字节。报告截断状态、省略计数和覆盖时间区间。
 
 <a id="launch-environment-and-git"></a>
 ### 启动环境与 Git
@@ -104,7 +149,7 @@
 
 L3 将模型目录中的设置传给 `transport.zig`，由这个 L1 模块选择编解码器、端点路径、认证方式和传输方式。它保留代理路径，去掉末尾的 `/responses`、`/chat/completions` 或 `/messages`，再追加一次所选路径。Responses 和 Chat 使用 Bearer 认证。Messages 在路径末尾缺少 `/v1` 时补上该后缀，使用 `x-api-key`，不发送 `Authorization`。三个 API 都拒绝重定向。在分配重试次数前，Chat 和 Messages 将 `auto` 和 `sse` 解析为 SSE，遇到 `ws` 或 `store:true` 则报 `InvalidConfig`。
 
-Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 通过 SSE 使用 `provider/chat.zig`。Messages 的 SSE 编解码器位于 `provider/messages.zig`。这些编解码器共用 `provider/common.zig` 处理历史、Bash 校验和结果，使用 `provider/segment.zig` 处理重试。
+Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 通过 SSE 使用 `provider/chat.zig`。Messages 的 SSE 编解码器位于 `provider/messages.zig`。这些编解码器共用 `provider/common.zig` 处理历史、Bash 校验、可选的 `served_model` / `system_fingerprint` 响应观测（`system_fingerprint` 仅接受 `<= 128 B` 的非空白可打印 ASCII 且不含反射密钥或非空 `extra_headers`，并在完整、中断与失败响应中保留）和结果，使用 `provider/segment.zig` 处理重试。`http.zig`（经 `transport.zig` 重导出）提供用于计算 `route_key` 的基础 URL 规范化辅助函数。
 
 <a id="sse-frames-and-usage"></a>
 ### SSE 帧与用量
@@ -150,7 +195,7 @@ Messages 合并 `message_start.message.usage` 和 `message_delta.usage` 的累�
 
 WS 续传只发送新消息中的图片。base64 直接写入请求正文。
 
-在 `/model` 或 `/effort` 中确认选择时，连接不变。发送下一次请求前，`Session.budget` 比较本次与上次请求的模型 ID。ID 不同时重置连接，完整重放历史。仅调整推理强度，或从 A 切到 B 再切回 A 且期间没有发送请求，都能保留正常且未过期的 WS 前缀。
+在 `/model` 或 `/effort` 中确认选择时，连接不变。下次发送时，`Session.budget` 对比本次和上次请求的**模型 ID 与 `effective_prompt_hash`**。任一变化就重置连接并完整重放。仅调整推理强度、修订号变化但指令相同，或 A → B → A 期间未发送请求时，只有最终两项均相同，才能复用其他条件仍满足的 WS 前缀。
 
 转入后台即完成本次工具调用。按顺序执行已获准的其余调用，在下一次允许的 Responses 请求中依次发送结果，无需等待任务退出。不要重复发送启动通知或工具输出。同一条持久化的结算记录可以多次重放。
 

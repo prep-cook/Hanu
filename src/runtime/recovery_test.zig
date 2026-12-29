@@ -779,7 +779,15 @@ test "interactive interruption keeps only public text and parks steering even wi
     const nodes = r.session.tree().nodes[old..];
     try t.expectEqual(2, nodes.len);
     try t.expectEqualStrings("go", nodes[0].kind.user_message.text);
-    try t.expectEqualDeep(m.ModelTurn{ .model = "local", .effort = .medium, .assistant_text = "draft", .status = .interrupted }, nodes[1].kind.model_turn);
+    try t.expectEqualDeep(m.ModelTurn{
+        .model = "local",
+        .effort = .medium,
+        .assistant_text = "draft",
+        .status = .interrupted,
+        .route_key = r.currentRouteKey(),
+        .effective_prompt_hash = r.currentPromptHash(),
+        .run_purpose = .normal,
+    }, nodes[1].kind.model_turn);
     try t.expectEqual(nodes[1].id, r.session.meta.head);
     try t.expect(!r.session.active and !r.armed and r.held and r.steered == 1);
     try t.expectEqual(1, r.session.meta.pending_bg.len);
@@ -851,7 +859,15 @@ test "interruption at join keeps a racing completion but not a provider failure,
             try t.expectEqual(2, r.spend.output);
             const node = try r.session.tree().get(r.session.meta.head);
             try t.expect(node.kind == .model_turn);
-            try t.expectEqualDeep(m.ModelTurn{ .model = "local", .effort = .medium, .assistant_text = "final", .status = .interrupted }, node.kind.model_turn);
+            try t.expectEqualDeep(m.ModelTurn{
+                .model = "local",
+                .effort = .medium,
+                .assistant_text = "final",
+                .status = .interrupted,
+                .route_key = r.currentRouteKey(),
+                .effective_prompt_hash = r.currentPromptHash(),
+                .run_purpose = .normal,
+            }, node.kind.model_turn);
         } else try t.expectEqual(m.NodeId.root, r.session.meta.head);
     }
 }

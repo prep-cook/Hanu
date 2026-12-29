@@ -22,7 +22,14 @@ pub fn Worker(comptime App: type) type {
         }
 
         pub fn observer(s: *App) rt.Observer {
-            return .{ .ptr = s, .receive = observe, .movable = observeMovable, .files = observeFiles, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer, .ended = observeEnded };
+            return .{ .ptr = s, .receive = observe, .movable = observeMovable, .files = observeFiles, .notifyIdle = resized, .tasks = observeTasks, .steering = observeSteering, .recall = transfer, .feedback_targets = observeFeedbackTargets, .ended = observeEnded };
+        }
+
+        fn observeFeedbackTargets(ptr: *anyopaque, choices: []const rt.FeedbackTargetChoice) !void {
+            const s: *App = @ptrCast(@alignCast(ptr));
+            if (s.engine.exiting.load(.acquire)) return;
+            try PanelIO.installFeedback(s, choices);
+            s.wake();
         }
 
         fn observeMovable(ptr: *anyopaque, info: rt.Movable) !void {
@@ -180,6 +187,16 @@ pub fn Worker(comptime App: type) type {
                                 try projection.includeUsage(&s.view, node);
                             }
                         }
+                        if (e == .feedback_ack) {
+                            const ack = e.feedback_ack;
+                            s.fb_in_flight -|= 1;
+                            if (!ack.saved) {
+                                s.fb_failed += 1;
+                                if (s.fb_submit_thread) |tid| {
+                                    if (tid == std.Thread.getCurrentId()) s.fb_sync_refused = true;
+                                }
+                            }
+                        }
                         try projection.update(&s.view, e);
                         if (s.overlay) |*o| switch (e) {
                             .tool_call, .tool_started, .tool_preview, .tool_summary, .turn_incomplete, .rollback, .status => o.followCall(&s.view, serial),
@@ -335,6 +352,36 @@ pub fn Worker(comptime App: type) type {
             const accepted = try drain(s);
             try bgSettled(s);
             return accepted;
+        }
+
+        pub const FeedbackOutcome = enum { accepted, queue_full, refused };
+
+        /// Submit feedback non-blocking via the runtime mailbox. While idle, synchronous
+        /// refusals (such as writer queue full or unavailable storage) are detected on this
+        /// thread so callers can keep the draft or picker open.
+        pub fn submitFeedback(s: *App, input: rt.FeedbackInput) !FeedbackOutcome {
+            {
+                try s.view.mutex.lock(s.io);
+                defer s.view.mutex.unlock(s.io);
+                s.fb_in_flight += 1;
+                s.fb_submit_thread = std.Thread.getCurrentId();
+                s.fb_sync_refused = false;
+            }
+            defer {
+                s.view.mutex.lockUncancelable(s.io);
+                defer s.view.mutex.unlock(s.io);
+                s.fb_submit_thread = null;
+            }
+            _ = ctl(s, .{ .feedback = input }) catch |err| {
+                s.view.mutex.lockUncancelable(s.io);
+                defer s.view.mutex.unlock(s.io);
+                s.fb_in_flight -|= 1;
+                if (err == error.QueueFull) return .queue_full;
+                return err;
+            };
+            s.view.mutex.lockUncancelable(s.io);
+            defer s.view.mutex.unlock(s.io);
+            return if (s.fb_sync_refused) .refused else .accepted;
         }
 
         /// With the worker joined and the queue empty, every `/bg` command has its

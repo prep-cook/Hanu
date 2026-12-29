@@ -7,6 +7,13 @@
 | 模块 | 资源 | 上界 | 边界行为 |
 |---|---|---|---|
 | L0 `feedback` | 批末 `cwd`（含前导空格）/ 拒绝诊断正文 | 各 `256 B` | 转义后的路径超限时使用 `cwd=?`。诊断回退为短错误码。 |
+| L0 `user_feedback` | 反馈或处理 ID / 说明与引用 / 编码后的 JSONL 封装 | `1`–`128 B`（`[A-Za-z0-9_.-]`，非 `.`/`..`）/ `1,024 B` 有效 UTF-8 且无 NUL / `4 KiB` | 写入前拒绝无效 ID、超长说明或记录，以及在非任务目标上使用 `--acceptance`。 |
+| L0 `episode` | 规范化命令前缀（`repeated_prefix`）/ 每路由窗口的漂移提示 | `64 B` 有效 UTF-8（默认 `SignalParams`）/ 每路由每窗口最多 `1` 条 `drift_hint` | 去除首尾空白、折叠连续空白并在 UTF-8 码点边界截断且不留尾随空格；`null` 指纹绝不触发漂移；缺失指标保持 `null`；`low_friction_episode` 绝不蕴含 `pass` 或 `accepted`。 |
+| L0 `prompt_overlay` / L3 `config/prompt_overlay` | 临时 `--prompt-overlay FILE` / 规则数 / 规则正文 / `evidence_refs` | 原始文件 `<= 8 KiB`（`8,192 B`）、规则正文硬上限 `<= 8 KiB`（超过 `2 KiB` 发出建议警告）、最多 `64` 条规则（`id` `1`–`128 B` 唯一）、最多 `64` 条 `evidence_refs`（每条 `<= 128 B`） | 以 `O_NOFOLLOW \| O_NONBLOCK` 打开，拒绝 `..`、末端及逃逸符号链接、非普通文件、大小或 ctime 竞争、未知或重复键（如 `core_mode`）、控制字节以及版本或角色不匹配；以 `start_error` 明确中止启动，绝不回退到基线。 |
+| L0/L1 `model_profile` | `memory.json` | 编码后 `256 KiB`，`256` 条 | 替换前校验，ID 唯一且有序。全局作用域需要两个不同的支持项目键。 |
+| L1 `store/model_profile` | `history.jsonl` 分段 / 带校验和的记录 | `16 MiB` / `8 KiB` | 持历史锁轮转。切换绑定前拒绝过大事件。 |
+| L3 `model_rsi_cmd` | 发布规则文件 / 评估回执 | `8 KiB` / `1 MiB` | 以 `O_NOFOLLOW` 非阻塞打开普通文件，拒绝读取期间变化的文件。若提供回执，必须[评估通过且证据一致](5.1-config.md#model-memory-and-prompt-profiles)。 |
+| 外部 `tools/rsi_eval` | 用例 `task.md` / 检查超时 / 中性槽位与回执 | `task` `<= 64 KiB` UTF-8 / 检查 `timeout_s` `1`–`600 s`（默认 `30 s`）/ `0700` 槽位与 `0600` 不可变回执 | 拒绝 `..`、逃逸符号链接及未清洗的 `seed_session` 夹具（`credentials`、未结算 `intents`/`pending_bg`、`opaque_blobs`、`private_env` 泄漏）。通过 `0600` 临时文件 + `fsync` + `os.link` 发布回执（冲突时拒绝覆盖）。 |
 | L2 `engine` | 邮箱 / Steering | `256` 个事件 / `16` 条消息 | 丢弃预览以预留空间给控制和 worker 退出事件。满时拒绝 Steering 并给出通知。 |
 | L2 `shell` | 用户命令的待发送结果 | `32` | 拒绝下一条命令，不丢弃已有结果。 |
 | Worker ledger | 每次父进程扫描的报告数 / 文件大小 | `256` / `4 KiB` | 读取普通文件，不跟随符号链接。无效、超大或不可读报告使合计未知。扫描溢出时发出警告，并在 limit 事件和交接记录中设置 `ledger_truncated:true`。软限制使用小计。硬限制将其视为未知。 |
@@ -48,12 +55,16 @@
 | L1 `mcp` | 参数 / 单行 / 命令 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页和 `256` 个工具 | 拒绝溢出、无效 UTF-8 和格式错误的 base64。绝不截断 JSON。 |
 | MCP | 单调期限 | `ls` 和 `show` 为 `30 s`，`call` 为 `60 s` | 各服务共享一个期限，包括启动和协商。进展绝不延长它。[取消并回收](3-dataplanes.md#34-mcp-over-stdio-hanu_mcp)。 |
 | L1 `provider` | 服务商返回的模型 ID | `256 B` | 保留响应中最后一个有效的 ID。含有 C0、DEL、C1 或 Unicode 双向控制字符的 ID 无效。忽略无效的 ID 以及包含请求密钥或非空额外请求头值的 ID，不截断 ID。 |
+| L1 `provider` | `system_fingerprint` | `128 B` 可打印 ASCII（`0x20`–`0x7E`），非空白 | 在完整、中断与未完成响应中保留最后一个有效观测值。忽略无效值以及包含活动密钥或非空额外请求头的值（记为 `null`），绝不截断。 |
 | L1 `provider` | 错误消息 | 转义控制字符后最多 `200 B` | JSON 响应只取 `error.message`，非 JSON 响应只取首行。处理 HTTP、SSE 和 WebSocket 错误时，先将请求使用的密钥（来自环境变量或凭据文件）和非空的额外请求头值替换为 `[redacted]`，再转义、截断。截断时保留完整的 UTF-8 字符、转义序列和脱敏标记。不得附加请求内容或请求头。连接错误中的网关 URL 也遵守相同的脱敏规则和字节上限。 |
 | L1 `provider` | Bash `description` | `160 B` | 将连续控制字符和空白合并为一个空格。去掉首尾空白并在 UTF-8 边界截断。省略空 description。 |
 | L1 `provider` | 提供方流 | 每行 SSE 和每个事件 payload `1 MiB`；每条流的 payload 共 `16 MiB`；`1,024` 个输出项。Kimi 的请求最多允许输出 `16,384` 个 token。Messages 使用模型的 `max_tokens` 设置，未设置时上限为 `16,384`。Messages 每个块最多嵌套 128 层。 | 溢出是协议错误。payload 大小计入 SSE `data` 字段之间的 LF 分隔符。 |
 | L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
 | L1 `store/stats` | 序列化后的 JSON 缓存（含元数据） | `16 MiB` | 解码前检查文件大小。按日志修改时间从早到晚淘汰整个会话的缓存记录。按保留记录序列化后的实际大小分配写入缓冲区。下次打开时重新校验这些日志。 |
 | L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
+| L1 `store/feedback` | 分段轮转 / `route.json` / `turn_end` 标注 / 显式导出 | 每个 `<stem>.jsonl` `16 MiB` / `16 KiB` / `1 KiB` / 最新 `200` 个分段且 JSONL 共 `1 MiB`（含为 `export_meta` 预留的 `512 B`）| 在 `<stem>.lock` 下将活动日志轮转为 `<stem>.NNNNNN.jsonl`。导出按整段截断并报告 `truncated`、覆盖时间区间、省略计数和 `skipped_corrupt`。 |
+| L1 `store/signals` | 挖掘扫描的会话分段 / 保留的 `handoff/*.json` 读取 / `--include-implicit` 组合导出 | 最新 `200` 个会话分段 / 每个普通文件 `1 MiB`（`O_NOFOLLOW`）/ 最新 `200` 个分段且 JSONL 共 `1 MiB`（含为 `export_meta` 预留的 `512 B`）| 严格只读且无锁运行（绝不获取 `session.jsonl` 锁或打开 `blobs/`、`credentials`）。按准确计数跳过损坏和未发布记录，按整段截断并报告覆盖区间元数据。 |
+| L2 `runtime/feedback` | 异步 FIFO 写入队列 / 退出刷新 | 排队 `32` 条用户提交，另可有 `1` 条正在写入（环形缓冲 `64` 槽，含后续 `bind`）/ `2 s` | 队满时同步返回 `FeedbackQueueFull` 而不阻塞模型请求；取消、失败或退出时将未决绑定记为 `unbound`，绝不猜测 `head`。 |
 | L2 `turn` | 图片 | 每张 `10 MiB` / 选定历史与待发送输入合计 `16 MiB`，按 base64 编码前计算（编码后约 `21.4 MiB`） | 检查全部文件的大小后才读取内容。新图片超限时，在轮次开始前拒绝。每次请求前累加记录的字节数，读取 blob 时不超过其记录的大小。 |
 | L3 `config` | Skills 索引（不是扫描时间） | `64` 条 / 每条 `160` 个码点 | 排序去重。`hanu skill list` 对截断发出警告。 |
 
@@ -89,6 +100,15 @@
 - 使用顶层网关时，每条 Bash 命令都能读取已配置的 worker 密钥。环境变量过滤不是沙箱。Bash 子进程仍可在 Linux 通过 `/proc/<pid>/environ`、在 macOS 通过 `ps` 读取父进程环境。若模型把 worker 密钥复制到另一个导出变量，会话会将其记录在 `env_delta`。
 - 绝不重试丢失的 `tools/call` 回复。在命令诊断中标记 `effects_unknown`。在 stderr 按服务、方法和数字错误码报告 RPC 错误，绝不报告对端的消息或数据。
 - 预留描述符不能保证启动成功。只结算失败的任务。若进程已经启动但缺少终态证据，则保留 `EffectsUnknown`。
+- 以 `0700` 创建 `feedback/` 与 `models/<route_key>/` 目录，以 `0600` 创建所有反馈日志、锁文件、`route.json` 及导出文件，并通过 `hanu_ownership` 校验已打开描述符（有效用户所有、普通文件、单一硬链接、`O_NOFOLLOW`）。写入方只获取短时的按日志独立锁 `feedback/<stem>.lock`（绝不获取会话日志锁），在锁下修复残缺 EOF 尾部、遇内部损坏拒绝追加，且仅在 `sync()` 后报告 `saved`。读取方无锁扫描并忽略残缺尾部。
+- 反馈导出对 `private_env` 键名与值、活动凭据、worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，在取消、回退、失败或退出时写入 `unbound`，绝不猜测 `head`。
+- 任务挖掘（`signals.mine`）与隐式组合导出（`signals.exportBundle`）严格以只读、无锁方式运行，绝不获取 `session.jsonl` 写锁，也绝不打开 `blobs/` 或 `credentials`。两者通过树祖先批次哈希链去重分叉与分支前缀，按准确计数排除损坏与未发布记录，将缺失的 token/费用/耗时及缺失或部分 `turn_files` 计数保持为 `null`（绝不填零），绝不从 `incomplete` 轮次推断 `verification` `pass`/`fail` 或 `EffectsUnknown`，并将 `eval`/`rsi` 流量排除在日常汇总与漂移提示之外。
+- `store/private.zig` 仅在读取时重试原子替换引起的 `nlink == 0`，绝不接受多重硬链接文件。无锁扫描 `history.jsonl` 遇轮转时重试，不返回不完整的修订列表。两者各最多尝试四次（耗尽时分别返回 `FileReplaced` / `HistoryChanged`）。
+- [绑定文件的原子重命名](3-dataplanes.md#model-profiles-and-bindings)是唯一生效点。`resolveActive` 加载全局绑定后复查项目。固定基线或项目绑定损坏均阻断继承。恢复时不能激活待发布的候选或重复写入已提交事件。`memory.intent.json` 只能为匹配的已提交快照补写历史，绝不能替换快照。记忆与观测数据不影响提示词或 WS 前缀。
+- 发布时先拒绝过期的 `--base-rev`，再读取两个输入文件，并在锁内复核修订号、来源作用域与哈希。`--receipt` 要求结论为 `pass`、ID 有效、角色匹配。逐一检查所有提供的路由和两侧哈希，包括每个配对中的观测值和预期值。必须提供候选哈希；缺少基线哈希不同于显式 `null`（仅匹配基线）。
+- `rsi.mode=off` 停止新增反馈、路由映射、轮次结束注解和模型来源元数据，不删除旧数据。`/fb` 立即拒绝操作，`feedbackTargets` 返回空列表。显式 `hanu-eval` 在隔离环境中给基线和候选进程传入 `--rsi-mode manual`。
+- 第 3 阶段配对评估将 `--prompt-overlay FILE` 严格限定在单次运行内，绝不改写 `config.json` 或日常绑定。首对评估开始前，`tools/hanu-eval` 冻结计划、叠加规则、任务、选定的配置与模型目录、用例摘要和可执行文件身份。每次运行基线或候选前，若二进制或用例摘要不符，就以 `IncomparableEnvironment` 停止后续评估。可选产物按 `experiment_id` 隔离，绝不复用已有实验目录。
+- 在每次重建的 `0700` 中性槽位与隔离的临时 `XDG_DATA_HOME` 中顺序交替运行基线与候选。通过 `hanu session show seed -f json`（要求 `complete == true`）预校验脱敏 `seed_session` 夹具，核对 `input_digest` 等价性与 `run_purpose == "eval"` / `profile_hash` 来源元数据。若无新发布的模型轮次或缺少 `route_key`，即使运行正常结束也判为 `invalid`（`MissingJournalEvidence`），而非通过。按可比性 → 回归与预算 → 主指标的优先级裁定结果。通过 `os.link` 发布不可变 `0600` 回执，绝不触碰用户会话、`Stats`、工作区或冻结用例目录。
 
 | # | 故障 | 规则 |
 |---|---|---|

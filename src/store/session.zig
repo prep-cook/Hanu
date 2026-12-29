@@ -16,6 +16,9 @@ pub const Handoff = @import("handoff.zig");
 pub const CallFiles = @import("call_files.zig");
 pub const inventory = @import("inventory.zig").Inventory(verify);
 pub const stats = @import("stats.zig");
+pub const model_profile = @import("model_profile.zig");
+pub const feedback = @import("feedback.zig");
+pub const signals = @import("signals.zig");
 
 const mem = std.mem;
 const Session = @This();
@@ -32,6 +35,7 @@ pub const inspectIdentity = metadata.inspectIdentity;
 pub const max_record = journal_format.max_record;
 pub const Record = journal_format.Record;
 pub const TurnFiles = journal_format.TurnFiles;
+pub const TurnEnd = journal_format.TurnEnd;
 pub const BatchEnd = journal_format.BatchEnd;
 pub const Line = journal_format.Line;
 pub const verify = replay.verify;
@@ -43,6 +47,9 @@ pub const snapshot = replay.snapshot;
 pub const batchEnd = replay.batchEnd;
 pub const turnFiles = replay.turnFiles;
 pub const appendTurnFiles = replay.appendTurnFiles;
+pub const hasTurnEnd = replay.hasTurnEnd;
+pub const turnEnd = replay.turnEnd;
+pub const appendTurnEnd = replay.appendTurnEnd;
 pub const createBackgroundArchive = archives.createBackgroundArchive;
 pub const adoptArchive = archives.adoptArchive;
 pub const openArchiveAt = archives.openArchiveAt;
@@ -80,6 +87,8 @@ ends: std.ArrayList(m.NodeId) = .empty,
 /// Where each verified `turn_files` record lies in the journal, by head.
 /// Payloads stay on disk; `turnFiles` reads one line back.
 turn_files: std.AutoHashMapUnmanaged(m.NodeId, Line) = .empty,
+/// Verified `turn_end` annotations indexed by published foreground head.
+turn_ends: std.AutoHashMapUnmanaged(m.NodeId, TurnEnd) = .empty,
 meta: Meta = .{
     .head = .root,
     .branch = "main",
@@ -111,6 +120,7 @@ pub fn discardUntouched(s: *Session, root: Io.Dir, id: []const u8) !bool {
 pub fn close(s: *Session) void {
     s.local.deinit(s.gpa);
     s.history.deinit(s.gpa);
+    s.turn_ends.deinit(s.gpa);
     s.turn_files.deinit(s.gpa);
     s.ends.deinit(s.gpa);
     s.nodes.deinit(s.gpa);
@@ -758,6 +768,13 @@ pub fn commitBackground(s: *Session, results: []const Settlement) !m.Budget {
 
 test {
     _ = Handoff;
+    _ = @import("private.zig");
+    _ = model_profile;
+    _ = @import("model_profile_test.zig");
+    _ = feedback;
+    _ = signals;
+    _ = @import("feedback_test.zig");
+    _ = @import("signals_test.zig");
     _ = @import("handoff_test.zig");
     _ = @import("inventory_test.zig");
     _ = @import("store_test.zig");

@@ -183,7 +183,7 @@ with Lab('mcp', reply, mode='sse', retry={'enabled': False}) as lab:
     lab.cli('--resume', sid, '--json-events', '-p', 'after')
     assert len(lab.wires) == 6
     first = lab.wires[0][1]
-    line = 'Run hanu mcp ls in Bash to discover available MCP servers and tools.'
+    line = 'If you need Hanu subcommands (MCP tools, skills, models, sessions, config, or feedback), run hanu --help in Bash.'
     assert first['instructions'].splitlines().count(line) == 1 and 'fixture42' not in first['instructions']
     assert [entry['name'] for entry in first['tools']] == ['bash']
     for _, body in lab.wires:

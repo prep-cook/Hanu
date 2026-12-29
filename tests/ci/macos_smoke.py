@@ -1,9 +1,11 @@
 """Native Darwin black boxes, not an emulation of the Linux M3 sandbox."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -42,8 +44,26 @@ def controlling_pty(tui):
         _, lines = t.repaint(rows, cols, lambda lines: divider in lines)
         paint = '\n'.join(lines)
         assert len(lines) == rows and 'Message Hanu' in paint and lines[-1].startswith('◆ Hanu'), paint
+        # /fb quick form, refusal keeping draft, and bare /fb target picker smoke on Darwin PTY.
+        t.submit('/fb + darwin quick', None)
+        fx.wait(lambda: t.pump(.02) or 'Feedback saved' in '\n'.join(t.screen.lines()), 'Feedback saved')
+        t.submit('/fb bad-usage', None)
+        fx.wait(lambda: t.pump(.02) or 'Usage: /fb' in '\n'.join(t.screen.lines()), 'Usage: /fb')
+        assert '/fb bad-usage' in '\n'.join(t.screen.lines()), t.screen.lines()
+        os.write(t.fd, b'\x15')
+        fx.wait(lambda: t.pump(.02) or '/fb bad-usage' not in '\n'.join(t.screen.lines()), 'draft cleared')
+        t.submit('/fb', None)
+        fx.wait(lambda: t.pump(.02) or 'Esc cancel' in '\n'.join(t.screen.lines()), '/fb picker')
+        os.write(t.fd, b'-\tdarwin picker\r')
+        fx.wait(lambda: t.pump(.02) or 'Message Hanu' in '\n'.join(t.screen.lines()), 'picker submit')
     # Terminal.__exit__ sends two Ctrl+C bytes, checks the log hint and wait status 0.
-    print('controlling PTY: inline first paint before OSC 7501 idle, 36x112 redraw, double Ctrl+C → 0')
+    pkey = hashlib.sha256(os.path.realpath(fx.project).encode()).hexdigest()
+    fb_file = Path(os.environ['XDG_DATA_HOME']) / 'hanu/feedback' / f'{pkey}.jsonl'
+    assert fb_file.is_file() and stat.S_IMODE(fb_file.stat().st_mode) == 0o600
+    fb_rows = [json.loads(ln)['payload'] for ln in fb_file.read_text().splitlines()
+               if ln.strip() and json.loads(ln)['payload']['type'] == 'feedback']
+    assert [(r['rating'], r['note']) for r in fb_rows] == [('up', 'darwin quick'), ('down', 'darwin picker')], fb_rows
+    print('controlling PTY: inline first paint before OSC 7501 idle, 36x112 redraw, /fb quick+picker, double Ctrl+C → 0')
 
 
 def positive():

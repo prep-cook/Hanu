@@ -53,9 +53,9 @@ graph TB
 | L2 | 单一有界邮箱（`Mail`）、Epoch Fencing、内联 `reconcileTo()`、Steering 与后台任务 | 只有运行时派生 `ProgramStatus`，并同步通知观察者。 |
 | L3 | 配置、目录与 Skills 查询、装配、终端协议和两个前端 | 不直接发网络请求、启动工具或改写 `EventTree`。只有 `tui` 导入 `libvaxis`。 |
 
-L3 解析并保存用户在 `/model` 和 `/effort` 中的选择。这两个命令只在 TUI 中处理。TUI 只向运行时 owner 传递公开值，不导入 `config`。选择回调不向 TUI 返回配置原文、请求头或凭据。
+L3 解析并保存用户在 `/model` 和 `/effort` 中的选择。这两个命令只在 TUI 中处理。TUI 只向运行时 owner 传递公开值，不导入 `config` 或 `hanu_store`。选择回调不向 TUI 返回配置原文、请求头或凭据。用户反馈（`/fb`）同样经由 `hanu_runtime` 的命令和快照完成，前端不直接访问存储层。
 
-`zig build test-dag` 按 `hanu_exec` 的实际导入表编译 `src/exec/deny_*.zig`，验证导入 `hanu_store`、`config` 或通过相对路径导入模块外文件都会失败。集成测试由独立的 `roundtrip_test` 同时引入 `hanu_exec` 和 `hanu_store`。
+`zig build test-dag` 按 `hanu_exec` 的实际导入表编译 `src/exec/deny_*.zig`，并按各自的实际导入表编译 `src/tui/deny_store.zig` 与 `src/headless/deny_store.zig`，验证在禁止边界处导入 `hanu_store`、`config` 或通过相对路径导入模块外文件都会失败。集成测试由独立的 `roundtrip_test` 同时引入 `hanu_exec` 和 `hanu_store`。
 
 将 API 字段（`response_id`、`segment_id`、`previous_response_id`、`prompt_cache_key`、`encrypted_content`、`reasoning_content`）、HTTP/WS 细节、`libvaxis` 类型和终端转义符排除在 L0 和 L2 之外。`tui` 与 `headless` 共享运行时和 `term_proto`。核心没有 `if (is_tui)` 分支。
 

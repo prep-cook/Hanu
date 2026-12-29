@@ -94,7 +94,7 @@ test "SSE and WebSocket errors redact gateway keys and headers" {
             .mode = mode,
         });
         defer session.deinit();
-        const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+        const req = try session.prepare(ar.allocator(), try session.budget(true, "alias", null), .{ .model = "alias" });
         var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
         const data =
             \\{"type":"error","status":400,"error":{"message":"invalid test-secret proxy-value"}}
@@ -118,7 +118,7 @@ test "Chat drains all sealed calls before DONE over SSE" {
     try t.expect(!opts.supportsBackground());
     var session = try Session.init(t.allocator, t.io, opts);
     defer session.deinit();
-    const b = try session.budget(true, "alias");
+    const b = try session.budget(true, "alias", null);
     try t.expectEqual(.sse, b.mode);
     try t.expectEqual(.sse, b.wire);
     try t.expect(session.prefix(b) == null);
@@ -154,7 +154,7 @@ test "Messages stream overload retains usage and only a redacted excerpt" {
     try t.expect(!opts.supportsBackground() and opts.api.billsWrites());
     var session = try Session.init(t.allocator, t.io, opts);
     defer session.deinit();
-    const req = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    const req = try session.prepare(ar.allocator(), try session.budget(true, "alias", null), .{ .model = "alias" });
     var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     try x.feedSse(.{ .event = "message_start", .data =
         \\{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}
@@ -196,14 +196,14 @@ test "Messages Exchange keeps invalid usage null on unfinished drop and preserve
     const bad_start =
         \\{"type":"message_start","message":{"usage":{"input_tokens":-1,"output_tokens":1}}}
     ;
-    const req1 = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    const req1 = try session.prepare(ar.allocator(), try session.budget(true, "alias", null), .{ .model = "alias" });
     var dropped: Exchange = .{ .stream = req1.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     try dropped.feedSse(.{ .event = "message_start", .data = bad_start });
     dropped.fail(.{ .kind = .drop });
     try t.expect(!dropped.stream.messages.finished);
     try t.expect(try dropped.result.?.failed.usage == null);
 
-    const req2 = try session.prepare(ar.allocator(), try session.budget(true, "alias"), .{ .model = "alias" });
+    const req2 = try session.prepare(ar.allocator(), try session.budget(true, "alias", null), .{ .model = "alias" });
     var errored: Exchange = .{ .stream = req2.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
     try errored.feedSse(.{ .event = "message_start", .data = bad_start });
     try errored.feedSse(.{ .event = "error", .data =
@@ -369,7 +369,7 @@ test "Chat and Messages error frames tolerate numeric codes and bare string erro
     }) |case| {
         var session = try Session.init(t.allocator, t.io, .{ .url = case.url, .key = "key", .api = case.api, .mode = .sse });
         defer session.deinit();
-        const req = try session.prepare(a, try session.budget(true, "alias"), .{ .model = "alias" });
+        const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
         var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
         try x.feedSse(.{ .event = if (case.api == .messages) "error" else null, .data = case.payload });
         const why = x.result.?.failed.why;
@@ -452,7 +452,7 @@ test "connection diagnostics name the redacted gateway and preserve retry classi
         });
         defer s.deinit();
         var fence: tr.Fence = .{};
-        var b = try s.budget(true, "test");
+        var b = try s.budget(true, "test", null);
         try b.issue(.{});
         const req = try s.prepare(a, b, .{ .model = "test" });
         const f = (try s.attempt(req, fence.issue(), .{})).failed.why;
@@ -511,4 +511,117 @@ test "Messages stop diagnostics name the model setting or the context recovery c
         const detail = try x.result.?.failed.why.describe(&buf, false);
         try t.expect(std.mem.find(u8, detail, hint) != null);
     }
+}
+
+test "Exchange preserves served_model and system_fingerprint across complete, failed and interrupted outcomes on all APIs" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const headers = [_]std.http.Header{ .{ .name = "X-Empty", .value = "" }, .{ .name = "X-Proxy", .value = "proxy-secret" } };
+    const Frame = struct { event: ?[]const u8 = null, data: []const u8 };
+    const Case = struct {
+        api: Api,
+        both_modes: bool = false,
+        frames: []const Frame,
+        fail: ?seg.Failure = null,
+        complete: bool = false,
+        why: ?seg.Failure.Kind = null,
+        text: ?[]const u8 = null,
+        model: ?[]const u8,
+        fp: ?[]const u8,
+    };
+    const resp_created = "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-live\",\"system_fingerprint\":\"fp_resp\"}}";
+    const msg_start = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"system_fingerprint\":\"fp_msg\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}";
+    for ([_]Case{
+        // Responses (SSE & WS): complete, incomplete with reflected secret (does not clobber), canceled, drop.
+        .{ .api = .responses, .both_modes = true, .complete = true, .model = "gpt-live", .fp = "fp_resp", .frames = &.{ .{ .data = resp_created }, .{ .data = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}" } } },
+        .{ .api = .responses, .both_modes = true, .why = .incomplete, .text = "partial", .model = "gpt-live", .fp = "fp_resp", .frames = &.{ .{ .data = resp_created }, .{ .data = "{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}" }, .{ .data = "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-api-secret\",\"system_fingerprint\":\"fp-proxy-secret\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}" } } },
+        .{ .api = .responses, .both_modes = true, .fail = .{ .kind = .canceled }, .text = "cut", .model = "gpt-live", .fp = "fp_resp", .frames = &.{ .{ .data = resp_created }, .{ .data = "{\"type\":\"response.output_text.delta\",\"delta\":\"cut\"}" } } },
+        .{ .api = .responses, .both_modes = true, .fail = .{ .kind = .drop }, .text = "cut", .model = "gpt-live", .fp = "fp_resp", .frames = &.{ .{ .data = resp_created }, .{ .data = "{\"type\":\"response.output_text.delta\",\"delta\":\"cut\"}" } } },
+        // Chat Completions: remote error, incomplete finish_reason (length), canceled, reflected secrets -> null.
+        .{ .api = .{ .chat_completions = .deepseek }, .why = .remote, .text = "half", .model = "ds-live", .fp = "fp_chat", .frames = &.{ .{ .data = "{\"id\":\"c1\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}" }, .{ .data = "{\"error\":{\"code\":503,\"message\":\"busy\"}}" } } },
+        .{ .api = .{ .chat_completions = .deepseek }, .why = .incomplete, .text = "trunc", .model = "ds-live", .fp = "fp_chat", .frames = &.{ .{ .data = "{\"id\":\"c1\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trunc\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}" }, .{ .data = "[DONE]" } } },
+        .{ .api = .{ .chat_completions = .deepseek }, .fail = .{ .kind = .canceled }, .model = "ds-live", .fp = "fp_chat", .frames = &.{.{ .data = "{\"id\":\"c2\",\"model\":\"ds-live\",\"system_fingerprint\":\"fp_chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}" }} },
+        .{ .api = .{ .chat_completions = .deepseek }, .fail = .{ .kind = .drop }, .model = null, .fp = null, .frames = &.{.{ .data = "{\"id\":\"c3\",\"model\":\"api-secret\",\"system_fingerprint\":\"proxy-secret\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}" }} },
+        // Messages: remote error, canceled, absent fp on drop, incomplete (max_tokens & refusal), reflected secrets -> null.
+        .{ .api = .messages, .why = .remote, .model = "claude-live", .fp = "fp_msg", .frames = &.{ .{ .event = "message_start", .data = msg_start }, .{ .event = "error", .data = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}" } } },
+        .{ .api = .messages, .fail = .{ .kind = .canceled }, .text = "part", .model = "claude-live", .fp = "fp_msg", .frames = &.{ .{ .event = "message_start", .data = msg_start }, .{ .event = "content_block_start", .data = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"part\"}}" } } },
+        .{ .api = .messages, .fail = .{ .kind = .drop }, .model = "claude-live", .fp = null, .frames = &.{.{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-live\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" }} },
+        .{ .api = .messages, .why = .incomplete, .model = "claude-live", .fp = "fp_msg", .frames = &.{ .{ .event = "message_start", .data = msg_start }, .{ .event = "message_delta", .data = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}" }, .{ .event = "message_stop", .data = "{\"type\":\"message_stop\"}" } } },
+        .{ .api = .messages, .why = .incomplete, .model = "claude-live", .fp = "fp_msg", .frames = &.{ .{ .event = "message_start", .data = msg_start }, .{ .event = "message_delta", .data = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}" }, .{ .event = "message_stop", .data = "{\"type\":\"message_stop\"}" } } },
+        .{ .api = .messages, .why = .remote, .model = null, .fp = null, .frames = &.{ .{ .event = "message_start", .data = "{\"type\":\"message_start\",\"message\":{\"model\":\"api-secret\",\"system_fingerprint\":\"proxy-secret\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}" }, .{ .event = "error", .data = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}" } } },
+    }) |case| {
+        const url = switch (case.api) {
+            .responses => "https://example.com/v1/responses",
+            .chat_completions => "https://example.com/v1/chat/completions",
+            .messages => "https://example.com/v1/messages",
+        };
+        const modes: []const seg.Mode = if (case.both_modes) &.{ .sse, .ws } else &.{.sse};
+        for (modes) |mode| {
+            var session = try Session.init(t.allocator, t.io, .{ .url = url, .key = "api-secret", .headers = &headers, .api = case.api, .mode = mode });
+            defer session.deinit();
+            const req = try session.prepare(a, try session.budget(true, "alias", null), .{ .model = "alias" });
+            var x: Exchange = .{ .stream = req.stream, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+            if (case.fail != null) x.phase = .sent;
+            for (case.frames) |frame| if (mode == .ws) try x.feedResponses(frame.data) else try x.feedSse(.{ .event = frame.event, .data = frame.data });
+            if (case.fail) |why| x.fail(why);
+            const got: [2]?[]const u8 = if (case.complete)
+                .{ x.result.?.complete.served_model.name(), x.result.?.complete.system_fingerprint.name() }
+            else blk: {
+                const f = x.result.?.failed;
+                if (case.why) |k| try t.expectEqual(k, f.why.kind);
+                if (case.fail != null) try t.expect(f.why.partial and ((try f.usage) == null));
+                if (case.text) |txt| try t.expectEqualStrings(txt, f.partial.assistant_text);
+                break :blk .{ f.served_model.name(), f.system_fingerprint.name() };
+            };
+            if (case.model) |want| try t.expectEqualStrings(want, got[0].?) else try t.expect(got[0] == null);
+            if (case.fp) |want| try t.expectEqualStrings(want, got[1].?) else try t.expect(got[1] == null);
+        }
+    }
+}
+
+fn withPrefix(model: []const u8, hash: *const [64]u8) !Session {
+    const t = std.testing;
+    var s = try Session.init(t.allocator, t.io, .{ .mode = .ws, .url = "http://127.0.0.1:9/responses", .key = "" });
+    errdefer s.deinit();
+    _ = try s.budget(true, model, hash);
+    s.previous = try t.allocator.dupe(u8, "prefix");
+    return s;
+}
+
+test "WS same model with changed prompt drops prefix at next request" {
+    const t = std.testing;
+    var hash = m.BlobHash.of("first").hex();
+    var s = try withPrefix("A", &hash);
+    defer s.deinit();
+    hash = m.BlobHash.of("second").hex();
+    const b = try s.budget(true, "A", &hash);
+    try t.expect(s.prefix(b) == null);
+    try t.expectEqualStrings(&hash, &s.last_prompt_hash.?);
+}
+
+test "WS same model and prompt retain prefix across request boundaries" {
+    const t = std.testing;
+    const hash = m.BlobHash.of("same").hex();
+    var s = try withPrefix("A", &hash);
+    defer s.deinit();
+    try t.expectEqualStrings("prefix", s.prefix(try s.budget(false, "A", null)).?);
+    try t.expectEqualStrings("prefix", s.prefix(try s.budget(true, "A", &hash)).?);
+}
+
+test "WS unsent A B A compares against owned last request identity" {
+    const t = std.testing;
+    var model = "A".*;
+    var hash = m.BlobHash.of("A").hex();
+    var s = try withPrefix(&model, &hash);
+    defer s.deinit();
+    model = "B".*;
+    hash = m.BlobHash.of("B").hex();
+    try t.expectEqualStrings("A", s.last_model.?);
+    try t.expectEqualStrings(&m.BlobHash.of("A").hex(), &s.last_prompt_hash.?);
+    model = "A".*;
+    hash = m.BlobHash.of("A").hex();
+    try t.expectEqualStrings("prefix", s.prefix(try s.budget(true, &model, &hash)).?);
+    try t.expect(s.prefix(try s.budget(true, "B", &hash)) == null);
 }

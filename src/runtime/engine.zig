@@ -4,11 +4,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("hanu_model");
 const Store = @import("hanu_store");
+pub const profiles = Store.model_profile;
 pub const ledger = @import("ledger.zig");
 const provider = @import("hanu_provider");
 const exec = @import("hanu_exec");
 const bg = @import("background.zig");
 const Mail = @import("queue.zig");
+const FeedbackMod = @import("feedback.zig");
 const project_instructions = @import("project_instructions.zig");
 const tr = provider.transport;
 const Io = std.Io;
@@ -25,6 +27,13 @@ pub const Role = m.Role;
 pub const Image = m.Image;
 pub const isBlank = m.isBlank;
 pub const ServedModel = provider.codec.ServedModel;
+pub const SystemFingerprint = tr.SystemFingerprint;
+pub const FeedbackInput = FeedbackMod.FeedbackInput;
+pub const FeedbackAck = FeedbackMod.FeedbackAck;
+pub const FlushSummary = FeedbackMod.FlushSummary;
+pub const FeedbackTargetChoice = FeedbackMod.FeedbackTargetChoice;
+pub const ActiveTurn = FeedbackMod.ActiveTurn;
+pub const PendingBind = FeedbackMod.PendingBind;
 pub const taskCli = Store.Handoff.cli;
 pub const taskRequest = m.task.request;
 pub const openArchiveAt = Store.openArchiveAt;
@@ -85,6 +94,16 @@ pub const Options = struct {
     reasoning_effort: []const u8 = "medium",
     store: bool = false,
     skills: []const []const u8 = &.{},
+    data_root: ?[]const u8 = null,
+    project_key: ?[]const u8 = null,
+    base_url: []const u8 = "",
+    rsi_mode: m.RsiMode = .manual,
+    run_purpose: m.RunPurpose = .normal,
+    prompt_overlay: ?m.prompt_overlay.Overlay = null,
+
+    pub fn rsiEnabled(o: Options) bool {
+        return o.rsi_mode != .off;
+    }
 
     pub fn wireModel(o: *const Options) []const u8 {
         return m.wireModel(o.model, o.provider_name);
@@ -92,19 +111,6 @@ pub const Options = struct {
 
     pub fn canTask(o: Options) bool {
         return o.interactive and o.identity.role == .advisor and o.link.supportsBackground();
-    }
-
-    fn instructions(o: Options, a: A, io: Io, cwd: []const u8) ![]const u8 {
-        var buf: [project_instructions.limit]u8 = undefined;
-        return m.prompt.build(a, cwd, host_os, "bash", o.skills, .{
-            .mode = if (o.interactive) .interactive else if (o.live_steering) .steerable else .unattended,
-            .project = if (o.identity.role == .advisor) null else project_instructions.load(io, cwd, &buf) catch null,
-            .role = o.identity.role,
-            .can_task = o.canTask(),
-            .auto_limit = o.background.auto_limit,
-            .extra = o.advisor_text,
-            .replace = o.replace_advisor,
-        });
     }
 };
 
@@ -170,6 +176,7 @@ pub const Report = union(enum) {
     },
     retrying: struct { epoch: m.Epoch, attempt: u8, max_attempts: u8, wait_ms: u32, reason: []const u8 },
     retry_enabled: bool,
+    feedback_ack: FeedbackAck,
     rollback,
     steering_full,
 
@@ -263,6 +270,7 @@ pub const Observer = struct {
     charged: ?*const fn (*anyopaque, m.MeterSnapshot, ?ServedModel) void = null,
     /// Borrowed original text; true acknowledges a completed, infallible copy.
     recall: ?*const fn (*anyopaque, u64, ?[]const u8) bool = null,
+    feedback_targets: ?*const fn (*anyopaque, []const FeedbackTargetChoice) anyerror!void = null,
     notifyIdle: ?*const fn (*anyopaque) void = null,
     ptr: ?*anyopaque = null,
     receive: ?*const fn (*anyopaque, Report) anyerror!void = null,
@@ -272,6 +280,12 @@ pub const Origin = Store.Origin;
 pub const WakeHint = struct { control: u64, head: m.NodeId, last_id: m.BlobHash };
 
 pub const Target = struct { head: m.NodeId, branch: []const u8, action: m.Action };
+pub const FrozenProvenance = struct {
+    route_key: [64]u8,
+    effective_prompt_hash: [64]u8,
+    run_purpose: m.RunPurpose,
+    profile_hash: ?[64]u8 = null,
+};
 
 io: Io,
 gpa: A,
@@ -279,6 +293,8 @@ base: *const std.process.Environ.Map,
 opts: Options,
 selected_id: [m.model_id_limit]u8 = undefined,
 levels: std.EnumSet(m.Effort) = .full,
+root_cwd: []const u8,
+project: ?m.prompt.ProjectInstructions,
 prompt: []const u8,
 session: Store,
 link: tr.Session,
@@ -325,33 +341,168 @@ retry_buf: [provider.segment.Failure.description_limit + 40]u8 = undefined,
 provider_error: ?[]const u8 = null,
 unsent: Shell.Unsent,
 budget: m.Budget,
+route_key: [64]u8 = undefined,
+effective_prompt_hash: [64]u8 = undefined,
+profile_hash: ?[64]u8 = null,
+turn_seq: u64 = 0,
+active_turn: ?ActiveTurn = null,
+pending_feedback: std.ArrayList(PendingBind) = .empty,
+feedback_writer: FeedbackMod.Writer = .{},
+
+pub fn routeIdentity(opts: Options) m.user_feedback.RouteIdentity {
+    const raw_base = if (opts.base_url.len != 0) opts.base_url else opts.link.url;
+    const parts = opts.link.api.routeParts();
+    return .{
+        .version = m.user_feedback.schema_version,
+        .normalized_base_url = tr.baseUrl(raw_base),
+        .api = parts.api,
+        .profile = parts.profile,
+        .wire_model = opts.wireModel(),
+    };
+}
+
+// A model switch changes the adaptation, not the run's AGENTS.md snapshot.
+fn loadProject(a: A, io: Io, cwd: []const u8, role: Role) !?m.prompt.ProjectInstructions {
+    if (role == .advisor) return null;
+    var buf: [project_instructions.limit]u8 = undefined;
+    var project = (project_instructions.load(io, cwd, &buf) catch null) orelse return null;
+    project.text = try a.dupe(u8, project.text);
+    return project;
+}
+
+const Instructions = struct {
+    route_key: [64]u8,
+    prompt: []const u8,
+    prompt_hash: m.BlobHash,
+    profile_hash: ?[64]u8,
+    warning: ?[]const u8,
+
+    fn finish(ins: *const Instructions, gpa: A, io: Io, opts: Options) void {
+        if (!opts.rsiEnabled()) return;
+        if (ins.warning) |warning| std.log.warn("{s}", .{warning});
+        ensureRouteBestEffort(gpa, io, opts, &ins.route_key);
+    }
+};
+
+fn resolveOverlay(gpa: A, tmp: A, io: Io, opts: Options, route: []const u8) !profiles.ResolvedProfile {
+    if (!opts.rsiEnabled()) return .{};
+    if (opts.prompt_overlay) |ov| {
+        try m.prompt_overlay.checkCompatibility(ov, opts.identity.role);
+        return .{ .overlay = ov };
+    }
+    const path = opts.data_root orelse return .{};
+    const root = Store.feedback.openDataRoot(io, path, false) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        error.Canceled => return err,
+        else => return .{ .warning = try tmp.print("Cannot read active model profile ({t}); using base prompt", .{err}) },
+    };
+    defer root.close(io);
+    return profiles.resolveActive(gpa, tmp, io, root, route, opts.project_key, opts.identity.role);
+}
+
+/// Only the rendered bytes escape into the runtime. The warning lives in tmp
+/// until publication; neither the binding nor its rules are consulted on send.
+fn resolveInstructions(gpa: A, tmp: A, io: Io, opts: Options, cwd: []const u8, project: ?m.prompt.ProjectInstructions) !Instructions {
+    const route_key = try m.user_feedback.routeKey(tmp, routeIdentity(opts));
+    const active = try resolveOverlay(gpa, tmp, io, opts, &route_key);
+    const overlay = if (active.warning == null) active.overlay else null;
+    const profile_hash: ?[64]u8 = if (overlay) |ov|
+        if (active.binding) |b| b.profile_hash.?[0..64].* else try m.prompt_overlay.profileHash(tmp, ov)
+    else
+        null;
+    const prompt = try m.prompt.build(gpa, cwd, host_os, "bash", opts.skills, .{
+        .mode = if (opts.interactive) .interactive else if (opts.live_steering) .steerable else .unattended,
+        .project = project,
+        .role = opts.identity.role,
+        .can_task = opts.canTask(),
+        .auto_limit = opts.background.auto_limit,
+        .extra = opts.advisor_text,
+        .replace = opts.replace_advisor,
+        .overlay_rules = if (overlay) |ov| ov.rules else &.{},
+    });
+    return .{
+        .route_key = route_key,
+        .prompt = prompt,
+        .prompt_hash = m.BlobHash.of(prompt),
+        .profile_hash = profile_hash,
+        .warning = active.warning,
+    };
+}
+
+fn ensureRouteBestEffort(gpa: A, io: Io, opts: Options, route_key: *const [64]u8) void {
+    const root_path = opts.data_root orelse return;
+    var root_dir = Store.feedback.openDataRoot(io, root_path, true) catch |err| {
+        std.log.warn("route.json open: {t}", .{err});
+        return;
+    };
+    defer root_dir.close(io);
+    const id = routeIdentity(opts);
+    Store.feedback.ensureRoute(gpa, io, root_dir, id.descriptor(route_key)) catch |err| {
+        std.log.warn("route.json: {t}", .{err});
+    };
+}
+
+pub fn currentRouteKey(r: *const Runtime) []const u8 {
+    return &r.route_key;
+}
+
+pub fn currentPromptHash(r: *const Runtime) *const [64]u8 {
+    return &r.effective_prompt_hash;
+}
+
+pub fn currentProfileHash(r: *const Runtime) ?[]const u8 {
+    return if (r.profile_hash) |*h| h else null;
+}
+
+pub fn freezeProvenance(r: *const Runtime) FrozenProvenance {
+    return .{
+        .route_key = r.route_key,
+        .effective_prompt_hash = r.effective_prompt_hash,
+        .run_purpose = r.opts.run_purpose,
+        .profile_hash = r.profile_hash,
+    };
+}
+
+pub fn emitTurnEnd(r: *Runtime, stop_reason: m.StopReason) void {
+    if (!r.opts.rsiEnabled()) return;
+    const at = if (r.active_turn) |*v| v else return;
+    const head = at.last_published_head orelse return;
+    at.last_published_head = null;
+    if (!r.session.usable or r.session.hasTurnEnd(head)) return;
+    r.session.appendTurnEnd(.{
+        .head = head,
+        .origin = at.origin,
+        .stop_reason = stop_reason,
+    }) catch |err| std.log.warn("turn end: {t}", .{err});
+}
 
 pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd: []const u8, opts: Options, resuming: bool, observer: Observer) !Runtime {
+    if (!opts.rsiEnabled() and opts.prompt_overlay != null) return error.RsiDisabled;
     const hash = try exec.snapshot.fingerprint(a, base);
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     exec.TurnDiff.sweep(io);
     const git = exec.gitLaunch(ar.allocator(), io, base, cwd) catch m.GitLaunch{};
-    var session: Store = undefined;
-    const prompt = if (resuming) recovered: {
-        session = try Store.recover(a, io, dir, .{ .git = git, .expected_head = opts.expected_head, .private_env = opts.private_env }, hash, opts.identity);
-        errdefer session.close();
-        const root = (try session.tree().get(.root)).kind.session_init;
-        break :recovered try opts.instructions(a, io, root.initial_shell.cwd);
-    } else created: {
-        const prompt = try opts.instructions(a, io, cwd);
-        errdefer a.free(prompt);
-        session = try Store.create(a, io, dir, git, .{
-            .initial_shell = .{ .cwd = cwd },
-            .base_env_hash = hash,
-            .key_names = opts.private_env,
-            .model = opts.model,
-            .prompt_hash = m.BlobHash.of(prompt),
-        }, opts.identity.role);
-        break :created prompt;
-    };
-    errdefer session.close();
-    errdefer a.free(prompt);
+    var opened: ?Store = if (resuming)
+        try Store.recover(a, io, dir, .{ .git = git, .expected_head = opts.expected_head, .private_env = opts.private_env }, hash, opts.identity)
+    else
+        null;
+    errdefer if (opened) |*s| s.close();
+    const start_dir = if (opened) |*s| (try s.tree().get(.root)).kind.session_init.initial_shell.cwd else cwd;
+    const root_cwd = try a.dupe(u8, start_dir);
+    errdefer a.free(root_cwd);
+    const project = try loadProject(a, io, root_cwd, opts.identity.role);
+    errdefer if (project) |v| a.free(v.text);
+    const ins = try resolveInstructions(a, ar.allocator(), io, opts, root_cwd, project);
+    errdefer a.free(ins.prompt);
+    if (!resuming) opened = try Store.create(a, io, dir, git, .{
+        .initial_shell = .{ .cwd = root_cwd },
+        .base_env_hash = hash,
+        .key_names = opts.private_env,
+        .model = opts.model,
+        .prompt_hash = ins.prompt_hash,
+    }, opts.identity.role);
+    const session = &opened.?;
     var conn = opts.link;
     conn.session_id = opts.session_id;
     const view = if (resuming) (try session.snapshot(ar.allocator())).budget else m.Budget{};
@@ -370,20 +521,26 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     session.auto_limit = opts.background.auto_limit;
     errdefer slots.deinit();
     const link = try tr.Session.init(a, io, conn);
+    ins.finish(a, io, opts);
     return .{
         .io = io,
         .gpa = a,
-        .session = session,
+        .session = session.*,
         .slots = slots,
         .activity = .{ .a = a },
         .link = link,
         .opts = opts,
-        .prompt = prompt,
+        .root_cwd = root_cwd,
+        .project = project,
+        .prompt = ins.prompt,
         .base = base,
         .observer = observer,
         .unsent = .{ .mem = .init(a) },
         .queue = .{ .defer_navigation = opts.defer_navigation },
         .budget = view.configured(opts.context_window, opts.context_budget),
+        .route_key = ins.route_key,
+        .effective_prompt_hash = ins.prompt_hash.hex(),
+        .profile_hash = ins.profile_hash,
         .started_ms = Io.Clock.awake.now(io).toMilliseconds(),
         .run_id = run_id,
         .launch_path = cwd,
@@ -393,6 +550,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
 }
 
 pub fn deinit(r: *Runtime) void {
+    r.shutdownFeedback();
     r.shutdownFiles();
     r.shutdownBackground() catch {};
     r.activity.periods.deinit(r.gpa);
@@ -407,6 +565,8 @@ pub fn deinit(r: *Runtime) void {
     r.unsent.mem.deinit();
     r.link.deinit();
     r.gpa.free(r.prompt);
+    if (r.project) |v| r.gpa.free(v.text);
+    r.gpa.free(r.root_cwd);
     r.session.close();
 }
 
@@ -422,6 +582,13 @@ pub fn set(r: *Runtime, status: m.ProgramStatus) !void {
 pub const log = Store.writeLog;
 pub const inventory = Store.inventory;
 pub const stats = Store.stats;
+pub const feedback = Store.feedback;
+pub const signals = Store.signals;
+
+const Feedback = FeedbackMod.Feedback(Runtime);
+pub const flushFeedback = Feedback.flushFeedback;
+pub const shutdownFeedback = Feedback.shutdownFeedback;
+pub const feedbackTargets = Feedback.feedbackTargets;
 
 const Turn = @import("turn.zig").Turn(Runtime);
 pub const run = Turn.run;
@@ -510,10 +677,35 @@ pub fn selection(r: *const Runtime) Selection {
     };
 }
 
-/// Owner only, after checkSelection. The next request decides whether to replay.
-pub fn install(r: *Runtime, choice: Selection) void {
+pub const PreparedSelection = struct {
+    choice: Selection,
+    arena: std.heap.ArenaAllocator,
+    instructions: ?Instructions = null,
+};
+
+/// Owner only, after checkSelection. Do all fallible work before taking the
+/// view lock. Follow a successful prepare with installPrepared and finishSelection.
+pub fn prepareSelection(r: *const Runtime, choice: Selection) !PreparedSelection {
+    var prepared: PreparedSelection = .{ .choice = choice, .arena = .init(r.gpa) };
+    if (std.mem.eql(u8, r.opts.model, choice.model)) return prepared;
+    if (choice.model.len == 0 or choice.model.len > r.selected_id.len) return error.InvalidModel;
+    if (r.opts.provider_name) |name| {
+        if (choice.model.len <= name.len + 1 or !std.mem.startsWith(u8, choice.model, name) or choice.model[name.len] != '/') return error.InvalidModel;
+    }
+    errdefer prepared.arena.deinit();
+    const tmp = prepared.arena.allocator();
+    prepared.choice.model = try tmp.dupe(u8, choice.model);
+    var opts = r.opts;
+    opts.model = prepared.choice.model;
+    prepared.instructions = try resolveInstructions(r.gpa, tmp, r.io, opts, r.root_cwd, r.project);
+    return prepared;
+}
+
+/// Infallible publication. The next request, not selection, decides replay.
+pub fn installPrepared(r: *Runtime, prepared: *const PreparedSelection) void {
+    const choice = prepared.choice;
     r.opts.reasoning_effort = @tagName(choice.effort);
-    if (std.mem.eql(u8, r.opts.model, choice.model)) return;
+    const ins = prepared.instructions orelse return;
     const id = r.selected_id[0..choice.model.len];
     @memcpy(id, choice.model);
     r.opts.model = id;
@@ -523,6 +715,23 @@ pub fn install(r: *Runtime, choice: Selection) void {
     r.opts.context_budget = choice.context_budget;
     r.opts.max_tokens = choice.max_tokens;
     r.budget = r.budget.configured(choice.context_window, choice.context_budget);
+    r.gpa.free(r.prompt);
+    r.prompt = ins.prompt;
+    r.effective_prompt_hash = ins.prompt_hash.hex();
+    r.profile_hash = ins.profile_hash;
+    r.route_key = ins.route_key;
+}
+
+/// Release scratch storage and perform best-effort I/O outside the view lock.
+pub fn finishSelection(r: *const Runtime, prepared: *PreparedSelection) void {
+    defer prepared.arena.deinit();
+    if (prepared.instructions) |*ins| ins.finish(r.gpa, r.io, r.opts);
+}
+
+pub fn install(r: *Runtime, choice: Selection) !void {
+    var prepared = try r.prepareSelection(choice);
+    r.installPrepared(&prepared);
+    r.finishSelection(&prepared);
 }
 
 /// The directory handle, unlike the journal view, is stable for the run.
@@ -603,8 +812,10 @@ pub const testWatches = if (builtin.is_test) @import("engine_test.zig").testWatc
 test {
     _ = @import("project_instructions_test.zig");
     _ = @import("engine_test.zig");
+    _ = @import("feedback_test.zig");
     _ = @import("handover_test.zig");
     _ = @import("image_test.zig");
+    _ = @import("profile_lifecycle_test.zig");
     _ = bg;
     _ = @import("recovery_test.zig");
     _ = @import("shell_test.zig");

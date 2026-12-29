@@ -24,8 +24,12 @@ pub const Config = schema.Config;
 pub const ExplainOptions = schema.ExplainOptions;
 pub const Edit = @import("edit.zig").Edit(@This());
 pub const mcp = @import("mcp.zig");
+pub const prompt_overlay = @import("prompt_overlay.zig");
 pub const skills = @import("skills.zig");
-pub const Limits = @import("hanu_model").Limits;
+const m = @import("hanu_model");
+pub const Limits = m.Limits;
+pub const RsiMode = m.RsiMode;
+pub const RunPurpose = m.RunPurpose;
 pub const Choice = schema.Choice;
 
 pub fn maxTurns(text: []const u8) !u32 {
@@ -82,6 +86,27 @@ pub fn runLimits(env: *const Env, cli: Limits) !Limits {
     };
     if (l.hard and (l.max_turns == 0 or l.max_cost_microusd == 0 or l.timeout_ms == 0)) return error.BudgetExhausted;
     return l;
+}
+
+pub fn parseRsiMode(text: []const u8) !RsiMode {
+    return std.meta.stringToEnum(RsiMode, text) orelse error.InvalidConfig;
+}
+
+/// Offline inspection needs neither a usable gateway nor a model catalog.
+pub fn rsiMode(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8) !RsiMode {
+    return (try inputs(arena, io, project, env, flags, .rsi, false)).settings.rsi.mode;
+}
+
+pub fn parseRunPurpose(text: []const u8) !m.RunPurpose {
+    return std.meta.stringToEnum(m.RunPurpose, text) orelse error.InvalidRunPurpose;
+}
+
+/// Resolve run purpose from CLI flag > `HANU_RUN_PURPOSE` > `.normal`.
+/// Never read from `config.json`.
+pub fn runPurpose(env: *const Env, cli: ?m.RunPurpose) !m.RunPurpose {
+    if (cli) |p| return p;
+    if (env.get("HANU_RUN_PURPOSE")) |v| return parseRunPurpose(v);
+    return .normal;
 }
 
 /// The interface language the locale asks for. The first nonempty of
@@ -178,7 +203,15 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     const user_key_env = s.api_key_env;
     const user_model = s.model;
     if (options.project) try s.read(arena, io, project, null, layers.getPtr(.project), options, null);
-    if (purpose == .skills or purpose == .mcp) return .{
+    if (purpose == .run or purpose == .rsi) {
+        if (environment(env, "rsi.mode")) |v| s.assign("rsi.mode", .env, try parseRsiMode(v));
+        if (purpose == .rsi) for (flags, 0..) |arg, i| {
+            if (!mem.eql(u8, arg, "--rsi-mode")) continue;
+            if (i + 1 == flags.len) return error.MissingOptionValue;
+            s.assign("rsi.mode", .flag, try parseRsiMode(flags[i + 1]));
+        };
+    }
+    if (purpose == .skills or purpose == .mcp or purpose == .rsi) return .{
         .settings = s,
         .home = home,
         .config_dir = config_dir,
@@ -239,6 +272,8 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
             cli.window = try std.fmt.parseUnsigned(u64, v, 10);
         } else if (mem.eql(u8, arg, "--context-budget")) {
             cli.budget = try SoftBudget.parse(v);
+        } else if (mem.eql(u8, arg, "--rsi-mode")) {
+            s.assign("rsi.mode", .flag, try parseRsiMode(v));
         } else if (mem.eql(u8, arg, "--theme")) {
             s.assign("theme", .flag, try schema.themeName(v));
         } else if (mem.eql(u8, arg, "--transport")) {
@@ -322,7 +357,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     const home = loaded.home;
     const config_dir = loaded.config_dir;
     const dir = loaded.directory;
-    if (purpose == .skills or purpose == .mcp) return .{
+    if (purpose == .skills or purpose == .mcp or purpose == .rsi) return .{
         .settings = s,
         .directory = .empty,
         .cache_dir = null,
@@ -368,12 +403,24 @@ pub fn gateway(a: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []
     };
 }
 
-pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
-    const dir = schema.absolute(env, "XDG_DATA_HOME") orelse try Io.Dir.path.join(arena, &.{ schema.absolute(env, "HOME") orelse return null, ".local/share" });
+/// Resolve `${XDG_DATA_HOME:-$HOME/.local/share}/hanu`, or null without an absolute root.
+pub fn dataRoot(arena: Allocator, env: *const Env) !?[]const u8 {
+    if (schema.absolute(env, "XDG_DATA_HOME")) |dir| return try Io.Dir.path.join(arena, &.{ dir, "hanu" });
+    const home = schema.absolute(env, "HOME") orelse return null;
+    return try Io.Dir.path.join(arena, &.{ home, ".local/share", "hanu" });
+}
+
+/// Lowercase SHA-256 hex digest of the launch directory's canonical absolute path.
+pub fn projectKey(arena: Allocator, io: Io, project: Io.Dir) ![64]u8 {
     const canon = try project.realPathFileAlloc(io, ".", arena);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(canon, &digest, .{});
-    return try Io.Dir.path.join(arena, &.{ dir, "hanu/sessions", &std.fmt.bytesToHex(digest, .lower) });
+    defer arena.free(canon);
+    return m.BlobHash.of(canon).hex();
+}
+
+pub fn sessionRoot(arena: Allocator, io: Io, project: Io.Dir, env: *const Env) !?[]const u8 {
+    const root = try dataRoot(arena, env) orelse return null;
+    const key = try projectKey(arena, io, project);
+    return try Io.Dir.path.join(arena, &.{ root, "sessions", &key });
 }
 
 /// One effective value (encoded JSON) and the layer it came from.
@@ -447,6 +494,7 @@ pub fn set(a: Allocator, io: Io, project: Io.Dir, env: *const Env, target: files
 test {
     _ = files;
     _ = credentials;
+    _ = prompt_overlay;
     _ = skills;
     _ = catalog;
     _ = @import("catalog_test.zig");

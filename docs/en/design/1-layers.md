@@ -52,9 +52,9 @@ graph TB
 | L2 | One bounded mailbox (`Mail`), epoch fencing, inline `reconcileTo()`, steering and background tasks | The runtime alone derives `ProgramStatus` and notifies observers synchronously. |
 | L3 | Configuration, catalog and Skills lookup, wiring, terminal protocol and both frontends | Never send network requests, launch tools or mutate `EventTree` directly. Only `tui` imports `libvaxis`. |
 
-L3 resolves and saves choices for `/model` and `/effort`. Both commands stay in the TUI. The TUI passes public values to the runtime owner. It never imports `config` or receives raw settings, headers or credentials from the selection callback.
+L3 resolves and saves choices for `/model` and `/effort`. Both commands stay in the TUI. The TUI passes public values to the runtime owner. It never imports `config` or `hanu_store`, and receives no raw settings, headers or credentials from the selection callback. User feedback (`/fb`) likewise goes through `hanu_runtime` commands and snapshots rather than opening storage directly.
 
-`zig build test-dag` compiles `src/exec/deny_*.zig` with the `hanu_exec` import table. It checks that the compiler rejects `hanu_store`, `config` and relative imports outside the module. The `roundtrip_test` integration test imports both `hanu_exec` and `hanu_store` under its own root.
+`zig build test-dag` compiles `src/exec/deny_*.zig` with the `hanu_exec` import table, and compiles `src/tui/deny_store.zig` and `src/headless/deny_store.zig` with each frontend's real import table. It checks that the compiler rejects `hanu_store`, `config` and relative imports outside the module where forbidden. The `roundtrip_test` integration test imports both `hanu_exec` and `hanu_store` under its own root.
 
 Keep API fields (`response_id`, `segment_id`, `previous_response_id`, `prompt_cache_key`, `encrypted_content`, `reasoning_content`), HTTP/WS details, `libvaxis` types and terminal escapes out of L0 and L2. `tui` and `headless` share the runtime and `term_proto`. The core has no `if (is_tui)` branches.
 

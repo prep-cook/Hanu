@@ -6,6 +6,8 @@ const HeadlessHost = @import("host.zig");
 const Controller = @This();
 pub const Ticker = @import("heartbeat.zig").Ticker(Controller);
 
+pub const feedback_flush_ms: u64 = 2000;
+
 r: *rt,
 v: *HeadlessHost,
 pending: [rt.steering_bound]Pending = undefined,
@@ -18,6 +20,7 @@ finish_timeout: Io.Event = .unset,
 cancel_posted: bool = false,
 eof: bool = false,
 interrupted: bool = false,
+feedback_flushed: bool = false,
 turn_id: u64 = 0,
 expired: bool = false,
 deadline_hit: ?u64 = null,
@@ -30,10 +33,35 @@ const Pending = struct {
     command: rt.Command,
     for_start: bool,
 
+    fn dupe(a: std.mem.Allocator, cmd: rt.Command) !rt.Command {
+        var owned = cmd;
+        switch (owned) {
+            .steer => |*text| text.* = try a.dupe(u8, text.*),
+            .branch => |*branch| branch.name = try a.dupe(u8, branch.name),
+            .feedback => |*fb| {
+                const id = if (fb.id) |s| try a.dupe(u8, s) else null;
+                errdefer if (id) |s| a.free(s);
+                const note = if (fb.note) |s| try a.dupe(u8, s) else null;
+                errdefer if (note) |s| a.free(s);
+                const call_id = if (fb.call_id) |s| try a.dupe(u8, s) else null;
+                fb.id = id;
+                fb.note = note;
+                fb.call_id = call_id;
+            },
+            else => {},
+        }
+        return owned;
+    }
+
     fn free(p: Pending, a: std.mem.Allocator) void {
         switch (p.command) {
             .steer => |text| a.free(text),
             .branch => |branch| a.free(branch.name),
+            .feedback => |fb| {
+                if (fb.id) |s| a.free(s);
+                if (fb.note) |s| a.free(s);
+                if (fb.call_id) |s| a.free(s);
+            },
             else => {},
         }
     }
@@ -83,12 +111,7 @@ pub fn submit(c: *Controller, cmd: rt.Command) !void {
             }
         }
         // The scanner's arena dies as soon as submit returns.
-        var owned = cmd;
-        switch (owned) {
-            .steer => |*text| text.* = try c.r.gpa.dupe(u8, text.*),
-            .branch => |*branch| branch.name = try c.r.gpa.dupe(u8, branch.name),
-            else => {},
-        }
+        const owned = try Pending.dupe(c.r.gpa, cmd);
         if (cmd == .steer and !c.active and !c.hasPendingUser() and !c.r.mail().steering) {
             c.active = true;
             c.starting = true;
@@ -244,6 +267,25 @@ pub fn shutdownFiles(c: *Controller) void {
     };
 }
 
+/// Drain pending async feedback writes and acks once before exit.
+pub fn flushFeedback(c: *Controller) void {
+    if (c.feedback_flushed) return;
+    c.feedback_flushed = true;
+    const timeout_ms: u64 = if (c.finish_timeout.isSet()) 0 else feedback_flush_ms;
+    const summary = c.r.flushFeedback(timeout_ms);
+    if (summary.unsaved == 0 and summary.failed == 0) return;
+    c.v.stream_lock.lockUncancelable(c.r.io);
+    defer c.v.stream_lock.unlock(c.r.io);
+    if (summary.unsaved != 0 and summary.failed != 0) {
+        c.v.err.print("warning: feedback shutdown: {d} unsaved, {d} failed\n", .{ summary.unsaved, summary.failed }) catch return;
+    } else if (summary.unsaved != 0) {
+        c.v.err.print("warning: feedback shutdown: {d} unsaved\n", .{summary.unsaved}) catch return;
+    } else {
+        c.v.err.print("warning: feedback shutdown: {d} failed\n", .{summary.failed}) catch return;
+    }
+    c.v.err.flush() catch {};
+}
+
 fn exportTurn(c: *Controller, a: std.mem.Allocator, note_since: i96, turn_id: u64, crossed: []const m.LimitKind, outcome: *HeadlessHost.Outcome) void {
     const r = c.r;
     const note = r.turnNote(a, note_since);
@@ -328,6 +370,7 @@ fn drain(c: *Controller) !void {
 }
 
 pub fn driveJson(c: *Controller, initial: ?[]const u8) !u8 {
+    defer c.flushFeedback();
     var code: u8 = 0;
     if (initial) |prompt| {
         code = try c.turn(prompt);

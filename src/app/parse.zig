@@ -53,6 +53,14 @@ const Usage = error{
     UnknownTaskCommand,
     InvalidTaskRequest,
     MissingTimeout,
+    InvalidRunPurpose,
+    InvalidRating,
+    InvalidKind,
+    InvalidAcceptance,
+    InvalidResolutionStatus,
+    InvalidFeedbackId,
+    NoteTooLarge,
+    InvalidNote,
 };
 
 /// Where parsing stood when it failed; parse fills it before it returns an error.
@@ -122,7 +130,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
     var rest = argv[1..];
     var failure: ?Usage = null;
     // -C precedes even help. A bad operand still allows JSON error reporting.
-    const first = if (rest.len != 0) cli.lookup(rest[0], false) else null;
+    const first = if (rest.len != 0) cli.lookup(rest[0], .top) else null;
     if (first != null and first.?.kind == .cwd) {
         diag.arg = rest[0];
         rest = rest[1..];
@@ -161,10 +169,11 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         diag.topic = .{ .object = object };
         rest = rest[1..];
         const action = if (rest.len == 0) "" else rest[0];
-        if (cli.commandOf(object, action)) |c| {
+        if (cli.commandOf(object, rest)) |match| {
+            const c, const count = match;
             args.command = c;
             diag.topic = .{ .command = c };
-            rest = rest[1..];
+            rest = rest[count..];
         } else if (object == .usage) {
             diag.arg = "--agents";
             failure = error.MissingArgument;
@@ -195,7 +204,7 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
             };
             continue;
         }
-        const r = cli.lookup(arg, object) orelse {
+        const r = cli.lookup(arg, diag.topic) orelse {
             if (!task and failure == null) failure = error.UnknownOption;
             continue;
         };
@@ -223,6 +232,9 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         args.flags = try choose(a, args.carry, args.resume_choice);
         args.columns = state.columns.items;
         args.images = state.images.items;
+        args.refs = state.refs.items;
+        args.contrary = state.contrary.items;
+        args.project_refs = state.project_refs.items;
         if (args.command) |c| try state.checkObject(c) else try state.checkRun();
     }
     return args.*;
@@ -234,7 +246,7 @@ pub fn choose(a: std.mem.Allocator, flags: []const Text, choice: config.Choice) 
     var out: std.ArrayList(Text) = .empty;
     var i: usize = 0;
     while (i < flags.len) {
-        const r = cli.lookup(flags[i], false).?;
+        const r = cli.lookup(flags[i], .top).?;
         const end = i + @as(usize, if (r.operand == .none) 1 else 2);
         const replaced = switch (r.kind) {
             .model => choice.model != null,
@@ -257,6 +269,9 @@ const State = struct {
     flags: std.ArrayList(Text) = .empty,
     columns: std.ArrayList(Text) = .empty,
     images: std.ArrayList(Text) = .empty,
+    refs: std.ArrayList(Text) = .empty,
+    contrary: std.ArrayList(Text) = .empty,
+    project_refs: std.ArrayList(Text) = .empty,
     spelled: std.EnumArray(Option, ?Text) = .initFill(null),
     n: usize = 0,
 
@@ -276,8 +291,7 @@ const State = struct {
         const args = &st.args;
         const diag = st.diag;
         const opt = r.kind;
-        const single = r.repeat == .single or (r.repeat == .outside_catalog and args.command != null);
-        if (single and st.spelled.get(opt) != null) return error.DuplicateOption;
+        if (!r.repeatable(args.command) and st.spelled.get(opt) != null) return error.DuplicateOption;
         st.spelled.set(opt, arg);
         if (opt == .resume_id and value == null) {
             if (!st.tty) return error.ResumeNeedsId;
@@ -335,6 +349,29 @@ const State = struct {
                 }
             },
             .project => args.project = true,
+            .memory => args.memory = true,
+            .global => args.global = true,
+            .role => args.role = std.meta.stringToEnum(runtime.Role, v) orelse return error.InvalidOptionValue,
+            .receipt => args.receipt = v,
+            .base_rev => args.base_rev = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue,
+            .id => {
+                if (!runtime.feedback.uf.validId(v)) return error.InvalidOptionValue;
+                args.memory_id = v;
+            },
+            .family => args.family = v,
+            .hypothesis => args.hypothesis = v,
+            .rationale => args.rationale = v,
+            .scope => {
+                args.global = eq(u8, v, "global");
+                if (!args.global and !eq(u8, v, "project")) return error.InvalidOptionValue;
+            },
+            .samples => {
+                args.samples = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue;
+                if (args.samples == 0) return error.InvalidOptionValue;
+            },
+            .support => try st.refs.append(st.arena, v),
+            .contrary => try st.contrary.append(st.arena, v),
+            .project_ref => try st.project_refs.append(st.arena, v),
             .format => {
                 const f = std.meta.stringToEnum(cli.Format, v) orelse return error.InvalidFormat;
                 if (std.mem.findScalar(cli.Format, spec(args.command.?).formats, f) == null) return error.InvalidFormat;
@@ -347,8 +384,44 @@ const State = struct {
                 try st.columns.append(st.arena, v);
             },
             .older => args.older_s = try config.duration(v),
-            .model, .effort, .base_url, .key_env, .headers, .value => {
-                if (opt == .model and !config.models.validId(v)) return error.InvalidConfig;
+            .run_purpose => args.run_purpose = try config.parseRunPurpose(v),
+            .prompt_overlay => args.prompt_overlay = v,
+            .node => args.fb_node = std.fmt.parseUnsigned(u64, v, 10) catch return error.InvalidOptionValue,
+            .rating => args.fb_rating = std.meta.stringToEnum(runtime.feedback.uf.Rating, v) orelse return error.InvalidRating,
+            .kind => args.fb_kind = std.meta.stringToEnum(runtime.feedback.uf.Kind, v) orelse return error.InvalidKind,
+            .acceptance => args.fb_acceptance = std.meta.stringToEnum(runtime.feedback.uf.Acceptance, v) orelse return error.InvalidAcceptance,
+            .status => args.fb_status = std.meta.stringToEnum(runtime.feedback.uf.ResolutionStatus, v) orelse return error.InvalidResolutionStatus,
+            .proposal => {
+                if (!runtime.feedback.uf.validId(v)) return error.InvalidFeedbackId;
+                args.fb_proposal = v;
+            },
+            .note, .ref => {
+                runtime.feedback.uf.validateNote(v) catch |err| {
+                    diag.arg = arg;
+                    return switch (err) {
+                        error.NoteTooLarge => error.NoteTooLarge,
+                        error.InvalidNote => error.InvalidNote,
+                    };
+                };
+                if (opt == .note) args.fb_note = v else args.fb_ref = v;
+            },
+            .all => args.all = true,
+            .since => args.since_s = try config.duration(v),
+            .open => args.open_only = true,
+            .include_implicit => args.include_implicit = true,
+            .model => {
+                if (!config.models.validId(v)) return error.InvalidConfig;
+                if (args.command == .feedback_mine) {
+                    args.fb_model = v;
+                } else {
+                    try st.flags.appendSlice(st.arena, &.{ arg, v });
+                }
+            },
+            .effort, .base_url, .key_env, .headers, .value, .rsi_mode => {
+                if (opt == .rsi_mode) _ = config.parseRsiMode(v) catch {
+                    diag.arg = arg;
+                    return error.InvalidOptionValue;
+                };
                 try st.flags.appendSlice(st.arena, &.{ arg, v });
             },
         }
@@ -395,15 +468,45 @@ const State = struct {
             diag.arg = "--older DURATION";
             return error.MissingArgument;
         }
+        if (args.project and args.global) {
+            diag.arg = "--project";
+            diag.other = "--global";
+            return error.ConflictingOptions;
+        }
+        if (args.memory) for ([_]Option{ .refresh, .column, .base_url, .key_env, .headers }) |opt| {
+            if (st.spelled.get(opt)) |spelling| {
+                diag.arg = "--memory";
+                diag.other = spelling;
+                return error.ConflictingOptions;
+            }
+        };
         diag.arg = args.targets[0];
+        if (cli.path(c).object == .model and c != .model_list and !config.models.validId(diag.arg)) return error.InvalidConfig;
         switch (c) {
             .session_show, .session_log, .session_rm, .session_export => _ = try sessionId(args.targets[0]),
             .usage_agents => if (n != 0) {
                 _ = try sessionId(args.targets[0]);
             },
-            .model_show => {
-                if (!config.models.validId(args.targets[0])) return error.InvalidConfig;
-                args.query.id = args.targets[0];
+            .model_show => args.query.id = args.targets[0],
+            .model_memory_add, .model_memory_obsolete => {
+                const required = [_]struct { Option, Text }{
+                    .{ .id, "--id ID" },
+                    .{ .family, "--family FAMILY" },
+                    .{ .hypothesis, "--hypothesis TEXT" },
+                    .{ .rationale, "--rationale TEXT" },
+                };
+                for (required[0..if (c == .model_memory_add) required.len else 1]) |field| {
+                    if (st.spelled.get(field[0]) != null) continue;
+                    diag.arg = field[1];
+                    return error.MissingArgument;
+                }
+            },
+            .model_prompt_diff, .model_prompt_revert => {
+                for (args.targets[1..n], 0..) |raw, i| {
+                    diag.arg = raw;
+                    args.revisions[i] = std.fmt.parseUnsigned(u64, raw, 10) catch return error.InvalidOptionValue;
+                    if (c == .model_prompt_revert and args.revisions[i] == 0) return error.InvalidOptionValue;
+                }
             },
             .mcp_call => {
                 // Report usage errors before looking up a server or its environment.
@@ -416,6 +519,26 @@ const State = struct {
             .config_get, .config_set => {
                 const k = config.schema.findKey(args.targets[0]) orelse return error.UnknownKey;
                 if (args.project and k.user_only) return error.UserOnlyKey;
+            },
+            .feedback_add => {
+                _ = try sessionId(args.targets[0]);
+                if (args.fb_rating == null) {
+                    diag.arg = "--rating up|down|note";
+                    return error.MissingArgument;
+                }
+            },
+            .feedback_list, .feedback_export, .feedback_mine => if (args.project and args.all) {
+                diag.arg = st.spelled.get(.project).?;
+                diag.other = st.spelled.get(.all).?;
+                return error.ConflictingOptions;
+            },
+            .feedback_show => if (!runtime.feedback.uf.validId(args.targets[0])) return error.InvalidFeedbackId,
+            .feedback_resolve => {
+                if (!runtime.feedback.uf.validId(args.targets[0])) return error.InvalidFeedbackId;
+                if (args.fb_status == null) {
+                    diag.arg = "--status STATUS";
+                    return error.MissingArgument;
+                }
             },
             else => {},
         }
@@ -434,13 +557,14 @@ fn helpTopic(rest: []const Text, diag: *Diag) Usage!Args {
         return .{ .action = .help, .topic = if (v == .help) .top else .{ .verb = v } };
     }
     const object = std.meta.stringToEnum(Object, rest[0]) orelse return error.UnknownCommand;
-    if (rest.len == 1) return .{ .action = .help, .topic = .{ .object = object } };
+    if (rest.len == 1 or (object == .model and rest.len == 2 and (eq(u8, rest[1], "memory") or eq(u8, rest[1], "prompt"))))
+        return .{ .action = .help, .topic = .{ .object = object } };
     diag.topic = .{ .object = object };
     diag.arg = rest[1];
-    const c = cli.commandOf(object, rest[1]) orelse return error.UnknownAction;
-    if (rest.len > 2) {
+    const c, const count = cli.commandOf(object, rest[1..]) orelse return error.UnknownAction;
+    if (rest.len > 1 + count) {
         diag.topic = .{ .command = c };
-        diag.arg = rest[2];
+        diag.arg = rest[1 + count];
         return error.UnexpectedArgument;
     }
     return .{ .action = .help, .topic = .{ .command = c } };
@@ -457,7 +581,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         } else {
             try w.print("error: unknown option '{f}'\n", .{output.safe(d.arg)});
             for (cli.option_list) |entry| {
-                const r = cli.lookup(entry[0], d.topic == .command).?;
+                const r = cli.lookup(entry[0], d.topic).?;
                 if (r.kind == .literal or !cli.reserved(entry[0], true) or !r.allows(d.topic)) continue;
                 near = closer(d.arg, entry[0], near);
             }
@@ -500,7 +624,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
             for (config.keys) |k| near = closer(d.arg, k.name, near);
         },
         error.UserOnlyKey => try w.print("error: '{s}' is a user-only key; .hanu/config.json cannot set it\n", .{d.arg}),
-        error.InvalidOptionValue => try w.print("error: invalid value for '{s}'\n", .{d.arg}),
+        error.InvalidOptionValue => try w.print("error: invalid value for '{f}'\n", .{output.safe(d.arg)}),
         error.InvalidFormat => {
             try w.print("error: invalid format '{f}' for '", .{output.safe(d.arg)});
             try commandName(w, d.topic);
@@ -536,6 +660,14 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         },
         error.MissingTimeout => try w.writeAll("error: watch needs --timeout-s N (estimate the run time; 1..86400)\n"),
         error.InvalidTaskRequest => try w.print("error: invalid arguments for 'hanu task {s}'\n", .{d.arg}),
+        error.InvalidRunPurpose => try w.print("error: invalid run purpose '{f}': use normal, eval or rsi\n", .{output.safe(d.arg)}),
+        error.InvalidRating => try w.print("error: invalid rating '{f}': use up, down or note\n", .{output.safe(d.arg)}),
+        error.InvalidKind => try w.print("error: invalid kind '{f}': use unknown, model, prompt, plugin, project, hanu_bug or other\n", .{output.safe(d.arg)}),
+        error.InvalidAcceptance => try w.print("error: invalid acceptance '{f}': use accepted or rejected\n", .{output.safe(d.arg)}),
+        error.InvalidResolutionStatus => try w.print("error: invalid status '{f}': use triaged, promoted, rejected, reverted or wontfix\n", .{output.safe(d.arg)}),
+        error.InvalidFeedbackId => try w.print("error: invalid id '{f}'\n", .{output.safe(d.arg)}),
+        error.NoteTooLarge => try w.print("error: '{s}' exceeds 1024 bytes\n", .{d.arg}),
+        error.InvalidNote => try w.print("error: invalid value for '{s}': must be valid UTF-8 without NUL bytes\n", .{d.arg}),
     }
     if (near) |n| try w.print("Did you mean '{s}'?\n", .{n});
     if (columns.len != 0) {

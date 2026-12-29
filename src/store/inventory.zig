@@ -39,7 +39,7 @@ pub fn Inventory(comptime verify: anytype) type {
                     error.InvalidNode, error.InvalidBatch, error.MissingSessionInit, error.EmptyBatch => .damaged,
                     error.InvalidBackground, error.InvalidTask, error.InvalidCall, error.UnmatchedOutput => .damaged,
                     error.OpenTurn, error.UnclosedCalls, error.InvalidParent, error.InvalidEdit => .damaged,
-                    error.InvalidTurnFiles, error.InvalidTurnHead, error.DuplicateTurnFiles => .damaged,
+                    error.InvalidTurnFiles, error.InvalidTurnEnd, error.InvalidTurnHead, error.DuplicateTurnFiles, error.DuplicateTurnEnd => .damaged,
                     error.RecordTooLarge, error.UnexpectedToken, error.SyntaxError, error.UnexpectedEndOfInput => .damaged,
                     error.MissingField, error.DuplicateField, error.InvalidCharacter, error.InvalidEnumTag => .damaged,
                     error.FileNotFound, error.NotRegular, error.NotDir, error.SymLinkLoop => .damaged,

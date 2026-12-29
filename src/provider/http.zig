@@ -34,9 +34,44 @@ pub const Api = union(enum) {
             .chat_completions, .messages => if (requested == .ws or store) error.InvalidConfig else .sse,
         };
     }
+
+    pub fn routeParts(api: Api) struct { api: []const u8, profile: ?[]const u8 } {
+        return switch (api) {
+            .responses => .{ .api = "responses", .profile = null },
+            .chat_completions => |profile| .{ .api = "chat_completions", .profile = @tagName(profile) },
+            .messages => .{ .api = "messages", .profile = null },
+        };
+    }
 };
 
 pub const Endpoints = struct { base: []const u8, http: []const u8 };
+
+const responses_path = "/responses";
+const completions_path = "/chat/completions";
+const messages_path = "/messages";
+
+fn stripApiSuffixes(raw: []const u8) []const u8 {
+    var path = std.mem.trimEnd(u8, raw, "/");
+    while (std.mem.cutSuffix(u8, path, responses_path) orelse
+        std.mem.cutSuffix(u8, path, completions_path) orelse
+        std.mem.cutSuffix(u8, path, messages_path)) |prefix|
+    {
+        path = std.mem.trimEnd(u8, prefix, "/");
+    }
+    return path;
+}
+
+/// Strip trailing endpoint suffixes (`/responses`, `/chat/completions`, `/messages`) and
+/// slashes from the path portion of `url`, matching `endpoints()`.
+pub fn baseUrl(url: []const u8) []const u8 {
+    if (std.mem.find(u8, url, "://")) |scheme_end| {
+        const auth_start = scheme_end + 3;
+        const rel = std.mem.findScalar(u8, url[auth_start..], '/') orelse return url;
+        const path_start = auth_start + rel;
+        return url[0 .. path_start + stripApiSuffixes(url[path_start..]).len];
+    }
+    return stripApiSuffixes(url);
+}
 
 pub fn endpoints(arena: A, url: []const u8, api: Api) !Endpoints {
     if (url.len > 4096) return error.InvalidBaseUrl;
@@ -46,17 +81,12 @@ pub fn endpoints(arena: A, url: []const u8, api: Api) !Endpoints {
     if ((!tls and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) or uri.host == null or uri.host.?.isEmpty() or
         uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidBaseUrl;
     // Preserve encoded proxy paths, even when the trusted URL includes an API suffix.
-    const responses = "/responses";
-    const completions = "/chat/completions";
-    const message_path = "/messages";
-    var path = std.mem.trimEnd(u8, uri.path.percent_encoded, "/");
-    while (std.mem.cutSuffix(u8, path, responses) orelse std.mem.cutSuffix(u8, path, completions) orelse std.mem.cutSuffix(u8, path, message_path)) |prefix|
-        path = std.mem.trimEnd(u8, prefix, "/");
+    var path = stripApiSuffixes(uri.path.percent_encoded);
     if (api == .messages and !std.mem.endsWith(u8, path, "/v1")) path = try arena.print("{s}/v1", .{path});
     const suffix: []const u8 = switch (api) {
-        .responses => responses,
-        .chat_completions => completions,
-        .messages => message_path,
+        .responses => responses_path,
+        .chat_completions => completions_path,
+        .messages => messages_path,
     };
     uri.path = .{ .percent_encoded = try arena.print("{s}{s}", .{ path, suffix }) };
     uri.scheme = if (tls) "https" else "http";

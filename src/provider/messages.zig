@@ -259,6 +259,7 @@ pub const Stream = struct {
     probe: bool = false,
     secrets: common.Secrets = .{},
     served_model: common.ServedModel = .{},
+    system_fingerprint: common.SystemFingerprint = .{},
     bytes: usize = 0,
     seen: bool = false,
     finished: bool = false,
@@ -400,9 +401,9 @@ pub const Stream = struct {
         }
         if (s.invalid_usage) return error.InvalidUsage;
         const report = (try s.latest_usage) orelse return error.MissingUsage;
-        if (s.probe) return .{ .completed = .{ .model = .{}, .blobs = &.{}, .usage = report } };
+        if (s.probe) return .{ .completed = .{ .served_model = s.served_model, .system_fingerprint = s.system_fingerprint, .model = .{}, .blobs = &.{}, .usage = report } };
         const a = s.arena;
-        return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.calls.items }, report, s.served_model, Replay{
+        return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.calls.items }, report, s.served_model, s.system_fingerprint, Replay{
             .projection = try common.assistantDigest(a, s.text.items, s.calls.items),
             .content = s.content.items,
         });
@@ -442,6 +443,7 @@ pub const Stream = struct {
                 if (s.phase != .initial) return error.InvalidStart;
                 const message = try object(p, "message");
                 s.served_model.observe(message.get("model") orelse .null, s.secrets);
+                s.system_fingerprint.observe(message.get("system_fingerprint") orelse .null, s.secrets);
                 s.usage(message);
                 if ((message.get("stop_reason") orelse .null) != .null) return error.InvalidStart;
                 if (message.get("content")) |blocks| if (blocks != .array or blocks.array.items.len != 0) return error.InvalidStart;

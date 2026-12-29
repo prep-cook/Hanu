@@ -9,7 +9,8 @@ const output = @import("output.zig");
 const agent = @import("launch.zig");
 const launch_model = @import("launch_model.zig");
 const app = @import("main.zig");
-const Held = @import("startup_log.zig").Held;
+const startup = @import("startup_log.zig");
+const Held = startup.Held;
 
 test "startup rejects incomplete pricing only for a hard cost cap" {
     const t = std.testing;
@@ -92,7 +93,7 @@ test "parsed launch flags reach /resume relaunch argv without the old session or
     const a = ar.allocator();
     var out: std.Io.Writer = .failing;
     var err: std.Io.Writer = .failing;
-    const args: []const []const u8 = &.{ "hanu", "-C", "rel", "--retry-max-delay-ms", "500", "--no-store", "--resume", "old", "--fork" };
+    const args: []const []const u8 = &.{ "hanu", "-C", "rel", "--retry-max-delay-ms", "500", "--no-store", "--prompt-overlay", "tmp.json", "--resume", "old", "--fork" };
     const parsed = switch (try @import("parse.zig").start(a, args, true, &out, &err)) {
         .run => |p| p,
         .exit => return error.TestUnexpectedResult,
@@ -298,5 +299,182 @@ test "NOFILE fallback preserves hard, never lowers soft and stops at the kernel 
         sim.calls = 0;
         app.raiseSoft(sim.limit, &sim);
         try std.testing.expectEqual(0, sim.calls);
+    }
+}
+
+fn serveTurn(listener: *std.Io.net.Server, a: std.mem.Allocator, out_body: ?*?[]u8) !void {
+    const t = std.testing;
+    const stream = try listener.accept(t.io);
+    defer stream.close(t.io);
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+    var reader = stream.reader(t.io, &in_buf);
+    var writer = stream.writer(t.io, &out_buf);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try server.receiveHead();
+    const body = try request.readerExpectNone(&.{}).allocRemaining(a, .limited(256 * 1024));
+    if (out_body) |slot| slot.* = body else a.free(body);
+    try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"m-served\",\"system_fingerprint\":\"fp_launch_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n", .{
+        .keep_alive = false,
+        .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
+    });
+}
+
+test "launch wires provenance, route.json, overlays, and rsi.mode=off gate" {
+    if (@import("features").tui) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const base_url = try a.print("http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()});
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("HANU_API_KEY", "fixture");
+    try env.put("HANU_MODEL", "m");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"m":{"api":"responses"}}}
+    });
+
+    const init: std.process.Init = .{
+        .minimal = .{ .environ = .empty, .args = .{ .vector = &.{} } },
+        .arena = &ar,
+        .gpa = t.allocator,
+        .io = t.io,
+        .environ_map = &env,
+        .preopens = .empty,
+    };
+    const Call = struct {
+        fn launch(pinit: std.process.Init, dir: std.Io.Dir, alloc: std.mem.Allocator, args: cli.Args) !struct { code: u8, started: bool, out: []const u8 } {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            var err_w: std.Io.Writer.Allocating = .init(alloc);
+            var state: agent.Launch = .{};
+            var diag: ?config.models.CatalogDiagnostic = null;
+            const code = try agent.runAgent(pinit, dir, args, false, &out.writer, &err_w.writer, &state, &diag);
+            return .{ .code = code, .started = state.started, .out = out.written() };
+        }
+    };
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "core_mode.json", .data = "{\"version\":1,\"base_prompt_version\":1,\"role\":\"agent\",\"core_mode\":\"replace\",\"rules\":[]}" });
+    const pad = try a.alloc(u8, config.prompt_overlay.advisory_text_bytes);
+    @memset(pad, 'z');
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "active_big.json",
+        .data = try a.print("{{\"version\":1,\"base_prompt_version\":1,\"role\":\"agent\",\"rules\":[{{\"id\":\"r-keep\",\"text\":\"Keep offline build constraints. {s}\",\"evidence_refs\":[\"fb-19\"]}}]}}", .{pad}),
+    });
+
+    const sessions = (try config.sessionRoot(a, t.io, tmp.dir, &env)).?;
+    startup.held = .{ .on = true };
+    defer startup.held = .{};
+
+    // Gate check: --rsi-mode off fails before file open, and invalid overlay fails with JSON start_error and 0 sessions.
+    for ([_]struct { path: []const u8, sid: []const u8, code: []const u8, mode: []const u8 }{
+        .{ .path = "missing.json", .sid = "off-rejected", .code = "RsiDisabled", .mode = "off" },
+        .{ .path = "core_mode.json", .sid = "no-sess-1", .code = "InvalidOverlay", .mode = "manual" },
+    }) |case| {
+        const res = try Call.launch(init, tmp.dir, a, .{
+            .new_id = case.sid,
+            .prompt = "hello",
+            .print_once = true,
+            .json = true,
+            .prompt_overlay = case.path,
+            .flags = &.{ "--base-url", base_url, "--transport", "sse", "--rsi-mode", case.mode },
+        });
+        try t.expect(res.code == 1 and !res.started);
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, res.out, .{});
+        try t.expectEqualStrings(case.code, row.object.get("start_error").?.object.get("code").?.string);
+        try t.expectError(error.FileNotFound, std.Io.Dir.openDirAbsolute(t.io, try std.Io.Dir.path.join(a, &.{ sessions, case.sid }), .{}));
+    }
+    try t.expectEqual(2, startup.held.len);
+    startup.held = .{ .on = true };
+
+    // Advisor --resume with an Agent overlay fails with OverlayRoleMismatch.
+    try t.expectEqual(@as(u8, 0), (try Call.launch(init, tmp.dir, a, .{ .role = .advisor, .new_id = "adv-sess" })).code);
+    const bad_adv = try Call.launch(init, tmp.dir, a, .{
+        .session = "adv-sess",
+        .prompt = "hi",
+        .print_once = true,
+        .json = true,
+        .prompt_overlay = "active_big.json",
+        .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+    });
+    try t.expectEqual(@as(u8, 1), bad_adv.code);
+    const adv_row = try std.json.parseFromSliceLeaky(std.json.Value, a, bad_adv.out, .{});
+    try t.expectEqualStrings("OverlayRoleMismatch", adv_row.object.get("start_error").?.object.get("code").?.string);
+
+    // Turn 1: active overlay + advisory-oversize startup.log warning + HANU_RUN_PURPOSE + route.json + hashes.
+    try env.put("HANU_RUN_PURPOSE", "rsi");
+    startup.held = .{ .on = true };
+    {
+        var req_body: ?[]u8 = null;
+        defer if (req_body) |b| t.allocator.free(b);
+        var peer = try t.io.concurrent(serveTurn, .{ &listener, t.allocator, &req_body });
+        defer _ = peer.cancel(t.io) catch {};
+        const res = try Call.launch(init, tmp.dir, a, .{
+            .new_id = "ov-active",
+            .prompt = "hello",
+            .print_once = true,
+            .prompt_overlay = "active_big.json",
+            .flags = &.{ "--base-url", base_url, "--transport", "sse" },
+        });
+        try peer.await(t.io);
+        try t.expect(res.code == 0 and req_body != null);
+        try t.expect(std.mem.indexOf(u8, req_body.?, "Keep offline build constraints.") != null and std.mem.indexOf(u8, req_body.?, "fb-19") == null);
+        var saw_warn = false;
+        for (startup.held.lines[0..startup.held.len]) |*l|
+            saw_warn = saw_warn or (l.level == .warn and std.mem.indexOf(u8, l.text[0..l.len], "advisory target <= 2048 bytes") != null);
+        try t.expect(saw_warn);
+        const sess_dir = try std.Io.Dir.openDirAbsolute(t.io, try std.Io.Dir.path.join(a, &.{ sessions, "ov-active" }), .{});
+        defer sess_dir.close(t.io);
+        const sv = try runtime.inventory.peek(a, t.io, sess_dir);
+        var route_key: ?[]const u8 = null;
+        for (sv.lineage) |step| if (step.node.kind == .model_turn) {
+            const mt = step.node.kind.model_turn;
+            try t.expectEqual(config.RunPurpose.rsi, mt.run_purpose.?);
+            try t.expectEqualStrings("m-served", mt.served_model.?);
+            try t.expectEqualStrings("fp_launch_1", mt.system_fingerprint.?);
+            try t.expect(mt.effective_prompt_hash.?.len == 64 and mt.profile_hash.?.len == 64);
+            route_key = mt.route_key.?;
+        };
+        try t.expect(route_key != null);
+        const dr = try runtime.feedback.openDataRoot(t.io, (try config.dataRoot(a, &env)).?, false);
+        defer dr.close(t.io);
+        const desc = (try runtime.feedback.readRoute(a, t.io, dr, route_key.?)).?;
+        try t.expectEqualStrings(base_url, desc.normalized_base_url);
+        try t.expect(std.mem.eql(u8, "responses", desc.api) and std.mem.eql(u8, "m", desc.wire_model));
+    }
+
+    // Turn 2: --rsi-mode off omits provenance/overlay even with an explicit run purpose.
+    startup.held = .{};
+    {
+        var peer = try t.io.concurrent(serveTurn, .{ &listener, t.allocator, null });
+        defer _ = peer.cancel(t.io) catch {};
+        const res = try Call.launch(init, tmp.dir, a, .{
+            .new_id = "ov-off",
+            .prompt = "hello",
+            .print_once = true,
+            .run_purpose = .eval,
+            .flags = &.{ "--base-url", base_url, "--transport", "sse", "--rsi-mode", "off" },
+        });
+        try peer.await(t.io);
+        try t.expectEqual(@as(u8, 0), res.code);
+        const sess_dir = try std.Io.Dir.openDirAbsolute(t.io, try std.Io.Dir.path.join(a, &.{ sessions, "ov-off" }), .{});
+        defer sess_dir.close(t.io);
+        const sv = try runtime.inventory.peek(a, t.io, sess_dir);
+        var saw_turn = false;
+        for (sv.lineage) |step| if (step.node.kind == .model_turn) {
+            const mt = step.node.kind.model_turn;
+            saw_turn = true;
+            try t.expect(mt.route_key == null and mt.effective_prompt_hash == null and mt.profile_hash == null and mt.run_purpose == null);
+        };
+        try t.expect(saw_turn);
     }
 }

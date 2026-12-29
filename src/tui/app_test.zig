@@ -36,6 +36,7 @@ const Frame = @import("frame.zig").Frame(App);
 const Terminal = @import("term.zig").Terminal(App);
 test {
     _ = @import("panel/overlays_test.zig");
+    _ = @import("panel/feedback_picker.zig");
     _ = @import("cells_test.zig");
     _ = @import("region_test.zig");
     _ = @import("panel/config_test.zig");
@@ -6572,5 +6573,248 @@ test "a command being typed shows `!` for the prompt, what Enter does and where 
     for (0..16) |y| {
         const row = try screenRow(a, win, @intCast(y));
         for ([_][]const u8{ i18n.of(s.view.lang).shell.run, i18n.of(s.view.lang).shell.hint }) |text| try t.expect(std.mem.find(u8, row, text) == null);
+    }
+}
+
+const fb_test_project_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+const FbTestApp = struct {
+    tmp: std.testing.TmpDir,
+    data_root: ?[:0]u8 = null,
+    env: std.process.Environ.Map,
+    r: rt,
+    s: App,
+
+    fn init(f: *FbTestApp, cfg: struct { with_store: bool = true, rsi_mode: m.RsiMode = .manual }) !void {
+        const t = std.testing;
+        f.tmp = t.tmpDir(.{});
+        errdefer f.tmp.cleanup();
+        f.data_root = if (cfg.with_store) blk: {
+            try f.tmp.dir.createDirPath(t.io, "data");
+            break :blk try f.tmp.dir.realPathFileAlloc(t.io, "data", t.allocator);
+        } else null;
+        errdefer if (f.data_root) |p| t.allocator.free(p);
+        f.env = std.process.Environ.Map.init(t.allocator);
+        errdefer f.env.deinit();
+        var opts = edit_opts;
+        opts.data_root = f.data_root;
+        opts.project_key = fb_test_project_key;
+        opts.rsi_mode = cfg.rsi_mode;
+        f.s = testApp(undefined);
+        errdefer f.s.view.deinit();
+        f.r = try rt.init(t.allocator, t.io, f.tmp.dir, &f.env, "/", opts, false, .{});
+        f.s.engine = &f.r;
+        f.r.observer = Worker.observer(&f.s);
+    }
+
+    fn submit(f: *FbTestApp, cmd: []const u8) !void {
+        try f.s.editor.set(f.s.a, cmd);
+        try Commands.submit(&f.s, cmd);
+    }
+
+    fn setActive(f: *FbTestApp, turn: ?rt.ActiveTurn) void {
+        f.s.worker = .{ .any_future = null, .result = {} };
+        f.s.finished.store(false, .release);
+        f.r.active_turn = turn;
+    }
+
+    fn deinit(f: *FbTestApp) void {
+        Worker.stop(&f.s);
+        f.r.deinit();
+        f.s.view.deinit();
+        f.env.deinit();
+        if (f.data_root) |p| std.testing.allocator.free(p);
+        f.tmp.cleanup();
+    }
+};
+
+test "/fb quick forms and /feedback alias submit non-blocking while idle and during an active turn" {
+    const t = std.testing;
+    const uf = m.user_feedback;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var f: FbTestApp = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    const s, const r = .{ &f.s, &f.r };
+
+    const cases = [_]struct { cmd: []const u8, rating: uf.Rating, kind: uf.Kind, note: []const u8 }{
+        .{ .cmd = "/fb + crisp answer", .rating = .up, .kind = .unknown, .note = "crisp answer" },
+        .{ .cmd = "/fb - missed edge case", .rating = .down, .kind = .unknown, .note = "missed edge case" },
+        .{ .cmd = "/fb bug crashed on paste", .rating = .down, .kind = .hanu_bug, .note = "crashed on paste" },
+        .{ .cmd = "/fb model wrong flag", .rating = .down, .kind = .model, .note = "wrong flag" },
+        .{ .cmd = "/feedback + alias works", .rating = .up, .kind = .unknown, .note = "alias works" },
+    };
+    for (cases) |c| {
+        try f.submit(c.cmd);
+        try t.expectEqual(@as(usize, 0), s.editor.bytes.items.len);
+    }
+    try t.expectEqualDeep(rt.FlushSummary{}, r.flushFeedback(2000));
+    try t.expect(s.fb_in_flight == 0 and s.fb_failed == 0);
+    try t.expectEqualStrings(i18n.of(.en).feedback.saved, s.view.feedback.items);
+
+    // Active-turn non-blocking submission: queues via mailbox without waiting on turn worker.
+    f.setActive(.{ .turn_seq = 1, .origin = .human, .start_head = .root, .first_node = 0 });
+    defer r.active_turn = null;
+    try f.submit("/fb + mid turn");
+    try t.expect(s.editor.bytes.items.len == 0 and s.fb_in_flight == 1);
+    s.worker = null;
+
+    try r.drainCommands();
+    try t.expectEqualDeep(rt.FlushSummary{}, r.flushFeedback(2000));
+    try t.expectEqual(@as(usize, 0), s.fb_in_flight);
+    try t.expectEqualStrings(i18n.of(.en).feedback.saved_pending, s.view.feedback.items);
+
+    const raw = try f.tmp.dir.readFileAlloc(t.io, "data/feedback/" ++ fb_test_project_key ++ ".jsonl", a, .limited(64 * 1024));
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        const env_rec = try uf.Envelope.decode(a, line);
+        if (env_rec.payload != .feedback) continue;
+        const fb = env_rec.payload.feedback;
+        try t.expectEqual(uf.Source.human, fb.source);
+        if (count < cases.len) {
+            try t.expect(fb.rating == cases[count].rating and fb.kind == cases[count].kind);
+            try t.expectEqualStrings(cases[count].note, fb.note.?);
+        } else {
+            try t.expect(fb.rating == .up and fb.binding == .pending);
+            try t.expectEqualStrings("mid turn", fb.note.?);
+        }
+        count += 1;
+    }
+    try t.expectEqual(cases.len + 1, count);
+}
+
+test "RSI off refuses /fb with a localized notice and no picker" {
+    const t = std.testing;
+    var f: FbTestApp = undefined;
+    try f.init(.{ .with_store = false, .rsi_mode = .off });
+    defer f.deinit();
+    const s = &f.s;
+    const disabled = i18n.of(s.view.lang).feedback.disabled;
+    for ([_][]const u8{ "/fb", "/fb + good" }, 0..) |cmd, i| {
+        try f.submit(cmd);
+        try t.expect(s.overlay == null);
+        try t.expectEqualStrings(cmd, s.editor.bytes.items);
+        try t.expectEqualStrings(disabled, if (i == 0) s.view.hint.items else s.view.feedback.items);
+    }
+}
+
+test "/fb refusals (invalid usage, oversized or invalid note, queue full, unavailable) keep draft intact" {
+    const t = std.testing;
+    var f: FbTestApp = undefined;
+    try f.init(.{ .with_store = false }); // data_root = null forces FeedbackUnavailable on idle submit
+    defer f.deinit();
+    const s, const r = .{ &f.s, &f.r };
+    const words = &i18n.of(.en).feedback;
+
+    // 1-3. Unknown subcommand, oversized note (> 1024 B), and invalid UTF-8 note keep draft & cursor intact.
+    const long_cmd = "/fb + " ++ comptime rep("x", m.user_feedback.max_note_bytes + 1);
+    for ([_]struct { cmd: []const u8, hint: []const u8 }{
+        .{ .cmd = "/fb unknown note", .hint = words.usage },
+        .{ .cmd = long_cmd, .hint = words.note_too_long },
+        .{ .cmd = "/fb - \xff\xfe", .hint = words.note_invalid },
+    }) |case| {
+        try s.editor.set(s.a, case.cmd);
+        s.editor.cursor = 5;
+        try Commands.submit(s, case.cmd);
+        try t.expectEqualStrings(case.cmd, s.editor.bytes.items);
+        try t.expect(s.editor.cursor == 5 and s.fb_in_flight == 0);
+        try t.expectEqualStrings(case.hint, s.view.hint.items);
+    }
+
+    // 4-5. Synchronous FeedbackUnavailable keeps draft, and bare /fb picker stays open with inline notice.
+    try f.submit("/fb + no store");
+    try t.expectEqualStrings("/fb + no store", s.editor.bytes.items);
+    try t.expectEqualStrings(words.unavailable, s.view.feedback.items);
+    try t.expect(s.fb_in_flight == 0 and s.fb_failed >= 1);
+
+    try Commands.submit(s, "/fb");
+    try t.expect(s.overlay != null and s.overlay.? == .feedback);
+    try s.decoder.feed(s, "\r");
+    try t.expect(s.overlay != null and s.overlay.? == .feedback);
+    try t.expectEqualStrings(words.unavailable, s.overlay.?.feedback.notice());
+    try s.event(.{ .key = .{ .k = .{ .codepoint = v.Key.escape }, .pasted = false } });
+    try t.expect(s.overlay == null);
+
+    // 6. Mailbox QueueFull during active turn keeps draft and does not leak fb_in_flight.
+    f.setActive(null);
+    while (r.post(.feedback_targets)) |_| {} else |err| try t.expectEqual(error.QueueFull, err);
+    for ([_][]const u8{ "/fb + queued full", "/fb" }) |cmd| {
+        try f.submit(cmd);
+        try t.expectEqualStrings(cmd, s.editor.bytes.items);
+        try t.expectEqualStrings(words.queue_full, s.view.hint.items);
+        try t.expect(s.fb_in_flight == 0 and s.overlay == null);
+    }
+    s.worker = null;
+    while (r.queue.popCommandMatching(t.io, .all) != null) {}
+}
+
+test "bare /fb opens target picker while idle and active, submits non-blocking on Enter, and cancels on Esc" {
+    const t = std.testing;
+    const uf = m.user_feedback;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var f: FbTestApp = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    const s, const r = .{ &f.s, &f.r };
+
+    // 1. Bare /fb while idle opens Overlay.feedback immediately with index 0 selected, Esc cancels.
+    try f.submit("/fb");
+    try t.expect(s.editor.bytes.items.len == 0 and s.overlay != null and s.overlay.? == .feedback);
+    try t.expect(s.overlay.?.feedback.picker.selected == 0 and s.overlay.?.feedback.choices.len >= 2);
+    try s.event(.{ .key = .{ .k = .{ .codepoint = v.Key.escape }, .pasted = false } });
+    try t.expect(s.overlay == null);
+
+    // 2. Bare /feedback while active turn requests targets asynchronously, installs picker, submits on Enter.
+    f.setActive(.{ .turn_seq = 2, .origin = .human, .start_head = .root, .first_node = 0, .current_call_id = "call-9", .current_call_cmd = "zig build" });
+    defer r.active_turn = null;
+    try Commands.submit(s, "/feedback");
+    try t.expect(s.overlay == null);
+    try r.drainCommands();
+    try t.expect(s.overlay != null and s.overlay.? == .feedback);
+    try t.expect(s.overlay.?.feedback.picker.selected == 0 and s.overlay.?.feedback.choices[0].live);
+
+    try s.decoder.feed(s, "+]\tpicker works\r");
+    try t.expect(s.overlay == null and s.fb_in_flight == 1);
+    s.worker = null;
+    try r.drainCommands();
+    try t.expectEqualDeep(rt.FlushSummary{}, r.flushFeedback(2000));
+    try t.expectEqual(@as(usize, 0), s.fb_in_flight);
+
+    const raw = try f.tmp.dir.readFileAlloc(t.io, "data/feedback/" ++ fb_test_project_key ++ ".jsonl", a, .limited(64 * 1024));
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    const rec = (try uf.Envelope.decode(a, lines.next().?)).payload.feedback;
+    try t.expect(rec.rating == .up and rec.kind == .model and rec.target.type == .tool_call);
+    try t.expectEqualStrings("picker works", rec.note.?);
+    try t.expectEqualStrings("call-9", rec.target.call_id.?);
+}
+
+test "exit feedback warning formats unsaved and failed counts across all languages" {
+    const t = std.testing;
+    var buf: [512]u8 = undefined;
+    for (std.enums.values(m.Language)) |lang| {
+        const prefix = i18n.of(lang).feedback.exit_prefix;
+        for ([_]struct { u: usize, f: usize, sep: bool, nums: []const []const u8 }{
+            .{ .u = 0, .f = 0, .sep = false, .nums = &.{} },
+            .{ .u = 1, .f = 0, .sep = false, .nums = &.{} },
+            .{ .u = 3, .f = 0, .sep = false, .nums = &.{"3"} },
+            .{ .u = 0, .f = 1, .sep = false, .nums = &.{} },
+            .{ .u = 2, .f = 4, .sep = true, .nums = &.{ "2", "4" } },
+        }) |c| {
+            var w = Io.Writer.fixed(&buf);
+            App.writeFeedbackExitWarning(&w, lang, c.u, c.f);
+            const out = w.buffered();
+            if (c.u == 0 and c.f == 0) {
+                try t.expectEqual(@as(usize, 0), out.len);
+            } else {
+                try t.expect(std.mem.startsWith(u8, out, prefix) and std.mem.endsWith(u8, out, "\n"));
+                try t.expectEqual(c.sep, std.mem.find(u8, out, kit.glyph.sep) != null);
+                for (c.nums) |n| try t.expect(std.mem.find(u8, out, n) != null);
+            }
+        }
     }
 }

@@ -31,6 +31,11 @@ test "project locks follow the schema, including collections; environment locks 
             if (key.user_only) locks += 1;
             break;
         } else return error.UnknownKey;
+        if (r.is("rsi.mode")) {
+            try t.expectEqual(.tools, r.group);
+            try t.expectEqualStrings("manual", r.value);
+            try t.expectEqualDeep(@as([]const Text, &.{ "off", "manual" }), r.choices);
+        }
         if (r.is("extra_headers")) {
             try t.expect(std.mem.find(u8, r.value, "not-for-the-panel") == null);
             try t.expectEqual(0, r.entries.len);
@@ -50,7 +55,7 @@ test "project locks follow the schema, including collections; environment locks 
             try t.expectError(error.InvalidConfig, service.apply(service.ctx, a, .{ .action = .save, .changes = &.{.{ .key = "store", .text = "false", .original = null }} }));
         }
     }
-    try t.expectEqual(10, locks);
+    try t.expectEqual(11, locks);
 }
 
 test "interactive validation and save keep project and flag overrides above user previews" {

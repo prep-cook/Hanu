@@ -6,20 +6,31 @@
 - Sessions live at `${XDG_DATA_HOME:-$HOME/.local/share}/hanu/sessions/<sha256(project_abs_path)>/<sid>/`. If `XDG_DATA_HOME` is missing or relative, use `.local/share` under an absolute `HOME`. Without either absolute root, session creation and resume fail with `MissingDataHome`.
 
 ```text
-<sid>/
-├── session.jsonl                  # Single writer; checksummed node batches and optional turn_files records
-├── name                           # Optional display name from -n, set at creation or renamed later
-├── meta.json                      # Atomic publication of head, branches, epoch, context_hash, intents, pending_bg & telemetry
-├── working/context.jsonl          # Closed projection; during execution points to epoch draft edit-<epoch>.jsonl
-├── working/context.jsonl.rejected # Most recently preserved rejected draft
-├── working/todo.md                # The model's plan ($HANU_TODO_FILE), read by the TUI only
-├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # Ephemeral handoff, ignored on recovery
-├── handoff/<nonce>-t<turn>.{json,md}  # Host export per stopped turn
-├── handoff/<nonce>-note.md            # Optional model note per run
-├── agents/<parent_run>/<child_run>.json  # latest usage per worker process
-├── artifacts/bg/<epoch>-<sha256(id)>.log
-├── blobs/<sha256>                 # Shared by edit baselines, images and private replay blobs
-└── artifacts/<epoch>-<sha256(call_id)>.log
+<data_root>/
+├── feedback/<project_key>.jsonl   # Checksummed feedback, bind and resolution records (rotates at 16 MiB)
+├── feedback/_global.jsonl         # Hanu-wide host feedback
+├── models/<route_key>/
+│   ├── route.json                 # Immutable write-once reverse map for route_key (no credentials/headers)
+│   ├── memory.json
+│   ├── memory.intent.json
+│   ├── observations.json
+│   ├── history.jsonl
+│   ├── profiles/<profile_hash>/{manifest.json,profile.json}
+│   └── bindings/<scope>/<role>.{json,intent.json,lock}
+└── sessions/<project_key>/<sid>/
+    ├── session.jsonl                  # Single writer; checksummed node batches, turn_files and turn_end annotations
+    ├── name                           # Optional display name from -n, set at creation or renamed later
+    ├── meta.json                      # Atomic publication of head, branches, epoch, context_hash, intents, pending_bg & telemetry
+    ├── working/context.jsonl          # Closed projection; during execution points to epoch draft edit-<epoch>.jsonl
+    ├── working/context.jsonl.rejected # Most recently preserved rejected draft
+    ├── working/todo.md                # The model's plan ($HANU_TODO_FILE), read by the TUI only
+    ├── working/task-<epoch>-<call>-<nonce>/{state,staging}.json   # Ephemeral handoff, ignored on recovery
+    ├── handoff/<nonce>-t<turn>.{json,md}  # Host export per stopped turn
+    ├── handoff/<nonce>-note.md            # Optional model note per run
+    ├── agents/<parent_run>/<child_run>.json  # latest usage per worker process
+    ├── artifacts/bg/<epoch>-<sha256(id)>.log
+    ├── blobs/<sha256>                 # Shared by edit baselines, images and private replay blobs
+    └── artifacts/<epoch>-<sha256(call_id)>.log
 ```
 
 Always propagate write and sync errors on `session.jsonl`, `meta.json` and `working/context.jsonl`. Removing retired `edit-<epoch>.jsonl` files and saving `working/context.jsonl.rejected` are best-effort. Never delete directories recursively for either operation. Failures cannot block publication or recovery, or invalidate published state.
@@ -47,6 +58,37 @@ The store syncs the final foreground batch and publishes its head in `meta.json`
 - Clean turns have `state:"ok"`, `truncated:false` and `files:[]`. The `unavailable` and `not_git` states give a reason instead of changes.
 - Readers verify the hash, limits, strict path order and previously published foreground boundary. Reject a second record for the same head. During journal ingestion the session indexes each verified record by location and whole-line digest. `Session.turnFiles` reads one head's record and accepts only those exact bytes. Payloads stay on disk and frontends never rescan the journal.
 - Annotations never advance `record_tip`, add batch boundaries or affect projection or usage. If an append fails, the store truncates to the previous offset and syncs. Failed repair requires recovery. The runtime warns without retrying commands or changing the turn outcome.
+
+### Feedback log, route map and turn-end annotations
+
+- **Turn-end annotations.** In manual mode, after a foreground turn publishes at least one foreground batch, the owner appends one checksummed `turn_end` annotation (`nodes:[]`, hashed as compact JSON `{"turn_end":{…}}`) carrying `head`, `origin` (`human` or `auto`) and `stop_reason`. At most one `turn_end` annotates a given published foreground `head`; duplicate records fail verification. Like `turn_files`, `turn_end` never advances `record_tip` and is copied with verified annotations by `--fork`.
+- **Feedback logs.** Project feedback lives in `feedback/<project_key>.jsonl` (and host-wide feedback in `feedback/_global.jsonl`) under the data root. Create `feedback/` with mode `0700` and log segments with mode `0600`, verifying open descriptors via `hanu_ownership` (owned by effective user, single link, no symlinks). Each line is a versioned, checksummed JSONL envelope (`<= 4 KiB`, notes `<= 1,024 B` valid UTF-8 without NUL) carrying a `feedback`, `bind` or `resolution` payload.
+- **Locking, recovery and rotation.** A short per-log writer lock guards append, idempotent deduplication (same submission ID and semantic payload returns the original receipt; conflicting reuse fails) and rotation at `16 MiB` without taking any session writer lock. Readers ignore an incomplete final line; writers repair torn tails under the lock and refuse interior corruption. Deleting a referenced session leaves folded feedback marked `missing_evidence`.
+- **Route reverse map.** In manual mode, on first use of a pre-send `route_key`, the runtime best-effort writes `models/<route_key>/route.json` (`0700`/`0600`, verified via `hanu_ownership`) once with `{version, route_key, normalized_base_url, api, profile?, wire_model}` and no credentials or headers. `ModelTurn` optionally carries frozen pre-send `route_key`, `effective_prompt_hash`, `profile_hash` and `run_purpose` alongside post-response `served_model` and `system_fingerprint`, omitting `null` fields in JSON to preserve legacy checksums. The overlay `profile_hash` follows the published turn into feedback provenance (`show` and export) and mined responses. An episode reports a common hash only when its responses agree.
+
+### Model profiles and bindings
+
+`src/store/private.zig` shares descriptor checks, locks and segmented append between feedback and model storage. Under `models/<route_key>/`, create private directories (`0700`) and regular files (`0600`), check ownership and do not follow symlinks. Multiple hard links are unsafe. An atomic replacement can unlink a file between open and stat (`nlink == 0`): only readers reopen by name, with at most four attempts. A missing path remains `FileNotFound`.
+
+`profiles/<profile_hash>/` is published as an immutable pair: verify manifest, hash, role and base version on load. Each `bindings/<scope>/<role>.json` selects a profile or pins base; scope is the project key or `global`. Only absence allows inheritance. After loading a global binding, `resolveActive` checks the project again and retries if a local binding appeared, so it cannot skip a concurrent base pin. A broken binding or repeated churn yields base with a warning, not global.
+
+Writers lock the target, then any inherited global source, then history, never a session. Promotion checks the effective revision, scope and hash under lock. Persist the switch intent, atomically rename the binding **to activate**, append the checksummed event to `history.jsonl`, then clear the intent. Readers use only the binding. On the next write, discard an uncommitted intent; if the binding matches its `op_id` and contents, complete the history append idempotently before clearing it. Revert creates a new local revision rather than truncating history.
+
+Lock-free history readers compare the number and highest sequence of sealed segments before and after scanning. If either changes, or the listed active `history.jsonl` disappears during rotation, restart the scan (four attempts, then `HistoryChanged`). Creating the active file alone is not a rotation.
+
+Under `memory.lock`, write `memory.intent.json` with the new snapshot digest, atomically replace `memory.json` **to commit**, append the history event and clear the intent. Before the next edit, finish the append idempotently only if the on-disk bytes match the digest. Discard an intent for a missing or different snapshot; never replay it into `memory.json`. `observations.json` is replaceable, derived from local signals. Neither snapshot activates rules.
+
+### Read-only episode mining and implicit bundle export
+
+`src/store/signals.zig` (exposed to L3 solely via `hanu_runtime.signals`) reconstructs episodes, aggregates stratified quality/friction/cost/drift summaries and builds combined explicit+implicit exports completely read-only and lock-free:
+
+- **Lock-free bounded scanning and fork deduplication.** Walk `<data_root>/sessions/<project_key>/<sid>` via `scan` (`follow_symlinks = false`) without ever taking a `session.jsonl` writer lock or opening `blobs/` or `credentials`. Cap default scans to the newest `200` session segments (by `session.jsonl` mtime descending, tie-broken by `project_key` and `sid`), reporting `included_segments`, `omitted_segments`, `truncated`, `coverage_start_ms` and `coverage_end_ms`. Process sessions in cycle-safe topological source-before-fork order (traversing out-of-window ancestor sources solely to seed `seen_batch_chains`). Each verified published batch computes a tree-ancestry hash chain `chain(root) = sha256(sha256(project_key) || B.hash)`, `chain(B) = sha256(chain(parent_batch(B)) || B.hash)` so copied fork prefixes and mid-episode branches never double-count episodes, responses, tokens, cost or drift.
+- **Corrupt and unpublished exclusions.** Corrupt or missing `meta.json` / `session_init` skips the session (`skipped_corrupt`). Torn EOF tails are ignored silently so live writers never fail scans. Interior corrupt lines and dependent nodes are excluded (`skipped_corrupt`); a corrupt `turn_end` is excluded so the episode falls back to `inferred`/`open`. Unpublished batches past `meta.record_tip` or listed in `meta.unpublished` are excluded (`skipped_unpublished`).
+- **Episode reconstruction and stratification.** Mark `meta.head` ancestors as `on_selected_lineage`; walk every verified published root-to-tip path (`{leaves} ∪ {meta.head}`). Start human episodes at published `user_message(source=.prompt, shell=null)`; close any prior open episode before a batch whose leading `!` receipt precedes a new prompt, and keep `!` receipts out of task boundaries and model `tool_exec` failure/churn counts. Attribute `background_result` nodes to their `origin_head` episode rather than the next task (counting orphaned origins in `exclusions.ambiguous_nodes`). Standalone foreground `model_turn` nodes become `origin=auto` when closed by `turn_end(origin=.auto)`, else `unknown`. Read `stream_dropped_after_tool` only from `turn_end.stop_reason` or bounded read-only `handoff/*.json` (`<= 1 MiB` regular file, `O_NOFOLLOW`), and `effects_unknown_reported` only from matching retained `handoff/*.json` (`effects_unknown == true`) — never inferred from `incomplete` or live `meta.intents`. Join only `binding == .bound` explicit feedback from the `feedback.loadExplicit` snapshot (`unbound`/`pending`/`missing_evidence` stay in `exclusions`). Route per-response spend, tokens and drift of `mixed_models` episodes to each response's own stratum while keeping mixed episode outcome/friction in a dedicated `mixed` stratum. Keep `everyday` strictly to `run_purpose == .normal and origin == .human`, separate `eval`/`rsi` strata into `excluded_strata` and report legacy gaps in `legacy_coverage`.
+- **Project scope.** The default `feedback mine --all` table adds `project_key` immediately after `model` to distinguish otherwise identical strata. `feedback list --all` similarly adds `project` after `id`. Single-project tables, explicit `-c` selections and JSON keep their existing columns or schema.
+- **One explicit snapshot per export.** `feedback.loadExplicit` reads and folds the logs once. With `--include-implicit`, `signals.exportBundle` joins episodes against the full snapshot, including closed and pre-window evidence. `feedback.renderExplicit` then applies `--open` and `--since` to explicit output without rereading logs. The bundle adds per-session `episode` segments and per-route `drift_summary` records.
+- **Redaction.** Mining and export exclude `blobs/` and `credentials`. A shared `Redactor` masks `private_env` names and values, active credentials, worker keys and nonempty `extra_headers` values. In JSON, JSONL and Markdown, sensitive IDs and their references use the same stable `redacted-<32hex>` pseudonym instead of a shared text marker. Other IDs are unchanged.
+- **Export bounds.** For both export modes, `ExportBudget` reserves `512 B` within the `1 MiB` JSONL limit for the leading `export_meta` line including its newline. Select up to `200` whole segments newest first, emit them oldest first and charge drift records against the remaining bytes. Report truncation, omitted counts and coverage bounds.
 
 ### Launch environment and Git
 
@@ -96,7 +138,7 @@ If copying, recovery or frontend startup fails, remove only the directory create
 
 L3 passes the catalog selection to `transport.zig`. This L1 module selects the codec, endpoint path, authentication and transport. It keeps proxy paths, strips trailing `/responses`, `/chat/completions` or `/messages` suffixes and appends the selected path once. Responses and Chat use Bearer authentication. Messages adds `/v1` if absent and uses `x-api-key` instead of `Authorization`. All three refuse redirects. Before allocating retries, Chat and Messages map `auto` and `sse` to SSE and reject `ws` or `store:true` with `InvalidConfig`.
 
-Responses shares `provider/codec.zig` across WS and HTTP SSE. Chat Completions uses `provider/chat.zig` over SSE. Messages has its own SSE codec in `provider/messages.zig`. The codecs use `provider/common.zig` for history, Bash validation and results, and `provider/segment.zig` for retries.
+Responses shares `provider/codec.zig` across WS and HTTP SSE. Chat Completions uses `provider/chat.zig` over SSE. Messages has its own SSE codec in `provider/messages.zig`. The codecs use `provider/common.zig` for history, Bash validation, optional `served_model` / `system_fingerprint` observations (accepting `system_fingerprint` only as non-blank printable ASCII `<= 128 B` without reflected secrets or nonempty `extra_headers`, preserved across complete, interrupted and failed exchanges) and results, and `provider/segment.zig` for retries. `http.zig` (re-exported via `transport.zig`) supplies canonical base-URL normalization for `route_key`.
 
 ### SSE frames and usage
 
@@ -140,7 +182,7 @@ A model without image input refuses the request. A refused new image does not en
 
 A WS continuation sends only the images in new messages. Write the base64 straight into the request body.
 
-Confirming `/model` or `/effort` leaves the link intact. Before the next request, `Session.budget` compares the requested model ID with the last request’s ID. A different ID resets the link and forces full replay. Changing only effort or switching A → B → A without sending preserves a healthy, unexpired WS prefix.
+Confirming `/model` or `/effort` leaves the link intact. At the next send `Session.budget` compares **model ID and `effective_prompt_hash`** with the last request. A change in either resets the link and forces full replay. Effort alone, a new revision with identical instructions, or A → B → A without an intervening send preserves an otherwise valid WS prefix only if both final values match.
 
 A move completes one tool call. Run remaining authorized siblings in order, then send their ordered results on the next legal Responses request without waiting for task exit. Do not emit a second start or tool output. One durable settlement can appear in multiple replays.
 

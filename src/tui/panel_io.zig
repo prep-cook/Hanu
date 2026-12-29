@@ -5,6 +5,7 @@ const projection = @import("projection.zig");
 const history = @import("transcript.zig");
 const Todo = @import("todo.zig");
 const Picker = @import("panel/picker.zig");
+const FeedbackPicker = @import("panel/feedback_picker.zig");
 const rt = @import("hanu_runtime");
 const m = @import("hanu_model");
 const View = @import("view.zig");
@@ -312,6 +313,57 @@ pub fn PanelIO(comptime App: type) type {
 
         fn previewTheme(s: *App, name: []const u8) !Config.Result {
             return .{ .rows = &.{}, .version = null, .palette = try @import("theme.zig").load(s.a, s.io, s.config_dir, name) };
+        }
+
+        pub fn installFeedback(s: *App, choices: []const rt.FeedbackTargetChoice) !void {
+            var picker = try FeedbackPicker.init(s.a, choices);
+            errdefer picker.deinit();
+            s.readers.lockUncancelable(s.io);
+            defer s.readers.unlock(s.io);
+            cancelReaders(s);
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            s.loan = null;
+            s.closeOverlay();
+            s.overlay = .{ .feedback = picker };
+        }
+
+        pub fn openFeedback(s: *App) !bool {
+            if (!s.engine.opts.rsiEnabled()) {
+                try s.note(i18n.of(s.view.lang).feedback.disabled);
+                return false;
+            }
+            if (try Worker.joinFinished(s) and s.worker == null) {
+                var ar = std.heap.ArenaAllocator.init(s.a);
+                defer ar.deinit();
+                const choices = try s.engine.feedbackTargets(ar.allocator());
+                try installFeedback(s, choices);
+                return true;
+            }
+            _ = Worker.ctl(s, .feedback_targets) catch |err| switch (err) {
+                error.QueueFull => {
+                    try s.note(i18n.of(s.view.lang).feedback.queue_full);
+                    return false;
+                },
+                else => return err,
+            };
+            return true;
+        }
+
+        pub fn feedbackAction(s: *App, opening: u64, req: rt.FeedbackInput) !void {
+            const outcome = try Worker.submitFeedback(s, req);
+            try s.view.mutex.lock(s.io);
+            defer s.view.mutex.unlock(s.io);
+            const words = &i18n.of(s.view.lang).feedback;
+            if (s.opened.load(.monotonic) == opening) if (s.overlay) |*o| if (o.* == .feedback) {
+                switch (outcome) {
+                    .accepted => s.closeOverlay(),
+                    .queue_full => o.feedback.setNotice(words.queue_full),
+                    .refused => o.feedback.setNotice(if (s.view.feedback.items.len != 0) s.view.feedback.items else words.unavailable),
+                }
+                return;
+            };
+            if (outcome == .queue_full) try s.view.showFeedback(words.queue_full);
         }
 
         /// Under readers. Build the replacement first so failure preserves the open panel.
