@@ -2,6 +2,10 @@
 const std = @import("std");
 const m = @import("hanu_model");
 const i18n = @import("i18n.zig");
+const tasks = @import("tasks_view.zig");
+const cells = @import("cells.zig");
+const theme = @import("theme.zig");
+const kit = @import("ui.zig");
 const View = @import("view.zig");
 const A = std.mem.Allocator;
 const Text = []const u8;
@@ -14,19 +18,13 @@ pub fn interrupted(s: *const View, event: m.Interruption) !Text {
     errdefer out.deinit(s.a);
     try out.print(s.a, "{s} (/{t})", .{ w.interrupted, event.action });
     for (event.calls) |call| {
-        const label = switch (call.state) {
-            .cancelled => w.cancel_warning,
-            .not_started => w.never_started,
-            .ok, .failed, .timed_out, .handed_to_background => w.result_available,
-            .queued, .running, .unknown => unreachable,
-        };
-        const state = switch (call.state) {
-            .cancelled => w.stopped,
-            .not_started => w.not_started,
-            .ok => w.call_ok,
-            .failed => viewer.failed,
-            .timed_out => w.timeout,
-            .handed_to_background => w.call_bg,
+        const label: Text, const state: Text = switch (call.state) {
+            .cancelled => .{ w.cancel_warning, w.stopped },
+            .not_started => .{ w.never_started, w.not_started },
+            .ok => .{ w.result_available, w.call_ok },
+            .failed => .{ w.result_available, viewer.failed },
+            .timed_out => .{ w.result_available, w.timeout },
+            .handed_to_background => .{ w.result_available, w.call_bg },
             .queued, .running, .unknown => unreachable,
         };
         try out.print(s.a, "\n  {s}：Bash {f} · {s}", .{ label, std.json.fmt(call.call_id, .{}), state });
@@ -65,11 +63,8 @@ pub fn edit(s: *const View, e: m.EditSummary) !Text {
     });
 }
 
-/// Allocated in the projection's temporary arena, not in the task ledger.
-pub fn background(a: A, lang: m.Language, r: m.BackgroundResult) !Text {
-    if (lang == .en) return m.feedback.background(a, r);
+fn resultState(a: A, lang: m.Language, r: m.BackgroundResult) !Text {
     const w = &i18n.of(lang).chat;
-    const viewer = &i18n.of(lang).viewer;
     const state = switch (r.status) {
         .exited => w.exited,
         .timeout => w.timeout,
@@ -77,11 +72,36 @@ pub fn background(a: A, lang: m.Language, r: m.BackgroundResult) !Text {
         .cancelled => w.stopped,
         .spawn_failed => w.spawn_failed,
     };
+    if (r.exit_code) |code| return a.print("{s} {d}", .{ state, code });
+    if (r.signal) |sig| return a.print("{s}: {s} {d}", .{ state, w.signal, sig });
+    if (r.cause) |cause| return a.print("{s}: {s}", .{ state, cause });
+    return state;
+}
+
+fn elapsed(a: A, ms: u64) !Text {
+    return if (ms < 1000) a.print("{d}ms", .{ms}) else cells.duration(a, ms);
+}
+
+pub fn resultLabel(a: A, lang: m.Language, r: m.BackgroundResult) !Text {
+    const p = r.progress();
+    const size = if (tasks.damaged(p)) try tasks.archiveText(a, lang, p, false) else if (p.observed_bytes != 0) try cells.bytes(a, p.observed_bytes) else "";
+    return a.print("{s} · {s} · {s}{s}{s}", .{ r.id, try resultState(a, lang, r), try elapsed(a, r.duration_ms), if (size.len == 0) "" else kit.glyph.sep, size });
+}
+
+/// Full diagnostics in the transcript and the recent-results section of /bg.
+pub fn background(a: A, lang: m.Language, r: m.BackgroundResult) !Text {
+    const w = &i18n.of(lang).chat;
+    const viewer = &i18n.of(lang).viewer;
     var out: std.ArrayList(u8) = .empty;
-    try out.print(a, "{s} {s} · {s} #{d} · {s}", .{ w.bg, r.id, w.origin, @backingInt(r.origin_head), state });
-    if (r.exit_code) |code| try out.print(a, "：{d}", .{code}) else if (r.signal) |sig| try out.print(a, "：{s} {d}", .{ w.signal, sig }) else if (r.cause) |cause| try out.print(a, "：{s}", .{cause});
-    const archive = try @import("tasks_view.zig").archiveText(a, lang, r.progress(), false);
-    try out.print(a, " · {d}ms · {s} · {s}", .{ r.duration_ms, archive, r.archive orelse w.no_archive });
+    try out.print(a, "{s} · {s} #{d} · {s} · {s}", .{
+        r.id, w.origin, @backingInt(r.origin_head), try resultState(a, lang, r), try elapsed(a, r.duration_ms),
+    });
+    if (r.duration_ms >= 1000) try out.print(a, " ({d}ms)", .{r.duration_ms});
+    try out.print(a, " · {s}{s}{s}", .{ try tasks.archiveText(a, lang, r.progress(), false), if (r.archive != null) "\n" else kit.glyph.sep, r.archive orelse w.no_archive });
+    if (lang == .en) {
+        try out.print(a, "{s}\n{s}", .{ try m.feedback.headroom(a, r.headroom), try m.feedback.facts(a, r.finish) });
+        return out.items;
+    }
     if (r.headroom) |h| {
         const limit = if (h.limit) |n| try a.print("{d}", .{n}) else viewer.unknown;
         const use = if (h.use) |n| try a.print("{d}", .{n}) else viewer.unknown;
@@ -108,34 +128,53 @@ pub fn bgAnswer(a: A, lang: m.Language, answer: @import("hanu_runtime").BgAnswer
     try out.print(a, "{s} · {s}", .{ try turn.counted(a, w.bg_count, list.total), list.branch });
     if (list.max_tasks != 0) try out.print(a, " · background.max_tasks={d}", .{list.max_tasks});
     try out.print(a, " · {s}: {d}", .{ viewer.running, list.running });
-    for (list.rows) |row| {
-        const id = try row.id.text(a);
-        const state = switch (row.state) {
-            .unknown => {
-                try out.print(a, "\n{s}", .{try turn.substitute(a, w.lost, id)});
-                continue;
+    // Measure display columns, not UTF-8 bytes, once across the bounded page.
+    const columns = try a.alloc([5]Text, list.rows.len);
+    var widths: [5]u16 = @splat(0);
+    for (list.rows, columns) |row, *cols| {
+        cols.* = .{
+            try a.print("{s} {d}", .{ w.slot, row.slot }),
+            try row.id.text(a),
+            switch (row.state) {
+                .unknown => viewer.unknown,
+                .staged => viewer.staged,
+                .running => viewer.running,
+                .ready => w.ready,
+                .cancel_requested => if (lang == .en) @tagName(row.state) else w.requested,
             },
-            .staged => viewer.staged,
-            .running => viewer.running,
-            .ready => w.ready,
-            .cancel_requested => if (lang == .en) @tagName(row.state) else w.requested,
+            if (row.state == .unknown) "" else try a.print("{s} #{d}", .{ w.origin, @backingInt(row.origin) }),
+            if (row.state == .unknown) "" else try elapsed(a, @intCast(@max(0, row.elapsed_ms))),
         };
-        try out.print(a, "\n{s} {d} {s} {s} · {s} #{d} · {d}ms · ", .{ w.slot, row.slot, id, state, w.origin, @backingInt(row.origin), row.elapsed_ms });
-        if (row.progress) |p| {
-            try out.print(a, "{s} · {s}", .{ try @import("tasks_view.zig").archiveText(a, lang, p, false), row.archive orelse w.no_archive });
+        for (&widths, cols) |*width, col| width.* = @max(width.*, theme.width(col));
+    }
+    for (list.rows, columns) |row, cols| {
+        try out.append(a, '\n');
+        for (widths, cols, 0..) |width, col, i| {
+            const pad = width - theme.width(col);
+            if (i == 4) try out.appendNTimes(a, ' ', pad);
+            try out.appendSlice(a, col);
+            try out.appendNTimes(a, ' ', if (i == 4) 2 else pad + 2);
+        }
+        if (row.state == .unknown) {
+            try out.appendSlice(a, try turn.substitute(a, w.lost, cols[1]));
+        } else if (row.progress) |p| {
+            try out.print(a, "{s} · {s}", .{ try tasks.archiveText(a, lang, p, false), row.archive orelse w.no_archive });
         } else try out.appendSlice(a, w.archive_pending);
     }
-    if (list.total > list.rows.len) try out.print(a, "\n+{d}", .{list.total - list.rows.len});
-    for (list.recent) |result| try out.print(a, "\n{s}", .{try background(a, lang, result)});
+    if (list.total > list.rows.len) try out.print(a, "\n{s}", .{try turn.counted(a, w.more, list.total - list.rows.len)});
+    for (list.recent) |result| try out.print(a, "\n\n{s}", .{try background(a, lang, result)});
     return out.items;
 }
 
 /// A refused command's error name in plain words; other diagnostics unchanged.
 pub fn plain(s: *const View, text: []const u8) []const u8 {
-    if (std.mem.eql(u8, text, "NotCommittedBoundary")) return s.words().no_rewind_point;
-    if (std.mem.eql(u8, text, "TaskUnavailable")) return s.words().bg_unavailable;
-    if (std.mem.eql(u8, text, "Turn active; /ack-effects refused")) return s.words().ack_busy;
-    if (std.mem.eql(u8, text, "No pending effects to acknowledge")) return s.words().ack_none;
-    if (std.mem.eql(u8, text, "Unsettled background receipts; reopen before /ack-effects")) return s.words().ack_receipts;
+    const w = s.words();
+    for ([_][2]Text{
+        .{ "NotCommittedBoundary", w.no_rewind_point },
+        .{ "TaskUnavailable", w.bg_unavailable },
+        .{ "Turn active; /ack-effects refused", w.ack_busy },
+        .{ "No pending effects to acknowledge", w.ack_none },
+        .{ "Unsettled background receipts; reopen before /ack-effects", w.ack_receipts },
+    }) |entry| if (std.mem.eql(u8, text, entry[0])) return entry[1];
     return text;
 }

@@ -17,7 +17,7 @@ const Bytes = std.ArrayList(u8);
 const put = View.put;
 const DockTasks = View.DockTasks;
 const frame_ms = View.frame_ms;
-const Dock = task_view.Dock;
+const Dock = @import("dock.zig");
 const projection = @import("projection.zig");
 const transcript = @import("transcript.zig");
 const task_view = @import("tasks_view.zig");
@@ -838,6 +838,7 @@ test "footer: model, effort, place and context; narrow widths drop the place, ef
         .{ 99, "◆ Hanu  fixture · high · /repo (topic) · ctx ~16%" },
         .{ 40, "◆ Hanu  fixture · high · ctx ~16%" },
         .{ 31, "◆ Hanu  fixture · ctx ~16%" },
+        .{ 25, "◆ Hanu  ctx ~16%" },
         .{ 20, "◆ Hanu  ctx ~16%" },
         .{ 12, "◆ ctx ~16%" },
     };
@@ -1048,49 +1049,103 @@ test "status keeps the verb while the group shows a command, even during the hol
     }
 }
 
-test "status row: a plan adds todo n/m and the current item while busy; errors, retries and effects win" {
+test "plan retires only at turn end; identical reads never resurrect it and Progress keeps its stamps" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    defer view.todo.deinit(a);
-    const w = try testWindow(a, 100, 9);
-    var editor: Editor = .{};
-    try view.todo.update(view.a, "- [x] read the old exporter\n- [>] write exporter tests\n- [ ] implement\n", 0);
-    // Idle: no status row, no plan.
-    try chrome.render(&view, a, w, &editor);
-    try expectRule(w, 5);
-    try projection.update(&view, .{ .status = .{ .working = .{} } });
-    try projection.update(&view, .{ .tool_call = .{ .call_id = "x", .args = .{ .command = "zig build test" } } });
-    try projection.update(&view, .{ .tool_started = "x" });
-    try chrome.render(&view, a, w, &editor);
-    const row = try rowText(a, w, 4);
-    try t.expect(mem.endsWith(u8, row, " · Esc to interrupt · todo 1/3 ▸ write exporter tests"));
-    const at: u16 = @intCast(theme.width(row) - theme.width("write exporter tests"));
-    try t.expectEqual(view.palette().text, w.readCell(at, 4).?.style.fg);
-    try t.expectEqual(view.palette().focus, w.readCell(at - 2, 4).?.style.fg);
-    // Cut to the width, never onto a second row.
-    const narrow = theme.strip(w, 0, 68);
-    try chrome.render(&view, a, narrow, &editor);
-    const cut = try rowText(a, narrow, 4);
-    try t.expect(mem.find(u8, cut, "todo 1/3 ▸ w") != null and mem.endsWith(u8, cut, "…") and theme.width(cut) == 68);
-    // No current item: the count alone.
-    try view.todo.update(view.a, "- [x] a\n- [x] b\n", 0);
-    try chrome.render(&view, a, w, &editor);
-    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), " · todo 2/2"));
-    // Retries, errors and pending effects replace it.
-    view.retry_at = 1;
-    try chrome.render(&view, a, w, &editor);
-    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
-    view.retry_at = 0;
-    view.unknown_effects = 1;
-    try chrome.render(&view, a, w, &editor);
-    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
-    view.unknown_effects = 0;
-    try projection.update(&view, .{ .status = .{ .@"error" = .{ .msg = "boom" } } });
-    try chrome.render(&view, a, w, &editor);
-    try t.expect(mem.find(u8, try rowText(a, w, 4), "todo") == null);
+    for (std.enums.values(m.Language)) |lang| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        const label = @import("i18n.zig").of(lang).turn.plan;
+        const pending = "- [x] read\n  - [ ] next\n";
+        try view.todo.update(a, pending, 0);
+        try projection.update(&view, .{ .status = .idle });
+        const idle = try chatText(a, &view, &.{}, 80);
+        try t.expect(mem.find(u8, idle, "1/2 · ▸ next") != null and mem.count(u8, idle, "Ctrl+T") == 1);
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try projection.update(&view, .{ .status = .{ .done = .{} } });
+        try t.expect(mem.endsWith(u8, view.blocks.items[0].doc.text.items, try a.print(" · {s} 1/2", .{label})));
+        try t.expectEqual(1, Dock.layout(12, &view, 100, 1).plan);
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        const finished = "- [x] read\n  - [x] next\n";
+        try view.todo.update(a, finished, 50_000);
+        const d = Dock.layout(12, &view, 100, 1);
+        try t.expectEqual(1, d.rows);
+        const w = try testWindow(a, 100, 12);
+        try d.paint(&view, a, w, 51_000);
+        try t.expectEqual(view.palette().success, w.readCell(9, d.top).?.style.fg);
+        try projection.update(&view, .{ .status = .{ .done = .{} } });
+        const summary = view.blocks.items[1].doc.text.items;
+        try t.expect(mem.startsWith(u8, summary, "◒ ") and mem.endsWith(u8, summary, try a.print(" · {s} 2/2 ✓", .{label})));
+        try t.expectEqual(0, Dock.layout(12, &view, 100, 1).rows);
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try view.todo.update(a, finished, 77_000);
+        try t.expectEqual(0, Dock.layout(12, &view, 100, 1).rows);
+        try t.expect(mem.find(u8, try chatText(a, &view, &.{}, 80), "todo 2/2") == null);
+        const progress = try @import("panel/progress.zig").lines(a, &view, 78_000, false);
+        try t.expectEqual(2, progress.list[0].todo.?.done());
+        try t.expectEqual(50_000, view.todo.items.items[1].ended.?);
+        try projection.update(&view, .{ .status = .{ .done = .{} } });
+        try t.expect(mem.find(u8, view.blocks.items[2].doc.text.items, "2/2") == null);
+        try view.todo.update(a, pending, 80_000);
+        try t.expectEqual(1, Dock.layout(12, &view, 100, 1).rows);
+    }
+}
+
+test "plan and background share four rows at 100 columns, stack at 99, and use full width alone" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low", .status = .working };
+    const plan = "- [x] old\n- [x] latest\n  - [>] work\n\t- [ ] next\n- [ ] later";
+    try view.todo.update(a, plan, 0);
+    const w = try testWindow(a, 100, 16);
+    const pal = view.palette();
+    const alone = Dock.layout(12, &view, 100, 2);
+    try t.expect(alone.rows == 4 and alone.bg == 0);
+    try alone.paint(&view, a, w, 18_000);
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 8), "Ctrl+T"));
+    try t.expectEqualStrings("  ✓ latest", try rowText(a, w, 9));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 10), "    ▸ work") and mem.endsWith(u8, try rowText(a, w, 10), "18s"));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 11), "    ○ next") and mem.endsWith(u8, try rowText(a, w, 11), "+1 more"));
+    for ([_]struct { u16, u16, v.Color }{ .{ 2, 9, pal.success }, .{ 4, 9, pal.muted }, .{ 4, 10, pal.focus }, .{ 6, 10, pal.text }, .{ 99, 10, pal.focus }, .{ 4, 11, pal.muted }, .{ 6, 11, pal.subtle }, .{ 99, 11, pal.muted }, .{ 8, 8, pal.focus }, .{ 19, 8, pal.border } }) |c| try t.expectEqual(c[2], w.readCell(c[0], c[1]).?.style.fg);
+    try t.expect(w.readCell(6, 10).?.style.bold);
+    view.tasks = fourTasks();
+    for ([_]u16{ 100, 99 }) |width| {
+        const d = Dock.layout(12, &view, width, 2);
+        try t.expectEqual(width == 100, d.split);
+        try t.expectEqual(if (width == 100) @as(u16, 4) else 5, d.rows);
+        const screen = theme.strip(w, 0, width);
+        try chrome.render(&view, a, screen, &.{});
+        const top = try rowText(a, screen, d.top);
+        try t.expect(mem.startsWith(u8, top, "  Plan  "));
+        try t.expect(mem.find(u8, try rowText(a, screen, d.top - 1), "todo") == null);
+        const head = try rowText(a, screen, if (d.split) d.top else d.top + 2);
+        try t.expect(mem.find(u8, head, "Background  4 running · +") != null and mem.endsWith(u8, head, "Ctrl+T"));
+        if (d.split) {
+            try t.expectEqual(2, mem.count(u8, top, "Ctrl+T"));
+            for (8..12) |y| {
+                const divider = w.readCell(47, @intCast(y)).?;
+                try t.expectEqualStrings("│", divider.char.grapheme);
+                try t.expectEqual(pal.border, divider.style.fg);
+            }
+        } else try t.expect(mem.find(u8, try rowText(a, screen, d.top + 1), "▸ work") != null);
+        var rules: usize = 0;
+        for (0..16) |y| rules += @intFromBool(mem.startsWith(u8, try rowText(a, screen, @intCast(y)), "────"));
+        try t.expectEqual(2, rules);
+    }
+    try chrome.render(&view, a, w.child(.{ .height = 6 }), &.{});
+    const status = try rowText(a, w, 1);
+    try t.expect(mem.endsWith(u8, status, "bg 4 · todo 2/5") and mem.find(u8, status, "work") == null);
+    try view.todo.update(a, "- [x] a\n- [>] b\n- [ ] c", 5000);
+    view.tasks = @splat(null);
+    const full = Dock.layout(12, &view, w.width, 2);
+    pal.canvas(w);
+    try full.paint(&view, a, w, 19_000);
+    try t.expectEqualStrings("  ○ c", try rowText(a, w, 11));
+    try view.todo.update(a, "", 6000);
+    try t.expectEqual(0, Dock.layout(12, &view, w.width, 2).rows);
 }
 
 test "edit divider wraps facts and uses the warning color for each kind of changed history" {
@@ -1710,123 +1765,98 @@ fn fourTasks() DockTasks {
     return tasks;
 }
 
-test "task dock clocks use slot origins only while working; static states never tick" {
+test "dock ranks before clipping, keeps live slots stable, and never guesses unknown task data" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const w = try testWindow(a, 108, 8);
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
-    view.tasks[1].?.state = .cancel_requested;
-    view.tasks[2].?.state = .staged;
-    view.tasks[2].?.start_ms = null;
-    view.tasks[3].?.state = .ready;
-    const dock = Dock.layout(4, &view, 0, 1);
-    const full = Dock.layout(5, &view, 0, 1);
-    try t.expect(dock.rows == 3 and full.rows == 4);
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var list = archiveTasks();
+    for (&list, [_]@FieldType(rt.TaskView, "state"){ .ready, .staged, .cancel_requested, .running, .unknown, .ready }, 0..) |*task, state, i| {
+        task.slot = @intCast(i);
+        task.state = state;
+        task.progress = null;
+        task.start_ms = @intCast((i + 1) * 1000);
+    }
+    list[4].preview("sensitive");
+    try task_view.setTasks(&view, .{ .rows = &list, .total = list.len, .unknown = 1 });
+    try t.expectEqual(.ready, view.window[0].state);
+    try t.expect(task_view.taskTitle(&view, list[4].id) == null);
+    const d = Dock.layout(6, &view, w.width, 1);
+    try t.expectEqual(5, d.rows);
+    const pal = view.palette();
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     view.began = 9000;
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, w, full, 10000);
-    const first = try rowText(a, w, 1);
-    try t.expect(mem.startsWith(u8, first, "▸ bg-12-3-1  echo 界  running 9s/300s") and mem.endsWith(u8, first, "  /bg to manage"));
-    try t.expect(mem.find(u8, try rowText(a, w, 2), "/bg") == null);
-    try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel requested 8s/300s") != null);
-    const staged = try rowText(a, w, 3);
-    const ready = try rowText(a, w, 4);
-    try t.expect(mem.find(u8, staged, "界  staged · timeout 300s") != null and mem.endsWith(u8, staged, "/bg cancel bg-12-3-3") and mem.endsWith(u8, ready, "界  ready · timeout 300s"));
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, w, full, 10000 + frame_ms);
-    try t.expectEqualStrings(first, try rowText(a, w, 1)); // the glyph is static; the clock moves by the second
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, w, full, 11000);
-    try t.expect(mem.find(u8, try rowText(a, w, 1), "running 10s/300s") != null);
-
+    try d.paint(&view, a, w, 10_000);
+    const head = try rowText(a, w, d.top);
+    try t.expect(mem.startsWith(u8, head, "  Background  1 unknown") and mem.find(u8, head, "2 ready · +2 more") != null);
+    for ([_]usize{ 4, 2, 3, 1 }, [_]v.Color{ pal.@"error", pal.warning, pal.focus, pal.subtle }, 2..) |i, color, row| {
+        const y: u16 = @intCast(row);
+        try t.expect(mem.find(u8, try rowText(a, w, y), try list[i].id.text(a)) != null);
+        try t.expectEqual(color, w.readCell(2, y).?.style.fg);
+    }
+    const unknown = try rowText(a, w, 2);
+    try t.expect(mem.startsWith(u8, unknown, "  ▲") and mem.endsWith(u8, unknown, "bg-12-3-5 unknown"));
+    try t.expect(mem.find(u8, unknown, "sensitive") == null and mem.find(u8, unknown, "5s") == null);
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 3), "cancel requested 7s/5m"));
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), "bg-12-3-4 6s/5m"));
+    pal.canvas(w);
+    try d.paint(&view, a, w, 11_000);
+    try t.expect(mem.endsWith(u8, try rowText(a, w, 4), "7s/5m"));
+    view.tasks[1].?.cancel_staged = true;
     for ([_]m.ProgramStatus{ .{ .done = .{} }, .idle, .{ .blocked = .{ .kind = .auth } }, .{ .@"error" = .{} } }) |status| {
         try projection.update(&view, .{ .status = status });
-        view.palette().canvas(w);
-        try task_view.taskRows(&view, a, w, full, 11000);
-        const waiting = try rowText(a, w, 1);
-        const cancelling = try rowText(a, w, 2);
-        try t.expect(mem.find(u8, waiting, "界  waiting · timeout 300s") != null);
-        try t.expect(mem.find(u8, cancelling, "界  cancel requested · timeout 300s") != null);
-        view.palette().canvas(w);
-        try task_view.taskRows(&view, a, w, full, 97123);
-        for ([_][]const u8{ waiting, cancelling, staged, ready }, 1..) |text, y| try t.expectEqualStrings(text, try rowText(a, w, @intCast(y)));
+        pal.canvas(w);
+        try d.paint(&view, a, w, 11_000);
+        const running = try rowText(a, w, 4);
+        try t.expect(mem.endsWith(u8, running, " running") and mem.find(u8, running, "waiting") == null);
+        try t.expect(mem.endsWith(u8, try rowText(a, w, 3), "cancel staged"));
+        pal.canvas(w);
+        try d.paint(&view, a, w, 97_123);
+        try t.expectEqualStrings(running, try rowText(a, w, 4));
+        try t.expectEqualStrings(unknown, try rowText(a, w, 2));
     }
-    try projection.update(&view, .{ .status = .{ .working = .{} } });
-    view.tasks[1].?.cancel_staged = true;
-    view.tasks[2].? = .{ .id = view.tasks[2].?.id, .state = .unknown, .timeout_s = 300 };
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, w, full, 71000);
-    try t.expect(mem.find(u8, try rowText(a, w, 1), "running 1m10s/300s") != null);
-    try t.expect(mem.find(u8, try rowText(a, w, 2), "cancel staged 1m09s/300s") != null);
-    try t.expectEqualStrings("▲ bg-12-3-3           unknown", try rowText(a, w, 3));
-
-    try t.expectEqualStrings(ready, try rowText(a, w, 4));
     try t.expect(view.pending.items.len == 0);
 }
 
-test "task rows align id, command, state and the last output line in columns" {
+test "one row per task: output and compact size never move the clock or change height" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const w = try testWindow(a, 120, 6);
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
-    view.tasks[0].?.preview("zig build -Doptimize=ReleaseSafe");
-    view.tasks[1].?.id.call = 123;
-    view.tasks[1].?.command = @splat(0);
-    view.tasks[1].?.preview("make");
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .status = .working, .tasks = fourTasks() };
+    view.tasks[0].?.preview("zig build -Doptimize=ReleaseSafe with a very long command line to trim");
+    view.tasks[1].?.state = .ready;
     view.tasks[2] = null;
     view.tasks[3] = null;
-    try task_view.lastLine(a, &view.ui.tails[0].line, "\x1b[1mCompiling\x1b[0m a\r\x1b[1mCompiling\x1b[0m app (412/980)\n\n");
-    view.ui.tails[0].id = view.tasks[0].?.id;
-    try projection.update(&view, .{ .status = .{ .working = .{} } });
-    const d = Dock.layout(4, &view, 0, 1);
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, w, d, 10000);
-    const one = try rowText(a, w, d.top);
-    const two = try rowText(a, w, d.top + 1);
-    try t.expect(mem.startsWith(u8, one, "▸ bg-12-3-1    zig build -Doptimize=ReleaseSafe  running 9s/300s  Compiling app (412/980)"));
-    try t.expect(mem.endsWith(u8, one, "/bg to manage"));
-    try t.expect(mem.startsWith(u8, two, "▸ bg-12-123-2  make                              running 8s/300s") and mem.endsWith(u8, two, "/bg cancel bg-12-123-2"));
-    // The output line is secondary text.
-    const col: u16 = @intCast(mem.find(u8, one, "Compiling").? - 2); // "▸" is three bytes, one column
-    try t.expectEqual(view.palette().muted, w.readCell(col, d.top).?.style.fg);
-    // A narrow row cuts the command before the state.
-    const narrow = theme.strip(w, 0, 44);
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, narrow, d, 10000);
-    try t.expect(mem.find(u8, try rowText(a, narrow, d.top), "running 9s/300s") != null);
-}
-
-test "task rows share one column layout at 80 columns with long commands and output" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const w = try testWindow(a, 80, 6);
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
-    view.tasks[0].?.command = @splat(0);
-    view.tasks[0].?.preview("for i in $(seq 1 980); do echo \"Compiling app ($i/980)\"; sleep 0.25; done");
-    view.tasks[1].?.command = @splat(0);
-    view.tasks[1].?.preview("sleep 2; echo \"error: test billing.tax_rounding failed\"; exit 1");
-    view.tasks[2] = null;
-    view.tasks[3] = null;
-    for (view.tasks[0..2], view.ui.tails[0..2]) |task, *tail| {
-        try task_view.lastLine(a, &tail.line, "Compiling app (25/980) with a long trailing description\n");
-        tail.id = task.?.id;
+    const pal = view.palette();
+    for ([_]u16{ 44, 80, 120 }) |cols| {
+        const w = try testWindow(a, cols, 6);
+        view.ui.tails[0] = .{};
+        view.tasks[0].?.progress = .{};
+        const d = Dock.layout(4, &view, cols, 1);
+        try t.expectEqual(3, d.rows);
+        try d.paint(&view, a, w, 10000);
+        const before = try rowText(a, w, 2);
+        try t.expect(mem.endsWith(u8, before, "bg-12-3-1 9s/5m") and mem.find(u8, before, "0 B") == null);
+        try task_view.lastLine(a, &view.ui.tails[0].line, "\x1b[1mCompiling\x1b[0m a\r\x1b[1mCompiling\x1b[0m app (412/980)\n\n");
+        view.ui.tails[0].id = view.tasks[0].?.id;
+        view.tasks[0].?.progress = .{ .observed_bytes = 1_500_000, .saved_bytes = 1_500_000 };
+        try t.expectEqual(d.rows, Dock.layout(4, &view, cols, 1).rows);
+        pal.canvas(w);
+        try d.paint(&view, a, w, 10000);
+        const row = try rowText(a, w, 2);
+        try t.expect(mem.startsWith(u8, row, "  ● zig") and mem.endsWith(u8, row, "bg-12-3-1 9s/5m"));
+        try t.expectEqual(pal.text, w.readCell(4, 2).?.style.fg);
+        try t.expectEqualStrings("✓", w.readCell(2, 3).?.char.grapheme);
+        try t.expectEqual(pal.success, w.readCell(2, 3).?.style.fg);
+        if (cols >= 80) {
+            const at = mem.find(u8, row, "Compiling app").?;
+            try t.expectEqual(pal.muted, w.readCell(theme.width(row[0..at]), 2).?.style.fg);
+            try t.expect(mem.find(u8, row, "1.4 MiB") != null);
+        }
     }
-    try projection.update(&view, .{ .status = .{ .working = .{} } });
-    const d = Dock.layout(4, &view, 0, 1);
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, w, d, 10000);
-    const one = try rowText(a, w, d.top);
-    const two = try rowText(a, w, d.top + 1);
-    try t.expect(mem.endsWith(u8, one, "/bg to manage"));
-    try t.expectEqual(mem.find(u8, one, "running").?, mem.find(u8, two, "running").?);
-    try t.expectEqual(mem.find(u8, one, "Compiling app"), mem.find(u8, two, "Compiling app"));
 }
 
 test "a task archive replaced by a FIFO without a writer never blocks the tail read" {
@@ -1859,7 +1889,7 @@ test "task dock deduplicates visible counts and restores the status fallback wit
     view.steering.len = 2;
     try chrome.render(&view, a, w, &.{});
     // Idle with every task and input in view: no status row repeats them.
-    try t.expectEqualStrings("", try rowText(a, w, 15));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 15), "  Background  4 running"));
     try t.expect(mem.startsWith(u8, try rowText(a, w, 21), "› queued #2"));
     for (0..4) |i| try t.expect(mem.find(u8, try rowText(a, w, @intCast(16 + i)), try view.tasks[i].?.id.text(a)) != null);
     const short = w.child(.{ .height = 6 });
@@ -1869,12 +1899,12 @@ test "task dock deduplicates visible counts and restores the status fallback wit
     try chrome.render(&view, a, short, &.{});
     try t.expect(mem.startsWith(u8, try rowText(a, short, 1), "▲ effects unknown (0 + bg 1)"));
     try chrome.render(&view, a, w, &.{});
-    try t.expect(mem.startsWith(u8, try rowText(a, w, 15), "▲ effects unknown (0 + bg 1)"));
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 14), "▲ effects unknown (0 + bg 1)"));
 
     const narrow = theme.strip(short, 0, 24);
     try chrome.render(&view, a, narrow, &.{});
     try t.expect(mem.startsWith(u8, try rowText(a, narrow, 1), "▲ effects unknown"));
-    try t.expect(mem.find(u8, try rowText(a, w, 15), "/ack-effects") == null);
+    try t.expect(mem.find(u8, try rowText(a, w, 14), "/ack-effects") == null);
     try t.expect(view.blocks.items.len == 0);
 }
 
@@ -1903,14 +1933,16 @@ test "task dock collapses above the composer without covering a single transcrip
             if (rows >= 4) try t.expectEqualStrings("◆", w.readCell(0, rows - 1).?.char.grapheme);
             if (rows >= 5) try expectRule(w, rows - 2);
             if (rows >= 6) try expectRule(w, y - 1);
-            // Idle with no status row: the dock sits on the rule and folds the rest into its last row.
-            if (rows >= 7 and rows <= 8 and cols >= 4) try t.expect(mem.startsWith(u8, try rowText(a, w, rows - 5), try a.print("+{d}", .{10 - rows})));
+            if (rows >= 7 and cols >= 16) {
+                const heading = try rowText(a, w, 1);
+                try t.expect(mem.startsWith(u8, heading, if (cols < 24) "Background" else "  Background"));
+            }
         }
     }
     try editor.set(a, "1\n2\n3\n4");
     try chrome.render(&view, a, screen, &editor);
     try t.expect(screen.screen.cursor.row == 6);
-    try t.expect(mem.startsWith(u8, try rowText(a, screen, 2), "+3"));
+    try t.expect(mem.find(u8, try rowText(a, screen, 1), "+3 more") != null);
 }
 
 fn queuedInputs() rt.SteeringView {
@@ -1936,7 +1968,8 @@ test "joint dock shows the editable tail only once and folds its two sections in
     try t.expect(mem.startsWith(u8, try rowText(a, w, 20), "│ queued #15"));
     const tail = try rowText(a, w, 21);
     try t.expect(mem.startsWith(u8, tail, "› queued #16  https://") and mem.endsWith(u8, tail, "Alt+↑ edit"));
-    try t.expectEqualStrings("", try rowText(a, w, 14)); // idle, all in view: no status row
+    try t.expect(mem.startsWith(u8, try rowText(a, w, 14), "  Background  4 running"));
+    try t.expectEqualStrings("", try rowText(a, w, 13)); // no status row
     for (19..22) |y| {
         for (0..108) |x| try t.expect(w.readCell(@intCast(x), @intCast(y)).?.link.uri.len == 0);
         _ = try transcript.mouse(&view, &view.ui.chat, .{ .row = @intCast(y), .col = 24, .kind = .press, .button = .left });
@@ -1971,6 +2004,7 @@ test "joint dock 1 to 9 rows by 1 to 32 columns preserves cursor and last transc
     defer frame.deinit();
     var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .steering = queuedInputs(), .queued = 16 };
     const screen = try testWindow(a, 108, 26);
+    try view.todo.update(a, "- [>] work\n- [ ] next", 1);
     try projection.update(&view, .{ .text = "Z" });
     var editor: Editor = .{};
     for ([_][]const u8{ "X", "a\nX", "a\nb\nX", "a\nb\nc\nX" }, 1..) |text, n| {
@@ -1983,6 +2017,11 @@ test "joint dock 1 to 9 rows by 1 to 32 columns preserves cursor and last transc
             const rows: u16 = @intCast(height);
             const w = theme.strip(screen, 0, cols).child(.{ .height = rows });
             try chrome.render(&view, frame.allocator(), w, &editor);
+            if (height >= 2) try t.expect(view.ui.live_top >= 1);
+            if (width == 32 and height == 6 and n == 1) {
+                const status = try rowText(frame.allocator(), w, 1);
+                try t.expectEqualStrings("steer 16 · bg 4 · todo 0/2", status);
+            }
             const x: u16 = if (cols > 2) 2 else 0;
             const y = if (rows < 4) @min(1, rows - 1) else rows - 3;
             try t.expect(w.screen.cursor_vis and w.screen.cursor.row == y and w.screen.cursor.col == @min(x + 1, cols - 1));
@@ -3074,36 +3113,26 @@ test "a task ready before the cancel's answer still waits for its result" {
     try t.expectEqual(0, view.stopping.count());
 }
 
-test "short task dock reserves a plain line for the hidden remainder" {
+test "task dock counts hidden tasks in its heading when clipped by height or the four-row cap" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const w = try testWindow(a, 108, 8);
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, w, Dock.layout(4, &view, 0, 1), 10000);
-    try t.expectEqualStrings("+2", try rowText(a, w, 3));
-}
-
-test "task dock counts all tasks beyond the first four even with room to spare" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const w = try testWindow(a, 108, 12);
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    view.palette().canvas(w);
+    try Dock.layout(4, &view, w.width, 1).paint(&view, a, w, 10000);
+    try t.expect(mem.find(u8, try rowText(a, w, 1), "4 running · +2 more") != null and mem.find(u8, try rowText(a, w, 3), "bg-12-3-2") != null);
     var tasks: [7]rt.TaskView = undefined;
     for (&tasks, 0..) |*task, i| task.* = .{ .id = .{ .epoch = 12, .call = 3, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 300 };
     for ([_]usize{ 5, 7, 107 }) |total| {
         try task_view.setTasks(&view, .{ .rows = tasks[0..@min(tasks.len, total)], .total = total });
-        const dock = Dock.layout(10, &view, 0, 1);
-        try t.expectEqual(total, dock.count);
-        try t.expectEqual(5, dock.rows);
+        const dock = Dock.layout(10, &view, w.width, 1);
+        try t.expect(dock.count == total and dock.rows == 5);
         view.palette().canvas(w);
-        try task_view.taskRows(&view, a, w, dock, 10000);
-        for (tasks[0..4], 5..) |task, row| try t.expect(mem.find(u8, try rowText(a, w, @intCast(row)), try task.id.text(a)) != null);
-        try t.expectEqualStrings(try a.print("+{d}", .{total - 4}), try rowText(a, w, 9));
+        try dock.paint(&view, a, w, 10000);
+        for (tasks[0..4], 6..) |task, row| try t.expect(mem.find(u8, try rowText(a, w, @intCast(row)), try task.id.text(a)) != null);
+        try t.expect(mem.find(u8, try rowText(a, w, 5), try a.print("+{d} more", .{total - 4})) != null);
     }
 }
 
@@ -3159,17 +3188,19 @@ test "dock rows show saved and observed bytes, each cut with its offset and an I
         for ([_]u16{ 160, 60 }) |cols| {
             const w = try testWindow(a, cols, 6);
             view.palette().canvas(w);
-            const d = Dock.layout(5, &view, 0, 1);
-            try task_view.taskRows(&view, a, w, d, 10000);
+            const d = Dock.layout(6, &view, cols, 1);
+            try d.paint(&view, a, w, 10000);
             for (0..4) |i| {
-                const row = try rowText(a, w, d.top + @as(u16, @intCast(i)));
-                const text = if (cols == 60) brief[from + i] else want[from + i];
-                try t.expect(mem.find(u8, row, text) != null);
-                // A narrow row keeps the state word and drops the command and static timeout.
-                try t.expect(mem.find(u8, row, if (cols == 60) "  waiting  " else "make  waiting · timeout 300s") != null);
+                const y: u16 = @intCast(2 + i);
+                const row = try rowText(a, w, y);
                 const p = all[from + i].progress.?;
+                const index = from + i;
+                const text = if (index == 0) "9 B" else if (theme.width(want[index]) > cols - 4) brief[index] else want[index];
+                errdefer std.debug.print("dock {d} expected {s}, got {s}\n", .{ cols, text, row });
+                try t.expect(mem.find(u8, row, text) != null);
+                if (cols == 160) try t.expect(mem.endsWith(u8, row, "running") and mem.find(u8, row, "make") != null);
                 const color = if (p.archive_error != null) view.palette().@"error" else if (p.cut != null) view.palette().warning else view.palette().muted;
-                try t.expectEqual(color, w.readCell(@intCast(theme.width(row[0..mem.find(u8, row, text).?])), d.top + @as(u16, @intCast(i))).?.style.fg);
+                try t.expectEqual(color, w.readCell(theme.width(row[0..mem.find(u8, row, text).?]), y).?.style.fg);
             }
         }
     }
@@ -3205,17 +3236,38 @@ test "a narrow busy dock row keeps a cut and an I/O failure whole before its clo
     var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try task_view.setTasks(&view, .{ .rows = all[4..5], .total = 1 });
-    const d = Dock.layout(2, &view, 0, 1);
-    const tick = 1000 + 299_000;
-    const w = try testWindow(a, 60, 3);
-    view.palette().canvas(w);
-    try task_view.taskRows(&view, a, w, d, tick);
-    try t.expect(mem.find(u8, try rowText(a, w, d.top), "running  cut archive_max@9 · I/O failure: sync") != null);
-    // With room for both labels, the clock stays.
-    const wide = try testWindow(a, 80, 3);
-    view.palette().canvas(wide);
-    try task_view.taskRows(&view, a, wide, d, tick);
-    try t.expect(mem.find(u8, try rowText(a, wide, d.top), "running 4m59s/300s  cut archive_max@9 · I/O failure: sync") != null);
+    view.tasks[0].?.preview("a command so long that no diagnostic could fit behind it if not reserved");
+    view.ui.tails[0].id = all[4].id;
+    try task_view.lastLine(a, &view.ui.tails[0].line, "last output must yield");
+    for ([_]u16{ 44, 60, 80, 100, 160 }) |width| {
+        const w = try testWindow(a, width, 3);
+        const d = Dock.layout(3, &view, width, 1);
+        try d.paint(&view, a, w, 300_000);
+        const row = try rowText(a, w, 2);
+        try t.expect(mem.find(u8, row, "last output") == null);
+        const full = "saved 9/20 B · cut archive_max at byte 9 · archive I/O failure: sync (incomplete)";
+        const facts: []const u8 = switch (width) {
+            44, 60 => "cut archive_max@9 · I/O failure: sync",
+            80 => "saved 9/20 B · cut archive_max@9 · archive I/O failure: sync (incomplete)",
+            else => full,
+        };
+        errdefer std.debug.print("busy {d} expected {s}, got {s}\n", .{ width, facts, row });
+        try t.expect(mem.find(u8, row, facts) != null);
+        if (width >= 100) try t.expect(mem.endsWith(u8, row, "4m59s/5m"));
+    }
+    view.tasks[0].?.progress = .{ .saved_bytes = 100000001, .observed_bytes = 100000001, .log_incomplete = true };
+    const tiny = try testWindow(a, 24, 3);
+    try Dock.layout(3, &view, tiny.width, 1).paint(&view, a, tiny, 300_000);
+    try t.expect(mem.find(u8, try rowText(a, tiny, 2), "(incomplete)") != null);
+    // A fault gets the entire row instead of leaving a lone clipped command ellipsis.
+    view.status = .idle;
+    var task = fourTasks()[0].?;
+    task.progress = .{ .saved_bytes = 4096, .observed_bytes = 8000, .cut = .archive_max, .cut_offset = 4096, .log_incomplete = true };
+    try task_view.setTasks(&view, .{ .rows = &.{task}, .total = 1 });
+    const mid = try testWindow(a, 60, 3);
+    try Dock.layout(3, &view, 60, 1).paint(&view, a, mid, 4000);
+    try t.expectEqualStrings("  ● saved 4096/8000 B · cut archive_max@4096 (incomplete)", try rowText(a, mid, 2));
+    try t.expectEqual(view.palette().warning, mid.readCell(4, 2).?.style.fg);
 }
 
 test "a staged or unknown row without facts shows its state, not 0/0" {
@@ -3230,9 +3282,9 @@ test "a staged or unknown row without facts shows its state, not 0/0" {
     try task_view.setTasks(&view, .{ .rows = tasks[0..2], .total = 2, .unknown = 1 });
     const w = try testWindow(a, 100, 4);
     view.palette().canvas(w);
-    const d = Dock.layout(3, &view, 0, 1);
-    try task_view.taskRows(&view, a, w, d, 10000);
-    for ([_][]const u8{ "staged · timeout 300s", "unknown" }, 0..) |state, i| {
+    const d = Dock.layout(4, &view, w.width, 1);
+    try d.paint(&view, a, w, 10000);
+    for ([_][]const u8{ "unknown", "staged" }, 1..) |state, i| {
         const row = try rowText(a, w, d.top + @as(u16, @intCast(i)));
         try t.expect(mem.find(u8, row, state) != null and mem.find(u8, row, "saved") == null and mem.find(u8, row, "0/0") == null);
     }
@@ -3382,7 +3434,7 @@ test "popup, picker, Ctrl+O viewer and dock share hints, selection and header" {
     var found: usize = 0;
     for (0..16) |y| {
         const text = try rowText(a, screen, @intCast(y));
-        for ([_][]const u8{ "/bg to manage", "Alt+↑ edit" }) |hint| if (std.mem.endsWith(u8, text, hint)) {
+        for ([_][]const u8{ "Ctrl+T", "Alt+↑ edit" }) |hint| if (std.mem.endsWith(u8, text, hint)) {
             try t.expectEqual(popup_hint.fg, screen.readCell(cols - 1, @intCast(y)).?.style.fg);
             found += 1;
         };
@@ -3566,25 +3618,52 @@ test "Chinese chat chrome includes no English actions at either width" {
     };
 }
 
-test "dock commands target only live actions and yield to output and drafts" {
+test "dock headings fit whole groups, offer Advisor /bg without per-task commands, and tiny fallback keeps all three counts" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks() };
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "fixture", .effort = "low", .role = .advisor, .tasks = fourTasks() };
     var editor: Editor = .{};
     view.tasks[0].?.progress = .{ .observed_bytes = 15, .saved_bytes = 15 };
-    view.tasks[1].?.state = .ready;
-    view.tasks[2].?.state = .staged;
-    view.tasks[3].?.state = .unknown;
+    for (view.tasks[1..4], [_]@FieldType(rt.TaskView, "state"){ .ready, .staged, .unknown }) |*entry, state| entry.*.?.state = state;
     const wide = try chatText(a, &view, &editor, 120);
-    for ([_][]const u8{ "/bg cancel bg-12-3-1", "/pager bg-12-3-1", "/bg cancel bg-12-3-3" }) |cmd| try t.expect(mem.find(u8, wide, cmd) != null);
-    for ([_][]const u8{ "/bg cancel bg-12-3-2", "/bg cancel bg-12-3-4", "/pager bg-12-3-3" }) |cmd| try t.expect(mem.find(u8, wide, cmd) == null);
+    try t.expect(mem.find(u8, wide, "Ctrl+T · /bg") != null);
+    for ([_][]const u8{ "/bg cancel", "/pager", "waiting" }) |cmd| try t.expect(mem.find(u8, wide, cmd) == null);
     const narrow = try chatText(a, &view, &editor, 60);
-    try t.expect(mem.find(u8, narrow, "saved 15/15 B") != null and mem.find(u8, narrow, "/bg can") == null);
+    try t.expect(mem.find(u8, narrow, "15 B") != null and mem.find(u8, narrow, "/bg") == null);
     try editor.set(a, "draft");
     const draft = try chatText(a, &view, &editor, 120);
     try t.expect(mem.find(u8, draft, "/bg") == null and mem.find(u8, draft, "/pager") == null);
+    view.status = .working;
+    view.reduced_motion = true;
+    view.queued = 1;
+    view.steering.len = 1;
+    try view.todo.update(a, "- [x] inspect\n- [>] run\n- [ ] finish", 0);
+    var tasks = archiveTasks();
+    for (tasks[0..5], [_]@FieldType(rt.TaskView, "state"){ .running, .cancel_requested, .staged, .ready, .ready }) |*task, state| {
+        task.state = state;
+        task.progress = null;
+    }
+    try task_view.setTasks(&view, .{ .rows = tasks[0..5], .total = 5 });
+    for (std.enums.values(m.Language)) |lang| {
+        view.lang = lang;
+        const words = @import("i18n.zig").of(lang);
+        for ([_]u16{ 60, 80, 140 }) |width| {
+            const w = try testWindow(a, width, 18);
+            try chrome.render(&view, a, w, &.{});
+            const d = Dock.layout(14, &view, width, 2);
+            const head = try rowText(a, w, d.top + (if (d.split) 0 else d.plan));
+            try t.expect(mem.find(u8, head, "…") == null and mem.find(u8, head, "Ctrl+T") != null);
+            try t.expect(mem.find(u8, head, words.viewer.running) != null and mem.find(u8, head, if (d.split) "+2" else "+3") != null);
+            if (width == 140) try t.expect(mem.find(u8, head, words.chat.ready) != null);
+        }
+        const tiny = try testWindow(a, 32, 6);
+        try chrome.render(&view, a, tiny, &.{});
+        const status = try rowText(a, tiny, 1);
+        for ([_][]const u8{ words.chat.steer, words.chat.bg, words.turn.todo, "1/3" }) |label| try t.expect(mem.find(u8, status, label) != null);
+        try t.expect(mem.find(u8, status, "…") == null);
+    }
 }
 
 test "movable commands keep whole short bindings beside Esc" {
@@ -3618,8 +3697,8 @@ test "silent tasks reserve no archive row or pager hint but keep failures" {
             const dock = try chatText(a, &view, &.{}, 120);
             try t.expectEqual(failed, mem.find(u8, dock, "open") != null);
             if (!failed) try t.expect(mem.find(u8, dock, "0/0 B") == null and mem.find(u8, dock, "/pager") == null);
-            const lines = try @import("panel/progress.zig").lines(a, &view, 3000);
-            try t.expectEqual(failed, lines.list[0].facts != null);
+            const lines = try @import("panel/progress.zig").lines(a, &view, 3000, false);
+            try t.expectEqual(failed, lines.list[1].facts != null);
         }
     }
 }
@@ -3811,5 +3890,169 @@ test "feedback_ack updates localized feedback without masking errors, retries, p
         const committed = try mem.join(a, "\n", try committedRows(a, &view, 80));
         try t.expect(mem.find(u8, committed, "partial answer") != null);
         try t.expect(mem.find(u8, committed, @import("i18n.zig").of(lang).chat.incomplete) != null);
+    }
+}
+
+fn chatRows(a: A, view: *View, w: v.Window) ![]const []const u8 {
+    view.palette().canvas(w);
+    try transcript.paint(view, &view.ui.chat, a, w, 0);
+    const rows = try a.alloc([]const u8, w.height);
+    for (rows, 0..) |*row, i| row.* = try rowText(a, w, @intCast(i));
+    return rows;
+}
+
+fn writeBgArchive(a: A, dir: std.Io.Dir, id: []const u8, data: []const u8) ![]const u8 {
+    var buf: [128]u8 = undefined;
+    const path = try a.dupe(u8, try m.task.archivePath(&buf, id));
+    try dir.createDirPath(std.testing.io, "artifacts/bg");
+    try dir.writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+    return path;
+}
+
+fn exitedResult(id: []const u8, code: u8, path: ?[]const u8, bytes: usize) m.BackgroundResult {
+    var r = cancelledResult(id);
+    r.status = .exited;
+    r.exit_code = code;
+    r.archive = path;
+    r.observed_bytes = bytes;
+    r.saved_bytes = bytes;
+    return r;
+}
+
+test "settlement owns the verified last three or five nonempty lines, even after unlink, with complete expanded facts" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "line1\nline2\nline3\nline4\n\nold\rline5\r\n  \n\x1b[1mline6\x1b[0m\n\x1b[0m\n";
+    for ([_]u8{ 0, 1 }) |code| {
+        var view: View = .{ .a = t.allocator, .io = t.io, .host = "h", .model = "m", .effort = "low", .session_dir = tmp.dir };
+        defer view.deinit();
+        var task: rt.TaskView = .init("bg-3-1-2", 90);
+        task.state = .running;
+        task.preview("make check");
+        try task_view.setTasks(&view, .{ .rows = &.{task}, .total = 1 });
+        try task_view.setTasks(&view, .{});
+        const path = try writeBgArchive(a, tmp.dir, "bg-3-1-2", data ++ "discarded\n");
+        var result = exitedResult("bg-3-1-2", code, path, data.len);
+        result.duration_ms = 61_000;
+        result.finish = .{ .running = 2, .memory = .{ .available = 1 << 30, .total = 8 << 30 } };
+        try projection.update(&view, .{ .background_result = result });
+        try tmp.dir.deleteFile(t.io, path);
+        const pal = view.palette();
+        const w = try testWindow(a, 140, 24);
+        const rows = try chatRows(a, &view, w);
+        const expected: usize = if (code == 0) 3 else 5;
+        try t.expectEqualStrings("● Background(make check) (Ctrl+O to expand)", rows[0]);
+        try t.expectEqual(if (code == 0) pal.success else pal.@"error", w.readCell(0, 0).?.style.fg);
+        try t.expect(w.readCell(2, 0).?.style.bold);
+        try t.expectEqual(if (code == 0) pal.muted else pal.@"error", w.readCell(5, 1).?.style.fg);
+        try t.expect(mem.startsWith(u8, rows[1], try a.print("  ⎿  bg-3-1-2 · exited {d} · 1m01s", .{code})) and mem.endsWith(u8, rows[1], "/pager bg-3-1-2"));
+        for (0..expected) |n| try t.expectEqualStrings(try a.print("     line{d}", .{7 - expected + n}), rows[n + 2]);
+        try t.expectEqualStrings("", rows[expected + 2]);
+        view.ui.chat.fold = .expanded;
+        const expanded = try chatRows(a, &view, w);
+        const text = try mem.join(a, "\n", expanded);
+        for ([_][]const u8{ "origin #1", try a.print("saved {d}/{d} B", .{ data.len, data.len }), path, "running: 2", "memory: 1.00 GiB available of 8.00 GiB", "line6" }) |fact| try t.expect(mem.find(u8, text, fact) != null);
+        try t.expect(mem.find(u8, text, "bg bg-") == null);
+        try t.expectEqualStrings(path, mem.trim(u8, expanded[rowOf(expanded, path).?], " "));
+        for ([_][]const u8{ "line1", "discarded", "old", "Ctrl+O" }) |absent| try t.expect(mem.find(u8, text, absent) == null);
+    }
+}
+
+test "settlements: archive faults override exit zero, cancellation is muted and a launch failure keeps fd_headroom" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    var bad = exitedResult("bg-3-1-1", 0, null, 0);
+    bad.log_incomplete = true;
+    bad.archive_error = .open;
+    var failed = cancelledResult("bg-3-1-3");
+    failed.status = .spawn_failed;
+    failed.cause = "fd_headroom";
+    failed.headroom = .{ .limit = 120, .use = 80, .need = 10 };
+    for ([_]m.BackgroundResult{ bad, cancelledResult("bg-3-1-2"), failed }) |res|
+        try projection.update(&view, .{ .background_result = res });
+    const w = try testWindow(a, 128, 24);
+    const rows = try chatRows(a, &view, w);
+    const pal = view.palette();
+    for ([_]v.Color{ pal.@"error", pal.muted, pal.@"error" }, 0..) |color, i| try t.expectEqual(color, w.readCell(0, @intCast(i * 3)).?.style.fg);
+    try t.expect(mem.find(u8, rows[1], "archive I/O failure: open (incomplete)") != null and mem.find(u8, rows[6], "Background(bg-3-1-3)") != null);
+    view.ui.chat.fold = .expanded;
+    const expanded = try chatRows(a, &view, w);
+    try t.expect(rowOf(expanded, "fd_headroom") != null and rowOf(expanded, "limit=120, use=80, need=10, reserve=64") != null);
+}
+
+test "replay hydrates only the latest sixteen settlements and never looks past a four KiB tail" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .session_dir = tmp.dir };
+    var history: [18]*const m.EventNode = undefined;
+    const data = "outside\n" ++ @as([4096]u8, @splat(' ')) ++ "\ninside\n";
+    for (&history, 1..) |*dst, i| {
+        const id = try a.print("bg-{d}-1-1", .{i});
+        var r = cancelledResult(id);
+        r.archive = try writeBgArchive(a, tmp.dir, id, data);
+        r.saved_bytes = data.len;
+        r.observed_bytes = data.len;
+        const node = try a.create(m.EventNode);
+        node.* = .{ .id = @fromBackingInt(@intCast(i)), .parent_id = @fromBackingInt(@intCast(i - 1)), .kind = .{ .background_result = r } };
+        dst.* = node;
+    }
+    try projection.replay(&view, &history);
+    try t.expectEqual(18, view.blocks.items.len);
+    for (view.blocks.items, 0..) |*b, i| try t.expectEqualStrings(if (i < 2) "" else "inside", b.preview.items);
+}
+
+test "background list aligns slot, ID, state, origin and elapsed time without losing archive or recent results" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const rows = [_]rt.BgAnswer.Row{
+        .{ .slot = 2, .id = try m.task.Id.parse("bg-2-1-1"), .state = .running, .origin = @fromBackingInt(2), .elapsed_ms = 72000, .progress = .{ .saved_bytes = 7, .observed_bytes = 7 }, .archive = "kept" },
+        .{ .slot = 105, .id = try m.task.Id.parse("bg-123-1-2"), .state = .ready, .origin = @fromBackingInt(105), .elapsed_ms = 8000, .progress = .{} },
+        .{ .slot = 106, .id = try m.task.Id.parse("bg-123-1-3"), .state = .unknown, .elapsed_ms = 123000 },
+    };
+    var recent: [16]m.BackgroundResult = undefined;
+    for (&recent, 1..) |*r, i| r.* = cancelledResult(try a.print("bg-1-1-{d}", .{i}));
+    const text = try @import("notices.zig").bgAnswer(a, .en, .{ .list = .{ .branch = "main", .max_tasks = 8, .total = 3, .running = 1, .rows = &rows, .recent = &recent } });
+    var lines = mem.splitScalar(u8, text, '\n');
+    try t.expect(mem.find(u8, lines.next().?, "bg 3 tasks · main · background.max_tasks=8 · running: 1") != null);
+    const one = lines.next().?;
+    const two = lines.next().?;
+    for ([_][]const u8{ "bg-", "origin #", "saved" }) |key| try t.expectEqual(mem.find(u8, one, key).?, mem.find(u8, two, key).?);
+    try t.expect(mem.find(u8, one, "1m12s  saved 7/7 B · kept") != null and mem.find(u8, two, "8s  saved 0/0 B") != null);
+    const lost = lines.next().?;
+    try t.expect(mem.find(u8, lost, "slot 106") != null and mem.find(u8, lost, "unknown") != null and mem.find(u8, lost, "2m03s") == null);
+    try t.expectEqual(16, mem.count(u8, text, "cancelled"));
+}
+
+test "clipped settlement preview selection stops before the ellipsis for ASCII and wide graphemes" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "abcdef\nabcd界f\nfit\n";
+    const path = try writeBgArchive(a, tmp.dir, "bg-4-1-1", data);
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low", .session_dir = tmp.dir };
+    try projection.update(&ui, .{ .background_result = exitedResult("bg-4-1-1", 0, path, data.len) });
+    const c = ui.cellCtx(&ui.ui.chat, a, 0);
+    for ([_]struct { u16, usize, []const u8 }{ .{ 10, 2, "abcd" }, .{ 11, 3, "abcd" }, .{ 10, 4, "fit" } }) |case| {
+        const sel = (try cells.selectable(&ui.blocks.items[0], c, case[0], case[1])).?;
+        var out: Bytes = .empty;
+        var it = sel.glyphs();
+        while (it.next()) |g| try out.appendSlice(a, g.text);
+        try t.expectEqualStrings(case[2], out.items);
     }
 }

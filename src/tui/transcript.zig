@@ -338,7 +338,7 @@ fn moveTo(s: *View, vp: *Viewport, offset: usize, bottom: usize) void {
     vp.anchor.?.serial = b.serial;
 }
 
-/// Open or close a group of the last measured rows in place: the one `serial`
+/// Open or close a group or background result in place: the one `serial`
 /// heads, else the focused one, else the last on screen. False without one.
 pub fn toggleGroup(s: *View, vp: *Viewport, serial: ?usize) bool {
     if (!ready(s, vp)) return false;
@@ -346,8 +346,8 @@ pub fn toggleGroup(s: *View, vp: *Viewport, serial: ?usize) bool {
     const blocks = s.blocks.items;
     var found: ?usize = null;
     for (blocks, 0..) |*b, i| {
-        if (b.group.role != .head) continue;
-        const last = &blocks[i + b.group.len - 1];
+        if (b.group.role != .head and b.bg == null) continue;
+        const last = if (b.bg != null) b else &blocks[i + b.group.len - 1];
         if (b.first_row >= p.top + p.height or last.first_row + last.published.height <= p.top) continue;
         if (b.serial == serial orelse vp.focus) {
             found = i;

@@ -6,12 +6,11 @@ const kit = @import("../ui.zig");
 const projection = @import("../projection.zig");
 const task_view = @import("../tasks_view.zig");
 const View = @import("../view.zig");
-const cells = @import("../cells.zig");
+const Hit = @import("../hit.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 const Progress = @import("progress.zig");
 const lines = Progress.lines;
-const Action = Progress.Action;
 
 fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
     const screen = try a.create(v.Screen);
@@ -41,19 +40,34 @@ fn screenRows(a: A, w: v.Window) ![]const []const u8 {
     return rows;
 }
 
+fn hasText(rows: []const []const u8, needle: []const u8) bool {
+    for (rows) |r| if (mem.find(u8, r, needle) != null) return true;
+    return false;
+}
+
+fn press(p: *Progress, ui: *View, keys: []const u21) !Progress.Action {
+    var act: Progress.Action = .none;
+    for (keys) |code| act = try p.key(ui, .{ .codepoint = code });
+    return act;
+}
+
+fn paintAt(p: *Progress, a: A, w: v.Window, ui: *View, now: i64) ![]const []const u8 {
+    ui.palette().canvas(w);
+    try p.paint(a, w, ui, try lines(a, ui, now, p.show_done), now);
+    return screenRows(a, w);
+}
+
 const rt = @import("hanu_runtime");
 
 fn testTasks() [4]rt.TaskView {
     var tasks: [4]rt.TaskView = undefined;
-    const commands = [_][]const u8{ "update the docs", "zig build", "", "true" };
-    for (&tasks, commands, 0..) |*item, cmd, i| {
-        item.* = .{ .id = .{ .epoch = 4, .call = 1, .op = @intCast(i + 1) }, .state = .running, .timeout_s = 600, .start_ms = 1000 };
-        item.state = switch (i) {
-            0 => .staged,
-            1 => .running,
-            2 => .unknown,
-            else => .ready,
-        };
+    for (
+        &tasks,
+        [_][]const u8{ "update the docs", "zig build", "", "true" },
+        [_]@FieldType(rt.TaskView, "state"){ .staged, .running, .unknown, .ready },
+        0..,
+    ) |*item, cmd, state, i| {
+        item.* = .{ .id = .{ .epoch = 4, .call = 1, .op = @intCast(i + 1) }, .state = state, .timeout_s = 600, .start_ms = 1000 };
         item.preview(cmd);
     }
     return tasks;
@@ -85,130 +99,99 @@ fn testView(a: A) !View {
     return ui;
 }
 
-test "progress: running first, then waiting and failed; finished lines fold into one done row" {
+test "Progress separates main from stable priority groups and folds only successful settlements" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var ui = try testView(a);
-    const all = try lines(a, &ui, 110_000);
-    var ids: [8][]const u8 = undefined;
-    for (all.list, 0..) |line, i| ids[i] = line.id;
-    try t.expectEqual(5, all.list.len);
-    for ([_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" }, ids[0..5]) |want, got| try t.expectEqualStrings(want, got);
-    try t.expectEqual(3, all.done); // one ready slot and two clean results
-    try t.expectEqual(kit.Line.failed, all.list[4].state);
-    try t.expectEqualStrings("exit 1", all.list[4].word);
-
-    const w = try testWindow(a, 100, 14);
     var p: Progress = .{};
-    try p.paint(a, w, &ui, all, 110_000);
-    const rows = try screenRows(a, w);
+    const all = try lines(a, &ui, 110_000, false);
+    const want = [_][]const u8{ "main", "bg-4-1-3", "bg-4-1-2", "bg-4-1-1", "bg-4-1-4", "bg-3-1-2" };
+    try t.expectEqual(want.len, all.list.len);
+    for (all.list, want) |line, id| try t.expectEqualStrings(id, line.id);
+    try t.expectEqual(2, all.done);
+    try t.expectEqualStrings("exit 1", all.list[5].word);
+    const w = try testWindow(a, 100, 22);
+    const rows = try paintAt(&p, a, w, &ui, 110_000);
+    const pal = ui.palette();
     try t.expect(mem.startsWith(u8, rows[0], "  Progress") and mem.endsWith(u8, rows[0], "$1.42"));
     try t.expectEqualStrings(kit.glyph.rule, w.readCell(0, 1).?.char.grapheme);
-    try t.expect(mem.startsWith(u8, rows[2], kit.glyph.select ++ " 1  " ++ kit.glyph.call ++ "  main      split the billing module"));
-    try t.expect(mem.endsWith(u8, rows[2], "1m50s"));
-    try t.expect(mem.startsWith(u8, rows[3], "  2  " ++ kit.glyph.call ++ "  bg-4-1-2  zig build"));
-    // A silent result has no archive row.
-    try t.expectEqualStrings("3 done", mem.trim(u8, rows[7], " "));
-    // Every row puts its title, cell and time in the same columns.
-    const title = column(rows[3], "zig build");
-    try t.expectEqual(title, column(rows[2], "split"));
-    try t.expectEqual(title, column(rows[4], "update the docs"));
-    try t.expectEqual(title, column(rows[7], "3 done"));
-    const cell = column(rows[4], "staged");
-    try t.expectEqual(cell, column(rows[5], "unknown"));
-    try t.expectEqual(cell, column(rows[6], "exit 1"));
-    try t.expectEqualStrings(kit.glyph.bar, w.readCell(@intCast(cell), 2).?.char.grapheme);
-    try t.expectEqual(ui.palette().focus, w.readCell(@intCast(cell), 2).?.style.fg);
-    try t.expectEqual(ui.palette().selection_bg, w.readCell(@intCast(cell), 2).?.style.bg);
-    try t.expectEqual(ui.palette().muted, w.readCell(@intCast(cell + 7), 2).?.style.fg);
-    // Times end at the right margin, two columns from the edge, with the
-    // footer's esc; the highlight spans the row up to the margin.
-    for ([_]usize{ 2, 6, 13 }) |y| try t.expectEqual(98, theme.width(rows[y]));
-    try t.expect(mem.endsWith(u8, rows[6], "  9s"));
-    try t.expectEqual(ui.palette().selection_bg, w.readCell(97, 2).?.style.bg);
-    try t.expect(!v.Color.eql(ui.palette().selection_bg, w.readCell(98, 2).?.style.bg));
-    try t.expectEqual(ui.palette().warning, w.readCell(5, 4).?.style.fg);
-    try t.expectEqual(ui.palette().@"error", w.readCell(5, 5).?.style.fg);
-    // Footer: key hints left, esc flush right.
-    try t.expect(mem.startsWith(u8, rows[13], "  Enter todos · o follow") and mem.endsWith(u8, rows[13], " Esc/q close"));
-    try t.expectEqualStrings("e", w.readCell(97, 13).?.char.grapheme);
-}
-
-test "progress keys: 1-9 jump, arrows select, enter opens one line at a time with its items" {
-    const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var ui = try testView(a);
-    const all = try lines(a, &ui, 110_000);
-    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
-    var p: Progress = .{};
-    try t.expectEqual(Action.none, p.key(.{ .codepoint = '3' }, &ids, null));
-    try t.expectEqual(2, p.selected);
-    _ = p.key(.{ .codepoint = '9' }, &ids, null);
-    try t.expectEqual(2, p.selected);
-    _ = p.key(.{ .codepoint = v.Key.down }, &ids, null);
-    _ = p.key(.{ .codepoint = v.Key.down }, &ids, null);
-    _ = p.key(.{ .codepoint = v.Key.down }, &ids, null);
-    try t.expectEqual(4, p.selected);
-    _ = p.key(.{ .codepoint = '1' }, &ids, null);
-    _ = p.key(.{ .codepoint = v.Key.up }, &ids, null);
-    try t.expectEqual(0, p.selected);
-    _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
-    try t.expect(p.open.?.is("main"));
-    const w = try testWindow(a, 100, 14);
-    try p.paint(a, w, &ui, all, 110_000);
-    const rows = try screenRows(a, w);
+    try t.expect(mem.startsWith(u8, rows[2], kit.glyph.select ++ " 1  " ++ kit.glyph.call ++ "  main") and mem.endsWith(u8, rows[2], "1m50s"));
+    try t.expect(mem.find(u8, rows[2], "1/3") != null and mem.count(u8, rows[2], kit.glyph.bar) == 12);
+    try t.expect(mem.find(u8, rows[6], "Background  2 done") != null and mem.endsWith(u8, rows[6], "d show done"));
     const title = column(rows[2], "split");
-    try t.expectEqualStrings(kit.glyph.ok ++ " read the old exporter", mem.trim(u8, rows[3], " ")[0 .. kit.glyph.ok.len + 22]);
-    try t.expect(mem.endsWith(u8, rows[3], "50s"));
-    try t.expect(mem.find(u8, rows[4], kit.glyph.task ++ " write exporter tests") != null and mem.endsWith(u8, rows[4], "now        1m00s"));
-    try t.expectEqualStrings(kit.glyph.pending ++ " implement", mem.trim(u8, rows[5], " "));
-    try t.expectEqual(title, column(rows[5], "implement"));
-    try t.expectEqual(theme.width(rows[2]), theme.width(rows[4]));
-    try t.expectEqual(column(rows[4], "now"), column(rows[6], "running"));
-    try t.expectEqual(ui.palette().muted, w.readCell(@intCast(title), 3).?.style.fg);
-    try t.expect(w.readCell(@intCast(title), 4).?.style.bold);
-    try t.expect(mem.find(u8, rows[6], "bg-4-1-2") != null);
-    try t.expect(mem.find(u8, rows[13], "Jump to 1 2 3 4 5 ") != null);
-    // A background task has no todo list.
-    _ = p.key(.{ .codepoint = '2' }, &ids, null);
-    const task_win = try testWindow(a, 100, 14);
-    try p.paint(a, task_win, &ui, all, 110_000);
-    try t.expect(mem.find(u8, (try screenRows(a, task_win))[13], "Enter") == null);
-    // Opening another line closes the first.
-    _ = p.key(.{ .codepoint = '2' }, &ids, null);
-    _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
-    try t.expect(p.open.?.is("bg-4-1-2"));
-    _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
-    try t.expectEqual(null, p.open);
-    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, &ids, null));
+    try t.expectEqual(title, column(rows[8], "zig build"));
+    try t.expectEqual(title, column(rows[9], "update the docs"));
+    const cell = column(rows[9], "staged");
+    try t.expectEqual(cell, column(rows[7], "unknown"));
+    try t.expectEqual(cell, column(rows[11], "exit 1"));
+    try t.expectEqualStrings(kit.glyph.bar, w.readCell(@intCast(cell), 2).?.char.grapheme);
+    try t.expectEqual(pal.selection_bg, w.readCell(@intCast(cell), 2).?.style.bg);
+    for ([_]struct { u16, u16, v.Color }{
+        .{ @intCast(cell), 2, pal.focus },
+        .{ @intCast(cell + 11), 2, pal.border },
+        .{ 5, 9, pal.subtle },
+        .{ 5, 7, pal.@"error" },
+    }) |c| try t.expectEqual(c[2], w.readCell(c[0], c[1]).?.style.fg);
+    for ([_]usize{ 2, 11, 21 }) |y| try t.expectEqual(98, theme.width(rows[y]));
+    try t.expect(mem.endsWith(u8, rows[11], "  9s"));
+    try t.expectEqualStrings("  Output  main", rows[14]);
+    try t.expectEqualStrings("● running", rows[15]);
+    try t.expect(mem.find(u8, rows[21], "d show done") == null);
+    try t.expect(mem.startsWith(u8, rows[21], "  Enter todos · o follow") and mem.endsWith(u8, rows[21], " Esc/q close"));
+    _ = try press(&p, &ui, &.{'d'});
+    try t.expect(p.show_done);
+    const expanded = try lines(a, &ui, 110_000, p.show_done);
+    try t.expectEqual(8, expanded.list.len);
+    for ([_][]const u8{ "bg-3-1-1", "bg-3-1-3" }, expanded.list[6..8]) |id, line| try t.expectEqualStrings(id, line.id);
+    _ = try press(&p, &ui, &.{'7'});
+    const id = try m.task.Id.parse("bg-3-1-1");
+    for ([_]u21{ v.Key.enter, 'p' }) |code| try t.expectEqualDeep(id, (try press(&p, &ui, &.{code})).pager);
+    _ = try press(&p, &ui, &.{'d'});
+    try t.expect(!p.show_done);
 }
 
-test "progress follow keeps its line by ID when the task finishes and the list shifts" {
+test "Progress expands the plan by default, soft wraps child text and preserves the manual fold" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var ui = try testView(a);
-    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
+    try ui.todo.update(a, "- [x] read\n  - [>] write exporter tests for multiple accounts 整理测试结果\n- [ ] ship", 60_000);
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = '2' }, &ids, null);
-    _ = p.key(.{ .codepoint = 'o' }, &ids, null);
-    const w = try testWindow(a, 100, 12);
-    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
-    try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], "  bg-4-1-2  zig build"));
-    // The followed task settles and folds into `done`; another line takes its place in the list.
-    ui.window[1].state = .ready;
-    try p.paint(a, w, &ui, try lines(a, &ui, 111_000), 111_000);
-    try t.expect(mem.startsWith(u8, (try screenRows(a, w))[0], "  bg-4-1-2  zig build"));
+    const w = try testWindow(a, 56, 22);
+    const rows = try paintAt(&p, a, w, &ui, 110_000);
+    try t.expect(mem.find(u8, rows[3], "✓ read") != null and mem.endsWith(u8, rows[3], "50s"));
+    try t.expect(mem.find(u8, rows[4], "▸ write exporter") != null and mem.endsWith(u8, rows[4], "1m00s"));
+    try t.expectEqual(column(rows[3], "read") + 2, column(rows[4], "write"));
+    // Task words, not the wider progress bar, bound the plan on a narrow pane.
+    try t.expect(mem.find(u8, rows[4], "write exporter tests for") != null);
+    try t.expect(mem.find(u8, rows[5], "multiple accounts") != null);
+    try t.expectEqual(column(rows[4], "write"), column(rows[5], "multiple"));
+    try t.expect(w.readCell(@intCast(column(rows[5], "multiple")), 5).?.style.bold);
+    const text = try mem.join(a, "\n", rows[4..12]);
+    try t.expect(mem.find(u8, text, "结果") != null and mem.count(u8, text, " now ") == 1 and mem.find(u8, text, "○ ship") != null);
+    _ = try press(&p, &ui, &.{v.Key.enter});
+    try t.expect(ui.todo.collapsed);
+    p = .{}; // reopening does not change the user's choice
+    try p.render(a, w, &ui);
+    try t.expect(mem.find(u8, try rowText(a, w, 3), "Background") != null);
+    _ = try press(&p, &ui, &.{'3'});
+    try t.expectEqual(2, p.selected);
+    _ = try press(&p, &ui, &.{'1'});
+    try t.expect(ui.todo.collapsed);
+    _ = try press(&p, &ui, &.{v.Key.enter});
+    try t.expect(!ui.todo.collapsed);
+    _ = try press(&p, &ui, &.{v.Key.enter});
+    try ui.todo.update(a, "", 120_000);
+    try t.expect(!ui.todo.collapsed);
+    try t.expect(try press(&p, &ui, &.{v.Key.escape}) == .close);
 }
 
 test "progress follow paints a task archive's last rows, a carriage return redrawing its line" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var tmp = t.tmpDir(.{});
@@ -223,63 +206,49 @@ test "progress follow paints a task archive's last rows, a carriage return redra
     try log.appendSlice(a, "Compiling 1/9\rCompiling 9/9\n\n");
     try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = log.items });
     ui.window[1].progress = .{ .observed_bytes = log.items.len, .saved_bytes = log.items.len };
-    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = '2' }, &ids, null);
-    _ = p.key(.{ .codepoint = 'o' }, &ids, null);
-    const w = try testWindow(a, 60, 8);
-    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
-    const rows = try screenRows(a, w);
+    _ = try press(&p, &ui, &.{ '3', 'o' });
+    try p.refreshTail(&ui, 110_000);
+    try tmp.dir.deleteFile(t.io, name);
+    const rows = try paintAt(&p, a, try testWindow(a, 60, 8), &ui, 110_000);
     try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
-    try t.expectEqualStrings(kit.glyph.elbow ++ "  line 38", mem.trim(u8, rows[3], " "));
-    for ([_][]const u8{ "line 39", "Compiling 9/9" }, rows[4..6]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
-    try t.expectEqualStrings(try std.fmt.allocPrint(a, "saved {d}/{d} B", .{ log.items.len, log.items.len }), mem.trim(u8, rows[6], " "));
+    for ([_][]const u8{ kit.glyph.elbow ++ "  line 38", "line 39", "Compiling 9/9" }, rows[3..6]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
+    try t.expectEqualStrings(try a.print("saved {d}/{d} B", .{ log.items.len, log.items.len }), mem.trim(u8, rows[6], " "));
 }
 
 test "progress scrolls an expanded plan longer than the window to its last item" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var ui = try testView(a);
     var plan: std.ArrayList(u8) = .empty;
     for (0..20) |i| try plan.print(a, "- [{s}] step {d}\n", .{ if (i == 0) ">" else " ", i + 1 });
     try ui.todo.update(ui.a, plan.items, 60_000);
-    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = v.Key.enter }, &ids, null);
     const w = try testWindow(a, 80, 10);
-    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
-    for (0..3) |_| _ = p.key(.{ .codepoint = v.Key.page_down }, &ids, null);
-    try p.paint(a, w, &ui, try lines(a, &ui, 110_000), 110_000);
-    var found = false;
-    for (try screenRows(a, w)) |r| found = found or mem.find(u8, r, "step 20") != null;
-    try t.expect(found);
+    _ = try paintAt(&p, a, w, &ui, 110_000);
+    _ = try press(&p, &ui, &.{ v.Key.page_down, v.Key.page_down, v.Key.page_down });
+    try t.expect(hasText(try paintAt(&p, a, w, &ui, 110_000), "step 20"));
 }
 
-test "progress follow: o follows the selected line, [ ] move between lines, esc goes back" {
+test "progress follow: o follows the selected line, [ ] move between lines, shift keeps ID, esc goes back" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var ui = try testView(a);
     try projection.update(&ui, .{ .tool_call = .{ .call_id = "c1", .args = .{ .command = "zig build test --test-filter export" } } });
     try projection.update(&ui, .{ .tool_started = "c1" });
-    const all = try lines(a, &ui, 110_000);
-    const ids = [_][]const u8{ "main", "bg-4-1-2", "bg-4-1-1", "bg-4-1-3", "bg-3-1-2" };
     var p: Progress = .{};
-    _ = p.key(.{ .codepoint = 'o' }, &ids, null);
+    _ = try press(&p, &ui, &.{'o'});
     try t.expect(p.follow);
     const w = try testWindow(a, 100, 12);
     ui.ui.chat.home();
     ui.ui.transcript.home();
-    try p.paint(a, w, &ui, all, 110_000);
-    try t.expect(ui.current(&ui.ui.progress));
-    try t.expect(ui.ui.chat.anchor != null and ui.ui.transcript.anchor != null);
+    var rows = try paintAt(&p, a, w, &ui, 110_000);
+    try t.expect(ui.current(&ui.ui.progress) and ui.ui.chat.anchor != null and ui.ui.transcript.anchor != null);
     try t.expect(ui.ui.progress.anchor == null and ui.ui.progress.fold == .committed);
-    var rows = try screenRows(a, w);
-    // The header holds the line and its facts from the left margin; the keys
-    // sit in the footer like every other panel's, `q close` at the right margin.
     try t.expectEqualStrings("  main  split the billing module  1/3 · 1m50s", rows[0]);
     var found = false;
     for (rows[2..11], 2..) |r, y| {
@@ -288,23 +257,21 @@ test "progress follow: o follows the selected line, [ ] move between lines, esc 
         found = true;
     }
     try t.expect(found);
-    try t.expect(mem.startsWith(u8, rows[11], "  Esc back · [ prev · ] next · read-only · live"));
-    try t.expect(mem.endsWith(u8, rows[11], "q close"));
+    try t.expect(mem.startsWith(u8, rows[11], "  Esc back · [ prev · ] next · read-only · live") and mem.endsWith(u8, rows[11], "q close"));
     try t.expectEqualStrings("e", w.readCell(100 - kit.margin - 1, 11).?.char.grapheme);
-    _ = p.key(.{ .codepoint = ']' }, &ids, null);
-    try t.expectEqual(1, p.selected);
-    ui.palette().canvas(w);
-    try p.paint(a, w, &ui, all, 110_000);
-    rows = try screenRows(a, w);
-    try t.expect(mem.startsWith(u8, rows[0], "  bg-4-1-2  zig build"));
-    try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
+    _ = try press(&p, &ui, &.{ ']', ']' });
+    try t.expectEqual(2, p.selected);
+    rows = try paintAt(&p, a, w, &ui, 110_000);
+    try t.expect(mem.startsWith(u8, rows[0], "  bg-4-1-2  zig build") and mem.find(u8, rows[2], "Bash(zig build)") != null);
     try t.expectEqualStrings(kit.glyph.elbow ++ "  running", mem.trim(u8, rows[3], " "));
-    _ = p.key(.{ .codepoint = '[' }, &ids, null);
-    _ = p.key(.{ .codepoint = '[' }, &ids, null);
-    try t.expectEqual(4, p.selected);
-    try t.expectEqual(Action.none, p.key(.{ .codepoint = v.Key.escape }, &ids, null));
-    try t.expect(!p.follow);
-    try t.expectEqual(Action.close, p.key(.{ .codepoint = v.Key.escape }, &ids, null));
+    // When the followed task moves to ready and the list shifts, follow stays on the same ID.
+    ui.window[1].state = .ready;
+    rows = try paintAt(&p, a, w, &ui, 111_000);
+    try t.expect(mem.startsWith(u8, rows[0], "  bg-4-1-2  zig build") and p.selected == 3);
+    _ = try press(&p, &ui, &.{ '[', '[', '[', '[' });
+    try t.expectEqual(5, p.selected);
+    try t.expect(try press(&p, &ui, &.{v.Key.escape}) == .none and !p.follow);
+    try t.expect(try press(&p, &ui, &.{v.Key.escape}) == .close);
 }
 
 fn manyTasks(rows: []rt.TaskView) void {
@@ -314,22 +281,9 @@ fn manyTasks(rows: []rt.TaskView) void {
     }
 }
 
-/// The ids of the lines now, as the overlay hands them to `key`.
-fn lineIds(a: A, ui: *const View) ![]const []const u8 {
-    const all = try lines(a, ui, 1000);
-    const ids = try a.alloc([]const u8, all.list.len);
-    for (all.list, ids) |line, *id| id.* = line.id;
-    return ids;
-}
-
-fn press(p: *Progress, a: A, ui: *View, code: u21) !void {
-    _ = p.key(.{ .codepoint = code }, try lineIds(a, ui), ui.window_next);
-    ui.task_cursor = p.cursor;
-}
-
 test "progress pages past 100 tasks and keeps its selection by full ID while output, cancellation, settlement and slot reuse change the window" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var rows: [150]rt.TaskView = undefined;
@@ -338,30 +292,26 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     try task_view.setTasks(&ui, .{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
     const w = try testWindow(a, 80, 24);
     var p: Progress = .{};
-    try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
-    const footer = (try screenRows(a, w))[23];
-    try t.expect(mem.startsWith(u8, footer, "  o follow · PgDn next 100"));
-    try t.expect(mem.endsWith(u8, footer, " Esc/q close"));
+    const footer = (try paintAt(&p, a, w, &ui, 1000))[23];
+    try t.expect(mem.startsWith(u8, footer, "  o follow · PgDn next 100") and mem.endsWith(u8, footer, " Esc/q close"));
     try t.expectEqual(w.width - kit.margin, theme.width(footer));
     // PgDn to the end of the window, then once more for the next 100.
     while (!p.at_end) {
-        try press(&p, a, &ui, v.Key.page_down);
-        try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
+        _ = try press(&p, &ui, &.{v.Key.page_down});
+        _ = try paintAt(&p, a, w, &ui, 1000);
     }
-    try press(&p, a, &ui, v.Key.page_down);
+    _ = try press(&p, &ui, &.{v.Key.page_down});
     try t.expectEqual(100, ui.task_cursor);
     try task_view.setTasks(&ui, .{ .cursor = 100, .rows = rows[100..150], .total = 150, .version = 1 });
-    try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
-    const back = (try screenRows(a, w))[23];
-    try t.expect(mem.find(u8, back, "PgUp back 100") != null);
-    try t.expectEqual(w.width - kit.margin, theme.width(back));
-    // Running tasks list before an idle main line.
-    try t.expectEqualStrings(try rows[100].id.text(a), (try lines(a, &ui, 1000)).list[0].id);
-    try t.expect(p.current.?.is(try rows[100].id.text(a)));
-    for (0..19) |_| try press(&p, a, &ui, v.Key.down);
+    const back = (try paintAt(&p, a, w, &ui, 1000))[23];
+    try t.expect(mem.find(u8, back, "PgUp back 100") != null and theme.width(back) == w.width - kit.margin);
+    // Main anchors each page, even while idle.
+    try t.expectEqualStrings(try rows[100].id.text(a), (try lines(a, &ui, 1000, false)).list[1].id);
+    try t.expectEqual(null, p.current);
+    for (0..20) |_| _ = try press(&p, &ui, &.{v.Key.down});
     const selected = rows[119].id;
     const name = try selected.text(a);
-    try t.expect(p.current.?.is(name));
+    try t.expectEqualDeep(selected, p.current.?);
     // Output changes, a task before it is cancelled and another settles.
     rows[119].progress.?.observed_bytes += 4096;
     rows[105].state = .cancel_requested;
@@ -369,18 +319,18 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     @memcpy(window[0..10], rows[100..110]);
     @memcpy(window[10..], rows[111..150]);
     try task_view.setTasks(&ui, .{ .cursor = 100, .rows = &window, .total = 149, .version = 2 });
-    try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
-    try t.expect(p.current.?.is(name));
-    try t.expectEqualStrings(name, (try lines(a, &ui, 1000)).list[p.selected].id);
+    _ = try paintAt(&p, a, w, &ui, 1000);
+    try t.expectEqualDeep(selected, p.current.?);
+    try t.expectEqualStrings(name, (try lines(a, &ui, 1000, false)).list[p.selected].id);
     // Follow it; its slot settles and a new task takes the slot: the
     // follow view stays on the settled ID with its own facts.
-    _ = p.key(.{ .codepoint = 'o' }, try lineIds(a, &ui), ui.window_next);
+    _ = try press(&p, &ui, &.{'o'});
     window[18] = rows[119];
     window[18].id = .{ .epoch = 5, .call = 9, .op = 1 };
     window[18].progress = .{};
     try task_view.setTasks(&ui, .{ .cursor = 100, .rows = &window, .total = 149, .version = 3 });
     try projection.update(&ui, .{ .background_result = .{
-        .id = try selected.text(a),
+        .id = name,
         .origin_head = @fromBackingInt(@intCast(1)),
         .branch_ref = "",
         .status = .cancelled,
@@ -393,23 +343,19 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
         .archive = null,
         .log_incomplete = true,
     } });
-    ui.palette().canvas(w);
-    try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
-    const shot = try screenRows(a, w);
-    try t.expect(mem.startsWith(u8, shot[0], try a.print("  {s}  make", .{try selected.text(a)})));
-    var facts = false;
-    for (shot) |r| facts = facts or mem.find(u8, r, "saved 119/8000 B · cut archive_total at byte 119 (incomplete)") != null;
-    try t.expect(facts);
+    const shot = try paintAt(&p, a, w, &ui, 1000);
+    try t.expect(mem.startsWith(u8, shot[0], try a.print("  {s}  make", .{name})));
+    try t.expect(hasText(shot, "saved 119/8000 B · cut archive_total at byte 119 (incomplete)"));
     // Back in the list and to the first window.
-    _ = p.key(.{ .codepoint = v.Key.escape }, try lineIds(a, &ui), ui.window_next);
+    _ = try press(&p, &ui, &.{v.Key.escape});
     p.list.top = 0;
-    try press(&p, a, &ui, v.Key.page_up);
+    _ = try press(&p, &ui, &.{v.Key.page_up});
     try t.expectEqual(0, ui.task_cursor);
 }
 
 test "progress shows each task's archive facts under its row, briefly on a narrow window" {
     const t = std.testing;
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var rows: [2]rt.TaskView = undefined;
@@ -424,12 +370,42 @@ test "progress shows each task's archive facts under its row, briefly on a narro
     }) |cols, want| {
         const w = try testWindow(a, cols, 10);
         var p: Progress = .{};
-        try p.paint(a, w, &ui, try lines(a, &ui, 1000), 1000);
-        const shot = try screenRows(a, w);
-        try t.expect(mem.find(u8, shot[2], try rows[0].id.text(a)) != null);
-        try t.expectEqualStrings(want[0], mem.trim(u8, shot[3], " "));
-        try t.expectEqualStrings(want[1], mem.trim(u8, shot[5], " "));
-        try t.expectEqual(column(shot[2], "make"), column(shot[3], want[0][0..4]));
-        try t.expectEqual(ui.palette().@"error", w.readCell(@intCast(column(shot[3], want[0][0..4])), 3).?.style.fg);
+        const shot = try paintAt(&p, a, w, &ui, 1000);
+        try t.expect(mem.find(u8, shot[4], try rows[0].id.text(a)) != null);
+        try t.expectEqualStrings(want[0], mem.trim(u8, shot[5], " "));
+        try t.expectEqualStrings(want[1], mem.trim(u8, shot[7], " "));
+        if (cols == 120) try t.expectEqual(column(shot[4], "make"), column(shot[5], want[0][0..4]));
+        try t.expectEqual(ui.palette().@"error", w.readCell(@intCast(column(shot[5], want[0][0..4])), 5).?.style.fg);
+    }
+}
+
+test "tiny heights: list and follow keep row 0 off the footer and leave blank footer cells unclickable" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var hits: Hit.Map = .{};
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    _ = try ui.block(.assistant, "hello", true);
+    for ([_]u16{ 1, 2, 3 }) |rows| {
+        const list_y: u16 = @intFromBool(rows >= 2);
+        for ([_]struct { follow: bool, pane: bool, want: []const u8 }{
+            .{ .follow = false, .pane = false, .want = "main" },
+            .{ .follow = true, .pane = false, .want = "hello" },
+            .{ .follow = true, .pane = true, .want = "idle" },
+        }) |case| {
+            const w = try testWindow(a, 60, rows);
+            hits = .{ .width = 60, .height = rows };
+            ui.ui.hits = &hits;
+            var p: Progress = .{ .follow = case.follow };
+            ui.ui.pane = if (case.pane) .{ .content = .{ .progress = p } } else null;
+            try (if (case.pane) &ui.ui.pane.?.content.progress else &p).render(a, w, &ui);
+            try t.expect(mem.find(u8, try rowText(a, w, list_y), case.want) != null);
+            if (rows == 3) try t.expect(mem.find(u8, try rowText(a, w, 2), case.want) == null);
+            if (rows == 3 and !case.follow) {
+                try t.expectEqual(.default, w.readCell(35, 2).?.style.bg);
+                try t.expect(hits.at(.{ .kind = .press, .button = .left, .col = 35, .row = 2 }) == null);
+            }
+        }
     }
 }

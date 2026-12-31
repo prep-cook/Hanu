@@ -21,11 +21,8 @@ const notices = @import("notices.zig");
 const tasks = @import("tasks_view.zig");
 
 fn findCall(s: *const View, id: []const u8) ?usize {
-    var i = s.calls.items.len;
-    while (i != 0) {
-        i -= 1;
-        if (mem.eql(u8, id, s.callAt(i).id)) return s.calls.items[i];
-    }
+    var it = mem.reverseIterator(s.calls.items);
+    while (it.next()) |i| if (mem.eql(u8, id, s.blocks.items[i].id)) return i;
     return null;
 }
 
@@ -241,19 +238,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             defer ar.deinit();
             _ = try s.block(.background, try notices.bgAnswer(ar.allocator(), s.lang, answer), false);
         },
-        .background_result => |result| {
-            try tasks.stopEnded(s, result);
-            var ar = std.heap.ArenaAllocator.init(s.a);
-            defer ar.deinit();
-            const i = try s.block(.background, try notices.background(ar.allocator(), s.lang, result), false);
-            const b = &s.blocks.items[i];
-            b.id = try s.a.dupe(u8, result.id);
-            if (result.archive) |path| b.archive = try s.a.dupe(u8, path);
-            b.bg = result.progress();
-            b.code = result.exit_code;
-            b.ms = result.duration_ms;
-            b.state = if (result.status == .exited and result.exit_code == 0) .ok else .failed;
-        },
+        .background_result => |result| try tasks.hydrate(s, try background(s, result)),
         .turn_incomplete => |turn| {
             try finishIncomplete(s, turn.text, turn.reasoning, turn.calls, turn.stop_reason);
             s.published_upto = s.blocks.items.len; // reported after its batch's commit
@@ -279,7 +264,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             if (mem.findScalar(u8, plain, ' ') != null or plain.ptr != text.ptr) {
                 try s.note(plain);
             } else {
-                const failed = try @import("turn_status.zig").substitute(s.a, s.words().failed_with, plain);
+                const failed = try Turn.substitute(s.a, s.words().failed_with, plain);
                 defer s.a.free(failed);
                 try s.note(failed);
             }
@@ -320,14 +305,12 @@ pub fn update(s: *View, e: rt.Report) !void {
                     if (b.issue()) |i| issues.getPtr(i).* += 1;
                 }
                 const words = &i18n.of(s.lang).turn;
-                if (st.done.msg) |msg| {
-                    if (m.task.pausedPrefix(msg)) |prefix| {
-                        const counts = prefix[m.task.paused_prefix.len .. prefix.len - m.task.paused_suffix.len];
-                        const paused = try Turn.substitute(s.a, words.paused, counts);
-                        defer s.a.free(paused);
-                        try s.done_msg.appendSlice(s.a, paused);
-                    }
-                }
+                if (st.done.msg) |msg| if (m.task.pausedPrefix(msg)) |prefix| {
+                    const counts = prefix[m.task.paused_prefix.len .. prefix.len - m.task.paused_suffix.len];
+                    const paused = try Turn.substitute(s.a, words.paused, counts);
+                    defer s.a.free(paused);
+                    try s.done_msg.appendSlice(s.a, paused);
+                };
                 for (std.enums.values(Issue)) |issue| {
                     const n = issues.get(issue);
                     if (n == 0) continue;
@@ -342,6 +325,7 @@ pub fn update(s: *View, e: rt.Report) !void {
                 }
                 try turnSummary(s);
             }
+            if (st != .working) s.todo.finish();
             s.retry_at = 0;
             const record = try proto.status(s.a, st);
             defer s.a.free(record);
@@ -491,6 +475,45 @@ fn illustrated(s: *View, text: []const u8, images: []const m.Image) !void {
     try b.doc.append(s.a, text[at..]);
 }
 
+/// The compact label and immutable diagnostic receipt share a single cell.
+fn background(s: *View, result: m.BackgroundResult) !*Block {
+    try tasks.stopEnded(s, result);
+    var ar = std.heap.ArenaAllocator.init(s.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const b = &s.blocks.items[try s.block(.background, try notices.background(a, s.lang, result), false)];
+    b.id = try s.a.dupe(u8, result.id);
+    if (m.task.Id.parse(result.id) catch null) |id| {
+        if (tasks.taskTitle(s, id)) |title| b.cmd = try s.a.dupe(u8, try @import("render_text.zig").single(a, title));
+    }
+    b.description = try s.a.dupe(u8, try notices.resultLabel(a, s.lang, result));
+    if (result.archive) |path| b.archive = try s.a.dupe(u8, path);
+    const p = result.progress();
+    b.bg = p;
+    b.code = result.exit_code;
+    b.ms = result.duration_ms;
+    b.state = switch (result.status) {
+        .cancelled => .cancelled,
+        .exited => if (result.exit_code == 0 and !tasks.damaged(p)) .ok else .failed,
+        else => .failed,
+    };
+    return b;
+}
+
+/// History construction never opens a file per node. Only the last sixteen
+/// settlements (including silent ones) can spend a 4 KiB read at startup.
+fn hydrateRecent(s: *View) !void {
+    if (s.session_dir == null) return;
+    var left: usize = 16;
+    var it = mem.reverseIterator(s.blocks.items);
+    while (it.nextPtr()) |b| {
+        if (b.bg == null) continue;
+        try tasks.hydrate(s, b);
+        left -= 1;
+        if (left == 0) break;
+    }
+}
+
 fn turnSummary(s: *View) !void {
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
@@ -506,15 +529,15 @@ fn turnSummary(s: *View) !void {
         try s.turn.tokens(a, words),
     });
     const calls = s.calls.items.len -| s.turn_start;
-    if (calls != 0) {
-        const label = if (calls == 1) words.call else words.calls;
-        try text.print(a, " · {s}", .{try Turn.counted(a, label, calls)});
-    }
-    if (s.bg_count != 0) {
-        const tasks_left = if (s.bg_count == 1) words.task else words.tasks;
-        try text.print(a, " · {s}", .{try Turn.counted(a, tasks_left, s.bg_count)});
-    }
+    if (calls != 0) try text.print(a, kit.glyph.sep ++ "{s}", .{try Turn.counted(a, if (calls == 1) words.call else words.calls, calls)});
+    if (s.bg_count != 0) try text.print(a, kit.glyph.sep ++ "{s}", .{try Turn.counted(a, if (s.bg_count == 1) words.task else words.tasks, s.bg_count)});
     if (s.done_msg.items.len != 0) try text.print(a, " · {s}", .{s.done_msg.items});
+    if (s.todo.active()) {
+        const done = s.todo.done();
+        const total = s.todo.items.items.len;
+        try text.print(a, kit.glyph.sep ++ "{s} {d}/{d}", .{ words.plan, done, total });
+        if (done == total) try text.appendSlice(a, " " ++ kit.glyph.ok);
+    }
     _ = try s.block(.summary, text.items, false);
 }
 
@@ -658,7 +681,7 @@ pub fn restore(s: *View, r: *rt) !void {
         for (s.notices) |n| try s.logLine(n);
         s.notices = &.{};
     } else {
-        const line = try std.fmt.allocPrint(s.a, "{s} {s} · #{d}", .{ s.words().branch, pos.branch, @backingInt(pos.head) });
+        const line = try s.a.print("{s} {s}" ++ kit.glyph.sep ++ "#{d}", .{ s.words().branch, pos.branch, @backingInt(pos.head) });
         defer s.a.free(line);
         _ = try s.block(.divider, line, false);
     }
@@ -667,6 +690,7 @@ pub fn restore(s: *View, r: *rt) !void {
     s.wire = "offline";
     s.seq = 0;
     s.owner = r;
+    s.can_task = r.opts.canTask();
     var ar = std.heap.ArenaAllocator.init(s.a);
     defer ar.deinit();
     const a = ar.allocator();
@@ -688,6 +712,7 @@ pub fn restore(s: *View, r: *rt) !void {
             s.turn_start = s.calls.items.len;
         }
     }
+    try hydrateRecent(s);
     try syncState(s, r);
     const effects = try r.effects(a);
     const intents = effects.intents;
@@ -717,21 +742,17 @@ fn sealLast(s: *View) void {
 
 pub fn feedbackAckMessage(a: A, lang: m.Language, ack: rt.FeedbackAck) ![]const u8 {
     const words = &i18n.of(lang).feedback;
-    if (ack.saved) {
-        if (ack.deduplicated) return a.dupe(u8, words.deduplicated);
-        if (ack.binding == .pending) return a.dupe(u8, words.saved_pending);
-        return a.dupe(u8, words.saved);
-    }
+    if (ack.saved) return a.dupe(u8, if (ack.deduplicated) words.deduplicated else if (ack.binding == .pending) words.saved_pending else words.saved);
     const err_name = ack.@"error" orelse "WriteFailed";
-    if (mem.eql(u8, err_name, "FeedbackQueueFull") or mem.eql(u8, err_name, "QueueFull"))
-        return a.dupe(u8, words.queue_full);
-    if (mem.eql(u8, err_name, "RsiDisabled")) return a.dupe(u8, words.disabled);
-    if (mem.eql(u8, err_name, "FeedbackUnavailable") or mem.eql(u8, err_name, "FeedbackWriterUnavailable"))
-        return a.dupe(u8, words.unavailable);
-    if (mem.eql(u8, err_name, "NoteTooLarge"))
-        return a.dupe(u8, words.note_too_long);
-    if (mem.eql(u8, err_name, "InvalidNote"))
-        return a.dupe(u8, words.note_invalid);
+    for ([_][2][]const u8{
+        .{ "FeedbackQueueFull", words.queue_full },
+        .{ "QueueFull", words.queue_full },
+        .{ "RsiDisabled", words.disabled },
+        .{ "FeedbackUnavailable", words.unavailable },
+        .{ "FeedbackWriterUnavailable", words.unavailable },
+        .{ "NoteTooLarge", words.note_too_long },
+        .{ "InvalidNote", words.note_invalid },
+    }) |entry| if (mem.eql(u8, err_name, entry[0])) return a.dupe(u8, entry[1]);
     return Turn.substitute(a, words.failed, err_name);
 }
 
@@ -752,12 +773,13 @@ pub fn replay(s: *View, nodes: []const *const m.EventNode) !void {
         try s.io.checkCancel();
         try restoreNode(s, ar.allocator(), node.kind);
     };
+    try hydrateRecent(s);
 }
 
 pub fn restoreNode(s: *View, a: A, kind: m.NodeKind) !void {
     switch (kind) {
         .bash_handover, .session_init => {},
-        .background_result => |result| try update(s, .{ .background_result = result }),
+        .background_result => |result| _ = try background(s, result),
         .user_message => |u| if (u.shell) |tool| {
             try update(s, .{ .user_command = .{ .call_id = tool.call_id, .args = .{ .command = tool.command, .timeout_s = 86400 } } });
             s.blocks.items[s.blocks.items.len - 1].typed = .sent;

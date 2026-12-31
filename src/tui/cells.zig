@@ -79,7 +79,7 @@ pub const Block = struct {
     /// The command under a described title, filled when first shown.
     cmd_doc: Doc = .{},
     group: Group = .{},
-    /// The reader opened the group this call heads, in fullscreen chat.
+    /// The reader opened this group or settlement in fullscreen chat.
     opened: bool = false,
     /// Ends its group: the turn that ran it has ended.
     sealed: bool = false,
@@ -409,7 +409,7 @@ pub fn selectBody(d: *const Doc, p: Body, row_: usize, width: u16) ?Selection.Ro
 pub fn action(c: Ctx, w: v.Window, y: u16, x: u16, hint: Hint) u16 {
     const words = i18n.of(c.lang);
     const key: []const u8, const cp: u21 = switch (hint) {
-        .group => |head| .{ if (head.group.expanded) words.activity.collapse else words.activity.expand, 'o' },
+        .group => |head| .{ if (head.opened) words.activity.collapse else words.activity.expand, 'o' },
         .fold => if (c.full) .{ words.activity.transcript, 'f' } else .{ words.activity.expand, 'o' },
         .logs => .{ words.viewer.logs, 'p' },
         .thinking => .{ words.chat.show, 't' },
@@ -433,15 +433,19 @@ pub fn expand(c: Ctx, n: usize, earlier: bool, size: []const u8) !Label {
 
 fn incomplete(c: Ctx, reason: m.StopReason) []const u8 {
     const words = &i18n.of(c.lang).chat;
-    if (reason == .cancelled) return words.answer_interrupted;
-    return if (reason == .stream_dropped_after_tool) words.stream_cut else words.incomplete;
+    return switch (reason) {
+        .cancelled => words.answer_interrupted,
+        .stream_dropped_after_tool => words.stream_cut,
+        else => words.incomplete,
+    };
 }
 
 /// Column where a cell's document starts. Glyphs sit at column 0 (or the
 /// elbow at 2), so text lines up across cells.
 fn indent(b: *const Block) u16 {
     return switch (b.kind) {
-        .user, .assistant, .effects, .background, .divider, .exported => 2,
+        .user, .assistant, .effects, .divider, .exported => 2,
+        .background => if (b.bg != null) body_x else 2,
         .summary => if (b.files == null) 0 else 2,
         .interruption, .bash, .stop => body_x,
         .thought => 4,
@@ -473,6 +477,10 @@ pub fn anchorMetrics(b: *const Block, c: Ctx) Metrics {
     return switch (b.kind) {
         .header => .{ .header = headerRows(b.width) },
         .bash => .{ .header = 1 },
+        .background => if (b.bg != null) .{
+            .header = 2 + b.logical_lines,
+            .lines = if (c.fold == .expanded or (c.full and b.opened)) b.lines() else 0,
+        } else .{ .lines = b.lines() },
         .stop => .{ .header = 1, .trailer = 1 },
         .thought => .{ .header = 1, .lines = if (thoughtOpen(c)) b.lines() else 0 },
         .user => .{ .lines = b.lines(), .trailer = b.images.len },
@@ -532,6 +540,7 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
     switch (b.kind) {
         .bash => return Bash.paint(b, c, w, y, j),
         .stop => return Bash.paintStop(b, c, w, y, j),
+        .background => if (b.bg != null and j < 2 + b.logical_lines) return resultRow(b, c, w, y, j),
         .header => return paintHeader(c, w, y, j),
         .summary => if (b.files) |*f| return Diff.paint(f, c, w, y, indent(b), j),
         .thought => if (j == 0) return caption(c, w, y, b),
@@ -595,7 +604,7 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
             b.doc.paint(pal, out, y, row, .{ .fg = fg }, c.links);
         },
         .background => {
-            if (k == 0) _ = pal.write(w, y, 0, kit.glyph.task, .{ .fg = pal.muted });
+            if (k == 0 and b.bg == null) _ = pal.write(w, y, 0, kit.glyph.task, .{ .fg = pal.muted });
             b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links);
         },
         .interruption => {
@@ -623,6 +632,48 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
         },
         else => b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links),
     }
+}
+
+/// Settlement headers and cached output have fixed row counts. Only the
+/// expanded diagnostic document reflows. No archive access on this path.
+fn resultRow(b: *const Block, c: Ctx, w: v.Window, y: u16, j: usize) !void {
+    const pal = c.pal;
+    switch (j) {
+        0 => {
+            const dot = kit.mark(pal, switch (b.state) {
+                .ok => .done,
+                .cancelled => .cancelled,
+                else => .failed,
+            });
+            _ = pal.write(w, y, 0, dot.glyph, .{ .fg = dot.color });
+            const words = i18n.of(c.lang);
+            const hint = if (c.full and b.opened) words.activity.collapse else words.activity.expand;
+            const room = theme.width(hint) + 3;
+            const width = if (c.fold != .expanded and w.width >= room + 14) w.width - room else w.width;
+            const cut_title = try kit.cut(c.a, if (b.cmd.len == 0) b.id else b.cmd, width -| (4 + theme.width(words.chat.background)));
+            const title = try c.a.print("{s}({s})", .{ words.chat.background, cut_title });
+            const x = pal.write(theme.strip(w, 0, width), y, 2, title, .{ .fg = pal.text, .bold = true });
+            if (c.fold != .expanded) _ = action(c, w, y, x, if (c.full) .{ .group = b } else .fold);
+        },
+        1 => {
+            _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
+            const color = if (b.state == .failed) pal.@"error" else @import("tasks_view.zig").archiveColor(pal, b.bg.?);
+            const x = pal.write(w, y, body_x, b.description, .{ .fg = color });
+            if (b.archive != null) {
+                const id = m.task.Id.parse(b.id) catch return;
+                const hint = try c.a.print("/pager {s}", .{b.id});
+                if (w.width -| x >= theme.width(hint) + 2) _ = kit.dim(pal, w, y, x + 2, hint);
+                if (c.hits) |hits| hits.add(w, y, elbow_x, w.width, .{ .codepoint = 0 }, .command(.pager, id));
+            }
+        },
+        else => _ = kit.dim(pal, w, y, body_x, resultLine(b, j - 2)),
+    }
+}
+
+fn resultLine(b: *const Block, n: usize) []const u8 {
+    var lines = mem.splitScalar(u8, b.preview.items, '\n');
+    for (0..n) |_| _ = lines.next();
+    return lines.next().?;
 }
 
 fn paintImage(c: Ctx, w: v.Window, y: u16, image: m.Image, n: usize) !void {
@@ -703,6 +754,10 @@ pub fn sameText(b: *const Block, x: Place, y: Place) bool {
 /// The text a reader can select on row `j`, or null for chrome and labels.
 pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row {
     if (b.kind == .stop) return null;
+    if (b.bg != null and j >= 2 and j < 2 + b.logical_lines and width > body_x) {
+        const line = resultLine(b, j - 2);
+        return .{ .x = body_x, .limit = width - @intFromBool(theme.width(line) > width - body_x), .text = line };
+    }
     if (b.kind == .bash) return Bash.selectable(b, c, width, j);
     if (b.files) |*f| return Diff.selectable(f, c, width, indent(b), j);
     const mtr = anchorMetrics(b, c);
@@ -711,6 +766,5 @@ pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row
     var content = Selection.Row.fromDoc(&b.doc, row) orelse return null;
     content.x = if (b.kind == .divider) (width -| theme.width(content.text)) / 2 else indent(b);
     content.limit = width;
-    if (content.x >= content.limit) return null;
-    return content;
+    return if (content.x < content.limit) content else null;
 }

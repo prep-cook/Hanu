@@ -49,7 +49,7 @@ In inline mode, finished output stays in the terminal scrollback.
 | `Ctrl+P`, `/logs` | Bash logs (`Ctrl+P` opens a single log directly). `↑`/`↓` select, `Enter` opens, `c` shows the command, `f` filters failures, `/` filters |
 | In a log | `/` searches (lowercase ignores case), `Home`/`End` jump to the first or last 512 KiB, `b` returns to the list |
 | `/pager [bg-ID]` | Open a Bash log or a background task's output |
-| `Ctrl+T` | Progress: todo list and background tasks. `1`–`9` jump, `Enter` expands todos, `o` follows live |
+| `Ctrl+T` | Progress: todo list and background tasks (right pane beside fullscreen chat at 121+ columns; `Tab` switches focus). `1`–`9` jump, `Enter` expands todos or opens a task's pager, `p` opens the pager, `d` shows or hides done tasks, `x` cancels a running or staged task, `o` follows live |
 | `/context` | What the model sees, largest first. `r` file order, `Enter` open, `i` raw file, `y` copy |
 | `/compact [FOCUS]` | Ask the model to shorten its context |
 | `/copy`, `/copy code`, `/copy bash` | Copy the last answer, its code block or the last Bash output |
@@ -142,7 +142,7 @@ In fullscreen:
 |---|---|
 | Wheel, `PgUp`, `PgDn` | Scroll; on an empty draft `Home` goes to the start and `End` follows new output |
 | Click a command group | Open or close the group |
-| `Ctrl+O` | Open the full transcript if the reader pane is open. Otherwise toggle a visible command group |
+| `Ctrl+O` | Open the full transcript if the reader or Progress pane is open. Otherwise toggle a visible command group or background settlement card |
 | `Ctrl+F` | Find: `Enter` goes to a match, `n`/`N` next or previous, `Esc` returns. `Ctrl+T` there shows or hides thinking |
 | Click a key hint | Same as pressing the key |
 | Click a command in the `/` list | Complete it without running it |

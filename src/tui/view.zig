@@ -72,6 +72,7 @@ published_upto: usize = 0,
 head: ?m.NodeId = null,
 /// The runtime `restore` read, which delivers each turn's files to this view.
 owner: ?*rt = null,
+can_task: bool = false,
 /// The head whose files were appended last, so a turn shows them once.
 files_head: ?m.NodeId = null,
 /// Files delivered while their turn still works, shown once it has ended.
@@ -103,7 +104,7 @@ done_msg: Bytes = .empty,
 unknown_effects: usize = 0,
 unknown_bg: usize = 0,
 bg_count: usize = 0,
-/// The dock: the first rows of the window from the first slot.
+/// The dock: the highest priority rows of the first owner window.
 tasks: DockTasks = @splat(null),
 /// The rows Progress lists, copied from the runtime's borrowed window that
 /// starts at `window_cursor`; `window_next` is where the following one starts.
@@ -115,7 +116,7 @@ window_next: ?u32 = null,
 task_cursor: u32 = 0,
 task_version: u64 = 0,
 hidden_tasks: usize = 0,
-hidden_unknown: usize = 0,
+hidden_states: StateCounts = .initFill(0),
 retry_reason: Bytes = .empty,
 budget: m.Budget = .{},
 queued: usize = 0,
@@ -144,7 +145,7 @@ stopping: std.AutoHashMapUnmanaged(m.task.Id, void) = .empty,
 
 // The owner publishes invalidations under mutex. Only the TTY consumes them;
 // an unpublished /resume preview has its own private View until handoff.
-changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close: ?cells.Surface = null } = .{},
+changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close_pane: bool = false, close: ?cells.Surface = null } = .{},
 ui: struct {
     /// Borrowed only while painting the real window.
     hits: ?*@import("hit.zig").Map = null,
@@ -154,7 +155,10 @@ ui: struct {
     /// painted cells: the /resume preview's links stay readable after it closes.
     borrowed_links: ?*Doc.LinkPool = null,
     fullscreen: bool = false,
-    pane: ?struct { file: @import("panel/reader.zig"), chat_focused: bool = false } = null,
+    pane: ?struct {
+        content: union(enum) { reader: @import("panel/reader.zig"), progress: @import("panel/progress.zig") },
+        chat_focused: bool = false,
+    } = null,
     chat: Viewport = .{ .surface = .chat },
     transcript: Viewport = .{ .surface = .transcript },
     progress: Viewport = .{ .surface = .progress },
@@ -188,20 +192,28 @@ pub fn now(s: *const View) i64 {
     return Io.Clock.awake.now(s.io).toMilliseconds();
 }
 
+pub const StateCounts = std.enums.EnumArray(@FieldType(rt.TaskView, "state"), usize);
 pub const DockTasks = [4]?rt.TaskView;
 
 pub const Asked = @FieldType(rt.Command, "bg");
 
 pub fn closePane(s: *View) void {
-    if (s.ui.pane) |*p| p.file.deinit(s.a);
+    if (s.ui.pane) |*p| switch (p.content) {
+        .reader => |*file| file.deinit(s.a),
+        .progress => s.task_cursor = 0,
+    };
     s.ui.pane = null;
+}
+
+pub fn progressPane(s: *const View) bool {
+    return s.ui.pane != null and s.ui.pane.?.content == .progress;
 }
 
 pub const pane_min = 121;
 
 pub fn chatCols(s: *const View, cols: u16) u16 {
     if (s.ui.pane == null or cols < pane_min) return cols;
-    // Reserve the divider, a space and at least 56 columns for the file.
+    // Reserve the divider, a space and at least 56 columns for the pane.
     return @min(cols - 58, @as(u32, cols) * 55 / 100);
 }
 
@@ -239,6 +251,8 @@ pub fn clearHistory(s: *View) void {
     s.unknown_bg = 0;
     s.bg_count = 0;
     s.tasks = @splat(null);
+    s.hidden_tasks = 0;
+    s.hidden_states = .initFill(0);
     s.steering = .{};
     s.queued = 0;
     s.done_msg.clearRetainingCapacity();
@@ -487,6 +501,7 @@ pub fn forgetLayout(s: *View) void {
 pub fn syncUi(s: *View) !void {
     const changes = s.changes;
     s.changes = .{};
+    if (changes.close_pane) s.closePane();
     if (changes.reset) {
         s.ui.layout = null;
         s.ui.commit = .{};

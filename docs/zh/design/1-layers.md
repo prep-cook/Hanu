@@ -53,7 +53,7 @@ graph TB
 | L2 | 单一有界邮箱（`Mail`）、Epoch Fencing、内联 `reconcileTo()`、Steering 与后台任务 | 只有运行时派生 `ProgramStatus`，并同步通知观察者。 |
 | L3 | 配置、目录与 Skills 查询、装配、终端协议和两个前端 | 不直接发网络请求、启动工具或改写 `EventTree`。只有 `tui` 导入 `libvaxis`。 |
 
-L3 解析并保存用户在 `/model` 和 `/effort` 中的选择。这两个命令只在 TUI 中处理。TUI 只向运行时 owner 传递公开值，不导入 `config` 或 `hanu_store`。选择回调不向 TUI 返回配置原文、请求头或凭据。用户反馈（`/fb`）同样经由 `hanu_runtime` 的命令和快照完成，前端不直接访问存储层。
+L3 解析并保存用户在 `/model` 和 `/effort` 中的选择。这两个命令只在 TUI 中处理。TUI 只向运行时 owner 传递公开值，不导入 `config` 或 `hanu_store`。选择回调不向 TUI 返回配置原文、请求头或凭据。用户反馈（`/fb`）同样经由 `hanu_runtime` 的命令和快照完成，前端不直接访问存储层。计划与后台任务的展示只属于 TUI。进度面板仅按完整任务 ID 请求查看或取消；取消经现有后台命令队列交给运行时，不直接控制进程。结算预览通过 `hanu_runtime.openArchiveAt` 读取已保存的前缀，不改写模型回执。
 
 `zig build test-dag` 按 `hanu_exec` 的实际导入表编译 `src/exec/deny_*.zig`，并按各自的实际导入表编译 `src/tui/deny_store.zig` 与 `src/headless/deny_store.zig`，验证在禁止边界处导入 `hanu_store`、`config` 或通过相对路径导入模块外文件都会失败。集成测试由独立的 `roundtrip_test` 同时引入 `hanu_exec` 和 `hanu_store`。
 

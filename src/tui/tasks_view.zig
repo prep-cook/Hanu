@@ -1,4 +1,4 @@
-//! Copied task windows, cancellation receipts and the live archive dock.
+//! Copied task windows, cancellation receipts and verified archive tails.
 
 const std = @import("std");
 const v = @import("vaxis");
@@ -13,9 +13,10 @@ const A = std.mem.Allocator;
 const mem = std.mem;
 const View = @import("view.zig");
 const Asked = View.Asked;
+const TaskState = @FieldType(rt.TaskView, "state");
 
 /// Copy the runtime's borrowed rows: the window Progress asked for, and from
-/// the first slot also the dock's first rows and hidden counts.
+/// the first slot also the dock's highest-priority rows and hidden counts.
 pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
     if (tasks.cursor == s.task_cursor) {
         s.window_len = @min(tasks.rows.len, s.window.len);
@@ -27,19 +28,44 @@ pub fn setTasks(s: *View, tasks: rt.TaskViews) !void {
     if (tasks.cursor != 0) return;
     s.tasks = @splat(null);
     s.task_version = tasks.version;
-    const n = @min(tasks.rows.len, s.tasks.len);
+    // The owner window is in slot order. Stable priority buckets keep that
+    // order and, importantly, select before limiting the dock to four tasks.
+    var n: usize = 0;
+    s.hidden_states = .initFill(0);
+    for (0..4) |rank| for (tasks.rows) |task| {
+        if (priority(task.state) != rank) continue;
+        if (n < s.tasks.len) {
+            s.tasks[n] = task;
+            n += 1;
+            if (tasks.cursor != s.task_cursor) try remember(s, task);
+        } else s.hidden_states.getPtr(task.state).* += 1;
+    };
     s.hidden_tasks = tasks.total - n;
-    s.hidden_unknown = tasks.unknown;
-    for (tasks.rows[0..n], 0..) |task, i| {
-        s.tasks[i] = task;
-        if (task.state == .unknown) s.hidden_unknown -= 1;
-        try remember(s, task);
+    // Owner totals include slots beyond the bounded window.
+    if (tasks.total > tasks.rows.len) {
+        inline for (std.enums.values(TaskState)) |state| {
+            var count = @field(tasks, @tagName(state));
+            for (s.tasks) |entry| if (entry) |task| {
+                count -|= @intFromBool(task.state == state);
+            };
+            const hidden = s.hidden_states.getPtr(state);
+            hidden.* = @max(hidden.*, count);
+        }
     }
+}
+
+pub fn priority(state: TaskState) u8 {
+    return switch (state) {
+        .unknown => 0,
+        .running, .cancel_requested => 1,
+        .staged => 2,
+        .ready => 3,
+    };
 }
 
 /// Keep a task's command for after its slot settles, evicting the oldest.
 fn remember(s: *View, task: rt.TaskView) !void {
-    if (mem.sliceTo(&task.command, 0).len == 0 or taskTitle(s, task.id) != null) return;
+    if (task.state == .unknown or mem.sliceTo(&task.command, 0).len == 0 or taskTitle(s, task.id) != null) return;
     if (s.titles.items.len == 128) _ = s.titles.orderedRemove(0);
     try s.titles.append(s.a, .{ .id = task.id, .command = task.command });
 }
@@ -53,20 +79,22 @@ pub fn findTask(s: *const View, id: m.task.Id) ?rt.TaskView {
 
 /// A task's settled result cell, which replaces its live row for good.
 pub fn settled(s: *const View, id: m.task.Id) ?*const cells.Block {
-    var i = s.blocks.items.len;
-    while (i > 0) {
-        i -= 1;
-        const b = &s.blocks.items[i];
+    var it = mem.reverseIterator(s.blocks.items);
+    while (it.nextPtr()) |b| {
         if (b.kind != .background or b.bg == null) continue;
         if (std.meta.eql(m.task.Id.parse(b.id) catch continue, id)) return b;
     }
     return null;
 }
 
+pub fn damaged(p: m.task.Progress) bool {
+    return p.log_incomplete or p.cut != null or p.archive_error != null;
+}
+
 /// The dock and Progress need no archive column or row for a silent task.
 pub fn visibleArchive(progress: ?m.task.Progress) ?m.task.Progress {
     const p = progress orelse return null;
-    return if (p.observed_bytes != 0 or p.log_incomplete or p.cut != null or p.archive_error != null) p else null;
+    return if (p.observed_bytes != 0 or damaged(p)) p else null;
 }
 
 /// Narrow rows keep cuts and I/O failures ahead of byte counts.
@@ -81,6 +109,29 @@ pub fn archiveText(a: A, lang: m.Language, p: m.task.Progress, brief: bool) ![]c
         if (p.archive_error) |err| try w.print("{s}{s}: {t}", .{ if (p.cut != null) kit.glyph.sep else "", i18n.of(lang).chat.io_failure, err });
     }
     return text.written();
+}
+
+/// Try a short cut label before sacrificing counts or the incomplete flag.
+/// Both the cause and the independent I/O stage survive on tighter rows.
+pub fn faultText(a: A, lang: m.Language, p: m.task.Progress, room: u16) ![]const u8 {
+    const full = try archiveText(a, lang, p, false);
+    if (theme.width(full) <= room) return full;
+    const words = &i18n.of(lang).viewer;
+    // A long byte count alone must never hide the only evidence of loss.
+    if (p.cut == null and p.archive_error == null) return a.print("({s})", .{words.incomplete});
+    const brief = try archiveText(a, lang, p, true);
+    const counts = try a.print("{s} {d}/{d} B" ++ kit.glyph.sep, .{ words.saved, p.saved_bytes, p.observed_bytes });
+    const flag = if (p.log_incomplete) try a.print(" ({s})", .{words.incomplete}) else "";
+    if (p.cut) |cause| if (p.archive_error) |err| {
+        const compact = try a.print("{s}{s} {t}@{d}" ++ kit.glyph.sep ++ "{s}: {t}{s}", .{ counts, words.cut, cause, p.cut_offset.?, words.io_failure, err, flag });
+        if (theme.width(compact) <= room) return compact;
+    };
+    const used = theme.width(brief);
+    const counts_w = theme.width(counts);
+    const flag_w = theme.width(flag);
+    if (counts_w +| used <= room)
+        return a.print("{s}{s}{s}", .{ counts, brief, if (counts_w +| used +| flag_w <= room) flag else "" });
+    return if (used +| flag_w <= room) try a.print("{s}{s}", .{ brief, flag }) else brief;
 }
 
 /// Archive facts in muted, a cut or incomplete log in warning, an I/O failure in error.
@@ -174,7 +225,7 @@ pub fn taskTitle(s: *const View, id: m.task.Id) ?[]const u8 {
 
 /// The last output line of a running task, or "".
 pub fn taskTail(s: *const View, id: m.task.Id) []const u8 {
-    for (&s.ui.tails) |*t| if (t.id != null and std.meta.eql(t.id.?, id)) return mem.sliceTo(&t.line, 0);
+    for (&s.ui.tails) |*t| if (t.id) |tid| if (std.meta.eql(tid, id)) return mem.sliceTo(&t.line, 0);
     return "";
 }
 
@@ -186,7 +237,7 @@ pub fn refreshTails(s: *View, a: A, tick: i64) void {
             t.* = .{};
             continue;
         };
-        if (t.id != null and std.meta.eql(t.id.?, task.id) and tick - t.at < 1000) continue;
+        if (t.id) |tid| if (std.meta.eql(tid, task.id) and tick - t.at < 1000) continue;
         t.* = .{ .id = task.id, .at = tick };
         if (task.state != .running and task.state != .cancel_requested) continue;
         var buf: [4096]u8 = undefined;
@@ -198,7 +249,7 @@ pub fn refreshTails(s: *View, a: A, tick: i64) void {
 /// most once a second like the dock's last lines.
 pub fn followTask(s: *View, a: A, id: m.task.Id, tick: i64) ![]const u8 {
     const f = &s.ui.followed;
-    if (f.id != null and std.meta.eql(f.id.?, id) and tick - f.at < 1000) return f.raw.items;
+    if (f.id) |fid| if (std.meta.eql(fid, id) and tick - f.at < 1000) return f.raw.items;
     f.* = .{ .id = id, .raw = f.raw, .at = tick };
     try f.raw.ensureTotalCapacity(s.a, 16 * 1024);
     f.raw.items.len = readArchive(s, a, id, f.raw.allocatedSlice()[0 .. 16 * 1024]).len;
@@ -208,7 +259,6 @@ pub fn followTask(s: *View, a: A, id: m.task.Id, tick: i64) ![]const u8 {
 /// Read only the verified saved prefix by full ID. Reject links and non-files;
 /// a FIFO must never block the view mutex.
 fn readArchive(s: *const View, a: A, id: m.task.Id, buf: []u8) []const u8 {
-    const dir = s.session_dir orelse return "";
     var path: [128]u8 = undefined;
     const name: []const u8, const saved: u64 = if (settled(s, id)) |b|
         .{ b.archive orelse return "", b.bg.?.saved_bytes }
@@ -217,6 +267,12 @@ fn readArchive(s: *const View, a: A, id: m.task.Id, buf: []u8) []const u8 {
         if (!facts.hasArchive()) return "";
         break :blk .{ m.task.archivePath(&path, id.text(a) catch return "") catch return "", facts.saved_bytes };
     };
+    return readPrefix(s, name, saved, buf);
+}
+
+fn readPrefix(s: *const View, name: []const u8, saved: u64, buf: []u8) []const u8 {
+    const dir = s.session_dir orelse return "";
+    if (saved == 0) return "";
     const file = rt.openArchiveAt(s.io, dir, name) catch return "";
     defer file.close(s.io);
     const extent = @min(file.length(s.io) catch return "", saved);
@@ -224,15 +280,50 @@ fn readArchive(s: *const View, a: A, id: m.task.Id, buf: []u8) []const u8 {
     return buf[0 .. file.readPositionalAll(s.io, buf[0..n], extent - n) catch return ""];
 }
 
+/// A result owns a sanitized tail. Never look up the slot (it may already
+/// have been reused), read beyond the verified prefix or reopen during paint.
+pub fn hydrate(s: *View, b: *cells.Block) !void {
+    const facts = b.bg orelse return;
+    if (!facts.hasArchive()) return;
+    const path = b.archive orelse return;
+    var name: [128]u8 = undefined;
+    if (!mem.eql(u8, path, m.task.archivePath(&name, b.id) catch return)) return;
+    var buf: [4096]u8 = undefined;
+    const raw = readPrefix(s, path, facts.saved_bytes, &buf);
+    if (raw.len == 0) return;
+    var scratch = std.heap.ArenaAllocator.init(s.a);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    // Decode before filtering: an SGR-only line is blank, not a tail row.
+    var clean: Doc = .{};
+    var input = mem.splitScalar(u8, raw, '\n');
+    while (input.next()) |line| {
+        try clean.append(a, visibleLine(line));
+        try clean.append(a, "\n");
+    }
+    var lines: [5][]const u8 = undefined;
+    const max: usize = if (b.state == .ok) 3 else 5;
+    for (lastRows(lines[0..max], clean.text.items)) |row| {
+        if (b.logical_lines != 0) try b.preview.append(s.a, '\n');
+        try b.preview.appendSlice(s.a, row);
+        b.logical_lines += 1;
+    }
+}
+
+fn visibleLine(raw: []const u8) []const u8 {
+    const line = mem.trimEnd(u8, raw, "\r");
+    return if (mem.findScalarLast(u8, line, '\r')) |i| line[i + 1 ..] else line;
+}
+
 /// Last non-blank tail, oldest first. A carriage return redraws the line.
 pub fn lastRows(out: [][]const u8, raw: []const u8) [][]const u8 {
-    var rest = mem.trimEnd(u8, raw, " \t\r\n");
+    var lines = mem.splitBackwardsScalar(u8, raw, '\n');
     var n: usize = 0;
-    while (n < out.len and rest.len != 0) : (n += 1) {
-        const start = if (mem.findScalarLast(u8, rest, '\n')) |i| i + 1 else 0;
-        const line = rest[start..];
-        out[out.len - 1 - n] = if (mem.findScalarLast(u8, line, '\r')) |i| line[i + 1 ..] else line;
-        rest = rest[0..start -| 1];
+    while (n < out.len) {
+        const visible = visibleLine(lines.next() orelse break);
+        if (mem.trim(u8, visible, " \t").len == 0) continue;
+        n += 1;
+        out[out.len - n] = mem.trimEnd(u8, visible, " \t");
     }
     return out[out.len - n ..];
 }
@@ -244,142 +335,7 @@ pub fn lastLine(a: A, dest: []u8, raw: []const u8) !void {
     var one: [1][]const u8 = undefined;
     const rows = lastRows(&one, raw);
     if (rows.len == 0) return;
-    const piece = rows[0];
-    const text = mem.trim(u8, try Doc.single(a, piece), " \t");
+    const text = mem.trim(u8, try Doc.single(a, rows[0]), " \t");
     const stop = m.utf8PrefixEnd(text, dest.len);
     @memcpy(dest[0..stop], text[0..stop]);
-}
-
-/// Allocate rows upwards from the status line, leaving the last transcript
-/// row to the reader. Margins are a property of the remaining viewport.
-pub const Dock = struct {
-    top: u16 = 0,
-    rows: u16 = 0,
-    count: usize = 0,
-    unknown: usize = 0,
-    inputs: u16 = 0,
-    commands: bool = true,
-
-    /// Above `edge`, keeping `keep` rows for the transcript and the status row.
-    pub fn layout(edge: u16, view: *const View, queued: usize, keep: u16) Dock {
-        var d: Dock = .{ .top = edge, .count = view.hidden_tasks, .unknown = view.hidden_unknown };
-        for (view.tasks) |entry| if (entry) |task| {
-            d.count += 1;
-            d.unknown += @intFromBool(task.state == .unknown);
-        };
-        const room = edge -| keep;
-        // Prefer the editable tail, but keep a task row if both can fit.
-        const reserve: u16 = @intFromBool(room >= 2 and d.count != 0);
-        d.inputs = @intCast(@min(queued, 3, room - reserve));
-        d.rows = @intCast(@min(d.count, view.tasks.len + 1, room - d.inputs));
-        d.top -= d.rows + d.inputs;
-        return d;
-    }
-};
-
-pub fn taskRows(s: *View, a: A, w: v.Window, d: Dock, tick: i64) !void {
-    const pal = s.palette();
-    const words = &i18n.of(s.lang).chat;
-    const Row = struct { task: m.task.Id, cancel: bool, mark: []const u8, id: []const u8, cmd: []const u8, state: []const u8, word: []const u8, label: []const u8, out: []const u8, facts: ?m.task.Progress, color: v.Color };
-    const overflow = d.rows != 0 and d.count > @min(d.rows, s.tasks.len);
-    const shown = d.rows - @as(u16, @intFromBool(overflow));
-    if (overflow) _ = kit.dim(pal, w, d.top + shown, 0, try a.print("+{d}", .{d.count - shown}));
-    const rows = try a.alloc(Row, shown);
-    var n: u16 = 0;
-    // Columns: mark, id, command, state with its clock, archive facts, last output line.
-    var widths: [6]u16 = @splat(0);
-    for (&s.tasks) |*entry| {
-        if (n == shown) break;
-        const task = if (entry.*) |*item| item else continue;
-        const live = task.state == .running or task.state == .cancel_requested;
-        const timed = live and s.status == .working;
-        const elapsed = if (timed) @max(0, tick - task.start_ms.?) else 0;
-        const viewer = &i18n.of(s.lang).viewer;
-        const facts = if (task.archive_pending) null else visibleArchive(task.progress);
-        const label: []const u8 = switch (task.state) {
-            .staged => viewer.staged,
-            .running => if (timed) viewer.running else words.waiting,
-            .ready => words.ready,
-            .cancel_requested => if (task.cancel_staged) words.cancel_staged else words.requested,
-            .unknown => viewer.unknown,
-        };
-        const clock = if (task.state == .unknown) "" else if (timed) try a.print(" {s}/{d}s", .{ try cells.duration(a, @intCast(elapsed)), task.timeout_s }) else try a.print(" · {s} {d}s", .{ words.timeout, task.timeout_s });
-        const row: Row = .{
-            .task = task.id,
-            .cancel = task.state == .running or task.state == .staged,
-            .mark = if (task.state == .unknown) kit.glyph.warn else kit.glyph.task,
-            .id = try task.id.text(a),
-            .cmd = try Doc.single(a, mem.sliceTo(&task.command, 0)),
-            .state = try a.print("{s}{s}", .{ label, clock }),
-            .word = if (timed) try a.print("{s}{s}", .{ label, clock }) else label,
-            .label = label,
-            .out = if (live) try Doc.single(a, taskTail(s, task.id)) else "",
-            .facts = facts,
-            .color = switch (task.state) {
-                .unknown => pal.@"error",
-                .cancel_requested => pal.warning,
-                .staged, .ready => pal.subtle,
-                .running => pal.focus,
-            },
-        };
-        for ([_][]const u8{ row.mark, row.id, row.cmd, row.state, row.word, row.label }, &widths) |text, *width| width.* = @max(width.*, theme.width(text));
-        rows[n] = row;
-        n += 1;
-    }
-    const id_x = widths[0] + 1;
-    const cmd_x = id_x + widths[1] + 2;
-    const min_cmd = @min(widths[2], 8);
-    // Keep archive facts whole before shrinking commands below 8 columns.
-    // Drop command and static timeout, abbreviate facts, then drop the live clock.
-    var facts_w = try factsWidth(a, s.lang, rows[0..n], false);
-    const narrow = facts_w != 0 and cmd_x + min_cmd + 2 + widths[3] + 2 + facts_w > w.width;
-    if (narrow) facts_w = try factsWidth(a, s.lang, rows[0..n], true);
-    const clocked = !narrow or cmd_x + widths[4] + 2 + facts_w <= w.width;
-    const state_w = if (!narrow) widths[3] else if (clocked) widths[4] else widths[5];
-    const tail_w: u16 = if (facts_w == 0) 0 else facts_w + 2;
-    // One layout for every row: all of them stop short of the first row's
-    // hint, which archive facts may displace.
-    const reserve = cmd_x + min_cmd + 2 + state_w + tail_w + 2;
-    const right = if (n != 0 and w.width >= 60 and w.width -| reserve >= theme.width(words.manage)) w.width - theme.width(words.manage) else w.width;
-    if (d.commands and right < w.width) _ = kit.keysRight(pal, w, d.top, s.ui.hits, &.{.{ .text = words.manage, .target = .command(.bg, null) }}, right, .default);
-    const line = theme.strip(w, 0, if (right == w.width) right else right - 2);
-    // The command gives way first, down to 8 columns, to keep the state whole.
-    const cmd_w = if (narrow) 0 else @max(@min(widths[2], 40, line.width -| (cmd_x + 2 + widths[3] + tail_w)), min_cmd);
-    const state_x = if (cmd_w == 0) cmd_x else cmd_x + cmd_w + 2;
-    const facts_x = state_x + state_w + 2;
-    for (rows[0..n], 0..) |row, i| {
-        const y = d.top + @as(u16, @intCast(i));
-        _ = pal.write(line, y, 0, row.mark, .{ .fg = row.color });
-        _ = pal.write(line, y, id_x, row.id, .{ .fg = pal.subtle });
-        if (cmd_w != 0) _ = pal.write(theme.strip(line, 0, cmd_x + cmd_w), y, cmd_x, row.cmd, .{ .fg = pal.text });
-        const edge = pal.write(line, y, state_x, if (!narrow) row.state else if (clocked) row.word else row.label, .{ .fg = row.color });
-        if (row.facts) |p| _ = pal.write(line, y, facts_x, try archiveText(a, s.lang, p, narrow), .{ .fg = archiveColor(pal, p) });
-        const out_x = @max(edge, state_x + state_w) + 2 + tail_w;
-        var end = out_x;
-        if (row.out.len != 0 and line.width > edge + 4 + tail_w) end = kit.dim(pal, line, y, out_x, row.out) +| 2;
-        // Use only the blank space after the last output; never shrink a column.
-        // A click on the row opens the task's log, read only.
-        if (d.commands and row.facts != null) if (s.ui.hits) |hits| hits.add(line, y, 0, @min(end, line.width), .{ .codepoint = 0 }, .command(.pager, row.task));
-        if (!d.commands or end >= line.width) continue;
-        var hints: [2]kit.Hint = undefined;
-        var count: usize = 0;
-        if (row.cancel) {
-            // Only typing it cancels a task.
-            hints[count] = .{ .text = try a.print("/bg cancel {s}", .{row.id}) };
-            count += 1;
-        }
-        if (row.facts != null) {
-            hints[count] = .{ .text = try a.print("/pager {s}", .{row.id}), .target = .command(.pager, row.task) };
-            count += 1;
-        }
-        _ = kit.keysRight(pal, line, y, s.ui.hits, hints[0..count], end, .default);
-    }
-}
-
-fn factsWidth(a: A, lang: m.Language, rows: anytype, brief: bool) !u16 {
-    var width: u16 = 0;
-    for (rows) |row| if (row.facts) |p| {
-        width = @max(width, theme.width(try archiveText(a, lang, p, brief)));
-    };
-    return width;
 }

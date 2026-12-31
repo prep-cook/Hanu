@@ -8,15 +8,12 @@ const theme = @import("theme.zig");
 const kit = @import("ui.zig");
 const Editor = @import("editor.zig").Editor;
 const cells = @import("cells.zig");
-const slash = @import("slash.zig");
-const Hit = @import("hit.zig");
-const Popup = slash.Popup;
+const Turn = @import("turn_status.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 const View = @import("view.zig");
-const Dock = tasks.Dock;
+const Dock = @import("dock.zig");
 const transcript = @import("transcript.zig");
-const tasks = @import("tasks_view.zig");
 
 const m = @import("hanu_model");
 const i18n = @import("i18n.zig");
@@ -26,7 +23,7 @@ const tokens = cells.tokens;
 /// when the capacity is unknown, or the file size under pressure.
 pub fn usage(s: *const View, a: A, wide: bool) !struct { full: []const u8, short: []const u8 } {
     const b = s.budget;
-    const words = &i18n.of(s.lang).chat;
+    const words = s.words();
     if (b.file.bytes >= b.file.limit * 3 / 4 or b.last_stale) {
         const mib = 1024 * 1024;
         const size = if (b.file.bytes >= mib) try a.print("{d:.1}", .{@as(f64, @floatFromInt(b.file.bytes)) / mib}) else try cells.bytes(a, b.file.bytes);
@@ -40,8 +37,7 @@ pub fn usage(s: *const View, a: A, wide: bool) !struct { full: []const u8, short
         return .{ .full = text, .short = text };
     };
     const short = try a.print("{s} ~{d}%", .{ words.ctx, pct });
-    if (!wide) return .{ .full = short, .short = short };
-    return .{ .full = try a.print("{s} · {s}/{s}", .{ short, in, try tokens(a, b.capacity) }), .short = short };
+    return .{ .full = if (wide) try a.print("{s}" ++ kit.glyph.sep ++ "{s}/{s}", .{ short, in, try tokens(a, b.capacity) }) else short, .short = short };
 }
 
 /// `◆ Hanu  model · effort · cwd (branch) · ctx ~14% · 150k/922k`. Narrow
@@ -62,7 +58,8 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8, edi
         for (parts, keep) |part, kept| if (kept) {
             size += theme.width(part) + 3;
         };
-        if (size - 2 <= w.width) break;
+        // The brand takes two spaces before the first metric, not three.
+        if (size - 1 <= w.width) break;
         if (drop == 3) parts[3] = ctx.short else keep[drop] = false;
     }
     var x = pal.write(w, y, 0, kit.glyph.assistant, .{ .fg = pal.accent });
@@ -80,7 +77,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8, edi
     }
     // Only spare footer columns belong to actions. Never squeeze a metric for a hint.
     if (editor.search != null or s.ui.files.active(editor) != null) return;
-    const words = &i18n.of(s.lang).chat;
+    const words = s.words();
     const busy = s.status == .working;
     var storage: [3]kit.Hint = undefined;
     var hints: std.ArrayList(kit.Hint) = .initBuffer(&storage);
@@ -93,7 +90,8 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8, edi
         hints.appendAssumeCapacity(.{ .text = words.newline, .key = .{ .codepoint = v.Key.enter, .mods = .{ .alt = true } } });
     }
     const progress: kit.Hint = .{ .text = words.progress, .key = kit.ctrl('t') };
-    if (busy or dock.count != 0) hints.appendAssumeCapacity(progress);
+    const want_progress = !s.progressPane() and dock.rows == 0;
+    if (want_progress and (busy or dock.count != 0 or s.todo.active())) hints.appendAssumeCapacity(progress);
     if (draft.len == 0) {
         hints.appendAssumeCapacity(.{ .text = "/context", .target = .command(.context, null) });
         if (editor.history.items.len != 0) hints.appendAssumeCapacity(.{ .text = words.history, .key = kit.ctrl('r') });
@@ -101,7 +99,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8, edi
     if (kit.keysRight(pal, w, y, s.ui.hits, hints.items, x +| 2, .default) != null) return;
     // A long identity can fill the footer. The empty busy composer still
     // has room on the right without touching the placeholder or the caret.
-    if (busy and draft.len == 0 and w.height >= 4) {
+    if (want_progress and busy and draft.len == 0 and w.height >= 4) {
         const left = kit.flushRight(pal, w, y - 2, words.progress, .{ .fg = pal.muted, .bg = pal.composer_bg }, theme.width(words.queue) + 5) orelse return;
         if (s.ui.hits) |hits| hits.add(w, y - 2, left, w.width, progress.key, .{});
     }
@@ -174,7 +172,7 @@ fn composer(s: *View, a: A, cols: u16, height: u16, editor: *const Editor, paint
     });
     if (editor.isCommand() and from == 0) _ = pal.write(w, y, 0, "!", .{ .fg = pal.warning, .bg = pal.composer_bg, .bold = true });
     if (editor.bytes.items.len == 0) {
-        const words = &i18n.of(s.lang).chat;
+        const words = s.words();
         const label = if (busy) words.queue else words.message;
         const base = try a.print("{s}" ++ kit.glyph.ellipsis, .{label});
         const style: v.Style = .{ .fg = pal.muted, .bg = pal.composer_bg };
@@ -216,7 +214,7 @@ fn searchPanel(s: *View, a: A, w: v.Window, editor: *const Editor, p: Search) !v
     const pal = s.palette();
     const q = &editor.search.?;
     for (p.top + 1..p.top + 1 + p.matches) |y| pal.bar(w, @intCast(y), pal.overlay_bg);
-    const words = &i18n.of(s.lang).chat;
+    const words = s.words();
     var storage: [4]kit.Hint = undefined;
     var hints: std.ArrayList(kit.Hint) = .initBuffer(&storage);
     if (q.at) |at| {
@@ -235,13 +233,26 @@ fn searchPanel(s: *View, a: A, w: v.Window, editor: *const Editor, p: Search) !v
     }
 }
 
+/// Drop leading graphemes until the suffix fits in `cols` display columns.
+fn tailSlice(text: []const u8, cols: u16) []const u8 {
+    var wide = theme.width(text);
+    var cut: usize = 0;
+    var it = v.unicode.graphemeIterator(text);
+    while (wide > cols) {
+        const g = it.next() orelse break;
+        wide -|= v.gwidth.gwidth(g.bytes(text), .unicode);
+        cut = g.start + g.len;
+    }
+    return text[cut..];
+}
+
 /// The composer row while searching: `search: QUERY` and, right-aligned, the
 /// count or `no match`. The count wins the space; the query shows its tail.
 fn searchLine(s: *View, a: A, w: v.Window, y: u16, editor: *const Editor) !void {
     const pal = s.palette();
     const bg = pal.composer_bg;
     const n = editor.tally();
-    const words = &i18n.of(s.lang).chat;
+    const words = s.words();
     const count = if (editor.history.items.len == 0) words.no_history else if (n.total == 0) words.no_match else try a.print("{d}/{d}", .{ n.rank, n.total });
     const size = theme.width(count);
     const right = if (w.width > size + 1) w.width - size else if (n.total == 0) 0 else w.width;
@@ -251,15 +262,8 @@ fn searchLine(s: *View, a: A, w: v.Window, y: u16, editor: *const Editor) !void 
     var x: u16 = 0;
     if (left.width >= theme.width(label) + 8) x = pal.write(left, y, 0, label, .{ .fg = pal.subtle, .bg = bg });
     const query = try Doc.single(a, editor.search.?.query());
-    var wide: usize = theme.width(query);
-    var cut: usize = 0;
-    var it = v.unicode.graphemeIterator(query);
-    while (wide + 1 > left.width -| x) {
-        const g = it.next() orelse break;
-        wide -= v.gwidth.gwidth(g.bytes(query), .unicode);
-        cut = g.start + g.len;
-    }
-    x = pal.write(left, y, x, query[cut..], .{ .fg = pal.text, .bg = bg });
+    const shown = if (left.width > x) tailSlice(query, left.width - x - 1) else "";
+    x = pal.write(left, y, x, shown, .{ .fg = pal.text, .bg = bg });
     w.showCursor(@min(w.width - 1, x), y);
 }
 
@@ -277,24 +281,18 @@ fn searchMatch(s: *View, a: A, w: v.Window, y: u16, entry: []const u8, query: []
     const hit = std.ascii.findIgnoreCase(line, shown) orelse line.len;
     const stop = @min(line.len, hit + shown.len);
     const room = w.width -| x;
-    var cut: usize = 0;
-    var wide: usize = theme.width(line[0..hit]);
-    if (wide > room / 2) {
-        var it = v.unicode.graphemeIterator(line[0..hit]);
-        while (wide > room / 3) {
-            const g = it.next() orelse break;
-            wide -= v.gwidth.gwidth(g.bytes(line[0..hit]), .unicode);
-            cut = g.start + g.len;
-        }
+    var prefix = line[0..hit];
+    if (theme.width(prefix) > room / 2) {
+        prefix = tailSlice(prefix, room / 3);
         x = pal.write(w, y, x, kit.glyph.ellipsis, .{ .fg = pal.muted, .bg = bg });
     }
-    x = pal.write(w, y, x, line[cut..hit], .{ .fg = pal.text, .bg = bg });
+    x = pal.write(w, y, x, prefix, .{ .fg = pal.text, .bg = bg });
     x = pal.write(w, y, x, line[hit..stop], .{ .fg = pal.warning, .bg = bg, .bold = true });
     _ = pal.write(w, y, x, line[stop..], .{ .fg = pal.text, .bg = bg });
 }
 
 fn inputRows(s: *View, a: A, w: v.Window, dock: Dock, editor: *const Editor) !void {
-    const words = &i18n.of(s.lang).chat;
+    const words = s.words();
     const pal = s.palette();
     const q = &s.steering;
     const first = q.len - dock.inputs;
@@ -304,8 +302,11 @@ fn inputRows(s: *View, a: A, w: v.Window, dock: Dock, editor: *const Editor) !vo
         const color = if (q.held) pal.warning else if (tail) pal.focus else pal.subtle;
         const folded = if (i == 0 and first > 0) try a.print("+{d} ", .{first}) else "";
         const prefix = try a.print("{s} {s} {s}#{d}  ", .{ if (tail) kit.glyph.newest else kit.glyph.gutter, if (q.held) words.paused else words.queued, folded, item.id });
-        const right = if (tail and editor.bytes.items.len == 0 and editor.search == null and editor.draft == null and w.width >= 48) kit.keysRight(pal, w, y, s.ui.hits, &.{.{ .text = words.recall, .key = .{ .codepoint = v.Key.up, .mods = .{ .alt = true } }, .target = .{ .id = item.id } }}, 0, .default) orelse w.width else w.width;
-        const line = theme.strip(w, 0, if (right == w.width) right else right - 1);
+        const right = if (tail and editor.bytes.items.len == 0 and editor.search == null and editor.draft == null and w.width >= 48)
+            kit.keysRight(pal, w, y, s.ui.hits, &.{.{ .text = words.recall, .key = .{ .codepoint = v.Key.up, .mods = .{ .alt = true } }, .target = .{ .id = item.id } }}, 0, .default)
+        else
+            null;
+        const line = if (right) |at| theme.strip(w, 0, at -| 1) else w;
         const x = pal.write(line, y, 0, prefix, .{ .fg = color, .bold = tail });
         const text = try Doc.single(a, mem.sliceTo(&item.preview, 0));
         _ = pal.write(line, y, x, text, .{ .fg = if (tail) pal.text else pal.subtle });
@@ -350,81 +351,92 @@ fn hasStatus(s: *const View, dock: Dock) bool {
     return s.status == .working or s.status == .@"error" or s.status == .blocked or s.retry_at != 0 or
         s.unknown_effects != 0 or s.unknown_bg != 0 or dock.unknown != 0 or s.feedback.items.len != 0 or
         s.hint.items.len != 0 or (dock.inputs == 0 and s.queued != 0) or
-        (dock.rows == 0 and dock.count != dock.unknown);
+        (!s.progressPane() and ((dock.bg == 0 and dock.count != dock.unknown) or (dock.plan == 0 and s.todo.active() and s.todo.focus() != null)));
 }
 
 const Input = struct { searching: bool = false, popup: bool = false, command: bool = false };
 
 pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, input: Input) !void {
-    const chat = &i18n.of(s.lang).chat;
+    const lang = i18n.of(s.lang);
+    const chat = &lang.chat;
+    const words = &lang.turn;
     const pal = s.palette();
     const notice = if (s.feedback.items.len != 0) s.feedback.items else s.hint.items;
     const hint = try Doc.single(a, notice);
-    var accent = pal.focus;
     const spinner = if (s.reduced_motion) kit.glyph.still else kit.spin(tick - s.began);
     const unknown_bg = @max(s.unknown_bg, dock.unknown);
     const warning = unknown_bg != 0 or s.unknown_effects != 0;
-    const state: []const u8 = if (warning) blk: {
-        accent = pal.@"error";
+    const state: []const u8, const accent: v.Color = if (warning) blk: {
         const full = if (unknown_bg != 0) try a.print(kit.glyph.warn ++ " {s} ({d} + {s} {d})", .{ chat.effects, s.unknown_effects, chat.bg, unknown_bg }) else try a.print(kit.glyph.warn ++ " {s} ({d})", .{ chat.effects, s.unknown_effects });
-        const short = try a.print(kit.glyph.warn ++ " {s}", .{i18n.of(s.lang).viewer.unknown});
+        const short = try a.print(kit.glyph.warn ++ " {s}", .{lang.viewer.unknown});
         const ack = "/ack-effects";
-        if (s.status == .working or dock.count != dock.unknown or input.searching or theme.width(short) + 1 + ack.len > w.width) break :blk full;
-        if (theme.width(full) + 3 + ack.len <= w.width) break :blk try a.print("{s} · {s}", .{ full, ack });
-        break :blk try a.print("{s} {s}", .{ short, ack });
+        const text = if (s.status == .working or dock.count != dock.unknown or input.searching or theme.width(short) + 1 + ack.len > w.width)
+            full
+        else if (theme.width(full) + 3 + ack.len <= w.width)
+            try a.print("{s}" ++ kit.glyph.sep ++ "{s}", .{ full, ack })
+        else
+            try a.print("{s} {s}", .{ short, ack });
+        break :blk .{ text, pal.@"error" };
     } else if (s.retry_at != 0) blk: {
-        accent = pal.warning;
         // Round up so the count never shows zero before the request goes out.
         const left: u64 = @intCast(@max(1, s.retry_at - tick));
-        const delay = try @import("turn_status.zig").duration(a, (left + 999) / 1000 * 1000, &i18n.of(s.lang).turn);
-        break :blk try a.print("{s} {s} {d}/{d} {s} ({s})", .{ spinner, chat.retry, s.retry_n, s.retry_max, try @import("turn_status.zig").substitute(a, chat.retry_in, delay), try Doc.single(a, try @import("turn_status.zig").problem(a, s.lang, s.retry_reason.items)) });
-    } else if (s.status == .@"error" or s.status == .blocked) blk: {
-        accent = pal.@"error";
-        break :blk try a.print(kit.glyph.warn ++ " {s} {s}", .{ if (s.status == .blocked) i18n.of(s.lang).viewer.blocked else i18n.of(s.lang).viewer.error_state, try Doc.single(a, try @import("turn_status.zig").problem(a, s.lang, s.problem.items)) });
+        const delay = try Turn.duration(a, (left + 999) / 1000 * 1000, words);
+        break :blk .{ try a.print("{s} {s} {d}/{d} {s} ({s})", .{ spinner, chat.retry, s.retry_n, s.retry_max, try Turn.substitute(a, chat.retry_in, delay), try Doc.single(a, try Turn.problem(a, s.lang, s.retry_reason.items)) }), pal.warning };
+    } else if (s.status == .@"error" or s.status == .blocked) .{
+        try a.print(kit.glyph.warn ++ " {s} {s}", .{ if (s.status == .blocked) lang.viewer.blocked else lang.viewer.error_state, try Doc.single(a, try Turn.problem(a, s.lang, s.problem.items)) }),
+        pal.@"error",
     } else if (s.status == .working) blk: {
-        accent = pal.warning;
         if (s.running) |i| if (!s.turn.command) {
-            if (try runningLabel(s, a, &s.blocks.items[i])) |label| break :blk try a.print("{s} {s}", .{ spinner, label });
+            if (try runningLabel(s, a, &s.blocks.items[i])) |label| break :blk .{ try a.print("{s} {s}", .{ spinner, label }), pal.warning };
         };
-        break :blk try a.print("{s} {s}" ++ kit.glyph.ellipsis, .{ spinner, if (s.turn.command) i18n.of(s.lang).shell.running else i18n.of(s.lang).turn.live[s.turn.verb] });
-    } else "";
+        break :blk .{ try a.print("{s} {s}" ++ kit.glyph.ellipsis, .{ spinner, if (s.turn.command) lang.shell.running else words.live[s.turn.verb] }), pal.warning };
+    } else .{ "", pal.focus };
     const busy = s.status == .working and s.retry_at == 0 and !warning;
-    const words = &i18n.of(s.lang).turn;
-    const plan = if (busy and s.todo.items.items.len != 0) try a.print("{s} {d}/{d}", .{ words.todo, s.todo.done(), s.todo.items.items.len }) else "";
-    const item = if (plan.len != 0) if (s.todo.current()) |current| try Doc.single(a, current.text) else "" else "";
-    const left = w;
-    const steer = if (s.queued == 0) "" else if (s.steering.held and left.width >= 24) try a.print("{s} {d} {s}", .{ chat.steer, s.queued, chat.paused }) else try a.print("{s} {d}", .{ chat.steer, s.queued });
+    const plan = if (!s.progressPane() and dock.plan == 0 and s.todo.active() and (busy or s.todo.focus() != null))
+        try a.print("{s} {d}/{d}", .{ words.todo, s.todo.done(), s.todo.items.items.len })
+    else
+        "";
+    const known = dock.count - dock.unknown;
+    const bg = if (!s.progressPane() and dock.bg == 0 and known != 0) try a.print("{s} {d}", .{ chat.bg, known }) else "";
+    const steer = if (s.queued == 0) "" else if (s.steering.held and w.width >= 24) try a.print("{s} {d} {s}", .{ chat.steer, s.queued, chat.paused }) else try a.print("{s} {d}", .{ chat.steer, s.queued });
     const steer_width = theme.width(steer);
-    const show_steer = dock.inputs == 0 and steer_width > 0 and left.width >= steer_width + 2 and
-        (!warning or left.width >= theme.width(state) + steer_width + 1);
-    const reserved: u16 = if (show_steer) @intCast(steer_width + (if (left.width >= theme.width(state) + steer_width + 3) @as(usize, 3) else 1)) else 0;
-    const available = left.width - reserved;
+    const show_steer = dock.inputs == 0 and steer_width > 0 and w.width >= steer_width + 2 and
+        (!warning or w.width >= theme.width(state) + steer_width + 1);
+    // On a squeezed status row prefer complete localized counts to fragments
+    // of the busy verb. The spinner alone still signals the active turn.
+    const dense = busy and plan.len != 0 and bg.len != 0 and
+        1 + theme.width(plan) + theme.width(bg) + 6 + (if (show_steer) steer_width + 3 else 0) > w.width;
+    const gap: u16 = if (dense) 1 else 3;
+    const reserved: u16 = if (show_steer) steer_width + (if (w.width >= theme.width(state) + steer_width + 3) gap else 1) else 0;
+    var available = w.width - reserved;
+    // Keep whole fallback counts before allocating optional clocks and keys.
+    if (busy) for ([_][]const u8{ bg, plan }) |part| {
+        const n = theme.width(part);
+        if (n != 0 and n + gap < available) available -= n + gap;
+    };
     // Feedback such as a rejected Ctrl+B must still fit on a narrow screen.
     var storage: [2]kit.Hint = undefined;
     var keys = if (s.status == .working and !warning) busyKeys(s, tick, available, input, &storage) else &.{};
     if (hint.len != 0 and theme.width(hint) +| 4 +| keysWidth(keys) > available) keys = &.{};
-    const room = theme.strip(left, 0, available);
+    const room = theme.strip(w, 0, available);
     const label_width = @max(@min(available, 1), available -| keysWidth(keys));
     // Leave room for a key's explanation even beside a long command.
     const crowded = busy and hint.len != 0 and theme.width(state) +| 3 +| theme.width(hint) > label_width;
-    const label = if (crowded or available < 3) mem.sliceTo(state, ' ') else state;
+    const label = if (crowded or available < 3 or (busy and plan.len != 0 and label_width < 6)) mem.sliceTo(state, ' ') else state;
     // A long error or retry gives way to an answer, but its first words stay.
     const beside = label_width -| (3 +| theme.width(hint));
     const label_room = if (busy or warning or hint.len == 0 or beside < 8) label_width else beside;
-    var used = pal.write(theme.strip(room, 0, @intCast(label_room)), y, 0, label, .{ .fg = if (busy) pal.text else accent });
+    var used = pal.write(theme.strip(room, 0, label_room), y, 0, label, .{ .fg = if (busy) pal.text else accent });
     if (busy) {
         _ = pal.write(room, y, 0, spinner, .{ .fg = accent });
         var space = label_width -| used;
         if (hint.len != 0) space -|= 3 + theme.width(hint);
-        const counter_room = space;
-        if (plan.len != 0) space -|= 3 + theme.width(plan);
-        if (item.len != 0) space -|= 3 + theme.width(item);
         const elapsed: u64 = @intCast(@max(0, tick - s.began));
         const detail = if (s.turn.command)
-            (if (elapsed < 5000) "" else try a.print(" ({s})", .{try @import("turn_status.zig").duration(a, elapsed, words)}))
+            (if (elapsed < 5000) "" else try a.print(" ({s})", .{try Turn.duration(a, elapsed, words)}))
         else
             try s.turn.detail(a, words, try Doc.single(a, s.effort), elapsed, space);
-        if (theme.width(detail) <= counter_room) used = kit.dim(pal, room, y, used, detail);
+        if (theme.width(detail) <= space) used = kit.dim(pal, room, y, used, detail);
     }
     for (keys) |key| {
         const start = kit.dim(pal, room, y, used, kit.glyph.sep);
@@ -432,35 +444,25 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
         if (s.ui.hits) |hits| hits.add(room, y, start, used, key.key, key.target);
     }
     if (show_steer) {
-        if (used != 0 and reserved > steer_width + 1) used = kit.separator(pal, left, y, used, .default) else used += @intFromBool(used != 0);
-        used = pal.write(left, y, used, steer, .{ .fg = pal.warning });
+        if (used != 0 and reserved > steer_width + 1) used = kit.separator(pal, w, y, used, .default) else used += @intFromBool(used != 0);
+        used = pal.write(w, y, used, steer, .{ .fg = pal.warning });
     }
-    const known = dock.count - dock.unknown;
-    if (dock.rows == 0 and known != 0 and left.width -| used >= 7) {
-        if (used != 0) used = kit.separator(pal, left, y, used, .default);
-        used = kit.dim(pal, left, y, used, try a.print("{s} {d}", .{ chat.bg, known }));
+    for ([_][]const u8{ bg, plan }) |part| {
+        if (part.len == 0 or w.width -| used < theme.width(part) + (if (used == 0) 0 else gap)) continue;
+        if (used != 0) used = if (dense) used + 1 else kit.separator(pal, w, y, used, .default);
+        used = kit.dim(pal, w, y, used, part);
     }
-    if (hint.len > 0 and left.width -| used > 3) {
+    if (hint.len > 0 and w.width -| used > 3) {
         const action = if (s.feedback.items.len != 0) s.prompt == .copy_usage else s.prompt != null and s.prompt != .editor_limit and s.prompt != .paste_limit;
-        const space = left.width -| used -| @as(u16, if (used == 0) 0 else 3);
+        const space = w.width -| used -| @as(u16, if (used == 0) 0 else 3);
         if (!action or theme.width(hint) <= space) {
-            if (used != 0) used = kit.separator(pal, left, y, used, .default);
-            used = pal.write(left, y, used, hint, .{ .fg = if (action) pal.muted else pal.focus });
+            if (used != 0) used = kit.separator(pal, w, y, used, .default);
+            used = pal.write(w, y, used, hint, .{ .fg = if (action) pal.muted else pal.focus });
         }
     }
     if (input.command and hint.len == 0) {
-        if (used != 0) used = kit.separator(pal, left, y, used, .default);
-        used = kit.dim(pal, left, y, used, i18n.of(s.lang).shell.hint);
-    }
-    // The plan while busy, after everything above: errors, retries and
-    // pending effects replace the busy state and with it this segment.
-    if (plan.len != 0 and left.width -| used > 3) {
-        used = kit.separator(pal, left, y, used, .default);
-        used = kit.dim(pal, left, y, used, plan);
-        if (item.len != 0 and left.width -| used > 2) {
-            used = pal.write(left, y, used + 1, kit.glyph.task, .{ .fg = pal.focus });
-            _ = pal.write(left, y, used + 1, item, .{ .fg = pal.text });
-        }
+        if (used != 0) used = kit.separator(pal, w, y, used, .default);
+        used = kit.dim(pal, w, y, used, lang.shell.hint);
     }
 }
 
@@ -474,7 +476,7 @@ const Layout = struct {
     limit: u16,
 };
 
-fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
+fn layout(s: *View, editor: *const Editor, width: u16, height: u16, rule: u16) Layout {
     // Release the row before measuring the dock and transcript, not just at paint.
     if (s.prompt == .exit_again and (s.status == .working or editor.exitWait(s.now()) == 0)) s.clearHint();
     // The popup sits on the composer's top rule, capped at rows - 6.
@@ -485,11 +487,10 @@ fn layout(s: *View, editor: *const Editor, height: u16, rule: u16) Layout {
     const active = files or s.ui.slash.active(draft, editor.search != null);
     const popup: u16 = if (active) @min(if (files) s.ui.files.rows() else s.ui.slash.rows(draft), height -| 6, rule -| 1) else 0;
     const edge = rule - popup;
-    const bare = Dock.layout(edge, s, s.steering.len, 1);
-    const with_status = Dock.layout(edge, s, s.steering.len, 2);
+    const bare = Dock.layout(edge, s, width, 1);
     const shell = editor.isCommand() and s.status != .working;
-    const status = edge >= 2 and (shell or hasStatus(s, bare) or hasStatus(s, with_status));
-    var dock = if (status) with_status else bare;
+    const status = edge >= 2 and (shell or hasStatus(s, bare));
+    var dock = if (status) Dock.layout(edge, s, width, 2) else bare;
     dock.commands = draft.len == 0 and editor.search == null;
     const status_y: ?u16 = if (status) dock.top - 1 else null;
     // Under six rows the status row outranks the rules, then the footer: it
@@ -520,7 +521,7 @@ fn popupHits(s: *const View, w: v.Window, y: u16, draft: []const u8) void {
 /// Refresh chat geometry before scrolling, without painting a second frame.
 pub fn ensureChat(s: *View, a: A, cols: u16, rows: u16, editor: *const Editor) !void {
     const rule = try composer(s, a, cols, rows, editor, null) + 1;
-    const space = layout(s, editor, rows, rule);
+    const space = layout(s, editor, cols, rows, rule);
     try transcript.prepareChat(s, a, cols, space.limit, s.now());
 }
 
@@ -538,7 +539,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
     const cwd = try s.shortCwd(a);
     const model = try Doc.single(a, s.model);
     const rule = try composer(s, a, win.width, win.height, editor, win) + 1;
-    const space = layout(s, editor, win.height, rule);
+    const space = layout(s, editor, win.width, win.height, rule);
     const draft = editor.bytes.items;
     const popup = space.popup;
     const edge = rule - popup;
@@ -557,10 +558,7 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
         s.ui.slash.paint(pal, s.lang, win, edge, popup, draft);
         if (popup != 0) popupHits(s, win, edge, draft);
     }
-    if (dock.rows != 0) {
-        tasks.refreshTails(s, a, tick);
-        try tasks.taskRows(s, a, win, dock, tick);
-    }
+    if (dock.rows != 0) try dock.paint(s, a, win, tick);
     if (dock.inputs != 0) try inputRows(s, a, win, dock, editor);
     if (space.search.top != 0) try searchPanel(s, a, win, editor, space.search);
     if (space.status_y) |y| if (win.height >= 2) try statusLine(s, a, win, y, tick, dock, space.input);
@@ -569,8 +567,8 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
         const unseen = p.total -| p.top -| p.height;
         var storage: [3]kit.Hint = undefined;
         var keys: std.ArrayList(kit.Hint) = .initBuffer(&storage);
-        if (s.ui.pane != null and s.ui.pane.?.chat_focused and !editor.tabCompletes() and s.ui.files.active(editor) == null)
-            keys.appendAssumeCapacity(.{ .text = i18n.of(s.lang).viewer.to_reader, .key = .{ .codepoint = v.Key.tab } });
+        if (s.ui.pane) |*pane| if (pane.chat_focused and !editor.tabCompletes() and s.ui.files.active(editor) == null)
+            keys.appendAssumeCapacity(.{ .text = if (pane.content == .progress) i18n.of(s.lang).viewer.to_progress else i18n.of(s.lang).viewer.to_reader, .key = .{ .codepoint = v.Key.tab } });
         if (s.ui.fullscreen and p.height != 0 and s.ui.chat.anchor != null and unseen != 0 and draft.len == 0 and editor.search == null) {
             keys.appendAssumeCapacity(.{ .text = try a.print("↑ {d}L", .{unseen}), .key = .{ .codepoint = v.Key.end } });
             keys.appendAssumeCapacity(.{ .text = "End ↓", .key = .{ .codepoint = v.Key.end } });
@@ -582,5 +580,6 @@ pub fn render(s: *View, a: A, win: v.Window, editor: *const Editor) !void {
         pal.canvas(win.child(.{ .y_off = y, .height = 1 }));
         try statusLine(s, a, win, y, tick, dock, space.input);
     }
-    s.ui.live_top = if (win.height < 3) 0 else limit;
+    // Two rows still leave one for history. Only a one-row terminal is all caret.
+    s.ui.live_top = limit;
 }

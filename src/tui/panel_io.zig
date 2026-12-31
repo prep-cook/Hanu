@@ -61,12 +61,12 @@ pub fn PanelIO(comptime App: type) type {
                 for (b.files.?.list.items) |f| if (std.mem.eql(u8, rel, f.raw)) snapshot.reader.mark(snapshot.raw, f.patch);
             };
             const transcript = s.overlay != null;
-            if (snapshot.reader.picture == null) ui.closePane();
+            if (!transcript and snapshot.reader.picture == null) ui.closePane();
             snapshot.reader.transcript = transcript;
             ui.clearFeedback();
             _ = s.opened.fetchAdd(1, .monotonic);
             s.overlay = .{ .reader = snapshot.reader };
-            if (ui.ui.fullscreen) s.fitReader(s.terminal.screen.width);
+            if (ui.ui.fullscreen) s.fitPane(s.terminal.screen.width);
             if (busy and s.overlay != null) history.pin(ui, if (transcript) &ui.ui.transcript else &ui.ui.chat);
         }
 
@@ -79,6 +79,7 @@ pub fn PanelIO(comptime App: type) type {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             try s.view.todo.update(s.a, raw, s.view.now());
+            if (s.view.status != .working) s.view.todo.finish();
         }
 
         /// Read sessions outside the lock. Use the last launch until the Git probe succeeds.
