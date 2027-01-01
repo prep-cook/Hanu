@@ -96,7 +96,8 @@ pub fn collectRedactSecrets(cx: Context) !runtime.feedback.RedactSecrets {
     }
     var secrets: runtime.feedback.RedactSecrets = .{ .private_env_names = names.items, .env = cx.env };
 
-    // Resolve offline. A missing credential or unrelated invalid setting must not prevent export.
+    // Resolve offline. A missing credential must not prevent export, but without the settings
+    // the redactor would not know which header values are secret, so their error ends the export.
     const resolved_gw = config.gateway(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .run }, true) catch
         config.gateway(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models }, true) catch null;
     if (resolved_gw) |*gw| {
@@ -109,7 +110,8 @@ pub fn collectRedactSecrets(cx: Context) !runtime.feedback.RedactSecrets {
         } else |_| {}
         secrets.secret_values = values.items;
         try collectSettingsSecrets(a, &gw.cfg.settings, &secrets);
-    } else if (config.resolve(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models }) catch null) |cfg| {
+    } else {
+        const cfg = try config.resolve(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models });
         try collectSettingsSecrets(a, &cfg.settings, &secrets);
     }
     return secrets;

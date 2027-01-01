@@ -43,7 +43,7 @@ pub const Options = struct {
     idle_timeout_ms: u32 = seg.default_idle_timeout_ms,
     silence_timeout_ms: u32 = seg.default_silence_timeout_ms,
 
-    fn secrets(o: Options) Secrets {
+    pub fn secrets(o: Options) Secrets {
         return .{ .key = o.key, .headers = o.headers };
     }
 
