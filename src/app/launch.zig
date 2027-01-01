@@ -147,7 +147,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         const path = try std.Io.Dir.path.join(arena, &.{ session_root orelse return error.MissingDataHome, sid });
         break :dir std.Io.Dir.openDirAbsolute(init.io, path, .{ .follow_symlinks = false }) catch |err| {
             if (err != error.FileNotFound) return err;
-            const msg = try arena.print("no session {s} in this project ({f}); sessions are stored per project, so resume from the directory the session ran in", .{ sid, output.safe(cwd) });
+            const msg = try arena.print("no session {s} in this project ({f}); --resume takes an ID, and 'hanu session list' shows IDs and names; sessions are stored per project, so resume from the directory the session ran in", .{ sid, output.safe(cwd) });
             try err_writer.print("hanu: {s}\n", .{msg});
             try err_writer.flush();
             if (json) try headless.writeStartMessage(out, error.SessionNotFound, msg);
@@ -247,10 +247,11 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const creating = session == null or parsed.fork;
     const id = if (creating) parsed.new_id orelse try runtime.inventory.newId(arena, init.io) else session.?;
     launch.sid = id;
-    const root = if (creating) try std.Io.Dir.cwd().createDirPathOpen(init.io, cfg.session_root orelse return error.MissingDataHome, .{ .permissions = .fromMode(0o700) }) else null;
+    const sessions = cfg.session_root orelse return error.MissingDataHome;
+    const root = if (creating) std.Io.Dir.cwd().createDirPathOpen(init.io, sessions, .{ .permissions = .fromMode(0o700) }) catch |err| return notStarted(arena, parsed, session, sessions, out, err) else null;
     defer if (root) |d| d.close(init.io);
     if (root) |d| d.createDir(init.io, id, .fromMode(0o700)) catch |err| {
-        if (err != error.PathAlreadyExists) return err;
+        if (err != error.PathAlreadyExists) return notStarted(arena, parsed, session, sessions, out, err);
         const msg = try arena.print("session '{s}' already exists; resume it with --resume {s}", .{ id, id });
         return reportFailure(json, out, err, msg);
     };
@@ -266,7 +267,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const dir = if (root) |d| try d.openDir(init.io, id, .{ .follow_symlinks = false }) else resumed.?;
     defer if (root != null) dir.close(init.io);
     defer if (creating and !parsed.fork and !launch.started) dir.deleteFile(init.io, runtime.inventory.name_file) catch {};
-    if (creating) if (parsed.name) |name| try runtime.inventory.writeName(init.io, dir, name);
+    if (creating) if (parsed.name) |name| runtime.inventory.writeName(init.io, dir, name) catch |err| return notStarted(arena, parsed, session, sessions, out, err);
     if (parsed.fork) {
         var failure: runtime.ForkFailure = .{};
         runtime.fork(init.gpa, init.io, resumed.?, session.?, dir, &failure) catch |err| {
@@ -342,7 +343,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .config_dir = cfg.config_dir,
         };
         const models: @import("selection.zig") = .{ .settings = &settings, .launch = &cfg, .saved_key = credential.source == .saved };
-        const code = try @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
+        const code = @import("tui").run(init.gpa, init.io, dir, &base, cwd, opts, session != null, prompt, .{
             .config = settings.service(),
             .selection = models.service(),
             .display = .{ .requested = @tagName(cfg.settings.tui), .source = @tagName(cfg.settings.sources[comptime config.schema.keyIndex("tui")]) },
@@ -360,7 +361,11 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .scratch_root = if (session == null and parsed.new_id == null) root else null,
             .take_log = startup.takeLog,
             .flush_log = startup.flushLog,
-        }, out, .{ .moved = parsed.cwd != null, .flags = parsed.carry });
+        }, out, .{ .moved = parsed.cwd != null, .flags = parsed.carry }) catch |err| {
+            if (err != error.InvalidTheme) return err;
+            const msg = try arena.print("InvalidTheme: cannot load theme '{f}'; choose another with --theme, HANU_THEME or hanu config set theme", .{output.safe(cfg.settings.theme)});
+            return reportFailure(json, out, err, try sourceMessage(arena, parsed, id, msg));
+        };
         try out.flush();
         return code;
     }
@@ -427,6 +432,12 @@ pub fn sameProject(want: ?[]const u8, session_root: ?[]const u8) bool {
     return std.mem.eql(u8, project, std.Io.Dir.path.basename(root));
 }
 
+/// Report a failure to create the session in `sessions`.
+fn notStarted(arena: std.mem.Allocator, parsed: cli.Args, source: ?[]const u8, sessions: []const u8, out: *std.Io.Writer, err: anyerror) !u8 {
+    const msg = try arena.print("cannot start a session in {f}: {t}", .{ output.safe(sessions), err });
+    return reportFailure(parsed.json, out, err, try sourceMessage(arena, parsed, source, msg));
+}
+
 fn sourceMessage(arena: std.mem.Allocator, parsed: cli.Args, sid: ?[]const u8, msg: []const u8) ![]const u8 {
     if (parsed.fork and sid != null) return arena.print("session {s}: {s}", .{ sid.?, msg });
     return msg;
@@ -436,7 +447,10 @@ pub fn sessionFailure(arena: std.mem.Allocator, id: []const u8, json: bool, out:
     const msg = if (err == error.SessionRunning)
         try arena.print("session {s} is running in another process", .{id})
     else if (Issue.from(err)) |why|
-        try arena.print("session {s} cannot be resumed: {s}", .{ id, why.text() })
+        switch (why) {
+            .damaged, .checksum => try arena.print("session {s} cannot be resumed: {s}; 'hanu session export {s}' prints what is still readable", .{ id, why.text(), id }),
+            .version, .denied => try arena.print("session {s} cannot be resumed: {s}", .{ id, why.text() }),
+        }
     else
         try arena.print("session {s}: {t}", .{ id, err });
     return reportFailure(json, out, err, msg);
