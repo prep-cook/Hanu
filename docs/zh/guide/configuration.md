@@ -9,7 +9,7 @@
 - **服务商：** OpenAI、Anthropic、DeepSeek、GLM、Kimi，或任意 OpenAI 兼容地址（Responses API）。
 - **密钥：** 如果服务商对应的变量已设置（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`ZAI_API_KEY`、`MOONSHOT_API_KEY`，兼容地址为 `HANU_API_KEY`），Hanu 直接使用，不另存一份。
 - **中国大陆账号：** 使用 Kimi 或 GLM 时，把 URL 改为服务商提供的地址。
-- **模型列表：** 获取失败时，修改后再按 `Enter`，或按 `Ctrl+S` 手动输入模型 ID。
+- **模型列表：** 获取失败时，修改后再按 `Enter`，或按 `Ctrl+S` 手动输入模型 ID。筛选匹配名称的任意部分。没有匹配项时，可将输入的文本用作模型 ID。
 
 `/config` 在会话中编辑设置。`[` `]` 切换用户和项目文件，`Enter` 编辑、再按一次暂存，`r` 重置，`Ctrl+S` 查看更改，`Enter` 保存，`Esc` 放弃。`skills_dirs`，以及用户文件中的 `extra_headers` 和 `mcp_servers` 以列表打开：`a` 添加、`e` 编辑、`d` 删除，`[` `]` 调整目录顺序，`Ctrl+G` 返回。请求头的值和 MCP 参数在屏幕上隐藏，但以明文写入 `config.json`。由环境变量提供的项只读。语言、主题和 `notify` 保存后立即生效，`tui` 和 `symbols` 下次启动生效，其余从下次会话起生效。
 

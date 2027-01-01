@@ -830,6 +830,7 @@ pub const Setup = struct {
     stopping: []const u8,
     connected: []const u8,
     models: [2][]const u8,
+    use: []const u8,
     more: []const u8,
     no_match: []const u8,
     model: []const u8,

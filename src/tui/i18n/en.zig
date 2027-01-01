@@ -807,6 +807,7 @@ pub const strings: Strings = .{
         .stopping = "Stopping",
         .connected = "Connected to N",
         .models = .{ "N model", "N models" },
+        .use = "Use N",
         .more = "N more, type to filter",
         .no_match = "No matching model",
         .model = "Model ID",

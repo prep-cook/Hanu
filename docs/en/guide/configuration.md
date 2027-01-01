@@ -9,7 +9,7 @@ Precedence is **command-line flags > `HANU_*` variables > `.hanu/config.json` > 
 - **Providers:** OpenAI, Anthropic, DeepSeek, GLM, Kimi, or any OpenAI-compatible URL (Responses API).
 - **Key:** if the provider's variable is set (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `ZAI_API_KEY`, `MOONSHOT_API_KEY`, or `HANU_API_KEY` for a compatible URL), Hanu uses it and saves no copy.
 - **Mainland China:** for Kimi or GLM, change the URL to the one your provider gives you.
-- **Model list:** if loading it fails, fix the field and press `Enter`, or press `Ctrl+S` and type the model ID.
+- **Model list:** if loading it fails, fix the field and press `Enter`, or press `Ctrl+S` and type the model ID. The filter matches any part of a name. If nothing matches, the typed text is offered as the model ID.
 
 `/config` edits settings inside a session. `[` `]` switch between the User and Project files, `Enter` edits and then stages a value, `r` resets it, `Ctrl+S` reviews and `Enter` saves. `Esc` discards. `skills_dirs`, and in the User file `extra_headers` and `mcp_servers`, open as lists: `a` adds, `e` edits, `d` removes, `[` `]` reorder directories and `Ctrl+G` goes back. Header values and MCP arguments are masked on screen but saved as plaintext in `config.json`. Values set by environment variables are read-only. Language, theme and `notify` apply on save, `tui` and `symbols` on the next start, everything else in the next session.
 

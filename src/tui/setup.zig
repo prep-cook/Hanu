@@ -615,14 +615,13 @@ pub fn finish(s: *Setup) void {
     }
 }
 
-/// What Enter saves, apart from the key. Null without a match for the filter.
-fn chosen(s: *const Setup, a: A) !?Draft {
+/// What Enter saves, apart from the key. A filter without a match is the model ID itself.
+fn chosen(s: *const Setup, a: A) !Draft {
     var draft = s.choices();
-    if (s.typing) {
+    const rows: []const Model = if (s.typing) &.{} else try s.matches(a);
+    if (rows.len == 0) {
         draft.model = s.input.text();
     } else {
-        const rows = try s.matches(a);
-        if (rows.len == 0) return null;
         const row = rows[@min(s.selected, rows.len - 1)];
         draft.model = row.id;
         draft.max_tokens = row.max_tokens;
@@ -634,7 +633,7 @@ fn save(s: *Setup) !void {
     var scratch = std.heap.ArenaAllocator.init(s.a);
     defer scratch.deinit();
     const a = scratch.allocator();
-    var draft = try s.chosen(a) orelse return;
+    var draft = try s.chosen(a);
     if (draft.model.len == 0) return s.fail(.bad_model);
     const to = s.hooks.destination(s.hooks.ctx, a, s.service, s.url.text()) orelse return s.fail(.bad_url);
     draft.key = s.source(to) orelse return s.fail(.no_key);
@@ -757,6 +756,8 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
         while (it.next()) |line| try below.append(a, .{ .text = line, .fg = note.fg });
     }
     const rows: []const Model = if (s.step == .model and !s.typing) try s.matches(a) else &.{};
+    // Without a match one row offers the typed ID.
+    const listed = if (s.step == .model and !s.typing) @max(rows.len, 1) else 0;
     const fixed: usize = 2 + below.items.len + switch (s.step) { // the steps and the hints
         .look => 5,
         .service => 1 + std.enums.values(Service).len,
@@ -765,13 +766,13 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
     };
     if (s.step == .model and !s.typing) {
         s.list.page = std.math.clamp(window.height -| fixed, 1, 10);
-        s.selected = @min(s.selected, rows.len -| 1);
-        s.list.fit(rows.len, s.selected, s.selected + 1);
+        s.selected = @min(s.selected, listed - 1);
+        s.list.fit(listed, s.selected, s.selected + 1);
     }
     // The row under a list: the filter, or how much is left out.
     const more = rows.len > s.list.page;
     const tail = s.input.len != 0 or more;
-    var need = fixed + @min(rows.len, s.list.page);
+    var need = fixed + @min(listed, s.list.page);
     if (s.step == .model and !s.typing and !tail) need -= 1;
     const preview = s.step == .look and window.height >= need + preview_rows;
     if (preview) need += preview_rows;
@@ -844,6 +845,7 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
             p.gap();
             const last = @min(rows.len, s.list.top + s.list.page);
             for (rows[s.list.top..last], s.list.top..) |row, i| p.row(i == s.selected, row.id, w.width, "");
+            if (rows.len == 0) p.row(true, try substitute(a, words.use, s.input.text()), w.width, "");
             var at: u16 = 4;
             if (s.input.len != 0) {
                 at = p.write(p.write(at, kit.glyph.search ++ " ", pal.muted), s.input.text(), pal.text);
@@ -938,11 +940,12 @@ fn notes(s: *Setup, a: A) ![]const Note {
             if (to) |t| try out.append(a, .{ .text = try substitute(a, if (mine) words.stored else words.sent, t.url), .fg = pal.muted });
         }
     }
-    if (s.step == .model and s.trouble == null) if (try s.chosen(a)) |draft| {
+    if (s.step == .model and s.trouble == null) {
+        const draft = try s.chosen(a);
         const after = s.hooks.review(s.hooks.ctx, a, &draft);
         if (after.drops.len != 0) try out.append(a, .{ .text = try substitute(a, words.drops, after.drops), .fg = pal.warning });
         if (after.exposed.len != 0) try out.append(a, .{ .text = try substitute(a, words.exposed, after.exposed), .fg = pal.warning });
-    };
+    }
     return out.items;
 }
 

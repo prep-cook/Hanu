@@ -821,6 +821,7 @@ pub const strings: Strings = .{
         .stopping = "正在停止",
         .connected = "已连上 N",
         .models = .{ "N 个模型", "N 个模型" },
+        .use = "使用“N”",
         .more = "另有 N 个 · 输入文字筛选",
         .no_match = "没有匹配的模型",
         .model = "模型 ID",
