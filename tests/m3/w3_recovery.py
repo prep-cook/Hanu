@@ -185,6 +185,7 @@ def cancel(lab):
         else:
             assert not out
             text = err
+            assert text.count(WORKSPACE) == 1 and '\n[cancel] branch=main head=#' in text and 'Rewinds' not in text, text
     marker.unlink()
     with Terminal('batch') as t:
         at = t.submit('BATCH', 'working')

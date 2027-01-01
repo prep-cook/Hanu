@@ -339,7 +339,7 @@ fn expectForkKey(listener: *std.Io.net.Server) !void {
     var request = try server.receiveHead();
     const body = try request.readerExpectNone(&.{}).allocRemaining(t.allocator, .limited(64 * 1024));
     defer t.allocator.free(body);
-    try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n", .{
+    try request.respond("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n", .{
         .keep_alive = false,
         .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
     });

@@ -17,6 +17,15 @@ pub fn wrote(h: *Heartbeat, io: Io) void {
     if (h.ms != null) h.last_write_ms.store(Io.Clock.awake.now(io).toMilliseconds(), .monotonic);
 }
 
+/// Write a line of at most PIPE_BUF bytes past the buffer of `w`, once and only
+/// if `fd` is writable now. The caller holds the stream lock.
+pub fn writeNow(fd: posix.fd_t, w: *const Io.Writer, line: []const u8) bool {
+    if (w.end != 0) return false;
+    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT }};
+    if ((posix.poll(&fds, 0) catch return false) == 0 or fds[0].revents != posix.POLL.OUT) return false;
+    return posix.system.write(fd, line.ptr, line.len) == line.len;
+}
+
 pub fn observe(h: *Heartbeat, io: Io, e: rt.Report) void {
     if (h.ms == null) return;
     const phase: @TypeOf(h.phase) = switch (e) {
@@ -75,9 +84,7 @@ pub fn Ticker(comptime Controller: type) type {
             defer v.stream_lock.unlock(v.io);
             const h = &v.heartbeat;
             const quiet = now - h.last_write_ms.load(.monotonic);
-            if (quiet < ms or (if (v.json) v.out else v.err).end != 0) return false;
-            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT }};
-            if ((posix.poll(&fds, 0) catch return false) == 0 or fds[0].revents != posix.POLL.OUT) return false;
+            if (quiet < ms) return false;
             // Stay below PIPE_BUF without changing the shared descriptor's flags.
             var buf: [256]u8 = undefined;
             var phase: [24]u8 = undefined;
@@ -94,7 +101,7 @@ pub fn Ticker(comptime Controller: type) type {
             } }, .{})}) catch return false else std.fmt.bufPrint(&buf, "[heartbeat] {t} {s} · quiet {s} · turn {d}\n", .{
                 h.phase, m.feedback.duration(&phase, @intCast(age)), m.feedback.duration(&silence, @intCast(quiet)), id,
             }) catch return false;
-            if (posix.system.write(fd, line.ptr, line.len) != line.len) return false;
+            if (!writeNow(fd, if (v.json) v.out else v.err, line)) return false;
             h.last_write_ms.store(now, .monotonic);
             return true;
         }

@@ -50,7 +50,7 @@ When `stop_reason` is not `done`, Hanu writes JSON and Markdown handoff files to
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | Failure |
+| `1` | Failure, or the model ended without an answer |
 | `2` | Usage error |
 | `3` | Hard limit |
 | `4` | Unknown effects ([after a crash](sessions.md#after-a-crash)) |
@@ -68,4 +68,4 @@ These apply to SSE and WebSocket:
 2. Once the whole request is handed to the connection, a disconnect before the final event may still be billed, and Hanu reports unknown cost. Hanu retries by default; `retry.retry_on_midstream_drop: false` stops these retries.
 3. After 30 minutes without text, reasoning, refusal or tool data, Hanu stops without retrying. The generation is billed.
 
-Retries never repeat earlier tool calls. If tools ran in the turn and a partial response stays incomplete after a dropped or closed connection, the turn ends as `stream_dropped_after_tool`, or as `timeout` if a soft `--timeout` stopped the retry. With `retry.respect_retry_after`, `Retry-After` (seconds or an HTTP date) is honoured up to `retry.max_delay_ms`.
+With `-p`, each retry prints a `[retry 2/11] in 1000ms · REASON` line on stderr. Retries never repeat earlier tool calls. If tools ran in the turn and a partial response stays incomplete after a dropped or closed connection, the turn ends as `stream_dropped_after_tool`, or as `timeout` if a soft `--timeout` stopped the retry. With `retry.respect_retry_after`, `Retry-After` (seconds or an HTTP date) is honoured up to `retry.max_delay_ms`.

@@ -3,6 +3,7 @@ const Io = std.Io;
 const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
+const Heartbeat = @import("heartbeat.zig");
 const HeadlessHost = @This();
 const Status = std.meta.Tag(m.ProgramStatus);
 pub const schema = 2;
@@ -23,6 +24,7 @@ pub const Outcome = struct {
 
     fn detail(o: Outcome, r: *const rt) ?[]const u8 {
         const err = o.failure orelse return null;
+        if (err == error.EmptyAnswer) return "the last response has no answer text";
         return if (err == error.ProviderFailed) r.provider_error else null;
     }
 
@@ -78,9 +80,11 @@ json: bool,
 turn_lock: Io.Mutex = .init,
 changed: Io.Condition = .init,
 stream_lock: Io.Mutex = .init,
-heartbeat: @import("heartbeat.zig") = .{},
+heartbeat: Heartbeat = .{},
 terminal_status: ?Status = null,
 dropped_after_tool: bool = false,
+/// The last response finished without text to print.
+unanswered: bool = false,
 limits: ?Limits = null,
 turn_usage: m.Spend = .{},
 models: Models = .{},
@@ -199,6 +203,15 @@ fn line(v: *HeadlessHost, a: std.mem.Allocator, text: []const u8) !void {
     v.heartbeat.wrote(v.io);
 }
 
+// Best effort: an unwritten line never fails the turn.
+fn retryLine(v: *HeadlessHost, a: std.mem.Allocator, r: @FieldType(rt.Report, "retrying")) void {
+    const fd = v.heartbeat.fd orelse return;
+    var buf: [512]u8 = undefined;
+    const text = proto.printable(a, r.reason) catch return;
+    const row = std.fmt.bufPrint(&buf, "[retry {d}/{d}] in {d}ms · {s}\n", .{ r.attempt, r.max_attempts, r.wait_ms, text[0..m.utf8PrefixEnd(text, 400)] }) catch return;
+    if (Heartbeat.writeNow(fd, v.err, row)) v.heartbeat.wrote(v.io);
+}
+
 fn finishAnswer(v: *HeadlessHost, w: *Io.Writer) !void {
     if (v.answer.items.len == 0) return;
     try w.writeAll(v.answer.items);
@@ -242,9 +255,11 @@ fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
                 .log_incomplete = r.log_incomplete,
             });
         },
-        .answer => |text| blk: {
-            if (v.calls_in_batch != 0) break :blk text;
-            return v.answer.appendSlice(v.a, try proto.printable(a, text));
+        // emit() has made the text printable.
+        .answer => |text| {
+            if (v.calls_in_batch == 0) return v.answer.appendSlice(v.a, text);
+            try v.err.print("{s}\n", .{text});
+            return v.heartbeat.wrote(v.io);
         },
         .background_result => |result| try m.feedback.background(a, result),
         .effects_unknown => |lost| try m.feedback.unknownBackground(a, lost.bg_id),
@@ -259,10 +274,17 @@ fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
             }));
             return;
         },
-        .interrupted => |event| try m.feedback.interrupted(a, event),
+        .interrupted => |event| blk: {
+            // The line before it, from .reconciled, names the action and its effect.
+            var facts: std.ArrayList(u8) = .empty;
+            try facts.appendSlice(a, "Interrupted");
+            try m.feedback.appendInterrupted(&facts, a, event.calls);
+            break :blk facts.items;
+        },
         .reconciled => |nav| blk: {
             v.call.clearRetainingCapacity();
-            break :blk try a.print("[/{t}] branch={s} head=#{d} · {s}", .{ nav.action, nav.branch, @backingInt(nav.head), m.feedback.scope(nav.action) });
+            // A signal or a time limit cancels too, so do not name a command nobody typed.
+            break :blk try a.print("[{s}{t}] branch={s} head=#{d} · {s}", .{ if (nav.action == .cancel) "" else "/", nav.action, nav.branch, @backingInt(nav.head), m.feedback.scope(nav.action) });
         },
         .effects_resolved => |ack| try a.print("[effects acknowledged: {d}] branch={s} head=#{d} · " ++ m.feedback.workspace, .{ ack.cleared, ack.branch, @backingInt(ack.head) }),
         .status => |st| switch (st) {
@@ -305,6 +327,13 @@ pub fn emit(ptr: *anyopaque, e: rt.Report) !void {
     var ar = std.heap.ArenaAllocator.init(v.a);
     defer ar.deinit();
     const a = ar.allocator();
+    const answer = if (e == .answer) try proto.printable(a, e.answer) else "";
+    switch (e) {
+        .connecting => v.unanswered = true,
+        .answer => v.unanswered = m.isBlank(answer),
+        .retrying => |r| if (!v.json) v.retryLine(a, r),
+        else => {},
+    }
     if (e == .background_result) v.models.pending = false;
     defer if (e == .budget) {
         v.models.pending = false;
@@ -315,7 +344,7 @@ pub fn emit(ptr: *anyopaque, e: rt.Report) !void {
         } else try writeJson(v.out, e);
         v.heartbeat.wrote(v.io);
     } else {
-        try v.plain(a, e);
+        try v.plain(a, if (e == .answer) .{ .answer = answer } else e);
         try v.err.flush();
     }
     if (v.tty) |w| {

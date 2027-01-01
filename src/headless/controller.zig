@@ -203,6 +203,7 @@ pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
     v.models = .{ .requested = r.opts.model };
     v.terminal_status = null;
     v.dropped_after_tool = false;
+    v.unanswered = false;
     const ran, const succeeded, const frozen = blk: {
         var ticker = Ticker.start(c, start.toMilliseconds());
         defer if (ticker) |*f| f.cancel(r.io);
@@ -223,6 +224,13 @@ pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
         outcome.reason = .timeout;
     };
     if (v.dropped_after_tool and outcome.reason == .@"error") outcome.reason = .stream_dropped_after_tool;
+    // Cancellation and hard limits have their own codes; a soft limit keeps its reason.
+    if (outcome.code == 0 and v.unanswered) {
+        outcome.code = 1;
+        outcome.status = "error";
+        outcome.failure = error.EmptyAnswer;
+        if (outcome.reason == .done) outcome.reason = .@"error";
+    }
     r.closeFiles();
     const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
     var kinds: [std.enums.values(m.LimitKind).len]m.LimitKind = undefined;
