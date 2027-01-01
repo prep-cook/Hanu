@@ -609,9 +609,9 @@ test "Messages send a signed block only while everything before it is unchanged"
     const other = "\x89PNG\r\n\x1a\ntwo";
     const original = "\"input\":{\"command\":\"pwd\",\"timeout_s\":1.0}";
     for (
-        [_]enum { nothing, system, text, image, result, call }{ .nothing, .system, .text, .image, .result, .call },
-        [_]bool{ true, false, false, false, true, false }, // the first signature survives
-        [_]bool{ true, true, true, true, true, false }, // the call keeps its spelling
+        [_]enum { nothing, system, text, image, result, call, reference }{ .nothing, .system, .text, .image, .result, .call, .reference },
+        [_]bool{ true, false, false, false, true, false, false }, // the first signature survives
+        [_]bool{ true, true, true, true, true, false, false }, // the call keeps its spelling
     ) |change, first, spelling| {
         errdefer std.debug.print("change: {t}\n", .{change});
         var rows: std.ArrayList(m.context.Row) = .empty;
@@ -645,6 +645,7 @@ test "Messages send a signed block only while everything before it is unchanged"
                 edited[0].args.command = "date";
                 rows.items[1].tool_calls = edited;
             },
+            .reference => rows.items[1].opaque_ref = null,
         }
         try rows.append(a, .{ .kind = .user, .text = "more" });
         input.history = rows.items;
@@ -749,6 +750,20 @@ test "Messages check every reference of a row, then replay several publicly" {
     try expectJson(a,
         \\[{"type":"text","text":"edited"}]
     , (try json(a, edited.body)).get("messages").?.array.items[1].object.get("content").?);
+}
+
+test "Messages replay calls that never had private data" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const req = try msg.encode(a, endpoint, .{ .model = model, .history = &.{
+        .{ .kind = .user, .text = "go" },
+        .{ .kind = .assistant, .text = "on it", .tool_calls = &.{.{ .call_id = "x", .args = .{ .command = "pwd" } }} },
+        .{ .kind = .tool_output, .call_id = "x", .output = "/" },
+    } });
+    try expectJson(a,
+        \\[{"type":"text","text":"on it"},{"type":"tool_use","id":"x","name":"bash","input":{"command":"pwd","timeout_s":120}}]
+    , (try json(a, req.body)).get("messages").?.array.items[1].object.get("content").?);
 }
 
 test "Messages reject message_delta inside an open block" {

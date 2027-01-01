@@ -114,7 +114,6 @@ const History = struct {
             const keep = eq(u8, replay.prefix orelse "", try h.prefix());
             for (replay.content) |block| if (keep or !isThinking(block)) try h.append(.assistant, .{ .replay = block });
         } else {
-            if (calls.len != 0 and row.refs().len == 0) return error.PrivateHistoryMismatch;
             if (text.len != 0) try h.append(.assistant, .{ .text = try m.sanitizeUtf8(a, text) });
             for (calls) |call| try h.append(.assistant, .{ .call = call });
         }

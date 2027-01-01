@@ -170,7 +170,7 @@ Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `pro
 
 会话请求启用自适应思考，通过 `output_config.effort` 设置推理强度，不手动指定思考预算。Hanu 在本地拒绝 `none` 和 `minimal`。模型自动选择工具，`input_schema` 沿用共用的 Bash 参数定义。请求顶层和最后一个系统提示块（如有）都用 `cache_control` 指定五分钟的 `ephemeral` 缓存。顶层缓存断点随对话延长而后移。
 
-编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。纯文本和笔记不需要 blob，工具调用必须有引用。若引用来自其他来源，只重放公开文本和调用。遇到后台结果则在本地报错。
+编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。任何一行都可以没有 blob。没有引用或引用来自其他来源时，重放公开文本和调用。遇到后台结果则在本地报错。
 
 每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和原始工具参数。工具参数不补默认值，也不改写 JSON 数字。blob 还保存两个摘要：一个对应本条 assistant 消息投影中的文本和调用，另一个对应此前发送的全部内容，即系统提示、工具，以及每个内容块及其角色，包括思考、工具结果和图片。每次请求前，编解码器核对这两个摘要。本条消息被编辑过或带有多个引用时，重放公开文本和调用。只有此前的内容改变，或旧 blob 没有这个摘要时，发送原始内容块，但去掉 `thinking` 和 `redacted_thinking`，因为[签名绑定此前的全部内容](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)。服务端拒绝历史前缀时不重试。
 
