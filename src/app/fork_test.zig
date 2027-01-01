@@ -447,6 +447,31 @@ test "a session that cannot be stored names the directory" {
     try p.failure(&.{ "--session-id", "new", "--json-events" }, 1, "NotDir", try p.a.print("cannot start a session in {s}: NotDir", .{root}));
 }
 
+test "a new session that cannot be written names the directory and leaves no session" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(t.io, @import("bin").hanu, p.a);
+    // No file can grow, as on a full disk; the pipes still work.
+    const script = "trap '' XFSZ; ulimit -f 0; exec \"$0\" --session-id copy \"$@\"";
+    const want = try p.a.print("cannot start a session in {s}: FileTooBig", .{p.sessions});
+    for ([_][]const Text{ &.{"--json-events"}, &.{ "-p", "/branch side" } }) |args| {
+        const r = try std.process.run(p.a, t.io, .{
+            .argv = try std.mem.concat(p.a, Text, &.{ &.{ "/bin/sh", "-c", script, exe }, args }),
+            .environ_map = &p.env,
+            .cwd = .{ .dir = p.dir },
+        });
+        errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout, r.stderr });
+        try t.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+        try t.expect(std.mem.endsWith(u8, r.stderr, try p.a.print("error: {s}\n", .{want})));
+        try t.expectEqual(1, std.mem.count(u8, r.stderr, "FileTooBig"));
+        if (args.len == 1) try t.expect(std.mem.find(u8, r.stdout, want) != null);
+        try p.absent();
+    }
+}
+
 test "a damaged session names the command that prints the rest" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

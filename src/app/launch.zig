@@ -112,6 +112,7 @@ pub fn foreignWorktree(io: std.Io, from: []const u8, to: []const u8) !?[]const u
 pub const Launch = struct {
     sid: ?[]const u8 = null,
     started: bool = false,
+    storing: bool = false,
     /// The terminal's background, from the setup that ran first.
     background: if (@import("features").tui) ?@import("tui").theme.Background else void = if (@import("features").tui) null else {},
 };
@@ -308,6 +309,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .max_tokens = entry.max_tokens,
         .context_budget = cfg.settings.context_budget,
         .session_id = id,
+        .storing = &launch.storing,
         .reasoning_effort = cfg.settings.reasoning_effort,
         .levels = entry.allowedEfforts(),
         .store = cfg.settings.store,
@@ -365,6 +367,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .take_log = startup.takeLog,
             .flush_log = startup.flushLog,
         }, out, .{ .moved = parsed.cwd != null, .flags = parsed.carry }) catch |err| {
+            if (launch.storing) return notStarted(arena, parsed, session, sessions, out, err);
             if (err != error.InvalidTheme) return err;
             const msg = try arena.print("InvalidTheme: cannot load theme '{f}'; choose another with --theme, HANU_THEME or hanu config set theme", .{output.safe(cfg.settings.theme)});
             return reportFailure(json, out, err, try sourceMessage(arena, parsed, id, msg));
@@ -387,7 +390,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .handoff_note = cfg.settings.handoff_note,
         .out = out,
         .err = err_writer,
-    });
+    }) catch |err| if (launch.storing) notStarted(arena, parsed, session, sessions, out, err) else err;
 }
 
 /// Check the size of every file before reading any. On failure `at` names the file.

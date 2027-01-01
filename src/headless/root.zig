@@ -104,7 +104,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
     var local = false;
     const started = launch.started orelse &local;
     return runSession(gpa, io, dir, env, cwd, opts, launch, started) catch |err| {
-        if (!started.* and launch.forked_from != null) return err;
+        if (!started.* and (launch.forked_from != null or (if (opts.storing) |at| at.* else false))) return err;
         if (err == error.WriteFailed or
             (!started.* and launch.resumed and (err == error.SessionRunning or rt.inventory.Issue.from(err) != null))) return err;
         std.log.warn("session {s}: {t}", .{ opts.session_id, err });

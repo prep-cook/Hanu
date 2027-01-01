@@ -2224,6 +2224,91 @@ test "turn files cap the whole encoded line and keep only complete entries" {
     try S.verify(t.allocator, t.io, tmp.dir);
 }
 
+test "a session whose first files cannot be written leaves none, and keeps its lock to the end" {
+    const Io = std.Io;
+    const Fault = struct {
+        var renames: usize = 0;
+        var unlocked: usize = 0;
+
+        fn write(_: ?*anyopaque, _: Io.File, _: []const u8, _: []const []const u8, _: usize, _: u64) Io.File.WritePositionalError!usize {
+            return error.NoSpaceLeft;
+        }
+
+        fn mkdir(ctx: ?*anyopaque, dir: Io.Dir, path: []const u8, mode: Io.Dir.Permissions) Io.Dir.CreateDirError!void {
+            if (std.mem.eql(u8, path, "working")) return error.NoSpaceLeft;
+            return t.io.vtable.dirCreateDir(ctx, dir, path, mode);
+        }
+
+        fn rename(ctx: ?*anyopaque, old: Io.Dir, from: []const u8, new: Io.Dir, to: []const u8) Io.Dir.RenameError!void {
+            if (renames == 0) return error.NoSpaceLeft;
+            renames -= 1;
+            return t.io.vtable.dirRename(ctx, old, from, new, to);
+        }
+
+        fn delete(ctx: ?*anyopaque, dir: Io.Dir, path: []const u8) Io.Dir.DeleteFileError!void {
+            if (std.mem.eql(u8, path, "session.jsonl") and !(S.inventory.running(t.io, dir) catch false)) unlocked += 1;
+            return t.io.vtable.dirDeleteFile(ctx, dir, path);
+        }
+    };
+    for ([_]enum { directory, journal, meta, context }{ .directory, .journal, .meta, .context }) |at| {
+        errdefer std.debug.print("fault: {t}\n", .{at});
+        var tmp = t.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(t.io, .{ .sub_path = S.inventory.name_file, .data = "kept" });
+        var ops = t.io.vtable.*;
+        ops.dirDeleteFile = Fault.delete;
+        Fault.unlocked = 0;
+        switch (at) {
+            .directory => ops.dirCreateDir = Fault.mkdir,
+            .journal => ops.fileWritePositional = Fault.write,
+            .meta, .context => {
+                ops.dirRename = Fault.rename;
+                Fault.renames = if (at == .meta) 0 else 1;
+            },
+        }
+        try t.expectError(error.NoSpaceLeft, S.create(t.allocator, .{ .userdata = t.io.userdata, .vtable = &ops }, tmp.dir, .{}, init(), .agent));
+        var it = tmp.dir.iterate();
+        while (try it.next(t.io)) |entry| try t.expectEqualStrings(S.inventory.name_file, entry.name);
+        try t.expectEqual(0, Fault.unlocked);
+        // A journal that was already there is another session's.
+        var s = try S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent);
+        defer s.close();
+        try t.expectError(error.PathAlreadyExists, S.create(t.allocator, t.io, tmp.dir, .{}, init(), .agent));
+        try S.verify(t.allocator, t.io, tmp.dir);
+    }
+}
+
+test "a new session refuses files that were already there, and a failed start keeps them" {
+    for ([_]enum { meta, blobs, link }{ .meta, .blobs, .link }) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(t.io, "session");
+        try tmp.dir.createDirPath(t.io, "other");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "other/context.jsonl", .data = "kept" });
+        const dir = try tmp.dir.openDir(t.io, "session", .{ .iterate = true });
+        defer dir.close(t.io);
+        const name: []const u8, const kept: []const u8 = switch (case) {
+            .meta => .{ "meta.json", "meta.json" },
+            .blobs => .{ "blobs", "blobs/old" },
+            .link => .{ "working", "working/context.jsonl" },
+        };
+        switch (case) {
+            .meta => {},
+            .blobs => try dir.createDir(t.io, "blobs", .default_dir),
+            .link => try dir.symLink(t.io, "../other", "working", .{ .is_directory = true }),
+        }
+        if (case != .link) try dir.writeFile(t.io, .{ .sub_path = kept, .data = "kept" });
+        try t.expectError(error.PathAlreadyExists, S.create(t.allocator, t.io, dir, .{}, init(), .agent));
+        const left = try dir.readFileAlloc(t.io, kept, t.allocator, .unlimited);
+        defer t.allocator.free(left);
+        try t.expectEqualStrings("kept", left);
+        // Everything the failed start made is gone.
+        var it = dir.iterate();
+        while (try it.next(t.io)) |entry| try t.expectEqualStrings(name, entry.name);
+    }
+}
+
 test "turn annotations roll back a short write and require recovery if truncation fails" {
     const Io = std.Io;
     const Fault = struct {

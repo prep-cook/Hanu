@@ -257,10 +257,24 @@ pub fn Replay(comptime Session: type) type {
                 .follow_symlinks = false,
             });
             errdefer log.close(io);
+            // `create` accepts nothing that is already there, so undoing it removes only its own files.
+            const dirs = [_][]const u8{ "blobs", "working" };
+            var made: usize = 0;
+            errdefer if (mode == .create) {
+                for (dirs[0..made]) |path| dir.deleteDir(io, path) catch {};
+                dir.deleteFile(io, "session.jsonl") catch {};
+            };
             const opt = fs.create_dirs;
-            const blobs = if (mode == .create) try dir.createDirPathOpen(io, "blobs", opt) else try dir.openDir(io, "blobs", opt.open_options);
+            if (mode == .create) {
+                if (dir.statFile(io, "meta.json", .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| if (err != error.FileNotFound) return err;
+                for (dirs) |path| {
+                    try dir.createDir(io, path, opt.permissions);
+                    made += 1;
+                }
+            }
+            const blobs = try dir.openDir(io, "blobs", opt.open_options);
             errdefer blobs.close(io);
-            const working = if (mode == .create) try dir.createDirPathOpen(io, "working", opt) else try dir.openDir(io, "working", opt.open_options);
+            const working = try dir.openDir(io, "working", opt.open_options);
             errdefer working.close(io);
             if (mode == .create) try owner.syncDir(dir);
             return .{ .io = io, .gpa = a, .dir = dir, .journal = log, .blobs = blobs, .working = working, .meta_mem = .init(a) };
