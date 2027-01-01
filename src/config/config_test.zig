@@ -827,7 +827,7 @@ test "Messages selects SSE, a single v1 path and catalog-supported effort withou
             const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--effort", level }, purpose);
             try t.expectEqualStrings(level, cfg.settings.reasoning_effort);
         }
-        for ([_][]const u8{ "none", "minimal" }) |level| {
+        for ([_][]const u8{ "none", "minimal", "ultra" }) |level| {
             try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--effort", level }, purpose));
         }
         try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "limited", "--effort", "max" }, purpose));
@@ -836,6 +836,24 @@ test "Messages selects SSE, a single v1 path and catalog-supported effort withou
     }
     try t.expectEqualStrings("low", (try config.resolve(a, t.io, tmp.dir, &env, &.{}, .probe)).settings.reasoning_effort);
     try t.expectEqualStrings("high", (try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "limited" }, .probe)).settings.reasoning_effort);
+}
+
+test "Responses accepts ultra, listed or not, and a model may list every level" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/models.json", .data =
+        \\{"version":1,"models":{"every":{"efforts":["none","minimal","low","medium","high","xhigh","max","ultra"]},"chat":{"api":"chat_completions","profile":"kimi"}}}
+    });
+    for ([_][]const u8{ "every", "unlisted" }) |id| {
+        const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", id, "--effort", "ultra" }, .run);
+        try t.expectEqualStrings("ultra", cfg.settings.reasoning_effort);
+    }
+    try t.expectError(error.UnsupportedEffort, config.resolve(a, t.io, tmp.dir, &env, &.{ "--model", "chat", "--effort", "ultra" }, .run));
 }
 
 test "catalog validates API profile pairs and effort sets after overlay" {
@@ -849,6 +867,8 @@ test "catalog validates API profile pairs and effort sets after overlay" {
     for ([_][]const u8{
         "{\"api\":\"messages\",\"profile\":\"glm\"}",
         "{\"api\":\"messages\",\"efforts\":[\"minimal\"]}",
+        "{\"api\":\"messages\",\"efforts\":[\"ultra\"]}",
+        "{\"api\":\"chat_completions\",\"profile\":\"kimi\",\"efforts\":[\"ultra\"]}",
         "{\"api\":\"messages\",\"default_effort\":\"none\"}",
         "{\"api\":\"chat_completions\"}",
         "{\"api\":\"chat_completions\",\"profile\":\"other\"}",

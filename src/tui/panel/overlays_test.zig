@@ -1985,15 +1985,15 @@ test "/model and /effort stay usable on a phone and give up prices before the li
         const words = &i18n.of(lang).picker;
         for ([_]Model.Mode{ .model, .effort }) |mode| {
             rows[7].model = "model-7";
-            var o: O = .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = try Model.Form.init(&rows, "model-0", "model-6", .max, mode) } };
+            var o: O = .{ .model = .{ .arena = .init(a), .versions = @splat(null), .form = try Model.Form.init(&rows, "model-0", "model-6", .ultra, mode) } };
             const h = @min(height, o.model.height());
             var w = try testScreen(a, cols, h);
             try o.model.render(a, w, ui.palette(), i18n.of(lang), null);
-            // The chosen level is the last of seven; an ellipsis stands for the first ones.
+            // The chosen level is the last of eight; an ellipsis stands for the first ones.
             const top: u16 = if (mode == .effort) 2 else 9;
             const level = try screenRow(a, w, top + 1);
             try t.expect(std.mem.startsWith(u8, level, "  " ++ kit.glyph.effort ++ "  " ++ kit.glyph.ellipsis));
-            try t.expect(std.mem.endsWith(u8, level, "xhigh  [max]"));
+            try t.expect(std.mem.endsWith(u8, level, "max  [ultra]"));
             const last = try screenRow(a, w, h - 1);
             try t.expect(std.mem.startsWith(u8, last[2..], words.save) and std.mem.endsWith(u8, last, words.cancel));
             if (mode == .model) {
@@ -2009,7 +2009,7 @@ test "/model and /effort stay usable on a phone and give up prices before the li
                 w = try testScreen(a, cols, 11);
                 try o.model.render(a, w, ui.palette(), i18n.of(lang), null);
                 try t.expect(std.mem.startsWith(u8, try screenRow(a, w, 4), kit.glyph.select ++ " model-6"));
-                try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 5), "[max]"));
+                try t.expect(std.mem.endsWith(u8, try screenRow(a, w, 5), "[ultra]"));
             }
             // An early level hides the last ones instead.
             o.model.form.effort = .none;

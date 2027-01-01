@@ -161,7 +161,7 @@ For Kimi writes use `prompt_tokens_details.cache_write_tokens` per [Moonshot’s
 
 **Anthropic Messages.** Hanu sends `anthropic-version: 2023-06-01` on both `POST /v1/messages` and catalog GETs. [Version `2026-10-21`](https://platform.claude.com/docs/en/api/versioning) rejects `temperature`, `top_p` and `top_k` on all models. Hanu sends none of them.
 
-Turn requests use adaptive thinking, `output_config.effort`, automatic tool choice and the shared Bash schema as `input_schema`. No manual thinking budget. Hanu rejects `none` and `minimal` locally. The top-level `cache_control` and the final system block, when present, use five-minute `ephemeral` caching. The top-level breakpoint moves as the conversation grows.
+Turn requests use adaptive thinking, `output_config.effort`, automatic tool choice and the shared Bash schema as `input_schema`. No manual thinking budget. Hanu rejects `none`, `minimal` and `ultra` locally. The top-level `cache_control` and the final system block, when present, use five-minute `ephemeral` caching. The top-level breakpoint moves as the conversation grows.
 
 The codec groups adjacent roles. It puts all `tool_result` blocks in call order at the start of the next user message, before steering. Each carries the matching ID and receipt, without `is_error`. No row needs a blob. A row without a reference, or with a foreign one, replays its public text and calls. Background results fail locally.
 

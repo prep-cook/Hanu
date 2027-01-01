@@ -80,7 +80,7 @@ def fallback_limit():
 
 def unsupported_effort():
     with Lab('effort', None, mode='auto') as lab:
-        for level in ('none', 'minimal'):
+        for level in ('none', 'minimal', 'ultra'):
             err, = lab.cli('--effort', level, *ARGS, code=1)
             assert err['start_error']['code'] == 'UnsupportedEffort', err
         assert not lab.gets and not lab.posts

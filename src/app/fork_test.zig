@@ -143,7 +143,7 @@ test "catalog errors explain syntax, schema, and entry constraints" {
         .{ .json = "{\"version\":2,\"models\":{}}", .reason = "version must be 1" },
         .{ .json = "{\"version\":1,\"models\":[]}", .reason = "models must be an object" },
         .{ .json = "{\"version\":1,\"models\":{\"x y\":{}}}", .reason = "model id \"x y\" is not allowed" },
-        .{ .json = "{\"version\":1,\"models\":{\"m\":{\"efforts\":[\"ultra\"]}}}", .reason = "model \"m\": effort \"ultra\" is not a valid level" },
+        .{ .json = "{\"version\":1,\"models\":{\"m\":{\"efforts\":[\"extreme\"]}}}", .reason = "model \"m\": effort \"extreme\" is not a valid level" },
     };
     try expectCatalogFailure(.{ .user = "{\"version\":1,\"models\":{\"m\":{\"price\":{\"input\":1}}}}" }, "~/.config/hanu/models.json", "model \"m\": price: missing output rate");
     for (cases) |case| try expectCatalogFailure(.{ .project = case.json }, ".hanu/models.json", case.reason);
@@ -559,7 +559,7 @@ test "a refused setting is named with what it accepts, never its value" {
     const a = ar.allocator();
     var p = try Project.init(a, tmp.dir);
     const url = "an http or https URL without credentials, query or fragment";
-    const efforts = "one of none, minimal, low, medium, high, xhigh, max";
+    const efforts = "one of none, minimal, low, medium, high, xhigh, max, ultra";
     // Parsed values, then values refused after parsing.
     for ([_][3]Text{
         .{ "HANU_STORE", "private", "true or false" },

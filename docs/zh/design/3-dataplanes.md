@@ -173,7 +173,7 @@ Responses 读取 `input_tokens_details.cached_tokens` 和 `input_tokens_details.
 
 **Anthropic Messages。** Hanu 在 `POST /v1/messages` 和查询模型目录的 GET 请求中都发送 `anthropic-version: 2023-06-01`。[`2026-10-21` 版 API](https://platform.claude.com/docs/en/api/versioning) 对所有模型都拒绝 `temperature`、`top_p` 和 `top_k`。Hanu 不发送这三个参数。
 
-会话请求启用自适应思考，通过 `output_config.effort` 设置推理强度，不手动指定思考预算。Hanu 在本地拒绝 `none` 和 `minimal`。模型自动选择工具，`input_schema` 沿用共用的 Bash 参数定义。请求顶层和最后一个系统提示块（如有）都用 `cache_control` 指定五分钟的 `ephemeral` 缓存。顶层缓存断点随对话延长而后移。
+会话请求启用自适应思考，通过 `output_config.effort` 设置推理强度，不手动指定思考预算。Hanu 在本地拒绝 `none`、`minimal` 和 `ultra`。模型自动选择工具，`input_schema` 沿用共用的 Bash 参数定义。请求顶层和最后一个系统提示块（如有）都用 `cache_control` 指定五分钟的 `ephemeral` 缓存。顶层缓存断点随对话延长而后移。
 
 编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。任何一行都可以没有 blob。没有引用或引用来自其他来源时，重放公开文本和调用。遇到后台结果则在本地报错。
 
