@@ -85,6 +85,8 @@ pub const Options = struct {
     scratch: Io.Dir,
     host_env: []const m.EnvEntry = &.{},
     worker_env: []const m.EnvEntry = &.{},
+    /// The running program, for a PATH without `hanu`. Null links nothing.
+    self_exe: ?[]const u8 = null,
     archive_max: u64 = (m.task.Policy{}).archive_max,
     spill: *Io.Writer,
     spill_path: []const u8,
@@ -341,6 +343,46 @@ pub fn run(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     return if (opts.task() != null) pending.tool else pending.commit(arena, opts.cancel);
 }
 
+fn runs(io: Io, path: []const u8) bool {
+    const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    if (stat.kind != .file) return false;
+    Io.Dir.cwd().access(io, path, .{ .execute = true }) catch return false;
+    return true;
+}
+
+/// The session's own folder for the `hanu` link, whether or not it exists yet.
+fn linkDir(a: A, io: Io, scratch: Io.Dir) !?[]const u8 {
+    const session = scratch.realPathFileAlloc(io, ".", a) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => return null,
+    };
+    return try Io.Dir.path.join(a, &.{ session, "bin" });
+}
+
+/// The prompt tells the model to run `hanu`, which may not be in PATH. Then link `exe` under that
+/// name in `dir`. False means PATH stays as it is.
+fn linkSelf(a: A, io: Io, scratch: Io.Dir, exe: []const u8, dir: []const u8, env: *const Map, cwd: []const u8) !bool {
+    const path = Io.Dir.path;
+    var entries = std.mem.splitScalar(u8, env.get("PATH") orelse return false, ':');
+    while (entries.next()) |e| {
+        if (std.mem.eql(u8, e, dir)) continue; // Its link can be stale.
+        if (runs(io, try path.join(a, &.{ if (path.isAbsolute(e)) "" else cwd, e, "hanu" }))) return false;
+    }
+    // Linux adds this once an update has replaced the file. The new binary has the old path.
+    const target = std.mem.cutSuffix(u8, exe, " (deleted)") orelse exe;
+    if (std.mem.findScalar(u8, dir, ':') != null or !runs(io, target)) return false;
+    // Without the link Bash still runs, only without `hanu`.
+    link(io, scratch, target) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    return true;
+}
+
+fn link(io: Io, scratch: Io.Dir, target: []const u8) !void {
+    try scratch.createDirPath(io, "bin");
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const old = if (scratch.readLink(io, "bin/hanu", &buf)) |n| buf[0..n] else |_| "";
+    if (!std.mem.eql(u8, old, target)) try scratch.symLinkAtomic(io, target, "bin/hanu", .{});
+}
+
 fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.CommandSpec, opts: Options) !Pending {
     if (opts.cancel.load(.acquire)) return error.Canceled;
     if (spec.timeout_s < 1 or spec.timeout_s > 86400 or std.mem.findScalar(u8, spec.command, 0) != null) return error.InvalidCommand;
@@ -352,6 +394,10 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
     const cwd = try effectiveCwd(tmp, shell, spec);
     var env = try snapshot.environment(tmp, base, shell, opts.private_env, opts.host_env, opts.worker_env);
     defer env.deinit();
+    const link_dir = try linkDir(tmp, io, opts.scratch);
+    if (link_dir) |dir| if (opts.self_exe) |exe| if (try linkSelf(tmp, io, opts.scratch, exe, dir, &env, cwd)) {
+        try env.put("PATH", try snapshot.addFolder(tmp, env.get("PATH").?, dir));
+    };
     const state = if (background) null else try captureFile(io, opts.scratch);
     defer if (state) |f| f.close(io);
     if (state != null and state.?.handle <= 2) return error.InvalidCaptureDescriptor;
@@ -429,7 +475,7 @@ fn capture(arena: A, io: Io, base: *const Map, shell: m.ShellSnapshot, spec: m.C
         if (len != 0 and len <= 8 * 1024 * 1024) {
             const bytes = try tmp.alloc(u8, @intCast(len));
             if (try state.?.readPositionalAll(io, bytes, 0) == len) {
-                next = snapshot.parse(arena, base, opts.private_env, bytes) catch |err| switch (err) {
+                next = snapshot.parse(arena, base, opts.private_env, link_dir, bytes) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => null,
                 };

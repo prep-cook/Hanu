@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -191,4 +192,32 @@ with Lab('mcp', reply, mode='sse', retry={'enabled': False}) as lab:
     init = lab.cli('session', 'log', sid)[0]['kind']['session_init']
     assert bytes(init['prompt_hash']['digest']) == hashlib.sha256(first['instructions'].encode()).digest()
     assert log.read_text().splitlines().count('tools/call') == 1
-print('PASS: MCP stdio through Bash and stable resume instructions')
+
+# The same binary under another name, outside PATH. Bash finds it as `hanu`, also after an update replaces the file.
+renamed = pathlib.Path('/tmp/renamed/hanu-binary')
+renamed.parent.mkdir()
+shutil.copy(exe, renamed)
+found = [
+    f'hanu mcp ls && cp {renamed} {renamed}.new && mv {renamed}.new {renamed}',
+    'timeout 60 hanu mcp ls',
+]
+
+
+def outside(body, i, conn):
+    if i > 1:
+        text = outputs(body)[-1]['output']
+        assert 'result=exit:0' in text and 'fixture42' in text, text
+    return [complete(str(i), tool(str(i), found[i - 1]) if i <= 2 else answer('found'))], False
+
+
+with Lab('renamed', outside, mode='sse', retry={'enabled': False}) as lab:
+    config.write_text(json.dumps({'base_url': lab.base_url, 'mcp_servers': servers}))
+    path = [d for d in os.environ['PATH'].split(':') if not os.path.exists(d + '/hanu')]
+    run = subprocess.run([renamed, '--json-events', '-p', 'find'], cwd=project, stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=180, env={**os.environ, 'PATH': ':'.join(path)})
+    assert run.returncode == 0 and len(lab.wires) == 3, run.stderr
+    sid = json.loads(run.stdout.splitlines()[0])['start']['session_id']
+    session, = pathlib.Path('/tmp/data/hanu/sessions').glob(f'*/{sid}')
+    assert os.readlink(session / 'bin/hanu') == str(renamed)
+    assert str(session / 'bin') not in (session / 'session.jsonl').read_text()
+print('PASS: MCP stdio through Bash, stable resume instructions and a renamed binary')

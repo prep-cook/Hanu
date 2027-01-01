@@ -308,6 +308,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .identity = identity,
         .expected_head = if (prior) |r| r.head else null,
         .private_env = private,
+        .self_exe = std.process.executablePathAlloc(init.io, arena) catch null,
         .worker_env = switch (worker) {
             .none => &.{},
             .withheld => &.{.{ .key = withheld, .value = "1" }},

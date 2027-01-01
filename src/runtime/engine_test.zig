@@ -1303,6 +1303,43 @@ test "five workers join through a saturated mailbox and invalidate the prefix be
     try t.expect(results[3].status == .signaled and results[3].exit_code == null);
 }
 
+test "a background task finds the program of the runtime options as hanu" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "renamed.bin", .data = "#!/bin/sh\necho linked\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    var path: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, t.environ.getPosix("PATH") orelse return error.NoPath, ':');
+    while (it.next()) |dir| {
+        Io.Dir.cwd().access(t.io, try a.print("{s}/hanu", .{dir}), .{}) catch try path.print(a, "{s}:", .{dir});
+    }
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", path.items);
+    const Trace = struct {
+        fn receive(_: *anyopaque, _: Report) !void {}
+        fn notify(_: *anyopaque) void {}
+    };
+    var trace: u8 = 0;
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .model = "fixture",
+        .session_id = "local",
+        .identity = .{ .role = .advisor },
+        .interactive = true,
+        .self_exe = try tmp.dir.realPathFileAlloc(t.io, "renamed.bin", a),
+    }, false, .{ .ptr = &trace, .receive = Trace.receive, .notifyIdle = Trace.notify });
+    defer r.deinit();
+    try testWatches(&r, &.{"[[ $(hanu) == linked ]]"});
+    for (r.slots.order.items) |i| r.slots.get(i).?.awaitWorker();
+    try t.expect(try r.drainBackground());
+    const results = (try r.session.snapshot(a)).background;
+    try t.expectEqual(1, results.len);
+    try t.expectEqual(0, results[0].exit_code.?);
+}
+
 test "clear posted during tool commit reaches the owner before a second SSE request" {
     const t = std.testing;
     const Trace = struct {

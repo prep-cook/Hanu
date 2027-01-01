@@ -240,6 +240,7 @@ pub const Worker = struct {
     base: *const std.process.Environ.Map,
     private_env: []const Text,
     worker_env: []const m.EnvEntry,
+    self_exe: ?[]const u8,
     host_env: []const m.EnvEntry,
     wake: Wake,
 };
@@ -389,6 +390,7 @@ pub const Slot = struct {
             .scratch = s.scratch,
             .private_env = w.private_env,
             .worker_env = w.worker_env,
+            .self_exe = w.self_exe,
             .host_env = w.host_env,
             .background = &s.bg,
             .activity = w.activity,

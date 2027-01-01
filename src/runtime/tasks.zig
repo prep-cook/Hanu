@@ -170,6 +170,7 @@ pub fn Tasks(comptime Runtime: type) type {
                     .base = r.base,
                     .private_env = r.opts.private_env,
                     .worker_env = r.opts.worker_env,
+                    .self_exe = r.opts.self_exe,
                     .host_env = Accounting.childEnv(r, &s.child_env, Accounting.elapsedMs(r)),
                     .wake = .{ .ptr = r.observer.ptr, .notifyIdle = r.observer.notifyIdle },
                 });

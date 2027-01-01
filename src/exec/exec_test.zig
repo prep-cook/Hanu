@@ -193,28 +193,28 @@ test "capture grammar and bounded base-relative delta" {
     const a = ar.allocator();
     var b = std.process.Environ.Map.init(a);
     try b.put("DROP", "old");
-    const s = try bash.snapshot.parse(a, &b, &.{}, "/dir\n\n\x00X=one\n=two\x00EMPTY=\x00SHLVL=8\x00HC_X=new\x00" ++ bash.snapshot.marker);
+    const s = try bash.snapshot.parse(a, &b, &.{}, null, "/dir\n\n\x00X=one\n=two\x00EMPTY=\x00SHLVL=8\x00HC_X=new\x00" ++ bash.snapshot.marker);
     try t.expectEqualStrings("/dir\n", s.cwd);
     try t.expectEqual(@as(usize, 3), s.env_delta.len);
     try t.expect(s.env_delta[0].value == null);
     try t.expectEqualStrings("", s.env_delta[1].value.?);
     try t.expectEqualStrings("one\n=two", s.env_delta[2].value.?);
-    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, &.{}, "/\n\x00" ++ bash.snapshot.marker));
-    try t.expectError(error.IncompleteCapture, bash.snapshot.parse(a, &b, &.{}, "/\n\x00X=a\x00"));
-    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, &.{}, "/\n\x00X=a\x00X=b\x00" ++ bash.snapshot.marker));
+    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, &.{}, null, "/\n\x00" ++ bash.snapshot.marker));
+    try t.expectError(error.IncompleteCapture, bash.snapshot.parse(a, &b, &.{}, null, "/\n\x00X=a\x00"));
+    try t.expectError(error.InvalidCapture, bash.snapshot.parse(a, &b, &.{}, null, "/\n\x00X=a\x00X=b\x00" ++ bash.snapshot.marker));
     var large: std.ArrayList(u8) = .empty;
     try large.appendSlice(a, "/\n\x00");
     for (0..513) |i| try large.print(a, "K{d}=v\x00", .{i});
     try large.appendSlice(a, bash.snapshot.marker);
-    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, &.{}, large.items));
-    const filtered = try bash.snapshot.parse(a, &b, &.{ "DROP", "K512" }, large.items);
+    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, &.{}, null, large.items));
+    const filtered = try bash.snapshot.parse(a, &b, &.{ "DROP", "K512" }, null, large.items);
     try t.expectEqual(512, filtered.env_delta.len);
     for (filtered.env_delta) |e| try t.expect(e.value != null and !mem.eql(u8, e.key, "K512"));
     large.clearRetainingCapacity();
     try large.appendSlice(a, "/\n\x00X=");
     try large.appendNTimes(a, 'x', 65536);
     try large.appendSlice(a, "\x00" ++ bash.snapshot.marker);
-    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, &.{}, large.items));
+    try t.expectError(error.DeltaTooLarge, bash.snapshot.parse(a, &b, &.{}, null, large.items));
 }
 
 test "fuzz NUL environment capture" {
@@ -229,7 +229,7 @@ fn envFuzz(_: void, s: *t.Smith) !void {
     const n = s.valueRangeAtMost(u16, 0, 256);
     var buf: [256]u8 = undefined;
     s.bytes(buf[0..n]);
-    _ = bash.snapshot.parse(a, &b, &.{}, buf[0..n]) catch |err| switch (err) {
+    _ = bash.snapshot.parse(a, &b, &.{}, null, buf[0..n]) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
     };
@@ -237,7 +237,7 @@ fn envFuzz(_: void, s: *t.Smith) !void {
         ch.* = '=';
     };
     const framed = try mem.concat(a, u8, &.{ "/w\n\x00K=", buf[0..n], "\x00" ++ bash.snapshot.marker });
-    const got = try bash.snapshot.parse(a, &b, &.{}, framed);
+    const got = try bash.snapshot.parse(a, &b, &.{}, null, framed);
     try t.expectEqualStrings(buf[0..n], got.env_delta[0].value.?);
 }
 
@@ -328,7 +328,7 @@ test "replay and capture discard reserved credentials without accepting arbitrar
     const replay = try bash.snapshot.environment(a, &base, shell, private, &.{}, &.{});
     try t.expect(!replay.contains("HANU_WORKER_KEY") and !replay.contains("PARENT"));
     try t.expectEqualStrings("yes", replay.get("KEPT").?);
-    const parsed = try bash.snapshot.parse(a, &base, private, "/\n\x00HANU_WORKER_KEY=old\x00PARENT=old\x00KEPT=yes\x00" ++ bash.snapshot.marker);
+    const parsed = try bash.snapshot.parse(a, &base, private, null, "/\n\x00HANU_WORKER_KEY=old\x00PARENT=old\x00KEPT=yes\x00" ++ bash.snapshot.marker);
     try t.expectEqualDeep(shell.env_delta[2..], parsed.env_delta);
     const invalid: m.ShellSnapshot = .{ .cwd = "/", .env_delta = &.{.{ .key = "HANU_OTHER", .value = "old" }} };
     try t.expectError(error.ReservedEnvironmentKey, bash.snapshot.environment(a, &base, invalid, private, &.{}, &.{}));
@@ -358,6 +358,155 @@ test "history cannot restore a worker key, its source or the parent; trusted hos
 }
 
 const missing_capture = "[host: shell capture missing; working directory and environment changes were not saved]";
+
+/// A session folder and a binary that is not called `hanu`, with no `hanu` in PATH.
+const Renamed = struct {
+    tmp: t.TmpDir,
+    root: []const u8,
+    base: std.process.Environ.Map,
+    self_exe: []const u8,
+    sink: Io.Writer = .fixed(&.{}),
+    stop: bash.Cancellation = .init(false),
+
+    fn init(a: mem.Allocator) !Renamed {
+        var tmp = t.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        for ([_][]const u8{ "session", "first/hanu", "last", "own" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+        try script(tmp.dir, "renamed.bin", "echo \"renamed $1\"");
+        // Neither a folder nor a file without the execute bit is a command.
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "last/hanu", .data = "" });
+        var path: std.ArrayList(u8) = .empty;
+        try path.print(a, "{s}/first:", .{root});
+        var it = mem.splitScalar(u8, t.environ.getPosix("PATH") orelse return error.NoPath, ':');
+        while (it.next()) |dir| {
+            Io.Dir.cwd().access(t.io, try a.print("{s}/hanu", .{dir}), .{}) catch try path.print(a, "{s}:", .{dir});
+        }
+        try path.print(a, "{s}/last", .{root});
+        var base = std.process.Environ.Map.init(a);
+        try base.put("PATH", path.items);
+        return .{ .tmp = tmp, .root = root, .base = base, .self_exe = try a.print("{s}/renamed.bin", .{root}) };
+    }
+
+    fn deinit(r: *Renamed) void {
+        r.tmp.cleanup();
+    }
+
+    fn script(dir: Io.Dir, name: []const u8, body: []const u8) !void {
+        var buf: [256]u8 = undefined;
+        const data = try std.fmt.bufPrint(&buf, "#!/bin/sh\n{s}\n", .{body});
+        try dir.writeFile(t.io, .{ .sub_path = name, .data = data, .flags = .{ .permissions = .fromMode(0o755) } });
+    }
+
+    fn run(r: *Renamed, a: mem.Allocator, shell: m.ShellSnapshot, command: []const u8, background: ?*bash.Background) !m.ToolExec {
+        const scratch = try r.tmp.dir.openDir(t.io, "session", .{});
+        defer scratch.close(t.io);
+        var opts = options(scratch, &r.sink, &r.stop);
+        opts.background = background;
+        opts.self_exe = r.self_exe;
+        return bash.run(a, t.io, &r.base, shell, .{ .command = command, .timeout_s = 20 }, opts);
+    }
+};
+
+fn storedPath(shell: m.ShellSnapshot) ?[]const u8 {
+    for (shell.env_delta) |e| if (mem.eql(u8, e.key, "PATH")) return e.value;
+    return null;
+}
+
+test "Bash, a child program and a background task find the running binary as hanu" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var r = try Renamed.init(a);
+    defer r.deinit();
+    const at: m.ShellSnapshot = .{ .cwd = r.root };
+    // macOS has no timeout.
+    const both = "hanu one; command -v timeout >/dev/null || timeout() { shift; env \"$@\"; }; timeout 9 hanu two";
+    const first = try r.run(a, at, both, null);
+    try t.expectEqualStrings("renamed one\nrenamed two\n", first.head_tail_output);
+    try t.expectEqual(null, storedPath(first.next_shell.?));
+    var bg: bash.Background = .{};
+    try t.expectEqual(@as(?u8, 0), (try r.run(a, at, "[[ $(hanu three) == 'renamed three' ]]", &bg)).exit_code);
+}
+
+test "a stale hanu link follows the binary that runs now" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var r = try Renamed.init(a);
+    defer r.deinit();
+    const at: m.ShellSnapshot = .{ .cwd = r.root };
+    try t.expectEqualStrings("renamed old\n", (try r.run(a, at, "hanu old", null)).head_tail_output);
+    try r.tmp.dir.deleteFile(t.io, "renamed.bin");
+    try Renamed.script(r.tmp.dir, "moved.bin", "echo \"moved $1\"");
+    // Linux reports the path like this after an update.
+    r.self_exe = try a.print("{s}/moved.bin (deleted)", .{r.root});
+    try t.expectEqualStrings("moved new\n", (try r.run(a, at, "hanu new", null)).head_tail_output);
+    // The link still runs, but it is not the user's `hanu`, even if its folder is in PATH.
+    try Renamed.script(r.tmp.dir, "third.bin", "echo \"third $1\"");
+    r.self_exe = try a.print("{s}/third.bin", .{r.root});
+    const path = try a.print("{s}/session/bin:{s}", .{ r.root, r.base.get("PATH").? });
+    const linked: m.ShellSnapshot = .{ .cwd = r.root, .env_delta = &.{.{ .key = "PATH", .value = path }} };
+    try t.expectEqualStrings("third new\n", (try r.run(a, linked, "hanu new", null)).head_tail_output);
+}
+
+test "a hanu in PATH is used and that PATH is left alone" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var r = try Renamed.init(a);
+    defer r.deinit();
+    try Renamed.script(r.tmp.dir, "own/hanu", "echo own");
+    const command = "hanu; printf %s \"$PATH\"";
+    for ([_][]const u8{ "own", try a.print("{s}/own", .{r.root}) }) |dir| {
+        const path = try a.print("{s}:{s}", .{ r.base.get("PATH").?, dir });
+        const shell: m.ShellSnapshot = .{ .cwd = r.root, .env_delta = &.{.{ .key = "PATH", .value = path }} };
+        const got = try r.run(a, shell, command, null);
+        try t.expectEqualStrings(try a.print("own\n{s}", .{path}), got.head_tail_output);
+    }
+}
+
+test "a saved PATH put back while PATH has its own hanu is stored without the link folder" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var r = try Renamed.init(a);
+    defer r.deinit();
+    try Renamed.script(r.tmp.dir, "own/hanu", "echo own");
+    const saved = try r.run(a, .{ .cwd = r.root }, "export SAVED=$PATH", null);
+    const own = try r.run(a, saved.next_shell.?, try a.print("export PATH={s}/own:$PATH", .{r.root}), null);
+    const back = try r.run(a, own.next_shell.?, "hanu; [[ $SAVED == */session/bin:* ]] && export PATH=$SAVED", null);
+    try t.expectEqualStrings("own\n", back.head_tail_output);
+    try t.expectEqual(@as(?u8, 0), back.exit_code);
+    try t.expectEqual(null, storedPath(back.next_shell.?));
+    try t.expectEqualStrings("renamed again\n", (try r.run(a, back.next_shell.?, "hanu again", null)).head_tail_output);
+}
+
+test "the stored PATH is the user's edit without the link folder" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var r = try Renamed.init(a);
+    defer r.deinit();
+    const path = r.base.get("PATH").?;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "${PATH%:*}", path[0..mem.findScalarLast(u8, path, ':').?] },
+        .{ "${PATH#*:}", path[mem.findScalar(u8, path, ':').? + 1 ..] },
+        .{ "/opt/x:$PATH", try a.print("/opt/x:{s}", .{path}) },
+        .{ "$PATH:/opt/y", try a.print("{s}:/opt/y", .{path}) },
+    }) |case| {
+        const edited = try r.run(a, .{ .cwd = r.root }, try a.print("export PATH={s}", .{case[0]}), null);
+        try t.expectEqualStrings(case[1], storedPath(edited.next_shell.?).?);
+        const next = try r.run(a, edited.next_shell.?, "hanu again", null);
+        try t.expectEqualStrings("renamed again\n", next.head_tail_output);
+        try t.expectEqualStrings(case[1], storedPath(next.next_shell.?).?);
+    }
+    // Only PATH is cleaned. A copy under another name keeps the folder, and can be put back.
+    const saved = try r.run(a, .{ .cwd = r.root }, "export SAVED=$PATH", null);
+    const back = try r.run(a, saved.next_shell.?, "[[ $SAVED == */session/bin:* ]] && export PATH=$SAVED", null);
+    try t.expectEqual(@as(?u8, 0), back.exit_code);
+    try t.expectEqual(null, storedPath(back.next_shell.?));
+}
 
 test "two real shells: cwd, venv, env-0, unset, no startup hook, nonzero normal exit" {
     var tmp = t.tmpDir(.{});
