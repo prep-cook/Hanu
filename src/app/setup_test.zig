@@ -88,6 +88,42 @@ test "each service writes its own URL and API, and the next launch uses them" {
     };
 }
 
+test "setup saves the gateway's window only where the model has none and every budget still resolves" {
+    const entry = "{\"version\":1,\"models\":{\"orion\":{\"api\":\"responses\"";
+    const kept = "{\"version\":1,\"models\":{\"orion\":{\"api\":\"messages\",\"max_tokens\":64000}}}";
+    const Case = struct { window: ?u64, output: ?u64 = null, saved: u64 = 0, service: Setup.Service = .openai, config: Text = "{}", catalog: Text = entry ++ "}}}", budget: Text = "" };
+    for ([_]Case{
+        .{ .window = 272000, .output = 128000, .saved = 272000 },
+        .{ .window = 4000, .output = 4000, .saved = 4000 },
+        .{ .window = null },
+        .{ .window = 4000, .output = 4001 },
+        .{ .window = 272000, .saved = 9000, .catalog = entry ++ ",\"context_window\":9000}}}" },
+        .{ .window = 272000, .catalog = entry ++ ",\"context_window\":0}}}" },
+        .{ .window = 272000, .saved = 272000, .config = "{\"context_budget\":8000}" },
+        .{ .window = 7999, .config = "{\"context_budget\":8000}" },
+        .{ .window = 7999, .catalog = entry ++ ",\"context_budget\":8000}}}" },
+        .{ .window = 4096, .catalog = entry ++ "},\"local/orion\":{\"context_budget\":8000}}}" },
+        .{ .window = 32000, .output = 16000, .service = .anthropic, .catalog = kept },
+        .{ .window = 64000, .output = 128000, .saved = 64000, .service = .anthropic, .catalog = kept },
+        .{ .window = 7999, .budget = "8000" },
+        .{ .window = 272000, .saved = 272000, .budget = "0.5" },
+    }) |c| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        errdefer std.debug.print("{any} {s} {s} {s}\n", .{ c.window, c.config, c.catalog, c.budget });
+        try f.put(dir ++ "config.json", c.config);
+        try f.put(dir ++ "models.json", c.catalog);
+        if (c.budget.len != 0) try f.env.put("HANU_CONTEXT_BUDGET", c.budget);
+        _ = try f.open(&.{});
+        var d = f.draft(c.service, "orion");
+        d.context_window = c.window;
+        d.max_tokens = c.output;
+        try t.expectEqual(null, try f.save(d));
+        try t.expectEqual(c.saved, (try f.next()).cfg.settings.context_window);
+    }
+}
+
 test "a base URL is named after the service setup knows, else after its host" {
     for ([_][2]Text{
         .{ "https://api.openai.com/v1", "OpenAI" },

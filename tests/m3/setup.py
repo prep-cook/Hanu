@@ -11,6 +11,7 @@ DOWN, ESC, ENTER = b'\x1b[B', b'\x1b', b'\r'
 UP = b'\x1b[A'
 DOTS = '•' * 20
 MODELS = {'object': 'list', 'data': [{'id': name, 'object': 'model', 'created': at} for name, at in (('atlas-1', 1), ('borealis', 3), ('atlas-2', 2))]}
+MODELS['data'][2].update(context_length=272000, max_completion_tokens=128000, thinking={'levels': ['low', 'high']})
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -205,7 +206,7 @@ def first_run():
         assert path == '/v1/responses' and authorized and body['model'] == 'atlas-2' and body['reasoning']['effort'] == 'low'
         assert 'say hello' in json.dumps(body['input'])
         assert config(root) == dict(base_url=server.url, api_key_env='HANU_API_KEY', model='atlas-2')
-        assert config(root, 'models.json')['models'] == {'atlas-2': {'api': 'responses'}}
+        assert config(root, 'models.json')['models'] == {'atlas-2': {'api': 'responses', 'context_window': 272000}}
         saved = root / '.config/hanu/credentials'
         assert stat.S_IMODE(saved.stat().st_mode) == 0o600 and config(root, 'credentials')['providers']['responses']['base'] == server.url
         assert all(KEY not in p.read_bytes() for p in root.rglob('*') if p.is_file() and p != saved)

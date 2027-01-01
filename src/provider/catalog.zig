@@ -20,6 +20,7 @@ pub const Model = struct {
     owned_by: ?Text = null,
     max_input_tokens: ?u64 = null,
     max_tokens: ?u64 = null,
+    efforts: ?[]const m.Effort = null,
 };
 
 pub const Variant = struct {
@@ -160,6 +161,31 @@ fn unsigned(v: V) !?u64 {
     };
 }
 
+/// The first usable limit. Gateways disagree on the names, and a bad value must not cost the list.
+fn limit(v: V, names: []const Text) ?u64 {
+    for (names) |name| {
+        const n = field(v, name);
+        if (n == .integer and n.integer > 0 and n.integer <= std.math.maxInt(u32)) return @intCast(n.integer);
+    }
+    return null;
+}
+
+/// `thinking.levels` or Anthropic's `capabilities.effort`, without the names Hanu does not know.
+fn efforts(a: A, v: V) !?[]const m.Effort {
+    var found: std.EnumSet(m.Effort) = .empty;
+    const levels = field(field(v, "thinking"), "levels");
+    if (levels == .array) for (levels.array.items) |item| if (item == .string) {
+        if (std.meta.stringToEnum(m.Effort, item.string)) |level| found.insert(level);
+    };
+    const capability = field(field(v, "capabilities"), "effort");
+    var list: std.ArrayList(m.Effort) = .empty;
+    for (std.enums.values(m.Effort)) |level| {
+        const supported = field(field(capability, @tagName(level)), "supported");
+        if (found.contains(level) or (supported == .bool and supported.bool)) try list.append(a, level);
+    }
+    return if (list.items.len == 0) null else list.items;
+}
+
 fn model(a: A, v: V, auth: GatewayAuth) !Model {
     const secrets: common.Secrets = .{ .key = auth.key, .headers = auth.headers };
     const id = try text(a, field(v, "id"), secrets, 256) orelse return error.MissingId;
@@ -169,8 +195,9 @@ fn model(a: A, v: V, auth: GatewayAuth) !Model {
         .object = try text(a, field(v, "object"), secrets, 64),
         .owned_by = try text(a, field(v, "owned_by"), secrets, 256),
         .created = try unsigned(field(v, "created")),
-        .max_input_tokens = if (auth.api == .messages) try unsigned(field(v, "max_input_tokens")) else null,
-        .max_tokens = if (auth.api == .messages) try unsigned(field(v, "max_tokens")) else null,
+        .max_input_tokens = limit(v, &.{ "max_input_tokens", "context_length", "inputTokenLimit", "max_model_len" }),
+        .max_tokens = limit(v, &.{ "max_tokens", "max_completion_tokens", "outputTokenLimit" }),
+        .efforts = try efforts(a, v),
     };
 }
 

@@ -186,7 +186,7 @@ fn listRows(a: A, dir: Directory, res: Result, settings: *const Settings) ![]con
             .context_window = e.context_window,
             .context_budget = if (e.context_budget) |b| try budgetNumber(a, b) else null,
             .price = e.price,
-            .efforts = e.efforts,
+            .efforts = e.efforts orelse if (observed.row) |r| r.efforts else null,
             .default_effort = e.default_effort,
             .notes = e.notes,
             .field_sources = e.field_sources,

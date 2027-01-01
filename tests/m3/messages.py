@@ -48,6 +48,8 @@ def catalog():
             got = models[record['id']]
             assert got['availability'] == 'listed'
             assert (got['max_input_tokens'], got['max_tokens']) == (record['max_input_tokens'], 64000 if record['id'] == SONNET else record['max_tokens'])
+            levels = record['capabilities']['effort']
+            assert got['efforts'] == ([name for name in ('low', 'medium', 'high', 'xhigh', 'max') if levels[name]['supported']] or None)
         assert models[OPUS]['api'] == 'messages' and models[OPUS]['profile'] is None
         assert models['claude-opus-5']['api'] is None
         row, = lab.cli('model', 'show', OPUS, '--offline', '-f', 'json')[0]['models']
