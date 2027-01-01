@@ -843,6 +843,7 @@ pub const strings: Strings = .{
             .unsafe = "~/.config/hanu/credentials is unreadable or has unsafe permissions",
             .collision = "Model ID conflicts with a provider name; choose another model",
             .bad_model = "This is not a valid model ID",
+            .no_choice = "Choose a model",
             .effort = "Add default_effort to models.json or choose another model",
             .defaults = "Current settings invalid; setup uses defaults",
             .unusable = "Cannot read settings file; run hanu status",

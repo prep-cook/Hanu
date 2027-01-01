@@ -867,6 +867,7 @@ pub const Setup = struct {
         unsafe: []const u8,
         collision: []const u8,
         bad_model: []const u8,
+        no_choice: []const u8,
         effort: []const u8,
         defaults: []const u8,
         unusable: []const u8,

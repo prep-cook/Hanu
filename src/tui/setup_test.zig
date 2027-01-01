@@ -17,7 +17,7 @@ const Fake = struct {
     confirmed: bool = false,
     model: Text = "",
     theme: ?Text = null,
-    reply: Setup.Hooks.Reply = .{ .found = .{ .host = "relay.example", .models = &.{ .{ .id = "atlas-2" }, .{ .id = "atlas-1" }, .{ .id = "borealis" } } } },
+    reply: Setup.Hooks.Reply = .{ .found = .{ .host = "relay.example", .models = &.{ .{ .id = "atlas-2" }, .{ .id = "atlas-1" }, .{ .id = "borealis" } }, .first = 0 } },
     saving: ?Setup.Trouble = null,
 
     const secret = "offline-fixture-key";
@@ -328,6 +328,28 @@ test "typing a filter selects its first match" {
     try f.send("\x1b[B");
     try f.send("atlas\r");
     try t.expectEqualStrings("atlas-2", f.model);
+}
+
+test "without a usual model no row is selected and Enter only asks for a choice" {
+    for ([_]struct { Text, Text }{ .{ "\x1b[B", "atlas-2" }, .{ "\x1b[A", "atlas-2" }, .{ "\x1b[6~", "atlas-2" }, .{ "bor", "borealis" } }) |case| {
+        var f: Fake = undefined;
+        try f.init(.anthropic);
+        defer f.deinit();
+        f.reply.found.first = null;
+        for (0..3) |_| try f.send("\r");
+        try f.see("  atlas-2");
+        // A filter typed and cleared chooses nothing either.
+        try f.send("bor");
+        try f.send("\x15");
+        try t.expect(std.mem.find(u8, try f.screenAt(100, 30), "❯") == null);
+        try f.send("\r");
+        try t.expect(f.s.outcome == null and f.saves == 0);
+        for ([_]u16{ 3, 5, 30 }) |rows| try t.expect(std.mem.find(u8, try f.screenAt(20, rows), "Choose a model") != null);
+        try f.send(case[0]);
+        try t.expect(std.mem.find(u8, try f.screenAt(100, 30), "Choose a model") == null);
+        try f.send("\r");
+        try t.expectEqualStrings(case[1], f.model);
+    }
 }
 
 test "a filter without a match saves the typed ID from one selected row" {

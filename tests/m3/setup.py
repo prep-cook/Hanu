@@ -198,7 +198,9 @@ def first_run():
     with home(HANU_TRANSPORT='sse') as root:
         with opened('first', '--effort', 'low', 'say hello') as t:
             to_key(t, server.url)
-            send(t, ENTER, 'Connected to 127.0.0.1', DOWN, '❯ atlas-2', ENTER, 'Hello from atlas.')
+            send(t, ENTER, 'Connected to 127.0.0.1', ENTER, 'Choose a model')
+            assert '❯' not in '\n'.join(t.screen.lines()) and written(root) == []
+            send(t, DOWN * 2, '❯ atlas-2', ENTER, 'Hello from atlas.')
             assert t.raw.count(b'say hello') and KEY not in t.raw
         assert server.seen == [('/v1/models', True)]
         (path, authorized, body), = server.posts
@@ -245,7 +247,7 @@ def light_terminal():
             to_key(t, server.url)
             send(t, ENTER, 'Connected to 127.0.0.1')
             at = len(t.raw)
-            send(t, ENTER, 'Hello from atlas.')
+            send(t, DOWN + ENTER, 'Hello from atlas.')
             assert LIGHT in t.raw[at:] and DARK not in t.raw[at:], mode
             assert t.raw.count(QUERY) == 1, (mode, t.raw.count(QUERY))
             os.write(t.fd, b'\x03\x03')
@@ -269,7 +271,7 @@ def late_reply(mode, attempt):
         keys = ENTER + DOWN * 5 + ENTER + paste(server.url.encode()) + b'\t' + paste(KEY) + ENTER
         send(t, keys, 'Connected to 127.0.0.1')
         at = len(t.raw)
-        os.write(t.fd, ENTER)
+        os.write(t.fd, DOWN + ENTER)
         wait(lambda: 'config.json' in written(root), 'save')
         os.write(t.fd, WHITE + b'\x1b[1;1R')
         intime = time.monotonic() - started < .45
@@ -378,7 +380,7 @@ def repair():
         with opened('repair') as t:
             see(t, 'setup uses defaults')
             to_key(t, server.url)
-            send(t, ENTER, 'Connected to')
+            send(t, ENTER, 'Connected to', DOWN, '❯ borealis')
             os.write(t.fd, ENTER)
             assert reaped(t.pid) == 0
             t.exited = True

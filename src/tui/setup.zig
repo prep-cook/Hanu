@@ -73,7 +73,8 @@ pub const Model = struct { id: Text, max_tokens: ?u64 = null };
 pub const Found = struct {
     host: Text,
     models: []const Model,
-    first: usize = 0,
+    /// The row to select, or null to let the user choose.
+    first: ?usize,
 };
 
 /// Settings the save removes, and the variable Bash would then see.
@@ -163,7 +164,7 @@ trouble: ?Trouble = null,
 /// The list was skipped: the model ID is typed.
 typing: bool = false,
 input: LineInput(256) = .{},
-selected: usize = 0,
+selected: ?usize = null,
 list: ListCursor = .{},
 found: ?Found = null,
 /// The request's draft and reply. Wiped with the key.
@@ -440,7 +441,7 @@ fn press(s: *Setup, k: Key, pasted: bool) !void {
         .model => {
             if (accept) return s.save();
             if (!s.typing) if (by) |n| {
-                s.selected = ListCursor.move(s.selected, n);
+                s.selected = if (s.selected) |i| ListCursor.move(i, n) else 0;
                 s.list.reveal = true;
                 s.trouble = null;
                 return;
@@ -505,7 +506,7 @@ fn edit(s: *Setup, k: Key, pasted: bool) !void {
         },
         .model => if (type_(&s.input, k, pasted)) {
             s.trouble = null;
-            if (!s.typing) s.selected = 0;
+            if (!s.typing) s.selected = if (s.input.len == 0) s.found.?.first else 0;
         },
     }
 }
@@ -642,8 +643,8 @@ fn chosen(s: *const Setup, a: A) !Draft {
     const rows: []const Model = if (s.typing) &.{} else try s.matches(a);
     if (rows.len == 0) {
         draft.model = s.input.text();
-    } else {
-        const row = rows[@min(s.selected, rows.len - 1)];
+    } else if (s.selected) |i| {
+        const row = rows[@min(i, rows.len - 1)];
         draft.model = row.id;
         draft.max_tokens = row.max_tokens;
     }
@@ -655,7 +656,7 @@ fn save(s: *Setup) !void {
     defer scratch.deinit();
     const a = scratch.allocator();
     var draft = try s.chosen(a);
-    if (draft.model.len == 0) return s.fail(.bad_model);
+    if (draft.model.len == 0) return s.fail(if (s.typing) .bad_model else .no_choice);
     const to = s.hooks.destination(s.hooks.ctx, a, s.service, s.url.text()) orelse return s.fail(.bad_url);
     draft.key = s.source(to) orelse return s.fail(.no_key);
     if (s.hooks.save(s.hooks.ctx, s.memory.allocator(), &draft)) |t| s.trouble = t else s.outcome = .{ .saved = s.background };
@@ -787,8 +788,9 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
     };
     if (s.step == .model and !s.typing) {
         s.list.page = std.math.clamp(window.height -| fixed, 1, 10);
-        s.selected = @min(s.selected, listed - 1);
-        s.list.fit(listed, s.selected, s.selected + 1);
+        if (s.selected) |*i| i.* = @min(i.*, listed - 1);
+        const at = s.selected orelse 0;
+        s.list.fit(listed, at, at + 1);
     }
     // The row under a list: the filter, or how much is left out.
     const more = rows.len > s.list.page;
@@ -805,7 +807,7 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
         .look => 3 + (s.look orelse 0),
         .service => 3 + @as(usize, @backingInt(s.service)),
         .key => if (s.service.asksUrl() and !s.in_url) 7 else 4,
-        .model => if (s.typing) 4 else 3 + s.selected - s.list.top,
+        .model => if (s.typing) 4 else 3 + (s.selected orelse 0) - s.list.top,
     };
     const message = s.trouble != null or s.ask != null or s.work != null;
     const hidden = (if (message) need - 1 else focus) -| window.height;

@@ -857,6 +857,7 @@ pub const strings: Strings = .{
             .unsafe = "无法读取 ~/.config/hanu/credentials，或文件权限不安全",
             .collision = "ID 前缀与配置的服务商名称冲突 · 选其他模型",
             .bad_model = "模型 ID 格式不正确",
+            .no_choice = "选择模型",
             .effort = "此模型需在 models.json 设置 default_effort，或选其他模型",
             .defaults = "当前配置无效 · 使用默认值",
             .unusable = "无法读取配置文件 · 执行 hanu status 查看文件并修正",
