@@ -22,12 +22,9 @@ pub fn Controls(comptime Runtime: type) type {
 
         /// Controls have exactly the same grammar in both frontends. Unknown slash text stays a prompt.
         pub fn control(line: []const u8) !?Command {
-            var words = std.mem.tokenizeAny(u8, line, " \t\r\n");
+            var words = std.mem.tokenizeAny(u8, line, &std.ascii.whitespace);
             const verb = words.next() orelse return null;
             const eql = std.mem.eql;
-            // App consumes these locally. Never promote a UI command to headless steering.
-            for ([_][]const u8{ "/model", "/effort", "/theme", "/context", "/copy", "/pager", "/logs", "/help", "/image", "/fb", "/feedback" }) |local|
-                if (eql(u8, verb, local)) return error.TuiOnly;
             const cmd: Command = if (eql(u8, verb, "/bg")) blk: {
                 const arg = words.next() orelse "ls";
                 if (eql(u8, arg, "ls")) break :blk .{ .bg = .list };

@@ -112,19 +112,16 @@ test "Git probe is not scheduled until start has flushed" {
     try t.expectEqual(1, Trap.scheduled); // only the driver, not the probe
 }
 
-test "headless slash grammar leaves unknown text literal and refuses TUI controls" {
+test "headless slash grammar leaves unknown text and terminal commands literal" {
     try std.testing.expect((try rt.control("/retry off")).?.retry.? == false);
     try std.testing.expect((try rt.control("/cancel")).? == .cancel);
+    try std.testing.expect((try rt.control("/clear\x0c")).? == .clear);
     try std.testing.expect((try rt.control("next")) == null);
-    for ([_][]const u8{ "/context", "/theme moon", "/copy bash", "/pager id", "/logs", "/help", "/image file", "/rewind" }) |s|
-        try std.testing.expectError(error.TuiOnly, rt.control(s));
-    try std.testing.expect((try rt.control("/contextual")) == null);
+    try std.testing.expectError(error.TuiOnly, rt.control("/rewind"));
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     inline for (.{ "/model", "/effort", "/fb", "/feedback" }) |verb| {
-        try std.testing.expectError(error.TuiOnly, rt.control(verb));
-        try std.testing.expectError(error.TuiOnly, rt.control(verb ++ " high"));
-        try std.testing.expect((try rt.control(verb ++ "s")) == null);
+        try std.testing.expect((try rt.control(verb)) == null);
         try std.testing.expectError(error.InvalidControl, input.command(ar.allocator(), "{\"control\":\"" ++ verb ++ "\"}"));
         const literal = try input.command(ar.allocator(), "{\"user\":\"" ++ verb ++ "\"}");
         try std.testing.expectEqualStrings(verb, literal.steer);
@@ -424,7 +421,7 @@ test "JSONL stdin stays literal and reports only input codes" {
     defer stdin.close(t.io);
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
-    try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &out.writer, .version = "test", .json = true }, &.{TestPeer.complete("")}, 0);
+    try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &out.writer, .version = "test", .json = true }, &.{TestPeer.answered}, 0);
     const text = out.written();
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"NoActiveTurn\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 3: unknown key\"") != null);
@@ -485,12 +482,12 @@ test "plain stdout is only the final answer and remains empty on failure" {
 }
 
 test "headless budget and result distinguish the served model from the request" {
-    try expectServedModel(TestPeer.served("gpt-6.2-sol", ""), "gpt-6.2-sol");
+    try expectServedModel(TestPeer.served("gpt-6.2-sol", TestPeer.text), "gpt-6.2-sol");
 }
 
 test "headless budget and result treat a served model with controls as missing" {
     inline for (.{ "\\u001b", "\\u007f", "\\u009b", "\\u202e", "\\u2066", "\\u061c", "\\u200f" }) |control| {
-        try expectServedModel(TestPeer.served("gpt" ++ control ++ "-fake", ""), null);
+        try expectServedModel(TestPeer.served("gpt" ++ control ++ "-fake", TestPeer.text), null);
     }
 }
 
@@ -507,7 +504,7 @@ fn expectServedModel(reply: TestPeer.Reply, comptime expected: ?[]const u8) !voi
         defer err.deinit();
         try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go", .json = json }, &.{reply}, 0);
         if (!json) {
-            try t.expectEqualStrings("", out.written());
+            try t.expectEqualStrings("ok\n", out.written());
             try t.expectEqual(2, std.mem.count(u8, err.written(), "requested=local served=" ++ (expected orelse "?")));
             continue;
         }
@@ -563,7 +560,7 @@ test "steering queued before a rewind extends the same turn" {
             }
         }
     };
-    const replies = [_]TestPeer.Reply{ TestPeer.complete(""), TestPeer.complete("") };
+    const replies = [_]TestPeer.Reply{ TestPeer.answered, TestPeer.answered };
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -648,7 +645,7 @@ test "duplicate cancel is silent and EOF drains the full FIFO in order" {
     defer stdin.close(t.io);
     var reader = try t.io.concurrent(input.read, .{ &ctl, stdin });
     defer reader.cancel(t.io) catch {};
-    const replies: [17]TestPeer.Reply = @splat(TestPeer.complete(""));
+    const replies: [17]TestPeer.Reply = @splat(TestPeer.answered);
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
     defer peer.cancel(t.io) catch {};
     try t.expectEqual(0, try ctl.driveJson("never sent"));
@@ -702,7 +699,7 @@ fn expectPipelinedUser(cancel: bool) !void {
         try ctl.submit(.{ .steer = "first" });
         try ctl.submit(if (cancel) .cancel else .{ .steer = "second" });
         ctl.finishInput();
-        const replies: [2]TestPeer.Reply = @splat(TestPeer.complete(""));
+        const replies: [2]TestPeer.Reply = @splat(TestPeer.answered);
         var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
         defer peer.cancel(t.io) catch {};
         try t.expectEqual(@as(u8, if (cancel) 130 else 0), try ctl.driveJson(null));
@@ -733,7 +730,7 @@ test "active steering beyond sixteen is never dropped" {
     defer ctl.deinit();
     for (0..17) |i| try ctl.submit(.{ .steer = try a.print("burst-{d}", .{i}) });
     ctl.finishInput();
-    const replies: [18]TestPeer.Reply = @splat(TestPeer.complete(""));
+    const replies: [18]TestPeer.Reply = @splat(TestPeer.answered);
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
     defer peer.cancel(t.io) catch {};
     try t.expectEqual(0, try ctl.driveJson("first"));
@@ -776,7 +773,7 @@ test "cancel after final response does not cancel the next turn" {
     defer ctl.deinit();
     var export_run = try rt.HandoffRun.init(a, &rig.r, "/", null);
     ctl.handoff = &export_run;
-    const replies: [2]TestPeer.Reply = @splat(TestPeer.complete(""));
+    const replies: [2]TestPeer.Reply = @splat(TestPeer.answered);
     var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
     defer peer.cancel(t.io) catch {};
     try t.expectEqual(0, try ctl.driveJson("first"));
@@ -840,6 +837,8 @@ const ControllerFixture = struct {
 
 const TestPeer = struct {
     const Reply = struct { body: []const u8, status: std.http.Status = .ok };
+    const text = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}";
+    const answered = complete(text);
 
     fn complete(comptime items: []const u8) Reply {
         return served(null, items);
@@ -929,7 +928,7 @@ test "cost enforcement describes startup pricing, not later spend" {
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(t.io, .{});
     defer listener.deinit(t.io);
-    const replies = [_]TestPeer.Reply{ .{ .body = "" }, TestPeer.complete("") };
+    const replies = [_]TestPeer.Reply{ .{ .body = "" }, TestPeer.answered };
     var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &replies });
     defer peer.cancel(t.io) catch {};
     for ([_]?u64{ 1, null }) |cap| {
@@ -1084,7 +1083,7 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
     const call = TestPeer.complete(
         \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"true\"}"},{"type":"function_call","name":"bash","call_id":"b","arguments":"{\"command\":\"true\"}"}
     );
-    const end = TestPeer.complete("");
+    const end = TestPeer.answered;
     const Case = struct { replies: []const TestPeer.Reply, limits: m.Limits, code: u8, cost: ?u64, reason: []const u8, unknown_price: bool = false };
     for ([_]Case{
         .{ .replies = &.{ failed, call }, .limits = .{ .hard = true, .max_turns = 1 }, .code = 3, .cost = 7, .reason = "turn_limit" },
@@ -1094,6 +1093,8 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
         .{ .replies = &.{ call, end }, .limits = .{ .max_cost_microusd = 1 }, .code = 0, .cost = null, .reason = "done", .unknown_price = true },
         .{ .replies = &.{end}, .limits = .{ .hard = true, .max_cost_microusd = 1 }, .code = 0, .cost = 5, .reason = "done" },
         .{ .replies = &.{ call, end }, .limits = .{ .max_cost_microusd = 5, .max_turns = 1 }, .code = 0, .cost = 10, .reason = "cost_limit" },
+        // A soft limit keeps its reason, but does not excuse an empty answer.
+        .{ .replies = &.{ call, TestPeer.complete("") }, .limits = .{ .max_cost_microusd = 5, .max_turns = 1 }, .code = 1, .cost = 10, .reason = "cost_limit" },
     }) |case| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -1137,7 +1138,7 @@ test "an answer without usage keeps its tool calls and makes the cost unknown" {
     const unmetered: TestPeer.Reply = .{ .body =
         \\data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"echo ran; echo cap=$HANU_MAX_COST\"}"}]}}
     ++ "\n\n" };
-    const end = TestPeer.complete("");
+    const end = TestPeer.answered;
     for ([_]bool{ true, false }) |hard| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -1209,7 +1210,7 @@ test "a soft time limit ends retries, not an attempt in progress" {
         \\{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"sleep 0.4\"}"}
     ).body };
     const text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"draft\"}\n\n";
-    const end = TestPeer.complete("").body;
+    const end = TestPeer.answered.body;
     const Case = struct {
         name: []const u8,
         steps: []const Step,
@@ -1357,8 +1358,112 @@ test "final answer after tool rounds: retry, opt-out and exhaustion" {
     }
 }
 
+test "a last response without text to print fails the turn" {
+    const t = std.testing;
+    const message = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"";
+    const call = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"a\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}";
+    const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+    defer stdin.close(t.io);
+    const Case = struct { name: []const u8, replies: []const TestPeer.Reply, code: u8 = 1 };
+    for ([_]Case{
+        .{ .name = "empty", .replies = &.{TestPeer.complete("")} },
+        .{ .name = "blank", .replies = &.{TestPeer.complete(message ++ " \\n\"}]}")} },
+        .{ .name = "controls only", .replies = &.{TestPeer.complete(message ++ "\\u001b\"}]}")} },
+        .{ .name = "reasoning only", .replies = &.{TestPeer.complete("{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thinking\"}]}")} },
+        .{ .name = "text beside a call, then nothing", .replies = &.{ TestPeer.complete(message ++ "working\"}]}," ++ call), TestPeer.complete("") } },
+        .{ .name = "a call, then text", .replies = &.{ TestPeer.complete(call), TestPeer.answered }, .code = 0 },
+    }) |case| for ([_]bool{ false, true }) |json| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(t.allocator);
+        defer err.deinit();
+        try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go", .json = json }, case.replies, case.code);
+        const detail = "the last response has no answer text";
+        if (json) {
+            const want = if (case.code == 0) "\"status\":\"done\",\"stop_reason\":\"done\",\"effects_unknown\":false,\"error\":null,\"error_detail\":null" else "\"status\":\"error\",\"stop_reason\":\"error\",\"effects_unknown\":false,\"error\":\"EmptyAnswer\",\"error_detail\":\"" ++ detail ++ "\"";
+            try t.expect(std.mem.find(u8, out.written(), want) != null);
+            // The turn itself ended; only the result is an error.
+            try t.expect(std.mem.find(u8, out.written(), "{\"status\":{\"done\":") != null);
+        } else {
+            try t.expectEqualStrings(if (case.code == 0) "ok\n" else "", out.written());
+            try t.expectEqual(case.code != 0, std.mem.endsWith(u8, err.written(), "error: EmptyAnswer: " ++ detail ++ "\n"));
+        }
+    };
+}
+
+test "plain output says what a cancel or navigation did, once" {
+    const t = std.testing;
+    const calls = [_]m.CallFact{.{ .call_id = "a", .command = "true", .state = .not_started }};
+    for ([_]struct { m.Action, []const u8 }{
+        .{ .cancel, "[cancel] branch=main head=#3 · Workspace files and Git are not reverted.\n" },
+        .{ .segment, "[/segment] branch=main head=#3 · Workspace files and Git are not reverted.\n" },
+        .{ .branch, "[/branch] branch=main head=#3 · Workspace files and Git are not reverted.\n" },
+        .{ .rewind, "[/rewind] branch=main head=#3 · Rewinds the conversation only. Workspace files and Git are not reverted.\n" },
+        .{ .clear, "[/clear] branch=main head=#3 · Rewinds the conversation only. Workspace files and Git are not reverted.\n" },
+    }) |case| {
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "", .json = false };
+        try HeadlessHost.emit(&v, .{ .reconciled = .{ .branch = "main", .head = @fromBackingInt(3), .action = case[0] } });
+        try t.expectEqualStrings(case[1], out.written());
+        out.clearRetainingCapacity();
+        try HeadlessHost.emit(&v, .{ .interrupted = .{ .action = case[0], .calls = &calls } });
+        try t.expectEqualStrings("Interrupted\n  Planned but never started; no side effects: Bash \"a\" · not_started · \"true\"\n", out.written());
+    }
+}
+
+test "a plain retry prints one line and drops it when stderr is full" {
+    const t = std.testing;
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer Io.Threaded.closeFd(pipe[0]);
+    defer Io.Threaded.closeFd(pipe[1]);
+    var buf: [4096]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &w, .err = &w, .tty = null, .host = "", .json = false, .heartbeat = .{ .fd = pipe[1] } };
+    const long: [600]u8 = @splat('x');
+    for ([_][]const u8{ "http 429: rate\x1b limited", &long }, [_][]const u8{ "http 429: rate limited", long[0..400] }) |reason, shown| {
+        try HeadlessHost.emit(&v, .{ .retrying = .{ .epoch = .initial, .attempt = 2, .max_attempts = 11, .wait_ms = 1000, .reason = reason } });
+        var got: [1024]u8 = undefined;
+        var fds = [_]posix.pollfd{.{ .fd = pipe[0], .events = posix.POLL.IN }};
+        try t.expectEqual(1, try posix.poll(&fds, 0));
+        var want: [512]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&want, "[retry 2/11] in 1000ms · {s}\n", .{shown}), got[0..try posix.read(pipe[0], &got)]);
+    }
+    // JSON reports the retry as an event on stdout only.
+    v.json = true;
+    try HeadlessHost.emit(&v, .{ .retrying = .{ .epoch = .initial, .attempt = 2, .max_attempts = 11, .wait_ms = 1000, .reason = "drop" } });
+    try t.expectEqual(1, std.mem.count(u8, w.buffered(), "{\"retrying\":"));
+    var ready = [_]posix.pollfd{.{ .fd = pipe[0], .events = posix.POLL.IN }};
+    try t.expectEqual(0, try posix.poll(&ready, 0));
+    w.end = 0;
+    v.json = false;
+    try fillBlockingPipe(pipe[1]);
+    const Send = struct {
+        fn run(host: *HeadlessHost, sent: *Io.Event) !void {
+            defer sent.set(t.io);
+            try HeadlessHost.emit(host, .{ .retrying = .{ .epoch = .initial, .attempt = 3, .max_attempts = 11, .wait_ms = 1000, .reason = "drop" } });
+        }
+    };
+    var sent: Io.Event = .unset;
+    var send = try t.io.concurrent(Send.run, .{ &v, &sent });
+    const returned = sent.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    // Make room first, a whole page of any size, so that a blocked write ends and the test can report it.
+    var got: [64 * 1024]u8 = undefined;
+    _ = posix.read(pipe[0], &got) catch {};
+    try send.await(t.io);
+    while (try posix.poll(&ready, 0) != 0) {
+        const n = try posix.read(pipe[0], &got);
+        try t.expect(std.mem.findScalar(u8, got[0..n], '[') == null);
+    }
+    try returned;
+    try t.expectEqual(0, w.end);
+}
+
 test "headless result ends a successful turn" {
-    try expectResult(&.{TestPeer.complete("")}, null, "done", 3, 2);
+    try expectResult(&.{TestPeer.answered}, null, "done", 3, 2);
 }
 
 test "headless result ends a failed provider turn" {
@@ -1369,7 +1474,7 @@ test "headless result covers both requests of a tool continuation" {
     const call =
         \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
     ;
-    try expectResult(&.{ TestPeer.complete(call), TestPeer.complete("") }, null, "done", 6, 4);
+    try expectResult(&.{ TestPeer.complete(call), TestPeer.answered }, null, "done", 6, 4);
     const incomplete: TestPeer.Reply = .{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"draft\"}\n\n" ++
         "data: {\"type\":\"response.incomplete\"}\n\n" };
     try expectResult(&.{ TestPeer.complete(call), incomplete }, error.ProviderFailed, "error", 3, 2);
@@ -1668,7 +1773,7 @@ test "pipe backpressure never deadlocks SIGINT or submit(.cancel) on turn_lock/s
         defer rig.deinit();
         ctl = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
         defer ctl.deinit();
-        const replies = [_]TestPeer.Reply{TestPeer.complete("")};
+        const replies = [_]TestPeer.Reply{TestPeer.answered};
         var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies });
         defer peer.cancel(t.io) catch {};
         var driver = try t.io.concurrent(Controller.driveJson, .{ &ctl, "go" });
@@ -1878,7 +1983,7 @@ test "heartbeat writes to injected Launch.heartbeat_fd instead of hardcoded stdo
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try addr.listen(t.io, .{});
         defer listener.deinit(t.io);
-        var peer = try t.io.concurrent(SlowPeer.reply, .{ &listener, hb[0], TestPeer.complete("") });
+        var peer = try t.io.concurrent(SlowPeer.reply, .{ &listener, hb[0], TestPeer.answered });
         defer peer.cancel(t.io) catch {};
         var env = std.process.Environ.Map.init(a);
         const out_file = try tmp.dir.createFile(t.io, "out.log", .{});
@@ -2332,7 +2437,7 @@ test "headless JSONL live mid-turn feedback binds on commit, handles explicit no
         rig.ctl.active = true;
 
         const call_item = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"live-call\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.1\\\"}\"}";
-        const replies = [_]TestPeer.Reply{ TestPeer.complete(call_item), TestPeer.complete("") };
+        const replies = [_]TestPeer.Reply{ TestPeer.complete(call_item), TestPeer.answered };
         var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &replies });
         defer peer.cancel(t.io) catch {};
         try t.expectEqual(@as(u8, 0), try rig.ctl.turn("run live"));

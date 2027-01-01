@@ -346,7 +346,8 @@ def headless():
             for opts in [[], ['--json-events']]:
                 result = subprocess.run([exe, *opts, '-p', verb], cwd=project, stdin=subprocess.DEVNULL,
                                         capture_output=True, timeout=10)
-                assert result.returncode and b'TuiOnly' in result.stdout + result.stderr, result
+                assert result.returncode == 2 and b'works only in the terminal interface' in result.stderr, result
+                assert (b'"code":"TuiOnly"' in result.stdout) == bool(opts), result
             assert not lab.wires
         for verb in ['/model', '/effort']:
             data = json.dumps({'control': verb}) + '\n' + json.dumps({'user': verb}) + '\n'
@@ -354,8 +355,8 @@ def headless():
                                     capture_output=True, timeout=10)
             assert result.returncode == 0 and 'invalid control' in result.stdout, result
             assert users(lab.wires[-1][1]) == [verb]
-            lab.cli('-p', verb + 's', '--json-events')
-            assert users(lab.wires[-1][1]) == [verb + 's']
+            lab.cli('-p', verb + 'x fails', '--json-events')
+            assert users(lab.wires[-1][1]) == [verb + 'x fails']
         assert len(lab.wires) == 4
     print('PASS TUI-only prompts, JSON controls, literal users and near misses')
 

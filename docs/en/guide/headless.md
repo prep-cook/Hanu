@@ -2,6 +2,8 @@
 
 `hanu -p 'PROMPT'` runs one turn: the final answer goes to stdout, diagnostics to stderr, and stdin is not read. Add `-c` or `--resume SID` to continue a session.
 
+Hanu exits `2` without a request when the prompt is blank, starts with a command of the terminal interface such as `/usage` or `/model gpt-6`, or is a single unknown word such as `/claer`. To send such text, put a word before it. Text such as `/etc/hosts is wrong` is sent as it is.
+
 ## Images
 
 `hanu -p 'What is wrong here?' --image shot.png` sends a PNG or JPEG file with the prompt. Repeat `--image` to send more. Hanu reads the type from the first bytes, not the file name, and sends the file unchanged.
@@ -48,7 +50,7 @@ When `stop_reason` is not `done`, Hanu writes JSON and Markdown handoff files to
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | Failure |
+| `1` | Failure, or the model ended without an answer |
 | `2` | Usage error |
 | `3` | Hard limit |
 | `4` | Unknown effects ([after a crash](sessions.md#after-a-crash)) |
@@ -66,4 +68,4 @@ These apply to SSE and WebSocket:
 2. Once the whole request is handed to the connection, a disconnect before the final event may still be billed, and Hanu reports unknown cost. Hanu retries by default; `retry.retry_on_midstream_drop: false` stops these retries. After two attempts of one request end at the 300 s limit, Hanu stops retrying it.
 3. After 30 minutes without text, reasoning, refusal or tool data, Hanu stops without retrying. The generation is billed.
 
-Retries never repeat earlier tool calls. If tools ran in the turn and a partial response stays incomplete after a dropped or closed connection, the turn ends as `stream_dropped_after_tool`, or as `timeout` if a soft `--timeout` stopped the retry. With `retry.respect_retry_after`, `Retry-After` (seconds or an HTTP date) is honoured up to `retry.max_delay_ms`.
+With `-p`, each retry prints a `[retry 2/11] in 1000ms · REASON` line on stderr. Retries never repeat earlier tool calls. If tools ran in the turn and a partial response stays incomplete after a dropped or closed connection, the turn ends as `stream_dropped_after_tool`, or as `timeout` if a soft `--timeout` stopped the retry. With `retry.respect_retry_after`, `Retry-After` (seconds or an HTTP date) is honoured up to `retry.max_delay_ms`.

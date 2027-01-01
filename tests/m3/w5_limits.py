@@ -63,6 +63,12 @@ for mode in ('ws', 'sse'):
             notice, = [r['limit'] for r in rows if 'limit' in r]
             assert not notice['known'] and notice['hard'] == hard
 
+with Lab('plain-retry', drop) as lab:
+    p = subprocess.run([exe, '-p', 'go'], cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    assert p.returncode == 0 and p.stdout == 'ok\n' and len(lab.wires) == 2, p
+    line, = [line for line in p.stderr.splitlines() if line.startswith('[retry ')]
+    assert line.startswith('[retry 2/') and 'ms · ' in line, line
+
 
 def tools(body, i, conn):
     if i == 1:

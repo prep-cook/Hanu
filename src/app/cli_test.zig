@@ -276,6 +276,82 @@ test "--resume without an id opens the picker in a terminal; elsewhere it still 
     try t.expectError(error.ResumeNeedsId, testParse(a, &.{ "hanu", "--resume", "-zz" }, false));
 }
 
+test "-p refuses commands it cannot run and sends other text that starts with a slash" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Case = struct { Text, ?anyerror };
+    for ([_]Case{
+        .{ "/model", error.TuiOnly },
+        .{ "/models gpt-6", error.TuiOnly },
+        .{ " /skill deploy\n", error.TuiOnly },
+        .{ "/compact", error.TuiOnly },
+        .{ "/usage", error.TuiOnly },
+        .{ "/status returns 500", error.TuiOnly },
+        .{ "/models\x0cgpt-6", error.TuiOnly },
+        .{ "/effort\x0bhigh", error.TuiOnly },
+        .{ "/quit", error.TuiOnly },
+        .{ "/rewind", error.TuiOnly },
+        .{ "/claer", error.UnknownSlashCommand },
+        .{ "/MODEL", error.UnknownSlashCommand },
+        .{ "", error.MissingPrompt },
+        .{ " \n\u{3000}", error.MissingPrompt },
+        .{ "/rewind 3", null },
+        .{ "/bg", null },
+        .{ "/etc/hosts", null },
+        .{ "/etc/hosts is wrong", null },
+        .{ "/usr/bin/foo fails", null },
+        .{ "/login is broken", null },
+        .{ "/usage\u{3000}", null },
+        .{ "/modle gpt-6", null },
+        .{ "/MODEL gpt-6", null },
+        .{ "/notes.txt", null },
+        .{ "/", null },
+        .{ "see /usage", null },
+    }) |case| for ([_][]const Text{ &.{ "hanu", "-p", case[0] }, &.{ "hanu", "-p", case[0], "--json-events" }, &.{ "hanu", "--json-events", case[0] } }) |argv| {
+        errdefer std.debug.print("prompt: {s}\n", .{case[0]});
+        if (case[1]) |err| try t.expectError(err, testParse(a, argv, true)) else try t.expectEqualStrings(case[0], (try testParse(a, argv, true)).prompt.?);
+        // The terminal interface runs its own commands.
+        try t.expectEqualStrings(case[0], (try testParse(a, &.{ "hanu", case[0] }, true)).prompt.?);
+    };
+    // Refused before the list existed, with or without arguments.
+    for ([_]Text{ "/model", "/effort", "/theme", "/context", "/copy", "/pager", "/logs", "/help", "/image", "/fb", "/feedback" }) |name| for ([_]Text{ "", " high" }) |rest|
+        try t.expectError(error.TuiOnly, testParse(a, &.{ "hanu", "-p", try std.mem.concat(a, u8, &.{ name, rest }) }, true));
+    for ([_]struct { Text, Text }{ .{ "/usage", "works only in the terminal interface" }, .{ "/claer", "unknown command '/claer'" }, .{ "", "no prompt" } }) |case| {
+        const plain = try testStart(a, &.{ "hanu", "-p", case[0] }, false);
+        try t.expect(plain.code == 2 and plain.out.len == 0 and std.mem.find(u8, plain.err, case[1]) != null);
+    }
+    const json = try testStart(a, &.{ "hanu", "-p", "/usage", "--json-events" }, false);
+    try t.expect(json.code == 2 and std.mem.find(u8, json.out, "{\"start_error\":{\"schema\":2,\"code\":\"TuiOnly\"") != null);
+}
+
+test "the refused commands match the terminal registry" {
+    if (comptime @import("features").tui) {
+        const t = std.testing;
+        const names = parsing.terminal_commands;
+        const control = @import("hanu_runtime").control;
+        var n: usize = 0;
+        for (@import("tui").slash.registry) |c| {
+            var own = [_]Text{c.name[1..]};
+            for ([_][]const Text{ &own, c.aliases }) |group| for (group) |name| {
+                errdefer std.debug.print("command: /{s}\n", .{name});
+                var buf: [32]u8 = undefined;
+                const word = try std.fmt.bufPrint(&buf, "/{s}", .{name});
+                // A name `-p` runs, or runs with an argument, is not refused here.
+                if (control(word)) |command| {
+                    if (command != null) continue;
+                } else |_| continue;
+                n += 1;
+                for (names) |listed| {
+                    if (std.mem.eql(u8, listed, word)) break;
+                } else return error.CommandNotListed;
+            };
+        }
+        try t.expectEqual(names.len, n);
+    }
+}
+
 test "--resume-project without --resume is a usage error" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

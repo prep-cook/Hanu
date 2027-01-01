@@ -2,6 +2,8 @@
 
 `hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。加 `-c` 或 `--resume SID` 可接续会话。
 
+提示为空白、以 `/usage` 或 `/model gpt-6` 这类终端界面命令开头，或只有一个 `/claer` 这样的未知命令时，Hanu 不发送请求，以退出码 `2` 退出。要发送这类文本，请在前面加一个词。`/etc/hosts is wrong` 这类文本照常发送。
+
 ## 图片
 
 `hanu -p '这里有什么问题？' --image shot.png` 随提示发送一个 PNG 或 JPEG 文件。重复 `--image` 可发送多个。Hanu 根据文件开头的字节判断类型，不看文件名，并原样发送文件。
@@ -48,7 +50,7 @@
 | 退出码 | 含义 |
 |---|---|
 | `0` | 成功 |
-| `1` | 失败 |
+| `1` | 失败，或模型没有给出回答 |
 | `2` | 用法错误 |
 | `3` | 触发硬限制 |
 | `4` | 执行结果未知（[崩溃之后](sessions.md#崩溃之后)） |
@@ -67,4 +69,4 @@ SSE 和 WebSocket 都适用：
 2. 整个请求交给连接后，若在终止事件前断连，服务商仍可能计费，Hanu 报告费用未知。默认会重试；`retry.retry_on_midstream_drop: false` 禁止这类重试。同一请求有两次尝试因 300 秒限制结束时，Hanu 不再重试。
 3. 连续 30 分钟没有文本、推理、拒答或工具数据时停止，不重试。本次生成会计费。
 
-重试不会重复执行此前的工具调用。本轮执行过工具、且连接中断或关闭后部分响应最终未能补全时，结果为 `stream_dropped_after_tool`；若因软性 `--timeout` 停止重试，则为 `timeout`。启用 `retry.respect_retry_after` 时遵循 `Retry-After`（秒数或 HTTP 日期），等待不超过 `retry.max_delay_ms`。
+使用 `-p` 时，每次重试在 stderr 输出一行 `[retry 2/11] in 1000ms · REASON`。重试不会重复执行此前的工具调用。本轮执行过工具、且连接中断或关闭后部分响应最终未能补全时，结果为 `stream_dropped_after_tool`；若因软性 `--timeout` 停止重试，则为 `timeout`。启用 `retry.respect_retry_after` 时遵循 `Retry-After`（秒数或 HTTP 日期），等待不超过 `retry.max_delay_ms`。

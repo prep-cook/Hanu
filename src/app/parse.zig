@@ -24,7 +24,18 @@ const removed = [_]struct { Text, Text }{
     .{ "skills", "hanu skill list" },
 };
 
+/// Names and aliases in src/tui/slash.zig that `runtime.control` does not run.
+pub const terminal_commands = [_]Text{
+    "/new",       "/reset",  "/undo",      "/checkpoint", "/resume", "/sessions", "/continue",  "/rename",     "/stop",    "/model",    "/models",
+    "/provider",  "/effort", "/reasoning", "/thinking",   "/theme",  "/colors",   "/tui",       "/fullscreen", "/context", "/ctx",      "/compact",
+    "/summarize", "/usage",  "/stats",     "/cost",       "/logs",   "/copy",     "/clipboard", "/status",     "/config",  "/settings", "/preferences",
+    "/pager",     "/open",   "/image",     "/tasks",      "/jobs",   "/help",     "/commands",  "/keys",       "/skill",   "/skills",   "/exit",
+    "/quit",      "/fb",     "/feedback",  "/export",
+};
+
 const Usage = error{
+    TuiOnly,
+    UnknownSlashCommand,
     UnknownOption,
     UnknownCommand,
     UnknownAction,
@@ -445,6 +456,10 @@ const State = struct {
             return error.ConflictingOptions;
         };
         if (args.images.len != 0 and (!args.print_once or runtime.isBlank(args.prompt.?))) return error.ImageNeedsPrompt;
+        if (args.prompt) |prompt| if (args.print_once or args.json) {
+            if (runtime.isBlank(prompt)) return error.MissingPrompt;
+            try checkSlash(prompt, diag);
+        };
         if (args.pick and (args.prompt != null or args.json)) return error.ResumeNeedsId;
         // Only a relaunch passes them, always with --resume: anywhere else they are unknown.
         for ([_]Option{ .resume_project, .resume_choice }) |opt| if (st.spelled.get(opt) != null and args.session == null) {
@@ -545,6 +560,21 @@ const State = struct {
     }
 };
 
+/// Refuse a prompt whose first word is a terminal command, or whose only word
+/// is an unknown command.
+fn checkSlash(prompt: Text, diag: *Diag) Usage!void {
+    var words = std.mem.tokenizeAny(u8, prompt, &std.ascii.whitespace);
+    const word = words.next() orelse return;
+    const name = std.mem.cutPrefix(u8, word, "/") orelse return;
+    diag.arg = word;
+    for (terminal_commands) |c| if (eq(u8, c, word)) return error.TuiOnly;
+    if (words.next() != null or name.len == 0) return;
+    const control = runtime.control(word) catch |err| return if (err == error.TuiOnly) error.TuiOnly;
+    if (control != null) return;
+    for (name) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return;
+    return error.UnknownSlashCommand;
+}
+
 /// `hanu help [OBJECT [ACTION]]` names the same page as `--help`.
 fn helpTopic(rest: []const Text, diag: *Diag) Usage!Args {
     if (rest.len == 0) return .{ .action = .help };
@@ -586,6 +616,8 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
                 near = closer(d.arg, entry[0], near);
             }
         },
+        error.TuiOnly => try w.print("error: '{f}' works only in the terminal interface; to send it as a prompt, put a word before it\n", .{output.safe(d.arg)}),
+        error.UnknownSlashCommand => try w.print("error: unknown command '{f}'; to send it as a prompt, put a word before it\n", .{output.safe(d.arg)}),
         error.UnknownCommand => {
             try w.print("error: unknown command '{f}'\n", .{output.safe(d.arg)});
             near = removedForm(d.arg);
