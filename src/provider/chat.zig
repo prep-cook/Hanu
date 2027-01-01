@@ -381,9 +381,7 @@ pub const Stream = struct {
             .insufficient_system_resource => return .{ .failed = .{ .incomplete = false, .code = .overloaded, .status = 0 } },
             else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
         }
-        if (s.profile == .kimi and s.invalid_usage) return error.InvalidUsage;
         const u = s.latest_usage catch null;
-        if (u == null and !s.invalid_usage) return error.MissingUsage;
         if (s.visible != s.text.items.len or !std.unicode.utf8ValidateSlice(s.reasoning.items)) return error.InvalidUtf8;
         const a = s.arena;
         const args = try a.alloc([]const u8, s.slots.items.len);
@@ -423,7 +421,11 @@ pub const Stream = struct {
         var report = p.get("usage") orelse .null;
         if (report == .null and choice != null) report = choice.?.get("usage") orelse .null;
         if (report != .null) {
-            if (usage(s.profile, report)) |u| s.latest_usage = u else |_| s.invalid_usage = true;
+            s.latest_usage = usage(s.profile, report) catch unusable: {
+                // Counts are cumulative, so an earlier report would be too low.
+                s.invalid_usage = true;
+                break :unusable null;
+            };
         }
         if (problem != .null) {
             const fault = Fault.fromValue(problem);

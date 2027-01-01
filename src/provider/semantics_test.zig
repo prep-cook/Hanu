@@ -50,6 +50,37 @@ test "failed and incomplete responses retain validated usage" {
     }
 }
 
+test "Responses keeps an answer without usable usage, but a failed event is never free" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    inline for (.{
+        "",
+        ",\"usage\":null",
+        ",\"usage\":{}",
+        ",\"usage\":[]",
+        ",\"usage\":{\"input_tokens\":5}",
+        ",\"usage\":{\"input_tokens\":-5,\"output_tokens\":2}",
+        ",\"usage\":{\"input_tokens\":18446744073709551616.0,\"output_tokens\":2}",
+        ",\"usage\":{\"input_tokens\":5,\"output_tokens\":\"2\"}",
+        ",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":9}",
+        ",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":6}}",
+    }, 0..) |report, i| {
+        var s: c.Stream = .{ .arena = ar.allocator() };
+        const done = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]" ++ report ++ "}}")).completed;
+        try t.expectEqualStrings("ok", done.model.assistant_text);
+        try t.expect(done.usage == null);
+        try t.expectEqualDeep(m.MeterSnapshot{}, done.model.usage);
+
+        var failed: c.Stream = .{ .arena = ar.allocator() };
+        const update = try failed.feed("{\"type\":\"response.failed\",\"status\":429,\"response\":{\"status\":\"failed\"" ++ report ++ "}}");
+        try t.expectEqual(429, update.failed.status);
+        if (i < 2) try t.expect(try failed.latest_usage == null) else try t.expectError(error.InvalidUsage, failed.latest_usage);
+    }
+    var zero: c.Stream = .{ .arena = ar.allocator() };
+    const done = (try zero.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":2}}}")).completed;
+    try t.expectEqual(2, done.usage.?.output_tokens);
+}
+
 test "one codec: hydrate authorized reasoning, full vs incremental input and exact usage" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

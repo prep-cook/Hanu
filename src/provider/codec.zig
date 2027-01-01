@@ -196,23 +196,28 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
 }
 
 // Responses has no billed writes. Never decode the internal write count from the wire.
-const ResponseUsage = struct {
-    input_tokens: u64,
-    output_tokens: u64,
-    total_tokens: ?u64 = null,
-    input_tokens_details: ?struct { cached_tokens: ?u64 = null } = null,
-    output_tokens_details: ?struct { reasoning_tokens: u64 = 0 } = null,
+fn responseUsage(raw: std.json.Value) !common.Usage {
+    if (raw != .object) return error.InvalidUsage;
+    const input = try usageDetails(raw, "input_tokens_details");
+    const output = try usageDetails(raw, "output_tokens_details");
+    const usage: common.Usage = .{
+        .input_tokens = try common.count(raw.object, "input_tokens") orelse return error.InvalidUsage,
+        .output_tokens = try common.count(raw.object, "output_tokens") orelse return error.InvalidUsage,
+        .total_tokens = try common.count(raw.object, "total_tokens"),
+        .reads = try common.count(input, "cached_tokens"),
+        .reasoning_tokens = try common.count(output, "reasoning_tokens") orelse 0,
+    };
+    try usage.validate();
+    return usage;
+}
 
-    fn normalized(u: ResponseUsage) common.Usage {
-        return .{
-            .input_tokens = u.input_tokens,
-            .output_tokens = u.output_tokens,
-            .total_tokens = u.total_tokens,
-            .reads = if (u.input_tokens_details) |d| d.cached_tokens else null,
-            .reasoning_tokens = if (u.output_tokens_details) |d| d.reasoning_tokens else 0,
-        };
-    }
-};
+fn usageDetails(raw: std.json.Value, key: []const u8) !std.json.ObjectMap {
+    return switch (common.field(raw, key)) {
+        .object => |details| details,
+        .null => .empty,
+        else => error.InvalidUsage,
+    };
+}
 
 const Response = struct {
     model: std.json.Value = .null,
@@ -221,7 +226,7 @@ const Response = struct {
     status: ?[]const u8 = null,
     output: ?[]const Item = null,
     incomplete_details: std.json.Value = .null,
-    usage: ?ResponseUsage = null,
+    usage: std.json.Value = .null,
     store: ?bool = null,
     @"error": std.json.Value = .null,
 };
@@ -391,8 +396,7 @@ pub const Stream = struct {
 
     fn finish(s: *Stream, r: Response) !common.Complete {
         if (!eq(u8, r.status orelse "", "completed") or (!s.store and r.store == true)) return error.UnexpectedResponse;
-        const u = (r.usage orelse return error.MissingUsage).normalized();
-        try u.validate();
+        const u: ?common.Usage = responseUsage(r.usage) catch null;
         var calls: std.ArrayList(m.Call) = .empty;
         var blobs: std.ArrayList(m.context.ResolvedBlob) = .empty;
         var txt: std.ArrayList(u8) = .empty;
@@ -459,7 +463,9 @@ pub const Stream = struct {
         const incomplete = eq(u8, p.type, "response.incomplete");
         if (incomplete or eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
-            if (p.response) |r| if (r.usage) |u| s.recordUsage(u.normalized());
+            if (p.response) |r| if (r.usage != .null) {
+                if (responseUsage(r.usage) catch null) |u| s.recordUsage(u) else s.latest_usage = error.InvalidUsage;
+            };
             const fault = if (p.@"error" != .null) p.@"error" else if (p.response) |r| r.@"error" else .null;
             return .{ .failed = .{
                 .code = if (incomplete and p.response != null and valueCode(common.field(p.response.?.incomplete_details, "reason")) == .context_length_exceeded)

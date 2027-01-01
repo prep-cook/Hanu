@@ -145,8 +145,10 @@ Responses shares `provider/codec.zig` across WS and HTTP SSE. Chat Completions u
 `wire_sse.Frames.next` returns `{event?, data}`. Skip an initial UTF-8 BOM. Comment lines signal liveness without dispatching or clearing a pending frame. Accept LF, CRLF and CR. A blank line ends a frame. With at least one `data` field, return the last event name and the data values joined by LF. Pass `[DONE]` through as data.
 
 - Responses reads the event type from JSON, ignoring the SSE name. `[DONE]` before a terminal event means disconnect, not success.
-- Chat requires a successful finish and a usage report before `[DONE]`. One finish may seal several calls. Drain all ready previews before reading the next frame.
-- DeepSeek and GLM can complete with invalid reports. For Kimi, any invalid report (for example, reads plus writes exceeding input) rejects an otherwise successful finish before Bash. Charge the latest valid report or mark cost unknown if all reports are invalid.
+- Chat requires a successful finish before `[DONE]`. One finish may seal several calls. Drain all ready previews before reading the next frame.
+- Responses and Chat keep a complete answer whose usage report is absent or unusable (a count is missing, mistyped or contradictory) and mark its cost unknown. A reported zero remains zero.
+- Chat counts are cumulative, so the last report decides. An unusable report after a valid one also makes the cost unknown.
+- An unusable report on a failed Responses event makes its cost unknown, not zero.
 
 Kimi can send usage with `choices:[]` between finish and `[DONE]`. Prefer root `usage`, then choice 0. `prompt_tokens` includes reads and writes. `completion_tokens` includes reasoning.
 

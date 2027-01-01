@@ -281,7 +281,7 @@ pub const Spend = struct {
         s.input +|= u.input;
         s.cached +|= u.cached;
         s.output +|= u.output;
-        s.estimated = s.estimated or u.cost_estimated;
+        s.estimated = s.estimated or (u.cost_estimated and !u.isUnreported());
         s.cost_microusd = if (s.cost_microusd != null and u.cost_microusd != null)
             std.math.add(u64, s.cost_microusd.?, u.cost_microusd.?) catch null
         else
@@ -344,6 +344,14 @@ pub const MeterSnapshot = struct {
     turn: u64 = 0,
     elapsed_s: u64 = 0,
 
+    /// A completed turn without usable usage. An estimate without a cost marks it,
+    /// because zero counts can also be a report. Totals drop the mark.
+    pub const unreported: MeterSnapshot = .{ .cost_estimated = true };
+
+    pub fn isUnreported(m: MeterSnapshot) bool {
+        return m.cost_estimated and m.cost_microusd == null;
+    }
+
     pub fn include(m: *MeterSnapshot, turn_usage: MeterSnapshot) void {
         m.input +|= turn_usage.input;
         m.cached +|= turn_usage.cached;
@@ -352,7 +360,7 @@ pub const MeterSnapshot = struct {
             std.math.add(u64, m.cost_microusd.?, turn_usage.cost_microusd.?) catch null
         else
             null;
-        m.cost_estimated = m.cost_estimated or turn_usage.cost_estimated;
+        m.cost_estimated = m.cost_estimated or (turn_usage.cost_estimated and !turn_usage.isUnreported());
         m.turn += 1;
         m.context = turn_usage.context;
         m.capacity = turn_usage.capacity;
@@ -384,9 +392,10 @@ pub const Budget = struct {
     pub fn measured(b: Budget, u: MeterSnapshot) Budget {
         var next = b;
         next.usage.include(u);
-        next.last_in = u.input;
-        next.last_cached = u.cached;
-        next.last_out = u.output;
+        const counted = !u.isUnreported();
+        next.last_in = if (counted) u.input else null;
+        next.last_cached = if (counted) u.cached else null;
+        next.last_out = if (counted) u.output else null;
         next.last_stale = false;
         return next;
     }

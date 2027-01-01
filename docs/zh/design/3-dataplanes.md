@@ -157,8 +157,10 @@ Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 
 `wire_sse.Frames.next` 返回 `{event?, data}`。跳过开头的 UTF-8 BOM。注释行表示连接仍然有效，不会提交或清空正在解析的帧。接受 LF、CRLF 和 CR。空行结束一帧。若至少有一个 `data` 字段，返回最后一个事件名和用 LF 连接的 data 值。将 `[DONE]` 作为 data 原样传递。
 
 - Responses 从 JSON 读取事件类型，忽略 SSE 名称。在终止事件之前收到 `[DONE]` 表示连接断开，而不是成功。
-- Chat 要求在 `[DONE]` 之前收到成功的结束事件和用量报告。一次结束事件可以封口多个调用。读取下一帧前，排空所有已就绪的预览。
-- DeepSeek 和 GLM 可能以无效报告完成。对 Kimi，任何无效报告（例如读取加写入超过输入）都会在 Bash 执行前拒绝原本成功的结束事件。按最新有效报告计费；若所有报告均无效，则将费用记为未知。
+- Chat 要求在 `[DONE]` 之前收到成功的结束事件。一次结束事件可以封口多个调用。读取下一帧前，排空所有已就绪的预览。
+- 回答完整，但用量报告缺失或不可用（计数缺失、类型错误或互相矛盾）时，Responses 和 Chat 保留回答，并将费用记为未知。报告为零的计数仍按零处理。
+- Chat 的计数是累计值，因此以最后一份报告为准。有效报告之后又收到不可用的报告时，费用也记为未知。
+- Responses 失败事件的用量报告不可用时，费用记为未知，而不是零。
 
 Kimi 可以在结束事件与 `[DONE]` 之间发送带 `choices:[]` 的用量。优先取根 `usage`，其次取 choice 0。`prompt_tokens` 包含读取和写入。`completion_tokens` 包含推理内容。
 

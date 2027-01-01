@@ -1132,6 +1132,48 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
     }
 }
 
+test "an answer without usage keeps its tool calls and makes the cost unknown" {
+    const t = std.testing;
+    const unmetered: TestPeer.Reply = .{ .body =
+        \\data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"bash","call_id":"a","arguments":"{\"command\":\"echo ran; echo cap=$HANU_MAX_COST\"}"}]}}
+    ++ "\n\n" };
+    const end = TestPeer.complete("");
+    for ([_]bool{ true, false }) |hard| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
+        defer rig.deinit();
+        const r = &rig.r;
+        r.opts.limits = .{ .hard = hard, .max_cost_microusd = 1000 };
+        r.opts.price = .{ .input = m.Price.scale, .output = m.Price.scale };
+        r.link.opts.policy = .{ .max_attempts = 1 };
+        r.link.opts.idle_timeout_ms = 1000;
+        var ctl: Controller = .{ .r = r, .v = &view, .active = true, .eof = true };
+        const replies: []const TestPeer.Reply = if (hard) &.{unmetered} else &.{ unmetered, end };
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, replies });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(@as(u8, if (hard) 3 else 0), try ctl.driveJson("go"));
+        try peer.await(t.io);
+        const text = out.written();
+        try t.expectEqual(replies.len, std.mem.count(u8, text, "\"connecting\":"));
+        const snapshot = try r.session.snapshot(a);
+        if (hard) try t.expect(!r.spend.estimated and snapshot.budget.last_in == null and snapshot.budget.usage.turn == 1);
+        const bytes = snapshot.bytes;
+        try t.expect(std.mem.find(u8, bytes, if (hard) "ran\\ncap=0\\n" else "ran\\ncap=\\n") != null);
+        try t.expect(std.mem.find(u8, bytes, "[meter last_in=?/? last_cached=?") != null);
+        try t.expectEqual(1, std.mem.count(u8, text, "\"known\":false"));
+        try t.expect(std.mem.find(u8, text, "\"known\":false").? < std.mem.find(u8, text, "\"tool_started\":").?);
+        for ([_][]const u8{ "\"cost_microusd\":null", "\"cost_own\":null", "\"cost_total\":null" }) |field| {
+            try t.expect(std.mem.findPos(u8, text, std.mem.find(u8, text, "{\"result\":").?, field) != null);
+        }
+    }
+}
+
 test "a soft time limit ends retries, not an attempt in progress" {
     const t = std.testing;
     const Step = struct {

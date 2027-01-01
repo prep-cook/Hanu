@@ -216,6 +216,7 @@ pub const ResponseRecord = struct {
     /// Convert a published `ModelTurn` into a `ResponseRecord`.
     /// For `.incomplete` and `.interrupted` turns (where `runtime/turn.zig` never populates
     /// usage or elapsed time), token and duration fields remain `null` rather than zero-filled.
+    /// A completed turn without usable usage keeps its elapsed time, but no token counts.
     pub fn fromModelTurn(
         node_id: u64,
         batch_chain: [64]u8,
@@ -226,6 +227,7 @@ pub const ResponseRecord = struct {
     ) ResponseRecord {
         const status = ResponseStatus.fromModelTurn(mt.status);
         const has_usage = status == .completed;
+        const has_tokens = has_usage and !mt.usage.isUnreported();
         const cost_micro = if (has_usage) mt.usage.cost_microusd else null;
         return .{
             .node_id = node_id,
@@ -241,9 +243,9 @@ pub const ResponseRecord = struct {
             .run_purpose = mt.run_purpose,
             .served_model = mt.served_model,
             .system_fingerprint = mt.system_fingerprint,
-            .input_tokens = if (has_usage) mt.usage.input else null,
-            .cached_tokens = if (has_usage) mt.usage.cached else null,
-            .output_tokens = if (has_usage) mt.usage.output else null,
+            .input_tokens = if (has_tokens) mt.usage.input else null,
+            .cached_tokens = if (has_tokens) mt.usage.cached else null,
+            .output_tokens = if (has_tokens) mt.usage.output else null,
             .cost_microusd = cost_micro,
             .cost_estimated = cost_micro != null and mt.usage.cost_estimated,
             .elapsed_s = if (has_usage) mt.usage.elapsed_s else null,
