@@ -238,7 +238,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             defer ar.deinit();
             _ = try s.block(.background, try notices.bgAnswer(ar.allocator(), s.lang, answer), false);
         },
-        .background_result => |result| try tasks.hydrate(s, try background(s, result)),
+        .background_result => |settled| tasks.hydrate(s, try background(s, settled.result), settled.tail),
         .turn_incomplete => |turn| {
             try finishIncomplete(s, turn.text, turn.reasoning, turn.calls, turn.stop_reason);
             s.published_upto = s.blocks.items.len; // reported after its batch's commit
@@ -517,7 +517,8 @@ fn hydrateRecent(s: *View) !void {
     var it = mem.reverseIterator(s.blocks.items);
     while (it.nextPtr()) |b| {
         if (b.bg == null) continue;
-        try tasks.hydrate(s, b);
+        var buf: [4096]u8 = undefined;
+        tasks.hydrate(s, b, tasks.resultTail(s, b, &buf));
         left -= 1;
         if (left == 0) break;
     }

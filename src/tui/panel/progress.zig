@@ -191,6 +191,8 @@ pub fn scroll(p: *Progress, by: i64) void {
 pub fn refreshTail(p: *Progress, ui: *View, now: i64) !void {
     const id = p.current orelse return;
     const task = task_view.findTask(ui, id) orelse return;
+    // Its row can outlast its result for a moment.
+    if (task_view.settled(ui, id) != null) return;
     if (task.state == .unknown or task.state == .staged or task.archive_pending) return;
     var ar = std.heap.ArenaAllocator.init(ui.a);
     defer ar.deinit();

@@ -1588,6 +1588,72 @@ pub const test_advisor: Options = .{
     .interactive = true,
 };
 
+test "a settled task reports the end of its saved log with its result, before its row goes" {
+    const t = std.testing;
+    const Seen = struct {
+        tail: [4096]u8 = undefined,
+        len: ?usize = null,
+        early: bool = false,
+        r: *Runtime = undefined,
+        held: bool = false,
+        fn rows(ptr: *anyopaque, tasks: Runtime.TaskViews) void {
+            const seen: *@This() = @ptrCast(@alignCast(ptr));
+            if (tasks.total == 0 and seen.len == null) seen.early = true;
+        }
+        fn report(ptr: *anyopaque, e: Report) !void {
+            const seen: *@This() = @ptrCast(@alignCast(ptr));
+            if (e != .background_result and e != .bg_count) return;
+            if (seen.r.slots.order.items.len != 0 or seen.r.link.previous != null) seen.held = true;
+            if (e == .bg_count) return;
+            const tail = e.background_result.tail;
+            @memcpy(seen.tail[0..tail.len], tail);
+            seen.len = tail.len;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var seen: Seen = .{};
+    var r = try init(t.allocator, t.io, tmp.dir, &env, "/", test_advisor, false, .{ .ptr = &seen, .receive = Seen.report, .tasks = Seen.rows });
+    defer r.deinit();
+    seen.r = &r;
+    for ([_][]const u8{ "true", "printf 'one\\ntwo\\n'", "printf '%05000d\\nlast\\n' 0" }, [_]usize{ 0, 8, 4096 }, [_][]const u8{ "", "one\ntwo\n", "0\nlast\n" }) |command, len, end| {
+        seen.len = null;
+        try testWatches(&r, &.{command});
+        r.slots.get(0).?.awaitWorker();
+        seen.early = false;
+        seen.held = false;
+        r.link.previous = try t.allocator.dupe(u8, "response");
+        try t.expect(try r.drainBackground());
+        // Nobody hears of it while the slot or the WS prefix is still there.
+        try t.expect(!seen.early and !seen.held);
+        try t.expectEqual(len, seen.len.?);
+        try t.expect(std.mem.endsWith(u8, seen.tail[0..len], end));
+    }
+    // A failed allocation costs the preview or leaves the result to the next drain, never loses it.
+    var dropped = false;
+    for (0..64) |index| {
+        seen.len = null;
+        try testWatches(&r, &.{"printf '%05000d' 0"});
+        r.slots.get(0).?.awaitWorker();
+        var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = index });
+        r.gpa = failing.allocator();
+        const settled = r.drainBackground();
+        r.gpa = t.allocator;
+        if (settled) |_| {
+            if (seen.len.? == 0) dropped = true;
+        } else |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            try t.expectEqual(1, r.session.meta.pending_bg.len);
+            try t.expect(try r.drainBackground());
+        }
+        if (!failing.has_induced_failure) break;
+    } else return error.NeverSucceeded;
+    try t.expect(dropped);
+}
+
 test "failed settlement retains joined receipt; spawn_failed publishes and slot can be reused" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

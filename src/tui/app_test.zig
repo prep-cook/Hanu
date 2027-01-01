@@ -892,6 +892,37 @@ test "during a turn the owner delivers the window Progress asked for, and a live
     try t.expectEqual(80, s.overlay.?.pager.source.background.facts.observed_bytes);
 }
 
+test "a report that closes a panel leaves the pane's task window to the TTY" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    const reports = [_]rt.Report{
+        .{ .inspect = .context },
+        .{ .reconciled = .{ .branch = "main", .head = engine.position().head, .action = .segment } },
+    };
+    for (reports) |report| {
+        s.closeOverlay();
+        s.view.ui.pane = .{ .content = .{ .progress = .{ .cursor = 100 } } };
+        s.overlay = .{ .logs = .init(0, null) };
+        s.view.task_cursor = 0;
+        try Worker.observe(&s, report);
+        // The pane is the TTY's: a worker reads none of it.
+        try t.expectEqual(0, s.view.task_cursor);
+        try s.view.syncUi();
+        try t.expectEqual(100, s.view.task_cursor);
+    }
+}
+
 test "during a turn Progress posts a page once, and retries a post the full queue refused at the deadline" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1572,7 +1603,7 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     const path = try m.task.archivePath(&buf, task_id);
     try tmp.dir.createDirPath(t.io, "artifacts/bg");
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = text });
-    try projection.update(&s.view, .{ .background_result = .{
+    try projection.update(&s.view, .{ .background_result = .{ .result = .{
         .id = task_id,
         .archive = path,
         .branch_ref = &m.BlobHash.of("main").hex(),
@@ -1583,7 +1614,7 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
         .log_incomplete = false,
         .status = .exited,
         .exit_code = 0,
-    } });
+    } } });
     try Commands.submit(&s, " /pager\t" ++ task_id ++ " ");
     const o = &s.overlay.?;
     try t.expect(o.pager.source == .background and o.focusedCall(&s.view) == null);

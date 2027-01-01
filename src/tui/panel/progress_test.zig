@@ -84,7 +84,7 @@ fn testView(a: A) !View {
     try ui.todo.update(ui.a, "- [>] read the old exporter\n- [ ] write exporter tests\n- [ ] implement\n", 0);
     try ui.todo.update(ui.a, "- [x] read the old exporter\n- [>] write exporter tests\n- [ ] implement\n", 50_000);
     // Finished tasks: one failed, two fine.
-    for ([_]struct { []const u8, ?u8 }{ .{ "bg-3-1-1", 0 }, .{ "bg-3-1-2", 1 }, .{ "bg-3-1-3", 0 } }) |r| try projection.update(&ui, .{ .background_result = .{
+    for ([_]struct { []const u8, ?u8 }{ .{ "bg-3-1-1", 0 }, .{ "bg-3-1-2", 1 }, .{ "bg-3-1-3", 0 } }) |r| try projection.update(&ui, .{ .background_result = .{ .result = .{
         .id = r[0],
         .origin_head = @fromBackingInt(@intCast(1)),
         .branch_ref = "",
@@ -95,7 +95,7 @@ fn testView(a: A) !View {
         .saved_bytes = 0,
         .archive = null,
         .log_incomplete = false,
-    } });
+    } } });
     return ui;
 }
 
@@ -216,6 +216,49 @@ test "progress follow paints a task archive's last rows, a carriage return redra
     try t.expectEqualStrings(try a.print("saved {d}/{d} B", .{ log.items.len, log.items.len }), mem.trim(u8, rows[6], " "));
 }
 
+test "a poll between a result and the removal of its row never opens the settled archive" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ui = try testView(a);
+    ui.session_dir = tmp.dir;
+    const id = try m.task.Id.parse("bg-4-1-2");
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, "bg-4-1-2");
+    try tmp.dir.createDirPath(t.io, std.fs.path.dirname(name).?);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "from the file\n" });
+    var tasks = testTasks();
+    for (&tasks) |*task| if (std.meta.eql(task.id, id)) {
+        task.progress = .{ .observed_bytes = 14, .saved_bytes = 14 };
+    };
+    try task_view.setTasks(&ui, .{ .rows = &tasks, .total = 4, .unknown = 1 });
+    var p: Progress = .{ .current = id };
+    for ([_]bool{ false, true }) |done| {
+        if (done) try projection.update(&ui, .{ .background_result = .{ .tail = "from the report\n", .result = .{
+            .id = "bg-4-1-2",
+            .origin_head = @fromBackingInt(@intCast(1)),
+            .branch_ref = "",
+            .status = .exited,
+            .exit_code = 0,
+            .duration_ms = 9,
+            .observed_bytes = 14,
+            .saved_bytes = 14,
+            .archive = name,
+            .log_incomplete = false,
+        } } });
+        try t.expect(task_view.findTask(&ui, id) != null);
+        ui.ui.followed.id = null;
+        ui.ui.tails = @splat(.{});
+        try p.refreshTail(&ui, 110_000);
+        task_view.refreshTails(&ui, a, 110_000);
+        try t.expectEqual(done, ui.ui.followed.id == null);
+        try t.expectEqualStrings(if (done) "" else "from the file", task_view.taskTail(&ui, id));
+    }
+}
+
 test "progress scrolls an expanded plan longer than the window to its last item" {
     const t = std.testing;
     var ar: std.heap.ArenaAllocator = .init(t.allocator);
@@ -329,7 +372,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     window[18].id = .{ .epoch = 5, .call = 9, .op = 1 };
     window[18].progress = .{};
     try task_view.setTasks(&ui, .{ .cursor = 100, .rows = &window, .total = 149, .version = 3 });
-    try projection.update(&ui, .{ .background_result = .{
+    try projection.update(&ui, .{ .background_result = .{ .result = .{
         .id = name,
         .origin_head = @fromBackingInt(@intCast(1)),
         .branch_ref = "",
@@ -342,7 +385,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
         .cut_offset = 119,
         .archive = null,
         .log_incomplete = true,
-    } });
+    } } });
     const shot = try paintAt(&p, a, w, &ui, 1000);
     try t.expect(mem.startsWith(u8, shot[0], try a.print("  {s}  make", .{name})));
     try t.expect(hasText(shot, "saved 119/8000 B · cut archive_total at byte 119 (incomplete)"));

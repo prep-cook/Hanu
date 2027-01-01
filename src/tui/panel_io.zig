@@ -340,7 +340,7 @@ pub fn PanelIO(comptime App: type) type {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             s.loan = null;
-            s.closeOverlay();
+            s.dropOverlay();
             s.overlay = .{ .feedback = picker };
         }
 
@@ -397,7 +397,7 @@ pub fn PanelIO(comptime App: type) type {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             s.loan = null;
-            s.closeOverlay();
+            s.dropOverlay();
             s.overlay = next;
         }
 

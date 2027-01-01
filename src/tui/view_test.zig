@@ -3140,7 +3140,7 @@ test "each /bg cancel gets its own answer; a request alone is no stop; an unrela
     tasks[0].state = .cancel_requested;
     try task_view.setTasks(&view, .{ .rows = &tasks, .total = tasks.len });
     try task_view.setTasks(&view, .{ .rows = tasks[1..], .total = 1 });
-    try projection.update(&view, .{ .background_result = .{
+    try projection.update(&view, .{ .background_result = .{ .result = .{
         .id = "bg-1-2-3",
         .origin_head = @fromBackingInt(1),
         .branch_ref = "",
@@ -3151,7 +3151,7 @@ test "each /bg cancel gets its own answer; a request alone is no stop; an unrela
         .saved_bytes = 0,
         .archive = null,
         .log_incomplete = false,
-    } });
+    } } });
     const stopped = try committedRows(a, &view, 60);
     try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", stopped), "Stop task"));
     try t.expect(rowOf(stopped, "  ⎿  sleep 600 · stopped") != null);
@@ -3188,7 +3188,7 @@ test "two cancels of one task leave one stop-task cell and nothing waiting" {
         try projection.update(&view, .{ .bg_list = .{ .kind = .requested, .waiting = &.{tasks[0].id} } });
     }
     try task_view.setTasks(&view, .{});
-    try projection.update(&view, .{ .background_result = cancelledResult("bg-1-2-3") });
+    try projection.update(&view, .{ .background_result = .{ .result = cancelledResult("bg-1-2-3") } });
     const rows = try committedRows(a, &view, 60);
     try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", rows), "Stop task"));
     try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
@@ -3213,7 +3213,7 @@ test "a task ready before the cancel's answer still waits for its result" {
     try projection.update(&view, .{ .bg_list = .{ .kind = .requested, .waiting = &.{tasks[0].id} } });
     try t.expect(rowOf(try committedRows(a, &view, 60), "Stop task") == null);
     try task_view.setTasks(&view, .{});
-    try projection.update(&view, .{ .background_result = cancelledResult("bg-1-2-3") });
+    try projection.update(&view, .{ .background_result = .{ .result = cancelledResult("bg-1-2-3") } });
     const rows = try committedRows(a, &view, 60);
     try t.expect(rowOf(rows, "  ⎿  sleep 600 · stopped") != null);
     try t.expect(rowOf(rows, "already finished") == null);
@@ -3312,7 +3312,7 @@ test "dock rows show saved and observed bytes, each cut with its offset and an I
         }
     }
     // Restored results replay their own facts, whatever the limits are now.
-    for (all) |task| try projection.update(&view, .{ .background_result = .{
+    for (all) |task| try projection.update(&view, .{ .background_result = .{ .result = .{
         .id = try task.id.text(a),
         .origin_head = @fromBackingInt(@intCast(1)),
         .branch_ref = "",
@@ -3326,7 +3326,7 @@ test "dock rows show saved and observed bytes, each cut with its offset and an I
         .archive_error = task.progress.?.archive_error,
         .archive = null,
         .log_incomplete = task.progress.?.log_incomplete,
-    } });
+    } } });
     for (all, want) |task, text| {
         const b = task_view.settled(&view, task.id).?;
         try t.expectEqualStrings(text, try task_view.archiveText(a, .en, b.bg.?, false));
@@ -3428,22 +3428,6 @@ test "task rows read the saved prefix by full ID, never discarded bytes or anoth
     task_view.refreshTails(&view, a, 7000);
     try t.expectEqualStrings("", task_view.taskTail(&view, reused.id));
     try t.expectEqualStrings("", try task_view.followTask(&view, a, tasks[1].id, 7000));
-    // Settled, the result's own verified file is read, up to its saved prefix.
-    try projection.update(&view, .{ .background_result = .{
-        .id = try tasks[1].id.text(a),
-        .origin_head = @fromBackingInt(@intCast(1)),
-        .branch_ref = "",
-        .status = .exited,
-        .exit_code = 0,
-        .duration_ms = 9,
-        .observed_bytes = 90_001,
-        .saved_bytes = 9,
-        .cut = .archive_max,
-        .cut_offset = 9,
-        .archive = name,
-        .log_incomplete = true,
-    } });
-    try t.expectEqualStrings("ABCDEFGH\n", try task_view.followTask(&view, a, tasks[1].id, 9000));
 }
 
 test "the task window is copied, not borrowed, and the dock comes only from the first slot" {
@@ -3819,7 +3803,7 @@ test "Chinese host notices translate facts without touching identifiers or shell
         var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
         try view.logLine(.{ .level = .warn, .kind = .api_unconfirmed, .text = "new wording" });
         try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .calls = &.{.{ .call_id = "ab", .state = .cancelled, .command = "echo keep" }} } });
-        try projection.update(&view, .{ .background_result = cancelledResult("bg-1-2-3") });
+        try projection.update(&view, .{ .background_result = .{ .result = cancelledResult("bg-1-2-3") } });
         try projection.update(&view, .{ .effects_unknown = .{ .intents = 0, .bg_id = "bg-1-2-4" } });
         const all = try mem.join(a, "\n", try committedRows(a, &view, width));
         for ([_][]const u8{ "echo keep", "bg-1-2-3", "bg-1-2-4", "Responses", "/ack-effects" }) |kept| try t.expect(mem.find(u8, all, kept) != null);
@@ -4040,7 +4024,7 @@ fn exitedResult(id: []const u8, code: u8, path: ?[]const u8, bytes: usize) m.Bac
     return r;
 }
 
-test "settlement owns the verified last three or five nonempty lines, even after unlink, with complete expanded facts" {
+test "settlement owns the verified last three or five nonempty lines without opening its archive, even after unlink, with complete expanded facts" {
     const t = std.testing;
     var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
@@ -4048,7 +4032,8 @@ test "settlement owns the verified last three or five nonempty lines, even after
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const data = "line1\nline2\nline3\nline4\n\nold\rline5\r\n  \n\x1b[1mline6\x1b[0m\n\x1b[0m\n";
-    for ([_]u8{ 0, 1 }) |code| {
+    // Bytes beyond `saved_bytes`, and a slow or replaced file, must not matter: the report brings the tail.
+    for ([_]u8{ 0, 1 }, [_][]const u8{ data ++ "discarded\n", "discarded\n" }) |code, file| {
         var view: View = .{ .a = t.allocator, .io = t.io, .host = "h", .model = "m", .effort = "low", .session_dir = tmp.dir };
         defer view.deinit();
         var task: rt.TaskView = .init("bg-3-1-2", 90);
@@ -4056,11 +4041,11 @@ test "settlement owns the verified last three or five nonempty lines, even after
         task.preview("make check");
         try task_view.setTasks(&view, .{ .rows = &.{task}, .total = 1 });
         try task_view.setTasks(&view, .{});
-        const path = try writeBgArchive(a, tmp.dir, "bg-3-1-2", data ++ "discarded\n");
+        const path = try writeBgArchive(a, tmp.dir, "bg-3-1-2", file);
         var result = exitedResult("bg-3-1-2", code, path, data.len);
         result.duration_ms = 61_000;
         result.finish = .{ .running = 2, .memory = .{ .available = 1 << 30, .total = 8 << 30 } };
-        try projection.update(&view, .{ .background_result = result });
+        try projection.update(&view, .{ .background_result = .{ .result = result, .tail = data } });
         try tmp.dir.deleteFile(t.io, path);
         const pal = view.palette();
         const w = try testWindow(a, 140, 24);
@@ -4097,7 +4082,7 @@ test "settlements: archive faults override exit zero, cancellation is muted and 
     failed.cause = "fd_headroom";
     failed.headroom = .{ .limit = 120, .use = 80, .need = 10 };
     for ([_]m.BackgroundResult{ bad, cancelledResult("bg-3-1-2"), failed }) |res|
-        try projection.update(&view, .{ .background_result = res });
+        try projection.update(&view, .{ .background_result = .{ .result = res } });
     const w = try testWindow(a, 128, 24);
     const rows = try chatRows(a, &view, w);
     const pal = view.palette();
@@ -4121,7 +4106,8 @@ test "replay hydrates only the latest sixteen settlements and never looks past a
     for (&history, 1..) |*dst, i| {
         const id = try a.print("bg-{d}-1-1", .{i});
         var r = cancelledResult(id);
-        r.archive = try writeBgArchive(a, tmp.dir, id, data);
+        // Bytes beyond `saved_bytes` are not part of the result.
+        r.archive = try writeBgArchive(a, tmp.dir, id, data ++ "discarded\n");
         r.saved_bytes = data.len;
         r.observed_bytes = data.len;
         const node = try a.create(m.EventNode);
@@ -4157,17 +4143,33 @@ test "background list aligns slot, ID, state, origin and elapsed time without lo
     try t.expectEqual(16, mem.count(u8, text, "cancelled"));
 }
 
+test "a settlement preview that cannot be allocated is dropped and the card stays" {
+    const t = std.testing;
+    const report: rt.Report = .{ .background_result = .{ .result = exitedResult("bg-3-1-2", 0, null, 5), .tail = "done\n" } };
+    var card: usize = 0;
+    for ([_]bool{ false, true }) |tail| {
+        var counted = t.FailingAllocator.init(t.allocator, .{ .fail_index = if (tail) card else std.math.maxInt(usize) });
+        var view: View = .{ .a = counted.allocator(), .io = t.io, .host = "h", .model = "m", .effort = "low" };
+        defer view.deinit();
+        var r = report;
+        if (!tail) r.background_result.tail = "";
+        try projection.update(&view, r);
+        card = counted.alloc_index;
+        try t.expectEqual(tail, counted.has_induced_failure);
+        try t.expectEqual(1, view.blocks.items.len);
+        try t.expectEqualStrings("", view.blocks.items[0].preview.items);
+    }
+}
+
 test "clipped settlement preview selection stops before the ellipsis for ASCII and wide graphemes" {
     const t = std.testing;
     var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
     const data = "abcdef\nabcd界f\nfit\n";
-    const path = try writeBgArchive(a, tmp.dir, "bg-4-1-1", data);
-    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low", .session_dir = tmp.dir };
-    try projection.update(&ui, .{ .background_result = exitedResult("bg-4-1-1", 0, path, data.len) });
+    const path = try m.task.archivePath(try a.create([128]u8), "bg-4-1-1");
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    try projection.update(&ui, .{ .background_result = .{ .result = exitedResult("bg-4-1-1", 0, path, data.len), .tail = data } });
     const c = ui.cellCtx(&ui.ui.chat, a, 0);
     for ([_]struct { u16, usize, []const u8 }{ .{ 10, 2, "abcd" }, .{ 11, 3, "abcd" }, .{ 10, 4, "fit" } }) |case| {
         const sel = (try cells.selectable(&ui.blocks.items[0], c, case[0], case[1])).?;

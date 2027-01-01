@@ -118,7 +118,8 @@ pub const Options = struct {
 
 pub const Report = union(enum) {
     inspect: Mail.Inspect,
-    background_result: m.BackgroundResult,
+    /// `tail` is the end of the saved log, borrowed until return. Empty when it could not be read.
+    background_result: struct { result: m.BackgroundResult, tail: []const u8 = "" },
     bg_count: usize,
     bg_list: BgAnswer,
     reconciled: struct { branch: []const u8, head: m.NodeId, action: m.Action, workspace_reverted: bool = false },

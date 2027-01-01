@@ -1768,7 +1768,7 @@ test "background settlement opens by Ctrl+O and collapses by click without chang
     try c.init();
     defer c.deinit();
     var path: [128]u8 = undefined;
-    try c.update(.{ .background_result = .{ .id = "bg-2-1-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .signaled, .signal = 15, .exit_code = null, .observed_bytes = 5, .saved_bytes = 5, .duration_ms = 9000, .archive = try m.task.archivePath(&path, "bg-2-1-1"), .log_incomplete = false } });
+    try c.update(.{ .background_result = .{ .result = .{ .id = "bg-2-1-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .signaled, .signal = 15, .exit_code = null, .observed_bytes = 5, .saved_bytes = 5, .duration_ms = 9000, .archive = try m.task.archivePath(&path, "bg-2-1-1"), .log_incomplete = false } } });
     try c.paint();
     try t.expect(c.find("Background(bg-2-1-1) (Ctrl+O to expand)") != null and c.find("origin #7") == null and c.find("signal 15") != null);
     const link = c.find("/pager bg-2-1-1").?;
@@ -1788,7 +1788,7 @@ test "a click on a settlement card opens its pager and keeps the draft, its past
     try env.init(&c, .agent);
     defer env.deinit();
     const path = try env.archive(c.arena.allocator(), "bg-2-1-1", "done\n");
-    try c.update(.{ .background_result = .{ .id = "bg-2-1-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .exited, .exit_code = 0, .observed_bytes = 5, .saved_bytes = 5, .duration_ms = 9000, .archive = path, .log_incomplete = false } });
+    try c.update(.{ .background_result = .{ .result = .{ .id = "bg-2-1-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .exited, .exit_code = 0, .observed_bytes = 5, .saved_bytes = 5, .duration_ms = 9000, .archive = path, .log_incomplete = false } } });
     const e = &c.app.editor;
     try e.remember(t.allocator, "earlier");
     const lines = comptime repeated("line\n", 20);
@@ -2010,7 +2010,7 @@ test "Progress pager returns to the same ID from either host, refreshes live >10
     defer env.deinit();
     const ui = &c.app.view;
     const path = try env.archive(c.arena.allocator(), "bg-7-2-1", "saved\nnot saved\n");
-    try c.update(.{ .background_result = .{ .id = "bg-7-2-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .exited, .exit_code = 0, .observed_bytes = 6, .saved_bytes = 6, .duration_ms = 2500, .archive = path, .log_incomplete = false } });
+    try c.update(.{ .background_result = .{ .result = .{ .id = "bg-7-2-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .exited, .exit_code = 0, .observed_bytes = 6, .saved_bytes = 6, .duration_ms = 2500, .archive = path, .log_incomplete = false } } });
     const Step = struct { open: ?[]const u8, back: ?[]const u8 };
     for ([_]u16{ 120, 121 }) |width| {
         c.width = width;

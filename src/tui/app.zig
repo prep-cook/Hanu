@@ -326,8 +326,16 @@ pub fn deletePicture(s: *App, w: *Io.Writer) void {
     s.picture_delete = null;
 }
 
+/// On the TTY.
 pub fn closeOverlay(s: *App) void {
-    // A worker can close the overlay. Only the TTY writes the deletion.
+    s.dropOverlay();
+    s.view.changes.window = false;
+    s.view.task_cursor = if (s.view.changes.close_pane) 0 else s.view.paneWindow();
+}
+
+/// Under view.mutex, from any thread. Only the TTY writes a picture's deletion
+/// and reads the pane, whose task window `syncUi` restores.
+pub fn dropOverlay(s: *App) void {
     if (s.picture()) |p| s.picture_delete = if (p.offset != 0) p.id else s.picture_delete orelse 0;
     _ = s.opened.fetchAdd(1, .monotonic);
     if (s.overlay) |*o| {
@@ -339,7 +347,7 @@ pub fn closeOverlay(s: *App) void {
         o.deinit(s.a);
     }
     s.overlay = null;
-    s.view.task_cursor = if (!s.view.changes.close_pane and s.view.progressPane()) s.view.ui.pane.?.content.progress.cursor else 0;
+    s.view.changes.window = true;
 }
 
 /// Under view.mutex, in fullscreen chat.
