@@ -188,6 +188,7 @@ pub fn Turn(comptime Runtime: type) type {
                         }
                     },
                     .background_ready => Tasks.refreshTasks(r),
+                    .receipts_ready => try r.drainReceipts(),
                     .command => |cmd| {
                         if (cmd == .move_to_background) {
                             const req = request orelse continue;
@@ -552,6 +553,7 @@ pub fn Turn(comptime Runtime: type) type {
                         return error.Reconciled;
                     }
                     r.drainFiles();
+                    try r.drainReceipts();
                     if (!r.mail().work) break;
                 }
                 if (r.held or r.exiting.load(.acquire)) return;

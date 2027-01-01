@@ -2981,7 +2981,7 @@ test "a panic on another thread waits for release; on release's own thread it go
     };
     var done: std.atomic.Value(bool) = .init(false);
     var f = try t.io.concurrent(Panic.run, .{&done});
-    try t.io.sleep(.fromMilliseconds(50), .awake);
+    try Io.sleep(t.io, .fromMilliseconds(50), .awake);
     const early = done.load(.acquire);
     const wrote = tty.writer().end;
     // release ends: nothing is left to undo.
@@ -6750,6 +6750,31 @@ test "/fb refusals (invalid usage, oversized or invalid note, queue full, unavai
     }
     s.worker = null;
     while (r.queue.popCommandMatching(t.io, .all) != null) {}
+}
+
+test "an earlier failed write does not refuse the next idle /fb" {
+    const t = std.testing;
+    var f: FbTestApp = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    const s, const r = .{ &f.s, &f.r };
+
+    // A file in place of the feedback directory fails the first write, whose answer waits in the mailbox.
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "data/feedback", .data = "" });
+    try f.submit("/fb + first");
+    for (0..5000) |_| {
+        if (r.mail().receipts) break;
+        try Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expect(r.mail().receipts and s.fb_in_flight == 1 and s.fb_failed == 0);
+    try f.tmp.dir.deleteFile(t.io, "data/feedback");
+
+    try f.submit("/fb + second");
+    try t.expectEqualStrings("", s.editor.bytes.items);
+    try t.expectEqual(1, s.fb_failed);
+    try t.expectEqual(0, r.flushFeedback(5000).unsaved);
+    try t.expectEqual(0, s.fb_in_flight);
+    try t.expectEqualStrings(i18n.of(.en).feedback.saved, s.view.feedback.items);
 }
 
 test "bare /fb opens target picker while idle and active, submits non-blocking on Enter, and cancels on Esc" {

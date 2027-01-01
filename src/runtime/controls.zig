@@ -272,6 +272,7 @@ pub fn Controls(comptime Runtime: type) type {
         /// Owner-only between turns. Deferred navigation never drains past a user.
         pub fn drainCommands(r: *Runtime) !void {
             r.drainFiles();
+            try r.drainReceipts();
             defer if (r.session.unknown() or !r.session.usable) r.clearInputs();
             while (true) {
                 if (r.cancel_idle) {

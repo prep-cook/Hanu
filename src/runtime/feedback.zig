@@ -8,7 +8,7 @@ const uf = m.user_feedback;
 const Io = std.Io;
 const A = std.mem.Allocator;
 
-/// Maximum user feedback items queued in the async writer before rejecting with `FeedbackQueueFull`.
+/// Maximum user feedback items without a delivered receipt before rejecting with `FeedbackQueueFull`.
 pub const queue_cap: usize = 32;
 /// Ring buffer capacity: reserves room for matching follow-up `bind` records alongside `queue_cap` user items.
 const ring_cap: usize = queue_cap * 2;
@@ -40,6 +40,8 @@ pub const FeedbackInput = struct {
 pub const FeedbackAck = struct {
     id: []const u8,
     saved: bool,
+    /// The writer answered. A submission the owner refused never reached it. Not in JSON.
+    written: bool = false,
     binding: ?uf.BindState = null,
     deduplicated: bool = false,
     @"error": ?[]const u8 = null,
@@ -113,8 +115,22 @@ pub const PendingBind = struct {
     }
 };
 
+/// A writer's answer in the mailbox. It lives in the job's arena, so posting never allocates.
+pub const Receipt = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    arena: *std.heap.ArenaAllocator,
+    ack: FeedbackAck,
+
+    fn deinit(receipt: *Receipt, gpa: A) void {
+        const arena = receipt.arena;
+        arena.deinit();
+        gpa.destroy(arena);
+    }
+};
+
 const WriteJob = struct {
     arena: *std.heap.ArenaAllocator,
+    receipt: ?*Receipt = null,
     data_root: []const u8,
     stem: []const u8,
     payload: uf.Payload,
@@ -131,7 +147,8 @@ pub const Writer = struct {
     ring: [ring_cap]WriteJob = undefined,
     head: usize = 0,
     count: usize = 0,
-    user_queued: usize = 0,
+    /// User submissions whose receipt the owner has not delivered yet.
+    unacknowledged: usize = 0,
     busy: bool = false,
     closing: bool = false,
     timed_out: bool = false,
@@ -146,7 +163,6 @@ pub const Writer = struct {
         const job = w.ring[w.head];
         w.head = (w.head + 1) % ring_cap;
         w.count -= 1;
-        if (job.payload == .feedback) w.user_queued -= 1;
         return job;
     }
 
@@ -271,12 +287,12 @@ pub fn Feedback(comptime Runtime: type) type {
             defer w.mutex.unlock(r.io);
             if (w.closing or w.timed_out) return .spawn_failed;
             const is_user = job.payload == .feedback;
-            if (w.count >= ring_cap or (is_user and w.user_queued >= queue_cap)) return .queue_full;
+            if (w.count >= ring_cap or (is_user and w.unacknowledged >= queue_cap)) return .queue_full;
             if (w.worker == null) w.worker = r.io.concurrent(writerLoop, .{r}) catch return .spawn_failed;
             const slot = (w.head + w.count) % ring_cap;
             w.ring[slot] = job;
             w.count += 1;
-            if (is_user) w.user_queued += 1;
+            if (is_user) w.unacknowledged += 1;
             w.cond.signal(r.io);
             return .ok;
         }
@@ -301,23 +317,25 @@ pub fn Feedback(comptime Runtime: type) type {
                     };
                 };
                 defer {
-                    picked.job.deinit(r.gpa);
                     w.mutex.lockUncancelable(r.io);
                     w.busy = false;
                     w.cond.broadcast(r.io);
                     w.mutex.unlock(r.io);
                 }
 
+                const receipt = picked.job.receipt;
+                defer if (receipt == null) picked.job.deinit(r.gpa);
                 if (builtin.is_test) {
                     if (picked.entered) |ev| ev.set(r.io);
-                    if (picked.pause) |gate| gate.wait(r.io) catch return;
+                    if (picked.pause) |gate| gate.wait(r.io) catch return if (receipt) |v| v.deinit(r.gpa);
                 }
 
                 appendJob(r, picked.job) catch |err| switch (picked.job.payload) {
                     .feedback => |fb| {
                         // Conflicting reuse must not suppress the original submission's bind.
                         if (err != error.ConflictingSubmissionId) w.rememberFailedId(r.gpa, fb.id);
-                        emitRefusal(r, fb.id, @errorName(err), true) catch {};
+                        w.countFailure(r.io);
+                        receipt.?.ack.@"error" = @errorName(err);
                     },
                     .bind => {
                         w.countFailure(r.io);
@@ -325,6 +343,21 @@ pub fn Feedback(comptime Runtime: type) type {
                     },
                     .resolution => unreachable,
                 };
+                if (receipt) |v| {
+                    r.queue.postReceipt(r.io, v);
+                    if (r.observer.notifyIdle) |notify| notify(r.observer.ptr.?);
+                }
+            }
+        }
+
+        /// Owner only. Losing an acknowledgment never fails the work it arrived in.
+        pub fn drainReceipts(r: *Runtime) Io.Cancelable!void {
+            while (r.queue.takeReceipt(r.io)) |receipt| {
+                defer receipt.deinit(r.gpa);
+                r.feedback_writer.mutex.lockUncancelable(r.io);
+                r.feedback_writer.unacknowledged -= 1;
+                r.feedback_writer.mutex.unlock(r.io);
+                r.report(.{ .feedback_ack = receipt.ack }) catch |err| if (err == error.Canceled) return error.Canceled;
             }
         }
 
@@ -335,14 +368,12 @@ pub fn Feedback(comptime Runtime: type) type {
             defer dir.close(r.io);
             switch (job.payload) {
                 .feedback => |fb| {
-                    const receipt = try Store.feedback.appendFeedback(r.gpa, r.io, dir, job.stem, fb);
+                    const stored = try Store.feedback.appendFeedback(r.gpa, r.io, dir, job.stem, fb);
                     if (failed.fetchRemove(fb.id)) |kv| r.gpa.free(kv.key);
-                    r.report(.{ .feedback_ack = .{
-                        .id = fb.id,
-                        .saved = receipt.saved,
-                        .binding = receipt.binding,
-                        .deduplicated = receipt.deduplicated,
-                    } }) catch {};
+                    const ack = &job.receipt.?.ack;
+                    ack.saved = stored.saved;
+                    ack.binding = stored.binding;
+                    ack.deduplicated = stored.deduplicated;
                 },
                 .bind => |b| _ = try Store.feedback.appendBind(r.gpa, r.io, dir, job.stem, b),
                 .resolution => unreachable,
@@ -546,8 +577,11 @@ pub fn Feedback(comptime Runtime: type) type {
                 }
             }
 
+            const receipt = try ja.create(Receipt);
+            receipt.* = .{ .arena = job_arena, .ack = .{ .id = record.id, .saved = false, .written = true } };
             const job: WriteJob = .{
                 .arena = job_arena,
+                .receipt = receipt,
                 .data_root = try ja.dupe(u8, data_root),
                 .stem = try ja.dupe(u8, resolved.stem),
                 .payload = .{ .feedback = record },
@@ -683,6 +717,7 @@ pub fn Feedback(comptime Runtime: type) type {
                 }
             }
             abandonPending(r, null, "shutdown");
+            defer drainReceipts(r) catch {}; // after the writer's lock is released
             const queued_mail = if (timeout_ms == 0) r.queue.countFeedback(r.io) else 0;
             const w = &r.feedback_writer;
             w.mutex.lockUncancelable(r.io);
@@ -729,6 +764,8 @@ pub fn Feedback(comptime Runtime: type) type {
                 var job = f;
                 if (timed_out) job.cancel(r.io) else job.await(r.io);
             }
+            // Each failed call took one receipt.
+            while (true) break drainReceipts(r) catch continue;
             w.mutex.lockUncancelable(r.io);
             while (w.count > 0) w.popLocked().deinit(r.gpa);
             w.mutex.unlock(r.io);

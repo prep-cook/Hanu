@@ -66,7 +66,7 @@
 | L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
 | L1 `store/feedback` | 分段轮转 / `route.json` / `turn_end` 标注 / 显式导出 | 每个 `<stem>.jsonl` `16 MiB` / `16 KiB` / `1 KiB` / 最新 `200` 个分段且 JSONL 共 `1 MiB`（含为 `export_meta` 预留的 `512 B`）| 在 `<stem>.lock` 下将活动日志轮转为 `<stem>.NNNNNN.jsonl`。导出按整段截断并报告 `truncated`、覆盖时间区间、省略计数和 `skipped_corrupt`。 |
 | L1 `store/signals` | 挖掘扫描的会话分段 / 保留的 `handoff/*.json` 读取 / `--include-implicit` 组合导出 | 最新 `200` 个会话分段 / 每个普通文件 `1 MiB`（`O_NOFOLLOW`）/ 最新 `200` 个分段且 JSONL 共 `1 MiB`（含为 `export_meta` 预留的 `512 B`）| 严格只读且无锁运行（绝不获取 `session.jsonl` 锁或打开 `blobs/`、`credentials`）。按准确计数跳过损坏和未发布记录，按整段截断并报告覆盖区间元数据。 |
-| L2 `runtime/feedback` | 异步 FIFO 写入队列 / 退出刷新 | 排队 `32` 条用户提交，另可有 `1` 条正在写入（环形缓冲 `64` 槽，含后续 `bind`）/ `2 s` | 队满时同步返回 `FeedbackQueueFull` 而不阻塞模型请求；轮次结束而没有匹配的提交时，将未决绑定记为 `unbound`，绝不猜测 `head`。 |
+| L2 `runtime/feedback` | 异步 FIFO 写入队列 / 退出刷新 | 用户提交 `32` 条，每条计入上限，直到 owner 报告其确认（环形缓冲 `64` 槽，含后续 `bind`）/ `2 s` | 队满时同步返回 `FeedbackQueueFull` 而不阻塞模型请求；轮次结束而没有匹配的提交时，将未决绑定记为 `unbound`，绝不猜测 `head`。 |
 | L2 `turn` | 图片 | 每张 `10 MiB` / 选定历史与待发送输入合计 `16 MiB`，按 base64 编码前计算（编码后约 `21.4 MiB`） | 检查全部文件的大小后才读取内容。新图片超限时，在轮次开始前拒绝。每次请求前累加记录的字节数，读取 blob 时不超过其记录的大小。 |
 | L3 `config` | Skills 索引（不是扫描时间） | `64` 条 / 每条 `160` 个码点 | 排序去重。`hanu skill list` 对截断发出警告。 |
 
