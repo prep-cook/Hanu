@@ -434,6 +434,26 @@ test "catalog previews reject budgets broken by a non-selected window and provid
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu/models.json", .{}));
 }
 
+test "Config opens a model that lists every effort level" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    const adapter: Adapter = .{ .gpa = t.allocator, .source = .{ .io = t.io, .project = tmp.dir, .env = &env, .flags = &.{} }, .config_dir = null };
+    const service = adapter.service();
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"model\":\"every\"}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data =
+        \\{"version":1,"models":{"every":{"efforts":["none","minimal","low","medium","high","xhigh","max","ultra"]}}}
+    });
+    const loaded = try service.apply(service.ctx, a, .{});
+    try t.expectEqual(1, loaded.state.models.len);
+    try t.expectEqualStrings("none,minimal,low,medium,high,xhigh,max,ultra", loaded.state.models[0].fields.get(.efforts));
+}
+
 test "HTTP confirmation for one gateway cannot authorize another with an environment key" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

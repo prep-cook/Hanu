@@ -49,7 +49,7 @@ pub fn fields(a: A, id: Text, entry: models.Entry) !Choice.Fields {
     if (entry.max_tokens) |v| out.set(.max_tokens, try a.print("{d}", .{v}));
     if (entry.default_effort) |v| out.set(.default_effort, @tagName(v));
     if (entry.efforts) |levels| {
-        var names: [7]Text = undefined;
+        var names: [std.enums.values(models.Effort).len]Text = undefined;
         for (levels, 0..) |v, i| names[i] = @tagName(v);
         out.set(.efforts, try std.mem.join(a, ",", names[0..levels.len]));
     }

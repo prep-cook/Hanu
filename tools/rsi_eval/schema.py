@@ -33,7 +33,7 @@ MAX_U64 = (1 << 64) - 1
 MAX_U32 = (1 << 32) - 1
 
 VALID_ROLES = ("agent", "advisor")
-VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 VALID_CASE_KINDS = ("recorded", "synthetic")
 VALID_PRIMARIES = ("task_pass", "prune_prompt_bytes")
 VALID_DRIFT_POLICIES = ("stratify", "strict")

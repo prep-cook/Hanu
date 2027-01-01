@@ -211,17 +211,28 @@ fn entryOf(s: *const Self, d: *const Setup.Draft) config.models.Entry {
     return entry;
 }
 
-fn patch(s: *const Self, a: A, d: *const Setup.Draft) !Net.Patch {
+fn patch(s: *const Self, a: A, d: *const Setup.Draft, layers: config.Layers) !Net.Patch {
     const kind = services.get(d.service)[0];
     const old = s.inputs.directory.get(d.model);
     var values = try connection.fields(a, d.model, old orelse .{});
     if (kind != .messages) {
         values.set(.max_tokens, "");
     } else if (d.max_tokens) |n| if (values.get(.max_tokens).len == 0 and n != 0 and n <= std.math.maxInt(u32)) values.set(.max_tokens, try a.print("{d}", .{n}));
+    const output = std.fmt.parseUnsigned(u64, values.get(.max_tokens), 10) catch d.max_tokens orelse 1;
+    if (d.context_window) |n| if (values.get(.context_window).len == 0 and n >= output and fits(n, s.inputs.directory, layers)) values.set(.context_window, try a.print("{d}", .{n}));
     const next = s.entryOf(d);
     if (next.efforts == null) values.set(.efforts, "");
     if (next.default_effort == null) values.set(.default_effort, "");
     return .{ .add = old == null, .provider = kind, .values = values };
+}
+
+/// Whether every user budget resolves with this window, whichever models inherit it.
+fn fits(window: u64, models: config.models.Directory, layers: config.Layers) bool {
+    const off: config.models.SoftBudget = .off;
+    var entries = models.valueIterator();
+    while (entries.next()) |entry| _ = (entry.context_budget orelse off).resolve(window) catch return false;
+    for (layers.values) |layer| _ = (layer.budget orelse off).resolve(window) catch return false;
+    return true;
 }
 
 fn variableOf(s: *Self, a: A, d: *const Setup.Draft) Text {
@@ -232,7 +243,7 @@ fn variableOf(s: *Self, a: A, d: *const Setup.Draft) Text {
     };
 }
 
-fn request(s: *Self, a: A, d: *const Setup.Draft) !Panel.Request {
+fn request(s: *Self, a: A, d: *const Setup.Draft, layers: config.Layers) !Panel.Request {
     const variable = s.variableOf(a, d);
     var changes: std.ArrayList(Panel.Change) = .empty;
     try changes.appendSlice(a, &.{
@@ -259,7 +270,7 @@ fn request(s: *Self, a: A, d: *const Setup.Draft) !Panel.Request {
         .changes = changes.items,
         .connection = .{
             .revision = .{ .files = s.inputs.versions(), .credentials = config.version(s.store.original) },
-            .patch = try s.patch(a, d),
+            .patch = try s.patch(a, d, layers),
             .binding = binding,
             .confirmed_base = if (d.confirmed) s.baseOf(a, d) else null,
         },
@@ -315,7 +326,7 @@ fn list(s: *Self, a: A, d: *const Setup.Draft, failure: *provider.catalog.Failur
     var first: ?usize = null;
     var usual: ?usize = null;
     for (rows, models, 0..) |row, *model, i| {
-        model.* = .{ .id = row.id, .max_tokens = row.max_tokens };
+        model.* = .{ .id = row.id, .context_window = row.max_input_tokens, .max_tokens = row.max_tokens };
         if (eql(u8, row.id, s.current.settings.model)) first = i;
         if (d.service == .openai and eql(u8, row.id, (schema.Settings{}).model)) usual = i;
     }
@@ -367,8 +378,8 @@ pub fn save(ctx: *anyopaque, a: A, d: *const Setup.Draft) ?Setup.Trouble {
 
 fn write(s: *Self, a: A, d: *const Setup.Draft, hint: config.files.Hint) !Panel.Result {
     if (!config.models.validId(d.model)) return error.InvalidModelsCatalog;
-    _ = try s.route(a, d, hint);
-    var req = try s.request(a, d);
+    const launch = try s.route(a, d, hint);
+    var req = try s.request(a, d, launch.layers);
     req.hint = hint;
     const service = s.files.service();
     const staged = try service.apply(service.ctx, a, req);

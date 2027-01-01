@@ -276,6 +276,60 @@ fn peerInput(a: std.mem.Allocator, dir: Io.Dir, g: *Peer, aa: *Peer) !config.cat
     };
 }
 
+test "the gateway's limits and levels show under each name, and a bad value costs no list" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &g, &aa);
+    in.aa_key = "";
+    const Case = struct { fields: Text, window: ?u64 = null, output: ?u64 = null, efforts: ?[]const config.models.Effort = null };
+    const cases = [_]Case{
+        .{ .fields = "\"context_length\":272000,\"max_completion_tokens\":128000,\"thinking\":{\"levels\":[\"high\",\"low\",\"low\",\"persistent\",7]}", .window = 272000, .output = 128000, .efforts = &.{ .low, .high } },
+        .{ .fields = "\"inputTokenLimit\":1048576,\"outputTokenLimit\":65536", .window = 1048576, .output = 65536 },
+        .{ .fields = "\"max_model_len\":32768", .window = 32768 },
+        .{ .fields = "\"max_model_len\":4,\"inputTokenLimit\":3,\"context_length\":2,\"max_input_tokens\":1", .window = 1 },
+        .{ .fields = "\"max_input_tokens\":0,\"context_length\":9000", .window = 9000 },
+        .{ .fields = "\"capabilities\":{\"effort\":{\"supported\":true,\"max\":{\"supported\":true},\"xhigh\":{\"supported\":false},\"high\":null}}", .efforts = &.{.max} },
+        .{ .fields = "\"context_length\":\"128k\",\"max_completion_tokens\":-1,\"thinking\":{\"levels\":\"high\"},\"capabilities\":[]" },
+        .{ .fields = "\"context_length\":4294967296,\"max_completion_tokens\":1.5,\"thinking\":{\"levels\":[]}" },
+    };
+    var body: Io.Writer.Allocating = .init(a);
+    try body.writer.writeAll("{\"data\":[{\"id\":\"own\",\"thinking\":{\"levels\":[\"max\"]}}");
+    for (cases, 0..) |c, i| try body.writer.print(",{{\"id\":\"m{d}\",{s}}}", .{ i, c.fields });
+    try body.writer.writeAll("]}");
+    g.script = &.{.{ .target = list_path, .body = body.written() }};
+    _ = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
+
+    // What a later command reads back from the cache. The catalog's own levels win.
+    try tmp.dir.createDirPath(io, ".hanu");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".hanu/models.json", .data = "{\"version\":1,\"models\":{\"own\":{\"efforts\":[\"low\"]}}}" });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(io, ".", a));
+    try env.put("HANU_BASE_URL", in.base);
+    const route = try config.gateway(a, io, tmp.dir, &env, &.{}, .models, false);
+    const r = try config.catalog.report(t.allocator, io, route, .{ .offline = true }, "hanu/test");
+    defer r.arena.deinit();
+    try t.expectEqual(0, r.warnings.len);
+    try t.expectEqual(cases.len + 1, r.rows.len);
+    for (r.rows[0..cases.len], cases) |row, c| {
+        errdefer std.debug.print("{s}\n", .{c.fields});
+        try t.expectEqual(c.window, row.max_input_tokens);
+        try t.expectEqual(c.output, row.max_tokens);
+        try t.expectEqualDeep(c.efforts, row.efforts);
+        // Nothing a launch would use, and nothing attributed to a file.
+        try t.expect(row.context_window == null and row.field_sources.efforts == null);
+    }
+    try t.expectEqualSlices(config.models.Effort, &.{.low}, r.rows[cases.len].efforts.?);
+    // The observed levels restrict no launch.
+    try t.expectEqualStrings("xhigh", (try config.resolve(a, io, tmp.dir, &env, &.{ "--model", "m0", "--effort", "xhigh" }, .run)).settings.reasoning_effort);
+}
+
 test "short Content-Length with valid JSON cannot publish an empty gateway list" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

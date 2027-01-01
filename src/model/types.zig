@@ -13,7 +13,7 @@ pub const task = @import("task.zig");
 pub const user_feedback = @import("user_feedback.zig");
 
 pub const BackgroundResult = task.Result;
-pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
+pub const Effort = enum { none, minimal, low, medium, high, xhigh, max, ultra };
 pub const model_id_limit = 256;
 pub const Role = enum { agent, advisor };
 /// The TUI's interface language. Configuration resolves it; headless output stays English.

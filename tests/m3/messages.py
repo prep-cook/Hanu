@@ -48,6 +48,8 @@ def catalog():
             got = models[record['id']]
             assert got['availability'] == 'listed'
             assert (got['max_input_tokens'], got['max_tokens']) == (record['max_input_tokens'], 64000 if record['id'] == SONNET else record['max_tokens'])
+            levels = record['capabilities']['effort']
+            assert got['efforts'] == ([name for name in ('low', 'medium', 'high', 'xhigh', 'max') if levels[name]['supported']] or None)
         assert models[OPUS]['api'] == 'messages' and models[OPUS]['profile'] is None
         assert models['claude-opus-5']['api'] is None
         row, = lab.cli('model', 'show', OPUS, '--offline', '-f', 'json')[0]['models']
@@ -78,7 +80,7 @@ def fallback_limit():
 
 def unsupported_effort():
     with Lab('effort', None, mode='auto') as lab:
-        for level in ('none', 'minimal'):
+        for level in ('none', 'minimal', 'ultra'):
             err, = lab.cli('--effort', level, *ARGS, code=1)
             assert err['start_error']['code'] == 'UnsupportedEffort', err
         assert not lab.gets and not lab.posts

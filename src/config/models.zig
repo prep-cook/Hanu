@@ -92,7 +92,7 @@ pub const Entry = struct {
 
     fn validEffort(e: Entry, level: Effort) bool {
         return switch (e.api orelse .unknown) {
-            .messages => level != .none and level != .minimal,
+            .messages => level != .none and level != .minimal and level != .ultra,
             .chat_completions => level == .low or level == .high or level == .max,
             else => true,
         };
@@ -266,8 +266,8 @@ fn overlay(e: *Entry, obj: Value, d: Diagnostic) !void {
                 e.price = try prices(v, d);
             },
             .efforts => {
-                if (v != .array or v.array.items.len == 0 or v.array.items.len > 7)
-                    return d.invalid("efforts: expected an array of one to seven effort levels", .{});
+                if (v != .array or v.array.items.len == 0 or v.array.items.len > std.enums.values(Effort).len)
+                    return d.invalid("efforts: expected an array of one to eight effort levels", .{});
                 const set = try d.a.alloc(Effort, v.array.items.len);
                 for (v.array.items, 0..) |level, i| {
                     set[i] = effort(level) catch {

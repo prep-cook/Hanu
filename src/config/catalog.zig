@@ -78,11 +78,12 @@ const Match = struct {
 fn match(a: A, index: Index, key: Text, entry: Entry) !Match {
     var result: Match = .{};
     var rows: std.ArrayList(Matched) = .empty;
-    var counts: [8]u16 = @splat(0);
+    const no_level = std.enums.values(Effort).len;
+    var counts: [no_level + 1]u16 = @splat(0);
     var creator: ?Text = null;
     var different_creators = false;
     // Exact lookups only. Never strip a supposed model or effort suffix from the gateway ID.
-    for ([_]Text{ "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "non-reasoning" }) |suffix| {
+    for ([_]Text{ "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "non-reasoning" }) |suffix| {
         var buf: [192]u8 = undefined;
         const slug = if (suffix.len == 0) key else try std.fmt.bufPrint(&buf, "{s}-{s}", .{ key, suffix });
         const candidates = index.get(slug) orelse continue;
@@ -100,7 +101,7 @@ fn match(a: A, index: Index, key: Text, entry: Entry) !Match {
                 creator = c;
             }
             const level = by_name orelse by_slug;
-            counts[if (level) |v| @backingInt(v) else 7] += 1;
+            counts[if (level) |v| @backingInt(v) else no_level] += 1;
             try rows.append(a, .{
                 .level = level,
                 .supported = if (level) |v| entry.supports(v) else null,
@@ -109,7 +110,7 @@ fn match(a: A, index: Index, key: Text, entry: Entry) !Match {
         }
     }
     for (rows.items) |*row| {
-        row.ambiguous = different_creators or counts[if (row.level) |v| @backingInt(v) else 7] > 1;
+        row.ambiguous = different_creators or counts[if (row.level) |v| @backingInt(v) else no_level] > 1;
         result.ambiguous = result.ambiguous or row.ambiguous;
     }
     std.mem.sort(Matched, rows.items, {}, Matched.less);
@@ -186,7 +187,7 @@ fn listRows(a: A, dir: Directory, res: Result, settings: *const Settings) ![]con
             .context_window = e.context_window,
             .context_budget = if (e.context_budget) |b| try budgetNumber(a, b) else null,
             .price = e.price,
-            .efforts = e.efforts,
+            .efforts = e.efforts orelse if (observed.row) |r| r.efforts else null,
             .default_effort = e.default_effort,
             .notes = e.notes,
             .field_sources = e.field_sources,
@@ -460,6 +461,8 @@ test "AA exact families, non-reasoning alias, conflicts, duplicates and support"
         .{ .slug = "gpt-6-3-astra", .name = "Astra (Max)", .iq = 64 },
         .{ .slug = "gpt-6-3-astra-low", .name = "Astra (Low)", .iq = 43 },
         .{ .slug = "gpt-6-3-astra-high", .name = "Astra (LOW)" },
+        .{ .slug = "gpt-6-3-sol", .name = "Sol" },
+        .{ .slug = "gpt-6-3-sol-ultra", .name = "Sol" },
         .{ .slug = "other", .name = "Other (Max) Preview" },
         .{ .slug = "other-low", .name = "Other (Low)", .iq = 1 },
         .{ .slug = "other-low", .name = "Other (Low)", .iq = 2 },
@@ -481,4 +484,7 @@ test "AA exact families, non-reasoning alias, conflicts, duplicates and support"
     const other = try match(a, index, "other", .{});
     try t.expect(other.ambiguous and other.variants.len == 3 and other.variants[2].level == null);
     try t.expect((try match(a, index, "cross", .{})).ambiguous);
+    const sol = try match(a, index, "gpt-6-3-sol", .{});
+    try t.expect(sol.variants.len == 2 and !sol.ambiguous);
+    try t.expect(sol.variants[0].level == .ultra and sol.variants[1].level == null);
 }

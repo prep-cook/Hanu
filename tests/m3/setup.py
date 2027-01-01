@@ -11,6 +11,7 @@ DOWN, ESC, ENTER = b'\x1b[B', b'\x1b', b'\r'
 UP = b'\x1b[A'
 DOTS = '•' * 20
 MODELS = {'object': 'list', 'data': [{'id': name, 'object': 'model', 'created': at} for name, at in (('atlas-1', 1), ('borealis', 3), ('atlas-2', 2))]}
+MODELS['data'][2].update(context_length=272000, max_completion_tokens=128000, thinking={'levels': ['low', 'high']})
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -196,16 +197,16 @@ def first_run():
     """The chat opens with the command's own message and flags, on what was saved."""
     server = Server()
     with home(HANU_TRANSPORT='sse') as root:
-        with opened('first', '--effort', 'low', 'say hello') as t:
+        with opened('first', '--effort', 'ultra', 'say hello') as t:
             to_key(t, server.url)
             send(t, ENTER, 'Connected to 127.0.0.1', DOWN, '❯ atlas-2', ENTER, 'Hello from atlas.')
             assert t.raw.count(b'say hello') and KEY not in t.raw
         assert server.seen == [('/v1/models', True)]
         (path, authorized, body), = server.posts
-        assert path == '/v1/responses' and authorized and body['model'] == 'atlas-2' and body['reasoning']['effort'] == 'low'
+        assert path == '/v1/responses' and authorized and body['model'] == 'atlas-2' and body['reasoning']['effort'] == 'ultra'
         assert 'say hello' in json.dumps(body['input'])
         assert config(root) == dict(base_url=server.url, api_key_env='HANU_API_KEY', model='atlas-2')
-        assert config(root, 'models.json')['models'] == {'atlas-2': {'api': 'responses'}}
+        assert config(root, 'models.json')['models'] == {'atlas-2': {'api': 'responses', 'context_window': 272000}}
         saved = root / '.config/hanu/credentials'
         assert stat.S_IMODE(saved.stat().st_mode) == 0o600 and config(root, 'credentials')['providers']['responses']['base'] == server.url
         assert all(KEY not in p.read_bytes() for p in root.rglob('*') if p.is_file() and p != saved)

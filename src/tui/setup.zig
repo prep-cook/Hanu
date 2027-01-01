@@ -60,6 +60,7 @@ pub const Draft = struct {
     url: Text,
     key: union(enum) { environment, saved, typed: Text },
     model: Text = "",
+    context_window: ?u64 = null,
     max_tokens: ?u64 = null,
     /// The user accepted plain HTTP to this URL.
     confirmed: bool = false,
@@ -69,7 +70,7 @@ pub const Draft = struct {
     background: ?theme.Background = null,
 };
 
-pub const Model = struct { id: Text, max_tokens: ?u64 = null };
+pub const Model = struct { id: Text, context_window: ?u64 = null, max_tokens: ?u64 = null };
 pub const Found = struct {
     host: Text,
     models: []const Model,
@@ -637,6 +638,7 @@ fn chosen(s: *const Setup, a: A) !Draft {
     } else {
         const row = rows[@min(s.selected, rows.len - 1)];
         draft.model = row.id;
+        draft.context_window = row.context_window;
         draft.max_tokens = row.max_tokens;
     }
     return draft;
