@@ -876,7 +876,9 @@ test "warning rails wrap the entire narrow body and idle preserves the interrupt
     try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .calls = &.{} } });
     try projection.update(&view, .{ .status = .idle });
     try t.expectEqual(.interruption, view.blocks.items[0].kind);
-    try t.expect(mem.find(u8, view.hint.items, m.feedback.workspace) != null);
+    // The card has the reminder; the status line does not repeat it.
+    try t.expect(mem.endsWith(u8, view.blocks.items[0].doc.text.items, m.feedback.workspace));
+    try t.expectEqualStrings("Turn interrupted", view.hint.items);
 }
 
 test "done projects exit counts into the turn summary without rewriting the wire status" {
