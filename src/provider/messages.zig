@@ -426,8 +426,8 @@ pub const Stream = struct {
             .model_context_window_exceeded => return .{ .failed = .{ .incomplete = true, .code = .context_length_exceeded, .status = 0 } },
             else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
         }
-        if (s.invalid_usage) return error.InvalidUsage;
-        const report = (try s.latest_usage) orelse return error.MissingUsage;
+        // The counts are cumulative, so an unusable report also casts doubt on earlier ones.
+        const report = if (s.invalid_usage) null else try s.latest_usage;
         if (s.probe) return .{ .completed = .{ .served_model = s.served_model, .system_fingerprint = s.system_fingerprint, .model = .{}, .blobs = &.{}, .usage = report } };
         const a = s.arena;
         return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.calls.items }, report, s.served_model, s.system_fingerprint, Replay{

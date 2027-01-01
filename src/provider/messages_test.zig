@@ -353,7 +353,7 @@ test "Messages usage merges before each charge, never decreases and preserves un
     try t.expect(charge((try feed(&missing, stop)).completed.usage.?).cost_estimated);
 }
 
-test "Messages invalid usage blocks completion but not the last good charge" {
+test "Messages keep a complete answer with invalid usage but not its cost" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -371,14 +371,26 @@ test "Messages invalid usage blocks completion but not the last good charge" {
         var s = try request(a);
         _ = try feed(&s, start);
         _ = try feed(&s, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":" ++ usage ++ "}");
-        try t.expectError(error.InvalidUsage, feed(&s, stop));
-        try t.expectEqual(41, charge((try s.latest_usage).?).cost_microusd.?);
+        try t.expectEqual(null, (try feed(&s, stop)).completed.usage);
     }
-    var absent = try request(a);
-    _ = try feed(&absent,
+}
+
+test "Messages accept a complete answer without usage and leave it unknown" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]Text{
+        \\{"type":"message_start","message":{}}
+        ,
         \\{"type":"message_start","message":{"usage":{"input_tokens":1}}}
-    );
-    try t.expectError(error.MissingUsage, finish(&absent, "end_turn"));
+    }) |opening| {
+        var s = try request(a);
+        for ([_]Text{ opening, text_start, text_delta, block_stop }) |data| _ = try feed(&s, data);
+        const done = (try finish(&s, "end_turn")).completed;
+        try t.expectEqualStrings("界", done.model.assistant_text);
+        try t.expectEqual(1, done.blobs.len);
+        try t.expectEqual(null, done.usage);
+    }
 }
 
 test "Messages stop reasons gate success and distinguish refusal even without content" {
@@ -516,8 +528,7 @@ test "Messages reject conflicting cache write totals and ignore placeholder zero
     _ = try feed(&s,
         \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":0}}}
     );
-    try t.expectError(error.InvalidUsage, feed(&s, stop));
-    try t.expectEqual(2, (try s.latest_usage).?.writes.?);
+    try t.expectEqual(null, (try feed(&s, stop)).completed.usage);
 }
 
 test "Messages reject duplicate IDs, too many blocks and usage after an oversized frame" {
@@ -878,8 +889,7 @@ test "Messages reject overflow in a cache breakdown without a total" {
     _ = try feed(&s,
         \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_creation":{"ephemeral_5m_input_tokens":18446744073709551615,"ephemeral_1h_input_tokens":1}}}
     );
-    try t.expectError(error.InvalidUsage, feed(&s, stop));
-    try t.expectEqual(2, (try s.latest_usage).?.writes.?);
+    try t.expectEqual(null, (try feed(&s, stop)).completed.usage);
 }
 
 test "Messages probe accepts a validated one-token stop, not other incomplete replies" {
@@ -930,9 +940,8 @@ test "Messages invalid usage stays null until terminal completion and overrides 
 
     var ended = try request(a);
     _ = try feed(&ended, bad_start);
-    try t.expectError(error.InvalidUsage, finish(&ended, "end_turn"));
+    try t.expectEqual(null, (try finish(&ended, "end_turn")).completed.usage);
     try t.expect(ended.finished);
-    try t.expectError(error.InvalidUsage, ended.latest_usage);
 
     var recovered = try request(a);
     _ = try feed(&recovered, bad_start);
