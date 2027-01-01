@@ -215,7 +215,8 @@ def handover():
         assert first == 'started\x1b]0;building' and moved.startswith(prefix), receipt
         task = moved.removeprefix(prefix)
         assert shown('moved to background as task ' + task), term.screen.lines()
-        until(term, lambda: any(task in line and 'waiting' in line for line in term.screen.lines()), 'idle dock')
+        until(term, lambda: any(line.startswith('  ● ') and task in line and line.endswith('running')
+                                for line in term.screen.lines()), 'idle dock')
         os.write(term.fd, b'\x14')
         until(term, lambda: shown('Progress') and any(task in line and 'running' in line
                                                      for line in term.screen.lines()), 'task in Progress')
@@ -224,10 +225,14 @@ def handover():
         assert not events(lab.wires[1][1])
         at = len(term.raw)
         release.touch()
-        term.until(at, [f'bg {task} · origin'.encode()])
+        term.until(at, [f'{task} · exited 0'.encode()])
         term.until(at, [b'Task complete'])
         # The first Ctrl+C of a running turn only interrupts it.
         term.until(at, [term.osc('done')])
+        os.write(term.fd, b'\x0f')
+        until(term, lambda: shown('Transcript') and shown(f'{task} · origin #'), 'Ctrl+O origin details')
+        os.write(term.fd, b'\x0f')
+        until(term, lambda: term.screen.primary is None and shown('Message Hanu'), 'close Transcript')
         result, = events(lab.wires[2][1])
         assert result['id'] == task and result['exit_code'] == 0, result
         sd = locate(lab.wires[0][1]['prompt_cache_key'])

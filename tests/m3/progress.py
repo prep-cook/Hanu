@@ -1,6 +1,7 @@
-"""The model's plan: todo.md through Bash, the status-row todo and Ctrl+T Progress."""
+"""The model's plan: todo.md through Bash, the plan dock and Ctrl+T Progress."""
 import os, pathlib, re, sys, threading, time
 from contextlib import ExitStack
+from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, locate, project, setup, tool, wait
 
@@ -42,22 +43,28 @@ def main():
 
     with Lab('progress', reply) as lab, Terminal('progress') as term:
         at = term.submit('make a plan', end='working')
-        row = status(term, 'todo 1/3')
-        assert re.search(r'Esc to interrupt · todo 1/3 ▸ write exporter tests$', row), row
-        print('status row after call two:', row, flush=True)
+        def check_plan(fraction, current):
+            row = status(term, fraction + ' ')
+            lines = term.screen.lines()
+            assert row.startswith('  Plan  ') and row.endswith('Ctrl+T'), lines
+            assert any(line.startswith('  ▸ ' + current) for line in lines), lines
+            assert any('Esc to interrupt' in line for line in lines), lines
+            assert not any('todo ' + fraction in line for line in lines), lines
+
+        check_plan('1/3', 'write exporter tests')
         time.sleep(1.1)
         pathlib.Path(f'{gate}-2').touch()
-        row = status(term, 'todo 2/3')
-        assert row.endswith('todo 2/3 ▸ implement'), row
-        print('status row after call three:', row, flush=True)
+        check_plan('2/3', 'implement')
         time.sleep(1.1)  # the current item's clock moves past zero
         pathlib.Path(f'{gate}-3').touch()
         term.until(at, [term.osc('done')])
         assert 'HANU_TODO_FILE' in lab.wires[0][1]['instructions']
         sd = locate()
         assert (sd / 'working' / 'todo.md').read_text().count('- [x]') == 2
-        # Idle: no status row, so no plan on it.
-        term.pump(.2)
+        # The unfinished plan is a single reminder while idle.
+        row = status(term, '2/3 · ▸ implement')
+        assert row.startswith('  Plan  ') and row.endswith('Ctrl+T'), row
+        assert any(' · plan 2/3' in line for line in term.screen.history()), term.screen.lines()
         assert not any('todo 2/3' in line for line in term.screen.lines()), term.screen.lines()
 
         def key(data, needle):
@@ -69,7 +76,12 @@ def main():
         lines = key(b'\x14', 'Progress')
         main = next(line for line in lines if ' main ' in line)
         assert main.startswith('❯ 1  ●  main') and 'make a plan' in main and 'idle' not in main, lines
-        lines = key(b'\r', 'implement')
+        assert '━' * 12 in main and '2/3' in main, lines
+        assert any('Output' in line for line in lines), lines
+        assert any('▸ implement' in line for line in lines), lines  # expanded without Enter
+        os.write(term.fd, b'\r')
+        wait(lambda: term.pump(.02) or not any('▸ implement' in line for line in term.screen.lines()), 'collapse plan')
+        lines = key(b'\r', '▸ implement')
         rows = [line for line in lines if any(t in line for t in ('read the old', 'write exporter', 'implement'))]
         assert len(rows) == 3, lines
         assert re.search(r'✓ read the old exporter +[1-9]\d*s$', rows[0]), rows
@@ -98,8 +110,32 @@ def main():
         os.write(term.fd, b'q')
         term.chat_return('PROGRESS-COMMIT', 'draft')
         os.write(term.fd, b'\x15')
-    print('PASS todo through Bash: status row 1/3 then 2/3; Ctrl+T Progress expands with times and follows', flush=True)
+    print('PASS todo through Bash: plan dock 1/3 then 2/3; Ctrl+T Progress expands with times and follows', flush=True)
 
+
+def pane_smoke():
+    """No gateway needed. Both isolated test runners supply the PTY environment."""
+    with patch.dict(os.environ, HANU_TUI='fullscreen'), Terminal('progress-pane') as term:
+        def key(data, check, label=None):
+            os.write(term.fd, data)
+            pred = (lambda ls: check in '\n'.join(ls)) if isinstance(check, str) else check
+            wait(lambda: term.pump(.03) or pred(term.screen.lines()), label or check)
+            return term.screen.lines()
+
+        lines = key(b'\x14', 'Output')
+        assert lines[0].startswith('  Progress'), lines
+        _, lines = term.repaint(24, 121, lambda ls: 'Tab chat' in ls[-1])
+        assert '│' in lines[0] and 'Progress' in lines[0] and not term.screen.cursor_visible, lines
+        lines = key(b'\tdraft', '❯ draft')
+        assert 'Tab progress' in lines[-1] and term.screen.cursor_visible, lines
+        key(b'\t', 'Tab chat')
+        _, lines = term.repaint(24, 120, lambda ls: ls[0].startswith('  Progress'))
+        assert not any('Tab chat' in line for line in lines), lines
+        term.repaint(24, 121, lambda ls: 'Tab chat' in ls[-1])
+        lines = key(b'\x14', lambda ls: term.screen.cursor_visible and 'Progress' not in ls[0], 'pane closed')
+        assert any('❯ draft' in line for line in lines), lines
+        key(b'\x15', 'Message Hanu')
+    print('PASS Progress PTY: 120/121 resize, Tab focus, draft and Ctrl+T toggle', flush=True)
 
 
 def paging():
@@ -161,3 +197,4 @@ def paging():
 if __name__ == '__main__':
     main()
     paging()
+    pane_smoke()

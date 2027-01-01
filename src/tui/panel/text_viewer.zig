@@ -194,6 +194,7 @@ pub const Header = struct {
     command: bool = false,
     serial: usize = 0,
     back: bool = false,
+    to_progress: bool = false,
 };
 
 fn reflow(o: *TextViewer, ui: *View, marks: ?*Marks, width: u16) !void {
@@ -254,10 +255,15 @@ pub fn searchKeys(a: A, f: *kit.Footer, words: *const i18n.Strings.Viewer, statu
 
 pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const theme.Palette, h: Header) !void {
     defer theme.wrapLinks(win);
-    if (!begin(&o.selection, win, pal, h.title, h.badge)) return;
+    const words = &i18n.of(ui.lang).viewer;
+    const title = if (h.to_progress) try frame.print(kit.glyph.back ++ " {s}  {s}", .{ words.progress_title, h.title }) else h.title;
+    if (!begin(&o.selection, win, pal, title, h.badge)) return;
+    if (h.to_progress and win.height > 1) if (ui.ui.hits) |hits| {
+        const left = kit.lead(win.width);
+        hits.add(win, 0, left, left + 2 + theme.width(words.progress_title), .{ .codepoint = 'b' }, .{});
+    };
     if (h.reader) |r| if (r.picture) |*p| {
         if (win.height >= 3) try r.header(ui, frame, win, false);
-        const words = &i18n.of(ui.lang).viewer;
         var f = kit.Footer.init(pal, win, win.height - 1, ui.ui.hits, 'q', words.close);
         f.key('y', words.copy_path);
         return p.paint(frame, pal, win);
@@ -322,8 +328,7 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     o.selection.place(port);
     o.selection.paint(pal, win, o);
     if (footer == win.height) return;
-    const words = &i18n.of(ui.lang).viewer;
-    const focused = h.reader != null and ui.ui.pane != null and !ui.ui.pane.?.chat_focused;
+    const focused = if (ui.ui.pane) |*p| !p.chat_focused and p.content == .reader and h.reader == &p.content.reader else false;
     if (o.find.prompt.input) |*q| {
         var f = kit.Footer.init(pal, win, footer, ui.ui.hits, v.Key.escape, words.cancel);
         if (focused) f.key(v.Key.tab, words.to_chat);
@@ -335,6 +340,7 @@ pub fn render(o: *TextViewer, ui: *View, frame: A, win: v.Window, pal: *const th
     if (o.markdown) |rendered| f.key('m', if (rendered) words.source else words.preview);
     try searchKeys(frame, &f, words, o.find.status, o.find.prompt.query.line.text(), win.width);
     f.target = .{ .id = h.serial };
+    if (h.to_progress) f.key('b', words.back_progress);
     if (h.calls) f.key('b', words.calls);
     if (h.command) f.key('c', words.command);
     if (h.back) f.key(v.Key.escape, words.back);

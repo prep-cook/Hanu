@@ -22,7 +22,7 @@ pub const glyph = struct {
     /// Unfinished: a folded thought.
     pub const thought = "◇";
     pub const ok = "✓";
-    /// A pending todo item.
+    /// The empty heat-map cell and separator dot.
     pub const pending = "·";
     pub const axis = "┼";
     pub const tick = "┤";
@@ -174,15 +174,18 @@ fn wrapped(pal: ?*const Palette, w: v.Window, y: u16, x: u16, items: []const []c
     var end = x;
     for (items, 0..) |item, i| {
         const n = theme.width(item);
-        if (i != 0 and end +| sep +| n > width) {
-            rows += 1;
-            end = x;
-        } else if (i != 0) {
-            if (pal) |p| _ = p.write(w, y + rows - 1, end, glyph.sep, .{ .fg = p.subtle });
-            end +|= sep;
+        if (i != 0) {
+            if (end +| sep +| n > width) {
+                rows += 1;
+                end = x;
+            } else {
+                if (pal) |p| _ = p.write(w, y + rows - 1, end, glyph.sep, .{ .fg = p.subtle });
+                end +|= sep;
+            }
         }
-        if (at) |a| a[i] = .{ end, y + rows - 1 };
-        if (pal) |p| _ = p.write(w, y + rows - 1, end, item, .{ .fg = p.subtle });
+        const row_y = y + rows - 1;
+        if (at) |a| a[i] = .{ end, row_y };
+        if (pal) |p| _ = p.write(w, row_y, end, item, .{ .fg = p.subtle });
         end +|= n;
     }
     return rows;
@@ -199,7 +202,7 @@ pub fn cut(a: std.mem.Allocator, text: []const u8, cols: u16) ![]const u8 {
         const n = v.gwidth.gwidth(g.bytes(text), .unicode);
         if (used +| n > cols - 1) break;
         used += n;
-        end = g.start + g.bytes(text).len;
+        end = g.start + g.len;
     }
     return std.mem.concat(a, u8, &.{ text[0..end], glyph.ellipsis });
 }
@@ -327,12 +330,17 @@ pub const Footer = struct {
         var f = line(pal, w, y, hits, target);
         const room = f.room;
         const text = if (theme.width(label) <= room.width) label else if (cp == 'q') "q" else "Esc";
-        if (theme.width(text) <= room.width) {
-            const left = room.width - theme.width(text);
+        const n = theme.width(text);
+        if (n <= room.width) {
+            const left = room.width - n;
             f.write(left, text, .{ .codepoint = cp });
             f.end = left -| 2;
         }
         return f;
+    }
+
+    fn sepWidth(f: *const Footer) u16 {
+        return if (f.started) theme.width(glyph.sep) else 0;
     }
 
     fn write(f: *Footer, x: u16, text: []const u8, binding: ?v.Key) void {
@@ -341,11 +349,10 @@ pub const Footer = struct {
     }
 
     pub fn add(f: *Footer, binding: ?v.Key, text: []const u8) void {
-        const sep = f.started;
-        const start = f.x +| if (sep) theme.width(glyph.sep) else 0;
+        const start = f.x +| f.sepWidth();
         const width = theme.width(text);
         if (width == 0 or width > f.end -| start) return;
-        if (sep) f.write(f.x, glyph.sep, null);
+        if (f.started) f.write(f.x, glyph.sep, null);
         f.write(start, text, binding);
         f.x = start + width;
         f.started = true;
@@ -384,9 +391,7 @@ pub const Footer = struct {
 
     /// Fit the label with the first digit. Only the digits are targets.
     pub fn jump(f: *Footer, label: []const u8, targets: []const Hit.Target) void {
-        if (targets.len == 0) return;
-        const gap = if (f.started) theme.width(glyph.sep) else 0;
-        if (gap + theme.width(label) + 2 > f.end -| f.x) return;
+        if (targets.len == 0 or f.sepWidth() + theme.width(label) + 2 > f.end -| f.x) return;
         f.add(null, label);
         for (targets, 0..) |target, i| {
             if (f.end -| f.x < 2) break;
@@ -400,7 +405,7 @@ pub const Footer = struct {
     /// Opposite directions fit as a pair but the slash is not a target.
     fn pair(f: *Footer, first: u21, a: []const u8, second: u21, b: []const u8) void {
         const n = theme.width(a) + 1 + theme.width(b);
-        if (n + (if (f.started) theme.width(glyph.sep) else 0) > f.end -| f.x) return;
+        if (n + f.sepWidth() > f.end -| f.x) return;
         f.key(first, a);
         f.write(f.x, "/", null);
         f.x += 1;
@@ -471,18 +476,34 @@ pub fn dot(pal: *const Palette, s: Line) Mark {
     } };
 }
 
-/// A todo item's mark: done dim, current in focus, pending dim.
-pub fn todoMark(pal: *const Palette, done: bool, current: bool) Mark {
-    if (current) return .{ .glyph = glyph.task, .color = pal.focus };
-    return .{ .glyph = if (done) glyph.ok else glyph.pending, .color = pal.muted };
+pub fn taskMark(pal: *const Palette, state: @FieldType(@import("hanu_runtime").TaskView, "state")) Mark {
+    return switch (state) {
+        .running => .{ .glyph = glyph.call, .color = pal.focus },
+        .cancel_requested => .{ .glyph = glyph.call, .color = pal.warning },
+        .staged => .{ .glyph = glyph.queued, .color = pal.subtle },
+        // Finished, whatever the exit status.
+        .ready => .{ .glyph = glyph.call, .color = pal.muted },
+        .unknown => mark(pal, .unknown),
+    };
 }
 
-/// A `cols`-wide bar, `done` of `total` filled in focus, the rest muted.
-/// Returns the end column.
+/// One level of indentation, shared by the dock and expanded Progress.
+pub fn todoItem(pal: *const Palette, w: v.Window, y: u16, x: u16, it: @import("todo.zig").Item, text: []const u8, first: bool) void {
+    const at = x + @as(u16, if (it.child) 2 else 0);
+    const mk: Mark, const fg: v.Color = switch (it.mark) {
+        .done => .{ .{ .glyph = glyph.ok, .color = pal.success }, pal.muted },
+        .current => .{ .{ .glyph = glyph.task, .color = pal.focus }, pal.text },
+        .pending => .{ mark(pal, .pending), pal.subtle },
+    };
+    if (first) _ = pal.write(w, y, at, mk.glyph, .{ .fg = mk.color });
+    _ = pal.write(w, y, at + 2, text, .{ .fg = fg, .bold = it.mark == .current });
+}
+
+/// A completed non-empty bar turns green. Returns the end column.
 pub fn progress(pal: *const Palette, w: v.Window, y: u16, x: u16, done: usize, total: usize, cols: u16, bg: v.Color) u16 {
     const filled: u16 = if (total == 0) 0 else @intCast(@min(cols, (done * cols + total / 2) / total));
-    pal.fill(w, y, x, x +| filled, glyph.bar, .{ .fg = pal.focus, .bg = bg });
-    pal.fill(w, y, x +| filled, x +| cols, glyph.bar, .{ .fg = pal.muted, .bg = bg });
+    pal.fill(w, y, x, x +| filled, glyph.bar, .{ .fg = if (done == total and total != 0) pal.success else pal.focus, .bg = bg });
+    pal.fill(w, y, x +| filled, x +| cols, glyph.bar, .{ .fg = pal.border, .bg = bg });
     return @min(w.width, x +| cols);
 }
 

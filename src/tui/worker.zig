@@ -163,7 +163,11 @@ pub fn Worker(comptime App: type) type {
                         }
                         if (s.overlay) |*o| o.followCall(&s.view, serial);
                         if (e == .reconciled) switch (e.reconciled.action) {
-                            .clear, .rewind, .branch => s.view.todo.deinit(s.a),
+                            .clear, .rewind, .branch => {
+                                s.view.todo.deinit(s.a);
+                                s.view.changes.close_pane = true;
+                                s.view.task_cursor = 0;
+                            },
                             .cancel, .segment => {},
                         };
                         if (e == .effects_resolved) {
@@ -393,13 +397,12 @@ pub fn Worker(comptime App: type) type {
             try task_view.bgSettled(&s.view);
         }
 
-        /// Coalesce Progress requests by cursor. Only a poll tick retries a refused post.
+        /// Coalesce Progress and live-pager requests by cursor. Only a poll tick retries a refused post.
         pub fn askWindow(s: *App, why: enum { ask, retry }) !void {
             const cursor = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
-                if (s.overlay == null) return;
-                const o = &s.overlay.?;
+                if (!watching(s)) return;
                 const at = s.view.task_cursor;
                 switch (why) {
                     .ask => if (s.window_refused == at) return,
@@ -409,7 +412,7 @@ pub fn Worker(comptime App: type) type {
                         if (refused != at) return;
                     },
                 }
-                if (o.* != .progress or at == s.view.window_cursor or s.window_asked == at) return;
+                if (at == s.view.window_cursor or s.window_asked == at) return;
                 s.window_asked = at;
                 break :blk at;
             };
@@ -432,9 +435,8 @@ pub fn Worker(comptime App: type) type {
 
         /// Progress, or the pager on a running background task.
         pub fn watching(s: *const App) bool {
-            if (s.overlay == null) return false;
-            const o = &s.overlay.?;
-            return o.* == .progress or o.task() != null;
+            if (s.overlay) |*o| return o.* == .progress or o.task() != null;
+            return s.view.progressPane();
         }
 
         /// Once per second, refresh Progress and the live pager. While idle the TTY
@@ -457,6 +459,7 @@ pub fn Worker(comptime App: type) type {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             if (tasks) |rows| try task_view.setTasks(&s.view, rows);
+            if (s.visibleProgress()) |p| return p.refreshTail(&s.view, now);
             const o = if (s.overlay) |*o| o else return;
             const id = o.task() orelse return;
             if (task_view.settled(&s.view, id)) |b| return o.pager.backgroundFacts(s.a, s.engine, b.archive, b.bg.?, false);

@@ -721,6 +721,7 @@ test "draw schedules frames only for visible work and keeps the separate Progres
         if (pass != 0) {
             const row: rt.TaskView = .{ .id = .{ .epoch = 1, .call = 1, .op = 1 }, .state = .running, .start_ms = 1, .timeout_s = 42 };
             const tasks: rt.TaskViews = .{ .version = 1, .rows = &.{row}, .total = 1 };
+            try app.view.todo.update(app.view.a, "- [>] still working", 1);
             Worker.observeTasks(&app, tasks);
             try t.expect(app.view.tasks[0].?.state == .running);
             try t.expectEqual(1, try posix.poll(&poll, 0));
@@ -738,7 +739,7 @@ test "draw schedules frames only for visible work and keeps the separate Progres
                 const flushed = tty.writer().end;
                 for (0..3) |_| try t.expectEqual(@as(i32, -1), try app.draw(&frame));
                 var changed = app.view.tasks[0].?;
-                changed.timeout_s += 1;
+                changed.preview(if (changed.command[0] == 'a') "b" else "a");
                 Worker.observeTasks(&app, .{ .rows = &.{changed}, .total = 1, .version = app.view.task_version + 1 });
                 try t.expectEqual(1, try posix.poll(&poll, 0));
                 try Terminal.drainWake(&app, poll[0].revents);
@@ -6817,4 +6818,47 @@ test "exit feedback warning formats unsaved and failed counts across all languag
             }
         }
     }
+}
+
+test "pane preview reads only at poll deadlines, never during paint or after closing" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    s.view.ui.fullscreen = true;
+    s.view.session_dir = tmp.dir;
+    var task: rt.TaskView = .init("bg-5-2-1", 60);
+    task.state = .running;
+    task.preview("make");
+    task.progress = .{ .saved_bytes = 6, .observed_bytes = 6 };
+    var buf: [128]u8 = undefined;
+    const path = try m.task.archivePath(&buf, "bg-5-2-1");
+    try tmp.dir.createDirPath(t.io, "artifacts/bg");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "first\n" });
+    try @import("tasks_view.zig").setTasks(&s.view, .{ .rows = &.{task}, .total = 1 });
+    s.overlay = overlays.progressView(&s.view);
+    s.fitPane(121);
+    const p = s.visibleProgress().?;
+    _ = try p.key(&s.view, .{ .codepoint = '2' });
+    try t.expect(Worker.watching(&s));
+    try Worker.pollTasks(&s, 1000);
+    try t.expectEqualStrings("first\n", s.view.ui.followed.raw.items);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "other\n" });
+    const w = try Frame.sheet(a, 56, 14);
+    for ([_]struct { i64, []const u8 }{ .{ 1999, "first\n" }, .{ 2000, "other\n" } }) |step| {
+        try Worker.pollTasks(&s, step[0]);
+        try p.render(a, w, &s.view);
+        try t.expectEqualStrings(step[1], s.view.ui.followed.raw.items);
+        try t.expectEqualStrings(step[1][0..1], w.readCell(5, 11).?.char.grapheme);
+    }
+    s.poll_wait = true;
+    s.view.task_cursor = 100;
+    p.cursor = 100;
+    try s.decoder.feed(&s, "\x14");
+    try t.expect(!Worker.watching(&s) and s.view.task_cursor == 0);
+    try t.expectEqual(-1, Worker.pollWait(&s, -1));
 }

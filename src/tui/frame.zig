@@ -135,7 +135,11 @@ pub fn Frame(comptime App: type) type {
         pub fn paint(s: *App, a: A, w: *Io.Writer, rows: u16, cols: u16, caret: ?[2]u16) !void {
             try s.view.syncUi();
             const vx = s.terminal;
-            s.fitReader(cols);
+            s.fitPane(cols);
+            if (s.view.ui.pane) |*pane| {
+                pane.covered = s.overlay != null;
+                if (pane.content == .progress) pane.content.progress.prompted = null;
+            }
             const modal = fullWindow(s);
             // A bottom panel, /model, /effort or /resume, takes the mouse while open.
             const bottom = panel(s) != null;
@@ -171,8 +175,11 @@ pub fn Frame(comptime App: type) type {
                         const width = s.view.chatCols(cols);
                         const pal = s.view.palette();
                         @import("ui.zig").paneDivider(pal, win.child(.{ .x_off = width, .width = 2 }));
-                        const file = &pane.file;
-                        try file.text.render(&s.view, a, win.child(.{ .x_off = width + 2 }), pal, .{ .title = "", .reader = file });
+                        const side = win.child(.{ .x_off = width + 2 });
+                        switch (pane.content) {
+                            .reader => |*file| try file.text.render(&s.view, a, side, pal, .{ .title = "", .reader = file }),
+                            .progress => |*progress| try progress.render(a, side, &s.view),
+                        }
                         try chrome.render(&s.view, a, win.child(.{ .width = width }), &s.editor);
                         if (!pane.chat_focused) win.hideCursor();
                     } else try chrome.render(&s.view, a, win, &s.editor);

@@ -2,12 +2,14 @@
 
 const std = @import("std");
 const v = @import("vaxis");
+const m = @import("hanu_model");
 const rt = @import("hanu_runtime");
 const proto = @import("term_proto");
 const App = @import("app.zig");
 const Frame = @import("frame.zig").Frame(App);
 const Hit = @import("hit.zig");
 const projection = @import("projection.zig");
+const tasks_view = @import("tasks_view.zig");
 const theme = @import("theme.zig");
 const t = std.testing;
 
@@ -118,14 +120,28 @@ const Chat = struct {
         try c.send(try std.fmt.allocPrint(c.arena.allocator(), "\x1b[<{d};{d};{d}{c}", .{ button, x + 1, y + 1, @as(u8, if (up) 'm' else 'M') }));
     }
 
+    fn clickAt(c: *Chat, x: u16, y: u16) !void {
+        ms += 500;
+        try c.mouse(0, x, y, false);
+        try c.mouse(0, x, y, true);
+    }
+
     fn click(c: *Chat, text: []const u8) !void {
         const at = c.find(text) orelse {
             for (0..rows) |y| std.debug.print("|{s}\n", .{try c.line(@intCast(y))});
             return error.NotPainted;
         };
-        ms += 500;
-        try c.mouse(0, at.x, at.y, false);
-        try c.mouse(0, at.x, at.y, true);
+        try c.clickAt(at.x, at.y);
+    }
+
+    fn expire(c: *Chat) !void {
+        try c.app.decoder.expire(&c.app);
+        try c.paint();
+    }
+
+    fn esc(c: *Chat) !void {
+        try c.send("\x1b");
+        try c.expire();
     }
 
     fn twoGroups(c: *Chat) !void {
@@ -662,49 +678,83 @@ test "footer hints act as their keys" {
     for (c.hits.current().entries[0..c.hits.current().len]) |e| try t.expect(e.row != y);
 }
 
+const TestEngine = struct {
+    tmp: t.TmpDir,
+    env: std.process.Environ.Map,
+    engine: rt,
+
+    fn init(e: *TestEngine, c: *Chat, role: m.Role) !void {
+        e.tmp = t.tmpDir(.{});
+        errdefer e.tmp.cleanup();
+        e.env = .init(t.allocator);
+        e.engine = try rt.init(t.allocator, t.io, e.tmp.dir, &e.env, "/", .{
+            .interactive = true,
+            .identity = .{ .role = role },
+            .link = .{ .url = "http://fixture.invalid", .key = "fixture" },
+            .session_id = "test",
+            .model = "m",
+        }, false, .{});
+        c.app.engine = &e.engine;
+        c.app.view.session_dir = e.tmp.dir;
+        c.app.view.can_task = e.engine.opts.canTask();
+    }
+
+    fn deinit(e: *TestEngine) void {
+        e.engine.deinit();
+        e.tmp.cleanup();
+    }
+
+    fn archive(e: *TestEngine, a: std.mem.Allocator, id: []const u8, data: []const u8) ![]const u8 {
+        var buf: [128]u8 = undefined;
+        const path = try a.dupe(u8, try m.task.archivePath(&buf, id));
+        try e.tmp.dir.createDirPath(t.io, "artifacts/bg");
+        try e.tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+        return path;
+    }
+
+    fn pop(e: *TestEngine) !rt.Command {
+        const ev = e.engine.queue.popCommandMatching(t.io, .all) orelse return error.MissingCommand;
+        defer ev.release(t.allocator);
+        return ev.data.command;
+    }
+};
+
+fn runningTask(id: []const u8, timeout_s: u32, cmd: []const u8) rt.TaskView {
+    var task: rt.TaskView = .init(id, timeout_s);
+    task.state = .running;
+    if (cmd.len != 0) task.preview(cmd);
+    return task;
+}
+
 test "command hints run their commands and a task row opens its log" {
     var c: Chat = undefined;
     try c.init();
     defer c.deinit();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const env = std.process.Environ.Map.init(t.allocator);
-    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
-        .interactive = true,
-        .link = .{ .url = "http://fixture.invalid", .key = "fixture" },
-        .session_id = "test",
-        .model = "m",
-    }, false, .{});
-    defer engine.deinit();
-    c.app.engine = &engine;
+    var env: TestEngine = undefined;
+    try env.init(&c, .agent);
+    defer env.deinit();
     c.app.worker = .{ .any_future = null, .result = {} };
     defer c.app.worker = null;
-    defer engine.clearInputs();
+    defer env.engine.clearInputs();
     try c.update(.{ .status = .{ .working = .{} } });
-    var task: rt.TaskView = .init("bg-3-1-1", 60);
-    task.state = .running;
+    var task = runningTask("bg-3-1-1", 60, "make");
     task.start_ms = c.app.view.now();
-    task.preview("make");
+    c.app.view.role = .advisor;
     c.app.view.tasks[0] = task;
     c.app.view.steering = .{ .len = 1 };
     c.app.view.steering.items[0].id = 7;
     try c.paint();
 
-    try c.click("/bg to manage");
     const Case = struct { []const u8, std.meta.Tag(rt.Command) };
-    try t.expectEqual(.bg, std.meta.activeTag(engine.queue.popCommandMatching(t.io, .all).?.data.command));
-    for ([_]Case{ .{ "/context", .inspect }, .{ "Esc to interrupt", .cancel } }) |case| {
+    for ([_]Case{ .{ "/bg", .bg }, .{ "/context", .inspect }, .{ "Esc to interrupt", .cancel } }) |case| {
         try c.click(case[0]);
-        const got = engine.queue.popCommandMatching(t.io, .all) orelse return error.NotPosted;
-        defer got.release(t.allocator);
-        try t.expectEqual(case[1], std.meta.activeTag(got.data.command));
+        try t.expectEqual(case[1], std.meta.activeTag(try env.pop()));
     }
     try c.click("Alt+↑ edit"); // the engine has no such input: the key says so
     try t.expect(c.find("queue") != null);
 
     // Only typing the command cancels a task.
-    try c.click("/bg cancel");
-    try t.expect(engine.queue.popCommandMatching(t.io, .all) == null);
+    try t.expect(c.find("/bg cancel") == null and env.engine.queue.len == 0);
     // Without an archive the row has no log to open.
     try c.click("make");
     try t.expect(c.app.overlay == null);
@@ -723,13 +773,11 @@ test "command hints run their commands and a task row opens its log" {
     try c.mouse(0, at.x, at.y, false);
     call.token.ordinal = 2;
     c.app.view.movable = call;
-    engine.queue.movable = call.token;
+    env.engine.queue.movable = call.token;
     try c.mouse(0, at.x, at.y, true);
-    try t.expect(engine.queue.popCommandMatching(t.io, .all) == null);
+    try t.expectEqual(0, env.engine.queue.len);
     try c.click("Ctrl+B");
-    const got = engine.queue.popCommandMatching(t.io, .all) orelse return error.NotPosted;
-    defer got.release(t.allocator);
-    try t.expectEqualDeep(call.token, got.data.command.move_to_background);
+    try t.expectEqualDeep(call.token, (try env.pop()).move_to_background);
 }
 
 const symbols = @import("symbols.zig");
@@ -1052,7 +1100,7 @@ test "Markdown reader preserves a scrolled source line and the current hit throu
         c.width = width;
         try c.paint();
         try c.send("m");
-        const r = if (c.app.overlay) |*o| &o.reader else &c.app.view.ui.pane.?.file;
+        const r = if (c.app.overlay) |*o| &o.reader else &c.app.view.ui.pane.?.content.reader;
         try t.expectEqual(at, r.text.find.hit.?);
         try t.expectEqual(2, try found(&c, "second", true));
         try t.expect(c.find("30/55") != null);
@@ -1220,7 +1268,7 @@ test "reader pane keeps both positions, the search and marks across 120 and 121 
         try t.expectEqual(2, c.find("31 + needle").?.y);
         c.width = 121;
         try c.paint();
-        try t.expectEqual(hit, c.app.view.ui.pane.?.file.text.find.hit.?);
+        try t.expectEqual(hit, c.app.view.ui.pane.?.content.reader.text.find.hit.?);
         try t.expectEqual(2, c.find("31 + needle").?.y);
         try t.expectEqual(63, c.app.view.ui.chat.selection.port.width);
         try t.expect(std.mem.startsWith(u8, try c.line(0), top));
@@ -1307,13 +1355,13 @@ test "reader pane scrolls under the pointer and copies only where the drag start
     const bottom = p.top;
     try c.mouse(64, 5, 5, false);
     try t.expectEqual(bottom - 3, p.top);
-    try t.expect(!pane.chat_focused and pane.file.text.top == 0);
+    try t.expect(!pane.chat_focused and pane.content.reader.text.top == 0);
     const row = c.find("row 050").?;
     try c.mouse(0, row.x, row.y, false);
     try c.mouse(32, 100, row.y, false);
     try t.expectEqualStrings("row 050 word", try release(&c, 100, row.y));
     try c.mouse(65, 100, 5, false);
-    try t.expect(pane.chat_focused and pane.file.text.top == 3);
+    try t.expect(pane.chat_focused and pane.content.reader.text.top == 3);
     try t.expect(c.find("End ↓") != null and c.find("Tab reader") != null);
     try t.expectEqual(bottom - 3, p.top);
     const file = c.find("file text").?;
@@ -1713,4 +1761,322 @@ test "every symbol set sends the ID of a picture as a palette index" {
         try t.expect(std.mem.findLast(u8, out[0..at], "\x1b[38;").? == std.mem.findLast(u8, out[0..at], "\x1b[38;5;32m").?);
         try t.expectEqual(40 * 16, std.mem.count(u8, out, "\u{10eeee}"));
     }
+}
+
+test "background settlement opens by Ctrl+O and collapses by click without changing the focused task" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var path: [128]u8 = undefined;
+    try c.update(.{ .background_result = .{ .id = "bg-2-1-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .signaled, .signal = 15, .exit_code = null, .observed_bytes = 5, .saved_bytes = 5, .duration_ms = 9000, .archive = try m.task.archivePath(&path, "bg-2-1-1"), .log_incomplete = false } });
+    try c.paint();
+    try t.expect(c.find("Background(bg-2-1-1) (Ctrl+O to expand)") != null and c.find("origin #7") == null and c.find("signal 15") != null);
+    const link = c.find("/pager bg-2-1-1").?;
+    const hit = c.hits.current().at(.{ .row = link.y, .col = link.x, .button = .left, .kind = .press }).?;
+    try t.expectEqualDeep(Hit.Target.command(.pager, .{ .epoch = 2, .call = 1, .op = 1 }), hit.target);
+    try c.send("\x0f");
+    try t.expect(c.find("origin #7") != null and c.find("saved 5/5 B") != null);
+    try c.click("Ctrl+O to collapse");
+    try t.expect(c.find("origin #7") == null and c.find("Ctrl+O to expand") != null);
+}
+
+test "a click on a settlement card opens its pager and keeps the draft, its paste and the history" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var env: TestEngine = undefined;
+    try env.init(&c, .agent);
+    defer env.deinit();
+    const path = try env.archive(c.arena.allocator(), "bg-2-1-1", "done\n");
+    try c.update(.{ .background_result = .{ .id = "bg-2-1-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .exited, .exit_code = 0, .observed_bytes = 5, .saved_bytes = 5, .duration_ms = 9000, .archive = path, .log_incomplete = false } });
+    const e = &c.app.editor;
+    try e.remember(t.allocator, "earlier");
+    const lines = comptime repeated("line\n", 20);
+    for ([_][]const u8{ "draft \x1b[200~", &lines, "\x1b[201~ tail\x1b[D" }) |bytes| try c.send(bytes);
+    const draft = try c.arena.allocator().dupe(u8, e.bytes.items);
+    const cursor = e.cursor;
+    try t.expect(e.pastes.items.len == 1 and cursor == draft.len - 1);
+    try c.click("/pager bg-2-1-1");
+    try t.expect(c.app.overlay != null and c.app.overlay.? == .pager);
+    try t.expectEqualStrings(draft, e.bytes.items);
+    try t.expect(e.cursor == cursor and e.pastes.items.len == 1);
+    try t.expectEqualStrings(&lines, e.pastes.items[0].bytes);
+    try t.expect(e.history.items.len == 1);
+}
+
+test "the dock returns while a bottom panel covers the Progress pane" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const ui = &c.app.view;
+    c.width = 121;
+    // Four tasks: the heading stays above the eight rows of /effort.
+    const task = runningTask("bg-9-1-1", 120, "make");
+    try tasks_view.setTasks(ui, .{ .rows = &.{ task, task, task, task }, .total = 4 });
+    try c.send("\x14");
+    try t.expect(ui.progressPane() and c.find("  Background  4 running") == null);
+    c.app.overlay = .{ .model = .{
+        .arena = .init(t.allocator),
+        .versions = @splat(null),
+        .form = try @import("panel/model.zig").Form.init(&.{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }}, "m", "m", .low, .effort),
+    } };
+    try c.paint();
+    try t.expect(ui.progressPane() and c.find("  Background  4 running") != null);
+    c.app.closeOverlay();
+    try c.paint();
+    try t.expect(c.find("Tab chat") != null and c.find("  Background  4 running") == null);
+}
+
+test "Progress at 121 suppresses only the dock, preserves the chat layout and selection even following main" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const ui = &c.app.view;
+    c.width = 121;
+    try fill(&c, 60);
+    try ui.todo.update(ui.a, "- [>] build\n- [ ] test", ui.now());
+    try tasks_view.setTasks(ui, .{ .rows = &.{runningTask("bg-9-1-1", 120, "make")}, .total = 1 });
+    ui.steering.len = 1;
+    ui.steering.items[0].id = 3;
+    ui.queued = 1;
+    try c.paint();
+    try t.expect(c.find("Plan  ") != null and c.find("Background  ") != null);
+    try c.click("Ctrl+T");
+    try t.expect(ui.progressPane() and c.app.overlay == null and !ui.ui.pane.?.chat_focused and !c.vx.screen.cursor_vis and c.find("Tab chat") != null);
+    try t.expectEqual(63, ui.chatCols(c.width));
+    try t.expectEqualStrings("│", c.vx.window().readCell(63, 1).?.char.grapheme);
+    try t.expect(c.find("queued #3").?.x < 63);
+    for (0..rows) |y| {
+        const left = try c.line(@intCast(y));
+        for ([_][]const u8{ "Plan  ", "Background", "todo 0/2", "bg 1", "Ctrl+T" }) |duplicate| {
+            if (std.mem.find(u8, left, duplicate)) |at| try t.expect(theme.width(left[0..at]) > 63);
+        }
+    }
+    try c.send("o");
+    try t.expect(c.app.visibleProgress().?.follow);
+    const at = c.find("row 050").?;
+    try c.mouse(0, at.x, at.y, false);
+    try c.mouse(32, at.x + 6, at.y + 1, false);
+    const key = ui.ui.layout.?.key;
+    for (0..3) |_| {
+        try c.paint();
+        try t.expect(ui.current(&ui.ui.chat) and ui.ui.chat.selection.range != null and selected(&c, at.x, at.y));
+        try t.expectEqualDeep(key, ui.ui.layout.?.key);
+    }
+    try t.expectEqualStrings("row 050 word\nrow 051", try release(&c, at.x + 6, at.y + 1));
+    try t.expect(c.find("Tab progress") != null and c.vx.screen.cursor_vis);
+    try c.send("draft\x1b[200~ pasted\x1b[201~");
+    try t.expectEqualStrings("draft pasted", c.app.editor.bytes.items);
+    try c.send("\x14");
+    try t.expect(ui.ui.pane == null and c.app.overlay == null and c.find("Plan  ") != null);
+    for ([_][]const u8{ "\x14\x0f", "\x14" }) |seq| {
+        try c.send(seq);
+        try t.expect(c.app.overlay.? == .transcript and ui.progressPane());
+    }
+    try c.send("q");
+    try t.expect(ui.progressPane() and c.find("Tab chat") != null);
+    try c.send("\x14");
+    try t.expect(ui.ui.pane == null and c.app.overlay == null);
+}
+
+test "Progress moves across 121 without resetting its page, folds, selected task or secondary mode" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    c.width = 120;
+    const ui = &c.app.view;
+    const task = runningTask("bg-2-1-1", 30, "");
+    try tasks_view.setTasks(ui, .{ .rows = &.{task}, .total = 1 });
+    try ui.todo.update(ui.a, "- [ ] test", 0);
+    ui.can_task = true;
+    try fill(&c, 50);
+    try c.send("\x14\rd2x");
+    try t.expect(c.app.overlay.? == .progress and ui.ui.pane == null);
+    const panel = c.app.visibleProgress().?;
+    try t.expect(ui.todo.collapsed and panel.show_done and panel.confirm != null);
+    panel.cursor = 100;
+    panel.depth = 1;
+    panel.pages[0] = 0;
+    ui.task_cursor = 100;
+    ui.window_cursor = 100;
+    c.app.worker = .{ .any_future = null, .result = {} };
+    defer c.app.worker = null;
+    for ([_]u16{ 121, 120, 160 }) |width| {
+        c.width = width;
+        try c.paint();
+        try t.expectEqual(width >= 121, ui.progressPane());
+        const p = c.app.visibleProgress().?;
+        try t.expect(ui.todo.collapsed and p.show_done and p.cursor == 100 and p.depth == 1 and p.pages[0] == 0);
+        try t.expectEqualDeep(task.id, p.current.?);
+        try t.expectEqualDeep(task.id, p.confirm.?);
+        if (width == 120) try t.expect(ui.ui.chat.anchor != null);
+    }
+    try c.esc();
+    try t.expect(ui.progressPane() and c.app.visibleProgress().?.confirm == null);
+    try c.send("o");
+    for ([_]u16{ 110, 130 }) |width| {
+        c.width = width;
+        try c.paint();
+        try t.expectEqual(width >= 121, ui.progressPane());
+        if (width < 121) try t.expect(c.app.overlay.? == .progress);
+        try t.expect(c.app.visibleProgress().?.follow);
+    }
+    try c.send("\x14");
+    try t.expect(ui.ui.pane == null and ui.task_cursor == 0);
+}
+
+test "Progress and Reader replace each other, wheel stays local and the left draft keeps completion" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var tmp = try readerFile(&c, "notes", "compiler notes");
+    defer tmp.cleanup();
+    c.width = 140;
+    const ui = &c.app.view;
+    try fill(&c, 60);
+    try ui.todo.update(ui.a, &repeated("- [ ] task\n", 30), 0);
+    try c.send("/open notes\r");
+    try t.expect(ui.ui.pane.?.content == .reader);
+    const generation = c.app.opened.load(.monotonic);
+    try c.send("\x14");
+    try t.expect(ui.progressPane() and generation < c.app.opened.load(.monotonic));
+    const top = ui.ui.chat.selection.port.top;
+    try c.mouse(64, 4, 6, false);
+    try t.expectEqual(top - 3, ui.ui.chat.selection.port.top);
+    try t.expect(!ui.ui.pane.?.chat_focused);
+    try c.send("\t");
+    try c.mouse(65, 100, 5, false);
+    try t.expect(ui.ui.pane.?.chat_focused and c.app.visibleProgress().?.list.top == 3);
+    try c.send("/the\t");
+    try t.expect(std.mem.startsWith(u8, c.app.editor.bytes.items, "/theme") and ui.ui.pane.?.chat_focused);
+    try c.send("\x15/open notes\r");
+    try t.expect(ui.ui.pane.?.content == .reader and ui.task_cursor == 0);
+}
+
+test "Progress routes cancellation only on keyboard confirmation and leaves busy chat Esc alone" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var env: TestEngine = undefined;
+    try env.init(&c, .advisor);
+    defer env.deinit();
+    c.app.worker = .{ .any_future = null, .result = {} };
+    defer c.app.worker = null;
+    const ui = &c.app.view;
+    try t.expect(ui.can_task);
+    var task = runningTask("bg-8-1-1", 30, "build");
+    task.start_ms = 0;
+    try tasks_view.setTasks(ui, .{ .rows = &.{task}, .total = 1 });
+    c.width = 121;
+    try c.update(.{ .status = .{ .working = .{} } });
+    try c.paint();
+    try c.send("\x14\t\x1b");
+    try c.expire();
+    try t.expect(ui.progressPane() and ui.ui.pane.?.chat_focused and try env.pop() == .cancel);
+    try c.send("\t2");
+    try t.expect(c.find("x cancel") != null);
+    try c.send("x");
+    try t.expect(c.find("Cancel bg-8-1-1") != null);
+    for ([_][]const u8{ "Enter confirm", "bg-8-1-1" }) |target| {
+        try c.click(target);
+        try t.expect(env.engine.queue.len == 0 and c.app.visibleProgress().?.confirm != null);
+    }
+    try c.esc();
+    try t.expect(ui.progressPane() and c.app.visibleProgress().?.confirm == null);
+    try c.send("x1");
+    try t.expect(c.app.visibleProgress().?.confirm == null);
+    try c.send("2x");
+    ui.window[0].state = .cancel_requested;
+    try c.send("\r");
+    try t.expect(env.engine.queue.len == 0 and c.app.visibleProgress().?.confirm == null);
+    ui.window[0].state = .staged;
+    // No frame shows the prompt between these keys: none was painted, or the transcript was.
+    try c.send("x\r");
+    try t.expect(env.engine.queue.len == 0);
+    for ([_][]const u8{ "x", "\x0f", "q\r" }) |keys| try c.send(keys);
+    try t.expect(c.app.overlay == null and env.engine.queue.len == 0);
+    try c.send("x");
+    try c.send("\r");
+    try t.expectEqualDeep(task.id, (try env.pop()).bg.cancel);
+    try t.expect(env.engine.queue.len == 0 and c.find("x cancel") == null);
+}
+
+test "Progress pager returns to the same ID from either host, refreshes live >100-task windows and restores pane cursor" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var env: TestEngine = undefined;
+    try env.init(&c, .advisor);
+    defer env.deinit();
+    const ui = &c.app.view;
+    const path = try env.archive(c.arena.allocator(), "bg-7-2-1", "saved\nnot saved\n");
+    try c.update(.{ .background_result = .{ .id = "bg-7-2-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .exited, .exit_code = 0, .observed_bytes = 6, .saved_bytes = 6, .duration_ms = 2500, .archive = path, .log_incomplete = false } });
+    const Step = struct { open: ?[]const u8, back: ?[]const u8 };
+    for ([_]u16{ 120, 121 }) |width| {
+        c.width = width;
+        try c.paint();
+        try c.send("\x14d2");
+        const id = c.app.visibleProgress().?.current.?;
+        for ([_]Step{
+            .{ .open = "\r", .back = "\x1b" },
+            .{ .open = "p", .back = "b" },
+            .{ .open = "\r", .back = "\x7f" },
+            .{ .open = null, .back = null },
+        }) |step| {
+            if (step.open) |open| try c.send(open) else {
+                const at = c.find("bg-7-2-1").?;
+                try c.clickAt(if (width < 121) at.x else 75, if (width < 121) at.y else 4);
+            }
+            try t.expect(c.app.overlay != null and c.app.overlay.? == .pager and c.find("← Progress") != null and c.find("not saved") == null);
+            if (step.back) |back| {
+                try c.send(back);
+                try c.expire();
+            } else try c.click("← Progress");
+            try t.expectEqual(width >= 121, ui.progressPane());
+            const p = c.app.visibleProgress().?;
+            try t.expect(p.show_done and p.selected == 1);
+            try t.expectEqualDeep(id, p.current.?);
+            if (width == 121) try t.expect(!ui.ui.pane.?.chat_focused);
+        }
+        try c.send("pq");
+        try t.expect(c.app.overlay == null and ui.ui.pane == null);
+    }
+    // At >=121 cols: row-0 back click bypasses find, coalesced b+\t restores side pane, refused /pager keeps draft.
+    c.width = 121;
+    try c.paint();
+    try c.send("\x14d2p/find");
+    try c.click("← Progress");
+    try t.expect(ui.progressPane() and c.app.overlay == null);
+    try c.send("p");
+    try t.expect(c.app.overlay.? == .pager);
+    try c.send("b\tdraft");
+    try t.expect(ui.progressPane() and ui.ui.pane.?.chat_focused);
+    try t.expectEqualStrings("draft", c.app.editor.bytes.items);
+    try c.send("\x15/pager bg-999-1-1\r");
+    try t.expect(c.app.overlay == null);
+    try t.expectEqualStrings("/pager bg-999-1-1", c.app.editor.bytes.items);
+    // Live /pager refreshes across >100-task windows and restores the pane cursor on close.
+    c.app.worker = .{ .any_future = null, .result = {} };
+    defer c.app.worker = null;
+    const live_path = try env.archive(c.arena.allocator(), "bg-1-1-1", "hello\n");
+    var task = runningTask("bg-1-1-1", 30, "");
+    task.slot = 105;
+    task.progress = .{ .saved_bytes = 6, .observed_bytes = 6 };
+    c.app.visibleProgress().?.cursor = 100;
+    ui.task_cursor = 100;
+    try tasks_view.setTasks(ui, .{ .cursor = 100, .rows = &.{task}, .total = 106, .version = 1 });
+    try c.send("\x15/pager bg-1-1-1\r");
+    try t.expect(c.app.overlay.? == .pager and ui.task_cursor == 105);
+    try t.expectEqual(@as(u32, 105), (try env.pop()).task_window);
+    try env.tmp.dir.writeFile(t.io, .{ .sub_path = live_path, .data = "hello\nworld\n" });
+    task.progress = .{ .saved_bytes = 12, .observed_bytes = 12 };
+    const Worker = @import("worker.zig").Worker(App);
+    Worker.observeTasks(&c.app, .{ .cursor = 105, .rows = &.{task}, .total = 106, .version = 2 });
+    c.app.poll_at = 0;
+    try Worker.pollTasks(&c.app, 2000);
+    try c.paint();
+    try t.expect(c.find("world") != null);
+    try c.send("q");
+    try t.expect(c.app.overlay == null and ui.progressPane() and ui.task_cursor == 100);
+    try t.expectEqual(@as(u32, 100), (try env.pop()).task_window);
 }

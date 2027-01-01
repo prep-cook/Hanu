@@ -51,6 +51,8 @@ fn kept(word: []const u8) bool {
     if (word.len == 1) return true;
     // A hyphen in prose is not a shortcut or a flag.
     if (std.mem.eql(u8, word, "re-reads") or std.mem.eql(u8, word, "read-only") or std.mem.eql(u8, word, "auto-retry") or std.mem.eql(u8, word, "pre-edit")) return false;
+    // The count of hidden dock rows reads as a phrase, without the plus sign.
+    if (std.mem.eql(u8, word, "+N")) return false;
     // The paste label in /help is translated as in the composer.
     if (std.mem.eql(u8, word, "[pasted") or std.mem.eql(u8, word, "lines]")) return false;
     // Accented cooking verbs are words, not literal symbols.

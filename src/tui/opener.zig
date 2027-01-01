@@ -183,7 +183,7 @@ pub fn Opener(comptime App: type) type {
                         if (!pane.chat_focused) {
                             var local = mouse;
                             local.col -|= width + 2;
-                            if (try pane.file.text.mouse(&s.view, local)) s.repaint = true;
+                            if (pane.content == .reader and try pane.content.reader.text.mouse(&s.view, local)) s.repaint = true;
                             return;
                         }
                     };
@@ -210,7 +210,10 @@ pub fn Opener(comptime App: type) type {
                     if (s.overlay == null) if (s.view.ui.pane) |*pane| {
                         const width = s.view.chatCols(s.terminal.screen.width);
                         if (mouse.col >= width) {
-                            if (mouse.col >= width + 2) try pane.file.text.scroll(s.a, null, by);
+                            if (mouse.col >= width + 2) switch (pane.content) {
+                                .reader => |*file| try file.text.scroll(s.a, null, by),
+                                .progress => |*progress| progress.scroll(by),
+                            };
                             s.repaint = true;
                             return;
                         }
