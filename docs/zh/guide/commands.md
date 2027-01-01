@@ -165,6 +165,7 @@ set -g allow-passthrough on
 | `/usage`、`/cost` | 费用和 token。`Tab`/`←`/`→` 切换标签页，`[` `]` 切换视图，`r` 刷新或更改统计范围 |
 | `/theme [NAME]` | 轮换主题，或指定一个 |
 | `/retry [on\|off\|status]` | 查看或切换本会话的自动重试 |
+| `/fb [+\|-\|bug\|model] [NOTE]` | 在本机保存反馈。不带参数时选择反馈对象。`hanu feedback list` 列出已保存的反馈 |
 | `/help` | 按键与命令 |
 
 ## 在 shell 中使用

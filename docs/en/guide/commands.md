@@ -165,6 +165,7 @@ In fullscreen:
 | `/usage`, `/cost` | Cost and tokens. `Tab`/`←`/`→` switch tabs, `[` `]` switch views, `r` refreshes or changes the range |
 | `/theme [NAME]` | Cycle themes, or choose one |
 | `/retry [on\|off\|status]` | Set or show automatic retry for this session |
+| `/fb [+\|-\|bug\|model] [NOTE]` | Save feedback on this computer. Without arguments, pick a target. `hanu feedback list` shows what is saved |
 | `/help` | Keys and commands |
 
 ## From the shell
