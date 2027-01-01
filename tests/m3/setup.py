@@ -10,8 +10,10 @@ KEY = b'FQ7N4rKxb2Z9wGv8'
 DOWN, ESC, ENTER = b'\x1b[B', b'\x1b', b'\r'
 UP = b'\x1b[A'
 DOTS = '•' * 20
-MODELS = {'object': 'list', 'data': [{'id': name, 'object': 'model', 'created': at} for name, at in (('atlas-1', 1), ('borealis', 3), ('atlas-2', 2))]}
+MODELS = {'object': 'list', 'data': [{'id': name, 'object': 'model', 'created': at} for name, at in (('atlas-1', 1), ('borealis', 3), ('atlas-2', 2), ('atlas-image', 4))]}
 MODELS['data'][2].update(context_length=272000, max_completion_tokens=128000, thinking={'levels': ['low', 'high']})
+MODELS['data'][1].update(supportedOutputModalities=['TEXT', 'image'])
+MODELS['data'][3].update(supportedOutputModalities=['image'])
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -200,6 +202,8 @@ def first_run():
         with opened('first', '--effort', 'ultra', 'say hello') as t:
             to_key(t, server.url)
             send(t, ENTER, 'Connected to 127.0.0.1', ENTER, 'Choose a model')
+            see(t, ' · 3 models')
+            assert 'atlas-image' not in '\n'.join(t.screen.lines())
             assert '❯' not in '\n'.join(t.screen.lines()) and written(root) == []
             send(t, DOWN * 2, '❯ atlas-2', ENTER, 'Hello from atlas.')
             assert t.raw.count(b'say hello') and KEY not in t.raw

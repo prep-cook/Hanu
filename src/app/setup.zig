@@ -318,7 +318,7 @@ fn list(s: *Self, a: A, d: *const Setup.Draft, failure: *provider.catalog.Failur
     const base = s.baseOf(a, d);
     const key = try s.keyOf(a, d);
     const headers = if (s.sameUrl(a, d, next.settings.base_url)) next.settings.extra_headers else &.{};
-    const rows = try a.dupe(provider.catalog.Model, try provider.catalog.gateway(Panel.Hidden.wiping(&s.gpa), a, s.io, base, null, .{ .api = api, .key = key, .headers = headers }, cli.user_agent, failure));
+    const rows = try a.dupe(provider.catalog.Model, try provider.catalog.gateway(Panel.Hidden.wiping(&s.gpa), a, s.io, base, null, .text, .{ .api = api, .key = key, .headers = headers }, cli.user_agent, failure));
     for (rows) |row| {
         if (row.created == null) break;
     } else std.mem.sort(provider.catalog.Model, rows, {}, newer);
