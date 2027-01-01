@@ -153,7 +153,6 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         }
     }
     const invalid_cwd = failure != null;
-    if (rest.len == 0 and !tty and failure == null) return .{ .action = .help };
     const word = if (rest.len == 0) "" else rest[0];
     if (std.meta.stringToEnum(Verb, word)) |verb| {
         if (invalid_cwd and verb != .agent and verb != .advisor) return failure.?;

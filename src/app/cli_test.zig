@@ -494,8 +494,8 @@ test "new sessions take a name and a caller-chosen id; -C comes first" {
     try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "-p", "x", "--cwd", "/w" }, false));
     try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "-C" }, false));
     try t.expectError(error.MissingOptionValue, testParse(a, &.{ "hanu", "-C", "--help" }, false));
-    // -C alone behaves like a bare hanu: help without a terminal, the TUI with one.
-    try t.expect((try testParse(a, &.{ "hanu", "-C", "/w" }, false)).action == .help);
+    // -C alone behaves like a bare hanu: a missing prompt without a terminal, the TUI with one.
+    for ([_][]const Text{ &.{"hanu"}, &.{ "hanu", "-C", "/w" } }) |argv| try t.expectError(error.MissingPrompt, testParse(a, argv, false));
     try t.expectEqualStrings("/w", (try testParse(a, &.{ "hanu", "-C", "/w" }, true)).cwd.?);
 }
 
