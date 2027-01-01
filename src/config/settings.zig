@@ -350,6 +350,20 @@ pub const Settings = struct {
         return err;
     }
 
+    /// Name the model that does not take the chosen effort, and the levels it accepts.
+    pub fn unsupportedEffort(s: *const Settings, a: Allocator, entry: local.Entry) void {
+        const out = s.diagnostic orelse return;
+        var names: std.ArrayList(Text) = .empty;
+        var levels = entry.allowedEfforts();
+        var it = levels.iterator();
+        while (it.next()) |level| names.append(a, @tagName(level)) catch return;
+        const text = a.print("UnsupportedEffort: {s} accepts {s}", .{ s.model, mem.join(a, ", ", names.items) catch return }) catch return;
+        switch (s.sources[comptime keyIndex("reasoning_effort")]) {
+            .user, .project => |source| s.blame(a, source == .user, "{s}", .{text}),
+            else => out.* = .{ .raw = text, .escaped = text },
+        }
+    }
+
     /// Parse a config file and report the line of an error.
     pub fn document(s: *const Settings, comptime T: type, a: Allocator, user: bool, bytes: []const u8, options: std.json.ParseOptions) !T {
         var scanner = std.json.Scanner.initCompleteInput(a, bytes);

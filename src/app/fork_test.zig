@@ -615,6 +615,28 @@ test "a refused headless command says what is wrong" {
         try t.expectEqualStrings(want, (try p.run(argv, 1)).stderr);
 }
 
+test "a refused effort lists the levels the model accepts" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/models.json", .data =
+        \\{"version":1,"models":{"claude-haiku-5-5":{"api":"messages"},"listed":{"efforts":["low","high"]}}}
+    });
+    const claude = "UnsupportedEffort: claude-haiku-5-5 accepts low, medium, high, xhigh, max";
+    for ([_][3]Text{ .{ "claude-haiku-5-5", "minimal", claude }, .{ "listed", "max", "UnsupportedEffort: listed accepts low, high" } }) |case| {
+        const argv = [_]Text{ "-p", "x", "--model", case[0], "--effort", case[1] };
+        try t.expectEqualStrings(try p.a.print("hanu: {s}\n", .{case[2]}), (try p.run(&argv, 1)).stderr);
+        const r = try p.run(&(argv ++ .{"--json-events"}), 1);
+        try t.expect(std.mem.find(u8, r.stdout, try p.a.print("\"code\":\"UnsupportedEffort\",\"message\":\"{s}\"", .{case[2]})) != null);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"model\":\"claude-haiku-5-5\",\"reasoning_effort\":\"none\"}" });
+    const r = try p.run(&.{"status"}, 1);
+    try t.expect(std.mem.endsWith(u8, r.stderr, "/.config/hanu/config.json does not work: " ++ claude ++ "; correct it or run hanu setup\n"));
+}
+
 test "a refused setting is named with what it accepts, never its value" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
