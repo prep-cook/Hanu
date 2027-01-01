@@ -433,9 +433,13 @@ test "context budget allows absolute tokens without a window but ratios must rou
         _ = env.swapRemove("HANU_CONTEXT_BUDGET");
     }
     try tmp.dir.createDirPath(t.io, ".hanu");
-    for ([_][]const u8{ "101", "0.001", "0.9999", "0.0", "1.0", "-0.5", "-1", "NaN", "0.5e0", "5E-1", "\"0.5\"", "\"42\"", "null", "true", "[]", "{}", "18446744073709551616" }) |bad| {
+    for ([_][]const u8{ "101", "0.001", "0.9999", "0.0", "1.0", "-0.5", "-1", "0.5e0", "5E-1", "\"0.5\"", "\"42\"", "null", "true", "[]", "{}", "18446744073709551616" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = try a.print("{{\"context_budget\":{s}}}", .{bad}) });
         try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
+    }
+    for ([_][]const u8{ "NaN", "1.", "010" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = try a.print("{{\"context_budget\":{s}}}", .{bad}) });
+        try t.expectError(error.SyntaxError, config.resolve(a, t.io, tmp.dir, &env, &.{}, .run));
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data =
         \\{"context_budget":010}
@@ -1775,10 +1779,10 @@ test "rsi.mode is user-only, strict, and readable offline without provider setti
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
     const index = comptime config.schema.keyIndex("rsi.mode");
-    try t.expectEqual(.manual, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try t.expectEqual(.manual, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}, null));
     try t.expectError(error.InvalidConfig, config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "rsi.mode", .text = "auto" }}));
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "rsi.mode", .text = "off" }});
-    try t.expectEqual(.off, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try t.expectEqual(.off, try config.rsiMode(a, t.io, tmp.dir, &env, &.{}, null));
     try env.put("HANU_RSI_MODE", "manual");
     const items = try config.explain(a, t.io, tmp.dir, &env, .{});
     try t.expectEqualStrings("env", items[index].source);
@@ -1788,14 +1792,14 @@ test "rsi.mode is user-only, strict, and readable offline without provider setti
     try t.expectEqual(.off, cfg.settings.rsi.mode);
     try t.expectEqual(.flag, cfg.settings.sources[index]);
     try env.put("HANU_RSI_MODE", "auto");
-    try t.expectError(error.InvalidConfig, config.rsiMode(a, t.io, tmp.dir, &env, &.{}));
+    try t.expectError(error.InvalidConfig, config.rsiMode(a, t.io, tmp.dir, &env, &.{}, null));
     try env.put("HANU_RSI_MODE", "manual");
     try env.put("HANU_EXTRA_HEADERS", "not JSON");
-    try t.expectEqual(.off, try config.rsiMode(a, t.io, tmp.dir, &env, flags));
+    try t.expectEqual(.off, try config.rsiMode(a, t.io, tmp.dir, &env, flags, null));
     try tmp.dir.createDirPath(t.io, ".hanu");
     for ([_][]const u8{ "\"off\"", "\"manual\"", "1", "\"1\"" }) |mode| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = try a.print("{{\"rsi\":{{\"mode\":{s}}}}}", .{mode}) });
         try t.expectError(error.InvalidConfig, config.resolve(a, t.io, tmp.dir, &env, flags, .run));
-        try t.expectError(error.InvalidConfig, config.rsiMode(a, t.io, tmp.dir, &env, flags));
+        try t.expectError(error.InvalidConfig, config.rsiMode(a, t.io, tmp.dir, &env, flags, null));
     }
 }

@@ -93,8 +93,8 @@ pub fn parseRsiMode(text: []const u8) !RsiMode {
 }
 
 /// Offline inspection needs neither a usable gateway nor a model catalog.
-pub fn rsiMode(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8) !RsiMode {
-    return (try inputs(arena, io, project, env, flags, .rsi, false)).settings.rsi.mode;
+pub fn rsiMode(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, diagnostic: ?*?models.CatalogDiagnostic) !RsiMode {
+    return (try inputs(arena, io, project, env, flags, .{ .purpose = .rsi, .diagnostic = diagnostic }, false)).settings.rsi.mode;
 }
 
 pub fn parseRunPurpose(text: []const u8) !m.RunPurpose {
@@ -181,10 +181,19 @@ pub const Inputs = struct {
     }
 };
 
+/// Read a variable whose value may be refused, and note its name.
+fn variable(env: *const Env, comptime name: []const u8, at: *[]const u8) ?[]const u8 {
+    at.* = schema.keys[comptime keyIndex(name)].env.?;
+    return environment(env, name);
+}
+
 pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags: []const []const u8, options: schema.ResolveOptions, capture_user: bool) !Inputs {
     const purpose = options.purpose;
     const home = schema.absolute(env, "HOME") orelse "";
-    var s: schema.Settings = .{};
+    var s: schema.Settings = .{ .diagnostic = options.diagnostic };
+    // The variable or flag being parsed.
+    var at: []const u8 = "";
+    errdefer s.refuse(arena, at);
     var layers = Layers.initFill(.{});
     const cli = layers.getPtr(.flag);
     const user = schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
@@ -204,10 +213,11 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     const user_model = s.model;
     if (options.project) try s.read(arena, io, project, null, layers.getPtr(.project), options, null);
     if (purpose == .run or purpose == .rsi) {
-        if (environment(env, "rsi.mode")) |v| s.assign("rsi.mode", .env, try parseRsiMode(v));
+        if (variable(env, "rsi.mode", &at)) |v| s.assign("rsi.mode", .env, try parseRsiMode(v));
         if (purpose == .rsi) for (flags, 0..) |arg, i| {
             if (!mem.eql(u8, arg, "--rsi-mode")) continue;
             if (i + 1 == flags.len) return error.MissingOptionValue;
+            at = arg;
             s.assign("rsi.mode", .flag, try parseRsiMode(flags[i + 1]));
         };
     }
@@ -224,26 +234,26 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     if (purpose == .run or purpose == .probe) {
         env_layer.id = s.model;
         env_layer.effort = environment(env, "reasoning_effort");
-        if (environment(env, "store")) |v| s.assign("store", .env, try parseBool(v));
-        if (environment(env, "transport")) |v| s.assign("transport", .env, try parseTransport(v));
+        if (variable(env, "store", &at)) |v| s.assign("store", .env, try parseBool(v));
+        if (variable(env, "transport", &at)) |v| s.assign("transport", .env, try parseTransport(v));
     }
     if (purpose == .run) {
         if (environment(env, "worker_api_key_env")) |v| s.assign("worker_api_key_env", .env, v);
-        if (environment(env, "context_window")) |v| env_layer.window = try std.fmt.parseUnsigned(u64, v, 10);
-        if (environment(env, "context_budget")) |v| env_layer.budget = try SoftBudget.parse(v);
-        if (environment(env, "theme")) |v| s.assign("theme", .env, try schema.themeName(v));
-        if (environment(env, "tui")) |v| s.assign("tui", .env, std.meta.stringToEnum(schema.Display, v) orelse return error.InvalidConfig);
-        if (environment(env, "symbols")) |v| s.assign("symbols", .env, std.meta.stringToEnum(schema.Symbols, v) orelse return error.InvalidConfig);
-        if (environment(env, "language")) |v| s.assign("language", .env, std.meta.stringToEnum(schema.Language, v) orelse return error.InvalidLanguage);
+        if (variable(env, "context_window", &at)) |v| env_layer.window = try std.fmt.parseUnsigned(u64, v, 10);
+        if (variable(env, "context_budget", &at)) |v| env_layer.budget = try SoftBudget.parse(v);
+        if (variable(env, "theme", &at)) |v| s.assign("theme", .env, try schema.themeName(v));
+        if (variable(env, "tui", &at)) |v| s.assign("tui", .env, std.meta.stringToEnum(schema.Display, v) orelse return error.InvalidConfig);
+        if (variable(env, "symbols", &at)) |v| s.assign("symbols", .env, std.meta.stringToEnum(schema.Symbols, v) orelse return error.InvalidConfig);
+        if (variable(env, "language", &at)) |v| s.assign("language", .env, std.meta.stringToEnum(schema.Language, v) orelse return error.InvalidLanguage);
         if (s.language == null) s.assign("language", .locale, localeLanguage(env));
-        if (environment(env, "retry.enabled")) |v| s.assign("retry.enabled", .env, try parseBool(v));
-        if (environment(env, "retry.max_attempts")) |v| s.assign("retry.max_attempts", .env, try std.fmt.parseUnsigned(u8, v, 10));
-        if (environment(env, "retry.max_delay_ms")) |v| s.assign("retry.max_delay_ms", .env, try std.fmt.parseUnsigned(u32, v, 10));
-        if (environment(env, "handoff_note")) |v| s.assign("handoff_note", .env, try parseBool(v));
-        if (environment(env, "ws_soft_ttl_s")) |v| s.assign("ws_soft_ttl_s", .env, try std.fmt.parseUnsigned(u32, v, 10));
-        if (environment(env, "ws_idle_ttl_s")) |v| s.assign("ws_idle_ttl_s", .env, try std.fmt.parseUnsigned(u32, v, 10));
+        if (variable(env, "retry.enabled", &at)) |v| s.assign("retry.enabled", .env, try parseBool(v));
+        if (variable(env, "retry.max_attempts", &at)) |v| s.assign("retry.max_attempts", .env, try std.fmt.parseUnsigned(u8, v, 10));
+        if (variable(env, "retry.max_delay_ms", &at)) |v| s.assign("retry.max_delay_ms", .env, try std.fmt.parseUnsigned(u32, v, 10));
+        if (variable(env, "handoff_note", &at)) |v| s.assign("handoff_note", .env, try parseBool(v));
+        if (variable(env, "ws_soft_ttl_s", &at)) |v| s.assign("ws_soft_ttl_s", .env, try std.fmt.parseUnsigned(u32, v, 10));
+        if (variable(env, "ws_idle_ttl_s", &at)) |v| s.assign("ws_idle_ttl_s", .env, try std.fmt.parseUnsigned(u32, v, 10));
     }
-    if (environment(env, "extra_headers")) |v| try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}), .env);
+    if (variable(env, "extra_headers", &at)) |v| try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}), .env);
     var i: usize = 0;
     flags_loop: while (i < flags.len) : (i += 1) {
         const arg = flags[i];
@@ -257,6 +267,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
         i += 1;
         if (i >= flags.len) return if (mem.eql(u8, arg, "--theme")) error.InvalidTheme else error.MissingOptionValue;
         const v = flags[i];
+        at = arg;
         inline for (.{
             .{ "--base-url", "base_url", []const u8 },    .{ "--model", "model", []const u8 },                    .{ "--api-key-env", "api_key_env", []const u8 },
             .{ "--retry-max", "retry.max_attempts", u8 }, .{ "--retry-max-delay-ms", "retry.max_delay_ms", u32 }, .{ "--ws-soft-ttl-s", "ws_soft_ttl_s", u32 },
@@ -285,6 +296,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
             try s.headers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}), .flag);
         } else return error.UnknownOption;
     }
+    at = "";
     s.flat_keys = .{ user_key_env, environment(env, "api_key_env") orelse user_key_env, s.api_key_env };
     if (auth.nested(env) and env.contains("HANU_WORKER_KEY"))
         s.worker_base = env.get("HANU_BASE_URL") orelse return error.InvalidConfig;
@@ -327,7 +339,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
 pub fn resolveModel(arena: Allocator, s: *schema.Settings, layers: Layers, entry: models.Entry, purpose: schema.Purpose) !provider.transport.Endpoints {
     if (purpose == .run or purpose == .probe) {
         const effort = try bind(s, layers, entry, purpose == .probe);
-        s.reasoning_effort = try entry.selectEffort(effort, purpose == .probe);
+        s.reasoning_effort = entry.selectEffort(effort, purpose == .probe) catch |err| return if (err == error.InvalidConfig) s.invalid(arena, "reasoning_effort", err) else err;
     }
     return s.connection(arena, purpose, entry.transportApi());
 }
@@ -376,6 +388,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         if (err == error.EffortRequired) std.log.warn("EffortRequired: choose --effort from {f}", .{std.json.fmt(entry.efforts.?, .{})});
         return err;
     };
+    s.diagnostic = null; // Only this resolve reports through it.
     const cache_dir = schema.location(env, "XDG_CACHE_HOME", home, ".cache/hanu");
     return .{
         .settings = s,

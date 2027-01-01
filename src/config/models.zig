@@ -204,7 +204,7 @@ pub const CatalogDiagnostic = struct {
     raw: Text,
     escaped: Text,
 
-    fn init(a: A, comptime fmt: Text, args: anytype) !CatalogDiagnostic {
+    pub fn init(a: A, comptime fmt: Text, args: anytype) !CatalogDiagnostic {
         var raw_args = args;
         inline for (0..args.len) |i| {
             if (@TypeOf(args[i]) == Fragment) raw_args[i].escaped = false;

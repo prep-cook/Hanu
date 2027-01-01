@@ -21,6 +21,8 @@ pub fn Edit(comptime config: type) type {
             preserve_entries: bool = false,
             /// For each new directory, its position in the original file, if any.
             path_indices: ?[]const ?usize = null,
+            /// Receives why `prepare` refused this value or the file.
+            diagnostic: ?*?models.CatalogDiagnostic = null,
         };
 
         target: Target,
@@ -92,7 +94,9 @@ pub fn Edit(comptime config: type) type {
             };
             const access: files.Access = if (target == .user) .user else .project;
             const old = try original(arena, io, project, path, access, hint);
-            var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, old orelse "{}", .{ .parse_numbers = false });
+            var s: schema.Settings = if (changes.len == 1) .{ .diagnostic = changes[0].diagnostic, .editing = changes[0].name } else .{};
+            s.file = if (target == .user) path else null;
+            var root = try s.document(std.json.Value, arena, old orelse "{}", .{ .parse_numbers = false });
             if (root != .object) return error.InvalidConfig;
             var preserve = false;
             var members: Members = .{};
@@ -110,7 +114,10 @@ pub fn Edit(comptime config: type) type {
                     break :blk &slot.value_ptr.object;
                 } else &root.object;
                 if (change.text) |text| {
-                    try fields.put(arena, name, try parseValue(arena, k, text));
+                    const value = parseValue(arena, k, text) catch |err| return s.invalid(arena, k.name, err);
+                    schema.Settings.decode(arena, k.name, try std.json.Stringify.valueAlloc(arena, value, .{})) catch |err|
+                        return s.invalid(arena, k.name, if (err == error.OutOfMemory) err else error.InvalidConfig);
+                    try fields.put(arena, name, value);
                 } else _ = fields.orderedRemove(name);
             }
             var bytes: []const u8 = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
@@ -121,7 +128,6 @@ pub fn Edit(comptime config: type) type {
                 bytes = out.written();
             };
             if (bytes.len >= max_file) return error.InvalidConfig;
-            var s: schema.Settings = .{};
             var layer: schema.Layer = .{};
             s.apply(arena, bytes, &layer, target == .user, .run) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
             if (target == .project and mem.findScalar(u8, s.model, '/') != null) {
@@ -133,7 +139,7 @@ pub fn Edit(comptime config: type) type {
                 }
             }
             _ = schema.validate(arena, s, .run, .responses) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
-            if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return error.InvalidConfig;
+            if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return s.invalid(arena, "reasoning_effort", error.InvalidConfig);
             return .{ .target = target, .write = .{
                 .path = path,
                 .access = access,
