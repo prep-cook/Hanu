@@ -119,11 +119,19 @@ pub fn PanelIO(comptime App: type) type {
             try s.view.mutex.lock(s.io);
             defer s.view.mutex.unlock(s.io);
             const live = s.view.model;
-            // Effort stays on the live connection even if the ID now names another gateway.
-            if (mode == .effort) for (catalog.rows) |*r| {
-                if (r.gateway != null and std.mem.eql(u8, r.model, live)) r.levels = s.engine.selection().levels;
-            };
-            var form = try Model.Form.init(catalog.rows, live, id orelse live, effort orelse std.meta.stringToEnum(m.Effort, s.view.effort), mode);
+            // Effort stays on the running entry, whatever the catalogs now say.
+            const sel = s.engine.selection();
+            const rows = if (mode == .effort) try arena.allocator().dupe(Choice.Row, &.{.{
+                .model = try arena.allocator().dupe(u8, live),
+                .notes = null,
+                .levels = sel.levels,
+                .effort = sel.effort,
+                .price = sel.price,
+                .context_window = sel.context_window,
+                .context_budget = sel.context_budget,
+                .max_tokens = sel.max_tokens,
+            }}) else catalog.rows;
+            var form = try Model.Form.init(rows, live, id orelse live, effort orelse std.meta.stringToEnum(m.Effort, s.view.effort), mode);
             if (effort == null and form.moved()) form.effort = form.row().effort;
             if (mode == .model) form.group(catalog.tabs);
             return .{ .arena = arena, .versions = catalog.versions, .form = form };
@@ -158,15 +166,22 @@ pub fn PanelIO(comptime App: type) type {
             return true;
         }
 
-        /// Why a pick on another gateway cannot replace this process now, or null.
+        /// Why this model cannot be chosen now, or null.
         fn blocked(s: *App, req: Choice.Choice) !?[]const u8 {
-            {
+            const words = &i18n.of(s.view.lang).picker;
+            const restarts, const background = blk: {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
                 const o = if (s.overlay) |*o| o else return null;
-                if (o.* != .model or req.model == null or o.model.form.row().gateway == null) return null;
-            }
-            return s.unsettled();
+                if (o.* != .model or req.model == null) return null;
+                const row = o.model.form.row();
+                break :blk .{ row.gateway != null, row.background };
+            };
+            if (restarts) if (try s.unsettled()) |why| return why;
+            if (background) return null;
+            // A worker may be appending to the session read below.
+            if (!try Worker.joinFinished(s) or s.worker != null) return words.busy;
+            return if (try s.engine.replaysBackground(s.a)) words.background else null;
         }
 
         pub fn modelAction(s: *App, a: A, opening: u64, req: Choice.Choice) void {
@@ -200,10 +215,10 @@ pub fn PanelIO(comptime App: type) type {
                     error.NotDefaultModel => .not_default,
                     error.Busy => .{ .text = words.busy },
                     error.FileChanged => .{ .text = words.stale },
-                    error.RestartRequired => .{ .text = words.restart },
                     error.ProviderBaseConflict => .{ .text = words.base_url },
                     error.UnsupportedEffort, error.EffortRequired => .{ .apply = words.invalid_effort },
                     error.InvalidConfig => if (req.save) .{ .apply = words.invalid } else .{ .text = words.budget },
+                    error.UnsupportedTransport => .{ .text = words.transport },
                     error.WorkerKey => .{ .text = words.worker_key },
                     else => if (req.save) .{ .apply = words.failed } else .{ .text = words.read },
                 };

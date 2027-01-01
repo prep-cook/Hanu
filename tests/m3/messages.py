@@ -1,8 +1,11 @@
 """Messages through the production CLI, SSE transport, journal and Bash."""
 import hashlib, json, os, pathlib, subprocess, sys, threading
+from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from apis import ARGS, GLM, PRIVATE, events, final, run
-from fixture import Lab, Reject, answer, complete, exe, locate, project, setup, tool
+from config_connection import keys
+from fixture import Lab, Reject, Terminal, answer, complete, exe, locate, project, setup, tool, users
+from settings import see
 
 
 FX = pathlib.Path(__file__).with_name('messages')
@@ -366,6 +369,71 @@ def limits():
         assert result['stop_reason'] == 'cost_limit' and result['cost_microusd'] == 89 and lab.posts == 1
 
 
+def switch():
+    """/model goes to another API and back in the same conversation."""
+    watch = "hanu task watch --timeout-s 60 -- 'until test -f release; do sleep .05; done'"
+
+    def reply(body, i, conn):
+        if 'messages' in body:
+            return stream('answer'), False
+        last = body['input'][-1]
+        return [complete(str(i), tool('watch', watch) if last == dict(role='user', content='watch') else answer('ok'))], False
+
+    def restarts(t, data):
+        at = len(t.raw)
+        os.write(t.fd, data)
+        t.until(at, [t.osc('idle')])
+        see(t, 'Message Hanu')
+
+    with patch.dict(os.environ), Lab('switch', reply, mode='sse') as lab:
+        del os.environ['HANU_MODEL']
+        config = pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/config.json'
+        shared = project / '.hanu/config.json'
+        rest = json.loads(shared.read_text())
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), model=rest.pop('model'))))
+        shared.write_text(json.dumps(rest))
+
+        def default():
+            return json.loads(config.read_text())['model']
+
+        with Terminal('switch', ['advisor', '--session-id', 'switch']) as t:
+            t.submit('one')
+            lines = keys(t, f'/model {OPUS}\r'.encode(), 'Conversation preserved; restart required')
+            assert not any('Restart Hanu to use' in line or 'replay' in line for line in lines), lines
+            restarts(t, b'\r')
+            assert default() == OPUS
+            see(t, 'one')
+            t.submit('two')
+            last = lab.wires[-1][1]
+            assert last['model'] == OPUS
+            assert 'one' in json.dumps(last['messages'][0]) and 'two' in json.dumps(last['messages'][-1]), last['messages']
+            keys(t, b'/model fixture\r', 'Conversation preserved')
+            restarts(t, b's')
+            assert default() == OPUS
+            t.submit('watch')
+            assert lab.wires[-1][1]['model'] == 'fixture' and users(lab.wires[-1][1]) == ['one', 'two', 'watch']
+            at = len(t.raw)
+            (project / 'release').touch()
+            t.until(at, [t.osc('done')])
+            # Messages cannot replay the result: nothing is saved and this process goes on.
+            config.write_text(json.dumps(dict(json.loads(config.read_text()), model='fixture')))
+            before, sent = config.read_bytes(), len(lab.wires)
+            for key in (b'\r', b's'):
+                keys(t, f'/model {OPUS}\r'.encode(), 'Conversation preserved')
+                keys(t, key, 'This API format does not support background results.')
+                keys(t, b'\x1b', 'Message Hanu')
+            assert config.read_bytes() == before and len(lab.wires) == sent
+            t.submit('four')
+            assert lab.wires[-1][1]['model'] == 'fixture'
+        # Nor can another Messages model, which needs no restart.
+        with Terminal('switch-resumed', ['--resume', 'switch', '--model', OPUS]) as t:
+            for key in (b'\r', b's'):
+                keys(t, f'/model {SONNET}\r'.encode(), 're-reads the context')
+                keys(t, key, 'This API format does not support background results.')
+                keys(t, b'\x1b', 'Message Hanu')
+            assert config.read_bytes() == before
+
+
 if __name__ == '__main__':
     setup()
     os.environ.update(HANU_MODEL=OPUS, HANU_EXTRA_HEADERS='{"X-Test":"fixture-extra"}',
@@ -374,8 +442,9 @@ if __name__ == '__main__':
     models[SONNET]['max_tokens'] = 64000
     models['unpriced'] = dict(api='messages', price=dict(input=4, output=8))
     models[GLM] = dict(api='chat_completions', profile='glm')
+    models['fixture'] = dict(api='responses')
     (pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json').write_text(json.dumps(dict(version=1, models=models)))
-    for case in (catalog, catalog_limit, fallback_limit, unsupported_effort, probe, recorded, resume, edits, errors, drops, limits):
+    for case in (catalog, catalog_limit, fallback_limit, unsupported_effort, probe, recorded, resume, edits, errors, drops, limits, switch):
         if len(sys.argv) == 1 or case.__name__ in sys.argv[1:]:
             case()
             print('PASS Messages', case.__name__, flush=True)

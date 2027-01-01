@@ -45,9 +45,11 @@ pub const Row = struct {
     context_window: u64,
     context_budget: u64,
     max_tokens: ?u32,
-    /// The provider to restart on when it is not the running one; empty for the flat gateway.
+    /// The provider to restart on when the connection is not the running one; empty for the flat gateway.
     gateway: ?Text = null,
-    disabled: ?enum { restart, budget } = null,
+    /// Whether its API can replay background results.
+    background: bool = true,
+    disabled: ?enum { budget } = null,
 };
 
 /// One provider in `/model`.

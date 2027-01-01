@@ -303,6 +303,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         .context_budget = cfg.settings.context_budget,
         .session_id = id,
         .reasoning_effort = cfg.settings.reasoning_effort,
+        .levels = entry.allowedEfforts(),
         .store = cfg.settings.store,
         .skills = lines,
         .identity = identity,

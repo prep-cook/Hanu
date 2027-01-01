@@ -96,7 +96,15 @@ pub const Form = struct {
         f.shown = i;
         f.rows = f.tabs[i].rows;
         f.picker = .{ .selected = f.tabs[i].start, .list = .{ .page = limit } };
+        f.reset();
+    }
+
+    /// The running effort may be unknown to the entry a new launch would use.
+    fn reset(f: *Form) void {
         f.effort = f.row().effort;
+        if (f.effort) |level| if (!f.row().levels.contains(level)) {
+            f.effort = null;
+        };
     }
 
     /// What the list leaves out of the shown IDs.
@@ -128,7 +136,7 @@ pub const Form = struct {
         if (f.mode == .effort) return f.step(by, false);
         const was = f.picker.selected;
         f.picker.move(f.rows.len, by);
-        if (was != f.picker.selected) f.effort = f.row().effort;
+        if (was != f.picker.selected) f.reset();
     }
 
     pub fn target(f: *const Form, base: Hit.Target) Hit.Target {
@@ -191,7 +199,6 @@ pub const Form = struct {
 
     pub fn warning(f: *const Form, words: *const Words) Text {
         if (f.row().disabled) |reason| return switch (reason) {
-            .restart => words.restart,
             .budget => words.budget,
         };
         return if (f.effort == null and f.rows.len != 0) words.required else "";
@@ -570,6 +577,18 @@ test "embedded form returns a draft to its host and never applies or saves" {
     try t.expectEqual(.none, form.key(.{ .codepoint = 's' }, false));
     try t.expectEqual(.none, form.key(.{ .codepoint = 's', .mods = .{ .ctrl = true } }, false));
     try t.expectEqual(.cancel, form.key(.{ .codepoint = 'g', .mods = .{ .ctrl = true } }, false));
+}
+
+test "the running effort is not chosen again when the next launch lacks it" {
+    const t = std.testing;
+    var rows = [_]Model.Row{ sample, sample };
+    rows[0].effort = .max;
+    rows[1].model = "other";
+    var form = try Form.init(&rows, "atlas", "atlas", .max, .model);
+    try t.expect(form.effort == null and form.live.effort == .max);
+    form.move(1);
+    form.move(-1);
+    try t.expect(form.effort == null);
 }
 
 test "exact price, sanitized notes and required effort; confirmations require visible choices" {

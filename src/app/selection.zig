@@ -50,44 +50,28 @@ fn read(self: *const Selection, a: A, hint: config.files.Hint) !Snapshot {
     return .{ .inputs = inputs, .compatible = compatible };
 }
 
-/// Without a choice of model, `id` keeps the live connection whatever its prefix now names.
-fn row(self: *const Selection, snap: *const Snapshot, live: rt.Selection, id: Text, chosen: bool) Model.Row {
-    const settings = &snap.inputs.settings;
-    const prefix = settings.providers.prefix(id);
+/// What a fresh launch with `--model id` and the same flags, environment and files would use.
+fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
+    const launched = &self.launch.settings;
+    const prefix = snap.inputs.settings.providers.prefix(id);
     const gateway = prefix orelse "";
-    const elsewhere = !eql(u8, gateway, self.launch.settings.providerName() orelse "");
-    const reopens = chosen and elsewhere;
-    const current = eql(u8, id, live.model) and !reopens;
     const found = config.models.capabilities(snap.inputs.directory, id, prefix);
-    var entry = found orelse (if (reopens) null else self.launch.directory.get(id)) orelse Entry{};
-    // Effort changes keep the live API and its already-authorized key.
-    if (current) entry.api = switch (self.launch.api) {
-        .messages => .messages,
-        .chat_completions => .chat_completions,
-        .responses => .responses,
-    };
-    const levels = entry.allowedEfforts();
-    if (current) return .{
-        .model = id,
-        .notes = entry.notes,
-        .levels = if (found == null) levels.intersectWith(live.levels) else levels,
-        .effort = live.effort,
-        .price = live.price,
-        .context_window = live.context_window,
-        .context_budget = live.context_budget,
-        .max_tokens = live.max_tokens,
-    };
-
+    const entry = found orelse Entry{};
     const api = entry.transportApi();
     const trusted = (config.models.capabilities(snap.inputs.trusted.user.?, id, prefix) orelse Entry{}).trustedApi();
+    const authorized = !self.saved_key or eql(u8, id, launched.model) or (trusted != null and std.meta.eql(trusted.?, api));
+    // A process keeps one connection.
+    const restarts = !snap.compatible or !authorized or !eql(u8, gateway, launched.providerName() orelse "") or !std.meta.eql(api, self.launch.api);
     var s: schema.Settings = .{ .model = id };
     var invalid = false;
-    // Saving a new default may already have rebound the unlisted
-    // launch model's original settings on disk.
-    const level = if (!reopens and found == null and eql(u8, id, self.launch.settings.model)) launch: {
-        s = self.launch.settings;
+    var layers = snap.inputs.layers;
+    layers.getPtr(.flag).id = id;
+    // Saving a new default may already have rebound the original settings
+    // of a launch model that no catalog ever listed.
+    const level = if (!restarts and found == null and self.launch.directory.get(id) == null and eql(u8, id, launched.model)) launch: {
+        s = launched.*;
         break :launch s.reasoning_effort;
-    } else config.bind(&s, snap.inputs.layers, entry, false) catch blk: {
+    } else config.bind(&s, layers, entry, false) catch blk: {
         invalid = true;
         break :blk null;
     };
@@ -95,20 +79,19 @@ fn row(self: *const Selection, snap: *const Snapshot, live: rt.Selection, id: Te
         std.meta.stringToEnum(Effort, name)
     else |_|
         null;
-    const compatible = snap.compatible and std.meta.eql(api, self.launch.api) and
-        (!self.saved_key or eql(u8, id, self.launch.settings.model) or (trusted != null and std.meta.eql(trusted.?, api)));
     return .{
         .model = id,
         .notes = entry.notes,
-        .levels = levels,
+        .levels = entry.allowedEfforts(),
         .effort = effort,
         .price = launch_model.startupPrice(api, entry.price, .{}) catch unreachable,
         .context_window = s.context_window,
         .context_budget = s.context_budget,
         .max_tokens = entry.max_tokens,
-        .gateway = if (reopens) gateway else null,
+        .gateway = if (restarts) gateway else null,
+        .background = api == .responses,
         // The launch that reopens the session decides by itself.
-        .disabled = if (reopens) null else if (!compatible) .restart else if (invalid) .budget else null,
+        .disabled = if (invalid and !restarts) .budget else null,
     };
 }
 
@@ -175,7 +158,8 @@ fn load(ctx: *const anyopaque, a: A, live: rt.Selection, typed: ?Text, hint: con
     var ids = dir.keyIterator();
     for (rows) |*r| {
         const id = if (ids.next()) |key| key.* else missing.pop().?;
-        r.* = self.row(&snap, live, try a.dupe(u8, id), true);
+        r.* = self.row(&snap, try a.dupe(u8, id));
+        if (eql(u8, id, live.model)) r.effort = live.effort;
         if (r.notes) |notes| r.notes = try a.dupe(u8, notes);
         if (r.gateway) |name| r.gateway = try a.dupe(u8, name);
     }
@@ -207,25 +191,28 @@ fn confirm(ctx: *const anyopaque, a: A, live: rt.Selection, choice: Model.Choice
     const tmp = scratch.allocator();
     const snap = try self.read(tmp, choice.hint);
     if (!std.meta.eql(choice.versions, snap.inputs.versions())) return error.FileChanged;
-    const id = choice.model orelse live.model;
-    if (!validId(&snap.inputs.settings, id)) return error.UnknownModel;
-    const candidate = self.row(&snap, live, id, choice.model != null);
-    if (candidate.disabled) |reason| return switch (reason) {
-        .restart => error.RestartRequired,
-        .budget => error.InvalidConfig,
-    };
-    const reopens = candidate.gateway != null;
-    if (!reopens and !candidate.levels.contains(choice.effort)) return error.UnsupportedEffort;
-    const typed: config.Choice = .{ .model = id, .effort = @tagName(choice.effort) };
-    const selected: rt.Selection = .{
-        .model = try a.dupe(u8, id),
-        .effort = choice.effort,
-        .levels = candidate.levels,
-        .price = candidate.price,
-        .context_window = candidate.context_window,
-        .context_budget = candidate.context_budget,
-        .max_tokens = candidate.max_tokens,
-    };
+    // An effort change keeps the running entry and reads none from the catalog.
+    var selected = live;
+    var reopens = false;
+    if (choice.model) |id| {
+        if (!validId(&snap.inputs.settings, id)) return error.UnknownModel;
+        const target = self.row(&snap, id);
+        if (target.disabled != null) return error.InvalidConfig;
+        reopens = target.gateway != null;
+        if (reopens) {
+            // The launch would call this InvalidConfig, as it does a bad budget.
+            var next = snap.inputs.settings;
+            next.model = id;
+            try next.selectProvider();
+            const entry = config.models.capabilities(snap.inputs.directory, id, next.providers.prefix(id)) orelse Entry{};
+            _ = entry.transportApi().mode(next.transport, next.store) catch return error.UnsupportedTransport;
+        }
+        inline for (.{ "model", "levels", "price", "context_window", "context_budget", "max_tokens" }) |name| @field(selected, name) = @field(target, name);
+    }
+    if (!reopens and !selected.levels.contains(choice.effort)) return error.UnsupportedEffort;
+    selected.model = try a.dupe(u8, selected.model);
+    selected.effort = choice.effort;
+    const typed: config.Choice = .{ .model = selected.model, .effort = @tagName(choice.effort) };
     if (!choice.save) {
         if (reopens) if (try self.refusal(tmp, a, typed, null)) |refused| return refused;
         return .{ .install = selected };

@@ -5198,10 +5198,10 @@ test "a model on another gateway reopens this session with the pick; a refusal k
     const a = frame.allocator();
     const words = i18n.of(.en);
     // Effort keeps the levels of the live connection when the running ID names another gateway.
-    r.levels = .initOne(.low);
+    r.opts.levels = .initOne(.low);
     gateways.moved = true;
     try s.decoder.feed(&s, "/effort\r");
-    try t.expect(s.overlay.?.model.form.row().levels.eql(r.levels));
+    try t.expect(s.overlay.?.model.form.row().levels.eql(r.opts.levels));
     s.closeOverlay();
     gateways.moved = false;
     try s.decoder.feed(&s, "/model gw/x\r");

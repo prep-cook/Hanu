@@ -19,8 +19,10 @@ const Fixture = struct {
     adapter: Adapter,
     launch: config.Config = undefined,
     selection: @import("selection.zig"),
+    running: rt.Selection,
 
     fn init(f: *Fixture) !void {
+        f.running = live;
         f.tmp = t.tmpDir(.{});
         errdefer f.tmp.cleanup();
         f.arena = .init(t.allocator);
@@ -43,11 +45,11 @@ const Fixture = struct {
     }
     fn load(f: *Fixture) !Model.Catalog {
         const svc = f.selection.service();
-        return svc.load(svc.ctx, f.a(), live, null, null);
+        return svc.load(svc.ctx, f.a(), f.running, null, null);
     }
     fn choose(f: *Fixture, model: ?Text, effort: config.models.Effort, save: bool) !Model.Result {
         const svc = f.selection.service();
-        return svc.confirm(svc.ctx, f.a(), live, .{ .versions = (try f.load()).versions, .model = model, .effort = effort, .save = save });
+        return svc.confirm(svc.ctx, f.a(), f.running, .{ .versions = (try f.load()).versions, .model = model, .effort = effort, .save = save });
     }
     fn bytes(f: *Fixture, path: Text) !Text {
         return f.tmp.dir.readFileAlloc(t.io, path, f.a(), .unlimited);
@@ -71,18 +73,20 @@ test "selection layers: sorted union, bound budgets, explicit effort, zero versu
     );
     try f.write(project, "{\"model\":\"A\"}");
     try f.env.put("HANU_CONTEXT_WINDOW", "990");
-    f.adapter.source.flags = &.{ "--context-budget", "900", "--effort", "low" };
+    f.adapter.source.flags = &.{ "--context-budget", "0.5", "--effort", "low" };
     try f.start();
     const rows = (try f.load()).rows;
     try t.expectEqual(4, rows.len);
     for (rows, [_]Text{ "A", "B", "C", "D" }) |r, id| try t.expectEqualStrings(id, r.model);
-    try t.expectEqual(100, rows[0].context_window);
+    // The flags go with every choice, as with --model. The environment stays with its own model.
+    try t.expect(rows[0].context_window == 990 and rows[0].context_budget == 495);
     try t.expectEqualStrings("base", rows[1].notes.?);
     try t.expectEqual(402, rows[1].context_window);
-    try t.expectEqual(101, rows[1].context_budget);
+    try t.expectEqual(201, rows[1].context_budget);
     try t.expectEqual(0, rows[1].price.?.input);
     try t.expectEqual(.low, rows[1].effort.?);
-    try t.expect(rows[2].price == null and rows[2].effort == .high);
+    // Half of an unknown window stops a launch of C too.
+    try t.expect(rows[2].price == null and rows[2].disabled == .budget);
     try t.expect(rows[3].effort == null and rows[3].levels.count() == 1 and rows[3].levels.contains(.high));
 }
 
@@ -97,24 +101,28 @@ test "selection trust: match API, profile, base and saved provider before projec
     try f.write(overlay, "{\"version\":1,\"models\":{\"E\":{\"profile\":\"glm\"}}}");
     try f.start();
     f.selection.saved_key = true;
+    f.running.levels = .initMany(&.{ .low, .high });
     const rows = (try f.load()).rows;
     try t.expectEqual(2, rows[0].levels.count());
     try t.expect(rows[1].disabled == null and rows[1].levels.count() == 3);
-    for (rows[2..]) |r| try t.expect(r.disabled == .restart);
-    try t.expectError(error.RestartRequired, f.choose("E", .high, false));
+    // Another API or profile restarts, and so does a model the saved key does not cover.
+    for (rows[2..5]) |r| try t.expect(r.disabled == null and r.gateway.?.len == 0 and !r.background);
+    try t.expect((try f.choose("C", .high, true)).no_key != null);
+    try t.expect((try f.choose("E", .high, false)).no_key != null);
     f.selection.saved_key = false;
-    try t.expect((try f.load()).rows[4].disabled == null);
+    try t.expect((try f.load()).rows[4].gateway == null);
     f.selection.saved_key = true;
     try f.write(user, "{\"model\":\"A\",\"base_url\":\"http://127.0.0.1:8317/v1/chat/completions/\"}");
-    try t.expect((try f.load()).rows[1].disabled == null);
+    try t.expect((try f.load()).rows[1].gateway == null);
     try f.write(user, "{\"model\":\"A\",\"base_url\":\"http://127.0.0.1:8317/proxy/v1\"}");
-    try t.expect((try f.load()).rows[1].disabled == .restart);
+    try t.expect((try f.load()).rows[1].gateway != null);
     try f.write(user, "{\"model\":\"A\"}");
     try f.tmp.dir.deleteFile(t.io, overlay);
     try f.tmp.dir.deleteFile(t.io, catalog);
     const missing = (try f.load()).rows;
-    try t.expect(missing.len == 1 and missing[0].disabled == null and missing[0].effort == .low);
-    try t.expectEqual(2, missing[0].levels.count());
+    // Choosing A again starts a Responses model. Changing its effort stays on the live connection.
+    try t.expect(missing.len == 1 and missing[0].disabled == null and missing[0].gateway.?.len == 0 and missing[0].background);
+    try t.expect((try f.choose("A", .high, false)).no_key != null);
     try t.expectError(error.UnsupportedEffort, f.choose(null, .max, false));
     _ = try f.choose(null, .high, false);
 }
@@ -313,7 +321,7 @@ test "selection connection: no rebinding of key, headers, store or transport" {
         "{\"model\":\"A\",\"transport\":\"ws\"}",
     }) |changed| {
         try f.write(user, changed);
-        try t.expectError(error.RestartRequired, f.choose("B", .high, true));
+        try t.expect((try f.choose("B", .high, true)).no_key != null);
         try t.expectEqualStrings(changed, try f.bytes(user));
         for ([_]bool{ false, true }) |save| {
             const result = try f.choose(null, .high, save);
@@ -348,9 +356,10 @@ test "selection live trust: Project Messages uses the launch binding only for A"
     try f.start();
     try t.expect(f.launch.trusted_api.? == .messages and f.launch.api == .messages);
     f.selection.saved_key = true;
-    try t.expectError(error.RestartRequired, f.choose("B", .high, false));
+    try t.expect((try f.choose("B", .high, false)).no_key != null);
     try t.expectEqual(.high, (try f.choose(null, .high, false)).install.?.effort);
     try t.expectError(error.NotDefaultModel, f.choose(null, .high, true));
+    f.running.levels.remove(.minimal);
     try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"api\":\"responses\"}}}");
     try t.expectError(error.UnsupportedEffort, f.choose(null, .minimal, false));
 }
@@ -435,9 +444,14 @@ fn checkChoice(source: Override, field: Setting) !void {
         .none => {},
     }
     try f.start();
+    if (source == .flag and std.mem.eql(u8, field.key, "context_budget")) {
+        // The flag goes with B, whose window is smaller.
+        for ([_]bool{ false, true }) |save| try t.expectError(error.InvalidConfig, f.choose("B", .low, save));
+        return t.expectEqualStrings("{\"model\":\"A\"}", try f.bytes(user));
+    }
     const session = (try f.choose("B", .low, false)).install.?;
     try t.expectEqual(.low, session.effort);
-    try t.expectEqual(200000, session.context_window);
+    try t.expectEqual(@as(u64, if (source == .flag and std.mem.eql(u8, field.key, "context_window")) 1000000 else 200000), session.context_window);
     try t.expectEqual(0, session.context_budget);
     const saved = try f.choose("B", .low, true);
     const effort = std.mem.eql(u8, field.key, "reasoning_effort");
@@ -475,18 +489,18 @@ test "selection launch trust: return to Project-only Messages over the original 
     const b = (try f.choose("B", .high, false)).install.?;
     const svc = f.selection.service();
     var req: Model.Choice = .{ .versions = (try svc.load(svc.ctx, f.a(), b, null, null)).versions, .model = "C", .effort = .low, .save = false };
-    try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
+    try t.expect((try svc.confirm(svc.ctx, f.a(), b, req)).no_key != null);
     req.model = "A";
     const back = try svc.confirm(svc.ctx, f.a(), b, req);
     try t.expectEqualStrings("A", back.install.?.model);
     const messages = try f.bytes(overlay);
     try f.write(overlay, "{\"version\":1,\"models\":{\"A\":{\"api\":\"responses\"}}}");
     req.versions = (try svc.load(svc.ctx, f.a(), b, null, null)).versions;
-    try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
+    try t.expect((try svc.confirm(svc.ctx, f.a(), b, req)).no_key != null);
     try f.write(overlay, messages);
     try f.write(user, "{\"model\":\"B\",\"base_url\":\"https://other.invalid\"}");
     req.versions = (try svc.load(svc.ctx, f.a(), b, null, null)).versions;
-    try t.expectError(error.RestartRequired, svc.confirm(svc.ctx, f.a(), b, req));
+    try t.expect((try svc.confirm(svc.ctx, f.a(), b, req)).no_key != null);
 }
 
 test "selection does not loosen ordinary Config save for invalid merged budgets" {
@@ -657,7 +671,7 @@ test "a typed model needs no catalog entry; an ID --model would refuse is refuse
     try f.start();
     const svc = f.selection.service();
     const current: rt.Selection = .{ .model = "one/A", .effort = .low };
-    for ([_]struct { Text, ?Text, u64 }{ .{ "bare/A", "bare", 700 }, .{ "bare/v/x", "bare", 0 }, .{ "one/new", null, 0 }, .{ "v/x", "", 0 } }) |c| {
+    for ([_]struct { Text, ?Text, u64 }{ .{ "bare/A", "bare", 700 }, .{ "bare/v/x", "bare", 0 }, .{ "one/new", "one", 0 }, .{ "v/x", "", 0 } }) |c| {
         const list = try svc.load(svc.ctx, f.a(), current, c[0], null);
         const row = for (list.rows) |r| {
             if (std.mem.eql(u8, r.model, c[0])) break r;
@@ -734,6 +748,147 @@ test "only the launch it proposes decides about a model on another gateway" {
             } else try t.expectError(error.InvalidConfig, f.choose("gw/B", .low, save));
             if (!save or !starts) try t.expectEqualStrings(original, try f.bytes(user));
         }
+    }
+}
+
+test "a model of another API restarts on the same gateway; a refusal writes nothing" {
+    const models =
+        \\{"version":1,"models":{"A":{},"A2":{},"B":{"api":"messages","efforts":["low","high"],"default_effort":"low","context_window":8000},"C":{"api":"chat_completions","profile":"glm"}}}
+    ;
+    for ([_]Text{ "A", "B" }, [_]Text{ "B", "A" }, [_]bool{ false, true }) |from, to, background| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.env.put("KEY", "fixture-key");
+        const original = try f.a().print("{{\"model\":\"{s}\",\"api_key_env\":\"KEY\"}}", .{from});
+        try f.write(user, original);
+        try f.write(catalog, models);
+        try f.start();
+        const svc = f.selection.service();
+        const running: rt.Selection = .{ .model = from, .effort = .low };
+        const Pick = struct {
+            fn go(s: Model.Service, a: std.mem.Allocator, now: rt.Selection, id: Text, effort: config.models.Effort, save: bool) !Model.Result {
+                return s.confirm(s.ctx, a, now, .{ .versions = (try s.load(s.ctx, a, now, null, null)).versions, .model = id, .effort = effort, .save = save });
+            }
+        };
+        for ((try svc.load(svc.ctx, f.a(), running, null, null)).rows) |r| {
+            try t.expect(r.disabled == null);
+            const same = std.meta.eql(r.model[0], from[0]);
+            try t.expectEqualDeep(if (same) null else @as(?Text, ""), r.gateway);
+            if (std.mem.eql(u8, r.model, to)) try t.expectEqual(background, r.background);
+        }
+        // What the new launch would refuse is refused here, before any write.
+        try t.expectError(error.UnsupportedEffort, Pick.go(svc, f.a(), running, "B", .max, false));
+        if (to[0] == 'B') for ([_]bool{ false, true }) |save| try t.expectError(error.UnsupportedEffort, Pick.go(svc, f.a(), running, "B", .max, save));
+        f.adapter.source.flags = &.{ "--context-window", "5000", "--context-budget", "9000" };
+        try t.expectError(error.InvalidConfig, Pick.go(svc, f.a(), running, to, .low, true));
+        f.adapter.source.flags = &.{};
+        _ = f.env.swapRemove("KEY");
+        for ([_]bool{ false, true }) |save| {
+            const missing = (try Pick.go(svc, f.a(), running, to, .low, save)).no_key.?;
+            try t.expectEqualStrings("KEY", missing.variable);
+        }
+        try f.env.put("KEY", "fixture-key");
+        try t.expectEqualStrings(to, (try Pick.go(svc, f.a(), running, to, .low, false)).install.?.model);
+        try t.expectEqualStrings(original, try f.bytes(user));
+        try t.expectEqualStrings(to, (try Pick.go(svc, f.a(), running, to, .low, true)).install.?.model);
+        try f.start();
+        try t.expectEqualStrings(to, f.launch.settings.model);
+        try t.expectEqual(background, f.launch.api == .responses);
+    }
+}
+
+test "the files of the next launch decide the API of a model; a changed connection restarts" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.env.put("KEY", "fixture-key");
+    try f.write(user, "{\"model\":\"A\",\"api_key_env\":\"KEY\"}");
+    try f.write(catalog, "{\"version\":1,\"models\":{\"A\":{},\"A2\":{},\"B\":{\"api\":\"messages\",\"efforts\":[\"low\"]}}}");
+    try f.start();
+    const svc = f.selection.service();
+    // Without its entry B is a Responses model, as `--model B` would start it.
+    try f.write(catalog, "{\"version\":1,\"models\":{\"A\":{},\"A2\":{}}}");
+    const typed = (try svc.load(svc.ctx, f.a(), live, "B", null)).rows[2];
+    try t.expectEqualStrings("B", typed.model);
+    try t.expect(typed.gateway == null and typed.disabled == null and typed.background and typed.levels.contains(.high));
+    try f.write(catalog, "{\"version\":1,\"models\":{\"A\":{},\"A2\":{},\"B\":{\"api\":\"messages\"}}}");
+    try f.write(user, "{\"model\":\"A\",\"api_key_env\":\"KEY\",\"extra_headers\":{\"X-Gateway\":\"changed\"}}");
+    const rows = (try f.load()).rows;
+    for (rows) |r| try t.expect(r.disabled == null and r.gateway != null);
+}
+
+test "a choice resolves as the next launch would, also for the running model and a removed entry" {
+    const messages = "{\"version\":1,\"models\":{\"A\":{\"api\":\"messages\"},\"B\":{\"api\":\"messages\",\"context_window\":8000}}}";
+    const original = "{\"model\":\"A\",\"api_key_env\":\"KEY\"}";
+    const glm = "{\"version\":1,\"models\":{\"A\":{\"api\":\"chat_completions\",\"profile\":\"glm\"}}}";
+    for ([_][3]Text{
+        .{ "{\"version\":1,\"models\":{\"A\":{}}}", messages, "A" },
+        .{ glm, messages, "A" },
+        .{ messages, "{\"version\":1,\"models\":{\"A\":{\"api\":\"messages\"}}}", "B" },
+    }, [_]bool{ false, false, true }) |c, background| {
+        const before, const after, const id = c;
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.write(user, original);
+        try f.write(catalog, before);
+        try f.start();
+        try f.write(catalog, after);
+        const svc = f.selection.service();
+        const row = (try svc.load(svc.ctx, f.a(), live, id, null)).rows[id[0] - 'A'];
+        try t.expectEqualStrings(id, row.model);
+        try t.expect(row.gateway != null and row.disabled == null and row.background == background);
+        for ([_]bool{ false, true }) |save| try t.expectEqualStrings("KEY", (try f.choose(id, .high, save)).no_key.?.variable);
+        try t.expect((try f.choose(null, .high, false)).install != null);
+        try t.expectEqualStrings(original, try f.bytes(user));
+        try f.env.put("KEY", "fixture-key");
+        try t.expectEqualStrings(id, (try f.choose(id, .high, true)).install.?.model);
+        try f.start();
+        try t.expectEqual(background, f.launch.api == .responses);
+    }
+}
+
+test "choosing the running model takes nothing from a removed entry; its effort does" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write(user, "{\"model\":\"A\"}");
+    try f.write(catalog, "{\"version\":1,\"models\":{\"A\":{\"efforts\":[\"low\"],\"default_effort\":\"low\",\"context_window\":8000,\"price\":{\"input\":1,\"output\":2}}}}");
+    try f.start();
+    const entry = f.launch.directory.get("A").?;
+    f.running = .{ .model = "A", .effort = .low, .levels = entry.allowedEfforts(), .price = entry.price, .context_window = 8000 };
+    try f.write(catalog, "{\"version\":1,\"models\":{}}");
+    try t.expectEqual(.low, (try f.load()).rows[0].effort.?);
+    try t.expectError(error.UnsupportedEffort, f.choose(null, .high, false));
+    try t.expectEqualDeep(f.running, (try f.choose(null, .low, false)).install.?);
+    const fresh = try config.resolve(f.a(), t.io, f.tmp.dir, &f.env, &.{ "--model", "A", "--effort", "high" }, .run);
+    try t.expectEqualDeep(rt.Selection{
+        .model = "A",
+        .effort = .high,
+        .context_window = fresh.settings.context_window,
+        .context_budget = fresh.settings.context_budget,
+    }, (try f.choose("A", .high, false)).install.?);
+}
+
+test "a choice takes the limits of its launch and names an unsupported transport" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const original = "{\"model\":\"A\",\"api_key_env\":\"KEY\"}";
+    try f.env.put("KEY", "fixture-key");
+    try f.write(user, original);
+    try f.write(catalog, "{\"version\":1,\"models\":{\"A\":{},\"A2\":{\"context_window\":7000},\"B\":{\"api\":\"messages\",\"context_window\":8000}}}");
+    f.adapter.source.flags = &.{ "--context-window", "32000", "--context-budget", "0.5", "--effort", "max" };
+    try f.start();
+    const rows = (try f.load()).rows;
+    try t.expect(rows[1].gateway == null and rows[2].gateway != null);
+    for (rows[1..]) |r| try t.expect(r.context_window == 32000 and r.context_budget == 16000 and r.effort == .max);
+    for ([_][]const Text{ &.{ "--transport", "ws" }, &.{"--store"} }) |flags| {
+        f.adapter.source.flags = flags;
+        try f.start();
+        for ([_]bool{ false, true }) |save| try t.expectError(error.UnsupportedTransport, f.choose("B", .high, save));
+        try t.expectEqualStrings(original, try f.bytes(user));
     }
 }
 
