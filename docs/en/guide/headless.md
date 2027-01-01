@@ -33,7 +33,7 @@ With `-p` or `--json-events`:
 | `--hard-limits` | Block the next request (exit `3`) or cancel on timeout (`124`) |
 | `--heartbeat DURATION` | Report a quiet turn, `1s` to `1h`; to the JSON stream, or stderr with `-p` |
 
-Limits are soft by default: the model is told with its next tool result and may continue, so a `*_limit` stop reason can also follow a completed turn. Even a hard limit cannot stop a request already sent; set a budget at the gateway for a strict cap. With a hard cost limit and a missing price, Hanu exits before sending anything (`CostUnenforceable`, exit `2`).
+Limits are soft by default: the model is told with its next tool result and may continue, so a `*_limit` stop reason can also follow a completed turn. Even a hard limit cannot stop a request already sent; set a budget at the gateway for a strict cap. With a hard cost limit and without a price that `--max-cost` needs, Hanu exits before sending anything (`CostUnenforceable`, exit `2`). If the cost becomes unknown later, it refuses the next request.
 
 A soft `--timeout` also stops retries. A retry wait ends at the limit, and no request is retried after it. A turn that would have retried then fails with the last provider error and `stop_reason` `timeout`, and Hanu exits `1` if it is the last turn. A failure that Hanu does not retry keeps its own reason. A request already sent may finish within the [provider deadlines](#provider-deadlines-and-billing).
 
