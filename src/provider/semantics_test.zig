@@ -79,6 +79,7 @@ test "Responses keeps an answer without usable usage, but a failed event is neve
     var zero: c.Stream = .{ .arena = ar.allocator() };
     const done = (try zero.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":2}}}")).completed;
     try t.expectEqual(2, done.usage.?.output_tokens);
+    try t.expectError(error.InvalidFinish, zero.feed("{\"type\":\"response.completed\"}"));
 }
 
 test "Responses charges cache writes once and never at the input rate" {

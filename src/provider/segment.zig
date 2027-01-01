@@ -34,11 +34,16 @@ pub const Policy = struct {
 
 pub fn protocolFailure(stage: []const u8, err: anyerror, event_type: ?[]const u8, secrets: common.Secrets) Failure {
     var buf: [common.Excerpt.limit]u8 = undefined;
+    const limit = switch (err) {
+        error.MessageTooLong => ": an event or SSE line is over 1 MiB",
+        error.StreamLimit => ": over 1 MiB per event, 16 MiB per response, 1,024 items or 128 nesting levels",
+        else => "",
+    };
     const text = if (event_type) |kind|
-        std.fmt.bufPrint(&buf, "{s} {s} (type={s})", .{ stage, @errorName(err), kind }) catch
-            std.fmt.bufPrint(&buf, "{s} {s}", .{ stage, @errorName(err) }) catch stage
+        std.fmt.bufPrint(&buf, "{s} {s}{s} (type={s})", .{ stage, @errorName(err), limit, kind }) catch
+            std.fmt.bufPrint(&buf, "{s} {s}{s}", .{ stage, @errorName(err), limit }) catch stage
     else
-        std.fmt.bufPrint(&buf, "{s} {s}", .{ stage, @errorName(err) }) catch stage;
+        std.fmt.bufPrint(&buf, "{s} {s}{s}", .{ stage, @errorName(err), limit }) catch stage;
     return .{ .kind = .protocol, .excerpt = .fromText(text, secrets) };
 }
 

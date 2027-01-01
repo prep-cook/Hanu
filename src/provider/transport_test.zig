@@ -413,7 +413,9 @@ test "transient socket errors classify as drop while protocol failures carry red
     }
     var buf: [256]u8 = undefined;
     try t.expectEqualStrings("protocol: handshake InvalidUpgrade", try seg.classify(error.InvalidUpgrade, true).describe(&buf, false));
-    try t.expectEqualStrings("protocol: transport MessageTooLong", try seg.classify(error.MessageTooLong, false).describe(&buf, false));
+    try t.expectEqualStrings("protocol: transport MessageTooLong: an event or SSE line is over 1 MiB", try seg.classify(error.MessageTooLong, false).describe(&buf, false));
+    const limited = seg.protocolFailure("chat_completions", error.StreamLimit, "response.reasoning_summary_text.delta", .{});
+    try t.expectEqualStrings("protocol: chat_completions StreamLimit: over 1 MiB per event, 16 MiB per response, 1,024 items or 128 nesting levels (type=response.reasoning_summary_text.delta)", try limited.describe(&buf, false));
     const redacted = seg.protocolFailure("responses", error.UnexpectedToken, Exchange.peekType("{\"type\":\"my-secret-key\"}"), .{ .key = "my-secret-key" });
     try t.expectEqualStrings("protocol: responses UnexpectedToken (type=[redacted])", try redacted.describe(&buf, false));
 }

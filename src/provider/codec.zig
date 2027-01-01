@@ -447,7 +447,7 @@ pub const Stream = struct {
     }
 
     pub fn feed(s: *Stream, raw: []const u8) !common.Update {
-        if (s.finished) return error.StreamLimit;
+        if (s.finished) return error.InvalidFinish;
         try common.countPayload(&s.bytes, raw.len);
         const p = try std.json.parseFromSliceLeaky(Packet, s.arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         if (!std.mem.startsWith(u8, p.type, "response.") and !eq(u8, p.type, "error")) return .ignored;
