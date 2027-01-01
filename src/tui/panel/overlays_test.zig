@@ -138,7 +138,7 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
                 const w = try testScreen(a, 60, @intCast(page + 4));
                 try panel.render(&ui, a, w, ui.palette());
                 switch (panel.*) {
-                    .progress => |*p| try t.expect(p.list.top <= (try Progress.lines(a, &ui, ui.now())).list.len),
+                    .progress => |*p| try t.expect(p.list.top <= (try Progress.lines(a, &ui, ui.now(), p.show_done)).list.len),
                     .model => |*p| try t.expect(p.form.picker.selected == 0),
                     .sessions => |*p| try t.expect(p.index.chosen() == null and p.list.top == 0),
                     .transcript => try t.expect(ui.ui.transcript.selection.port.top <= ui.ui.transcript.selection.port.total),

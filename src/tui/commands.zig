@@ -22,6 +22,34 @@ pub fn Commands(comptime App: type) type {
         const Worker = @import("worker.zig").Worker(App);
         const PanelIO = @import("panel_io.zig").PanelIO(App);
 
+        /// Both /pager and Progress resolve the complete ID under the view lock.
+        /// Move Progress only after opening succeeds, so a refusal loses nothing.
+        pub fn openTask(s: *App, task: m.task.Id, from_progress: bool) !bool {
+            const view = &s.view;
+            var path: [128]u8 = undefined;
+            const archive: ?[]const u8, const facts: m.task.Progress, const live: ?m.task.Id, const slot: ?u32 = if (task_view.settled(view, task)) |b|
+                .{ b.archive, b.bg.?, null, null }
+            else blk: {
+                const row = if (task_view.findTask(view, task)) |r| (if (r.state == .unknown) null else r) else null;
+                const progress = if (row) |r| (if (r.archive_pending) null else r.progress) else null;
+                if (progress) |p| break :blk .{ try Worker.livePath(&path, task, p), p, task, row.?.slot };
+                try view.showFeedback(if (row == null) view.words().no_task else view.words().no_archive_yet);
+                return false;
+            };
+            var next = overlays.backgroundPager(s.a, s.engine, view.lang, archive, facts, live) catch |err| {
+                try view.showError(err);
+                return false;
+            };
+            if (from_progress) {
+                next.pager.previous = s.visibleProgress().?.*;
+                if (view.progressPane()) view.closePane();
+            }
+            s.closeOverlay();
+            if (slot) |at| view.task_cursor = at;
+            s.overlay = next;
+            return true;
+        }
+
         // Caller holds view.mutex across selection, archive lookup and modal replacement.
         pub fn openLog(s: *App, mode: enum { smart, logs, pager }) !bool {
             const count = s.view.calls.items.len;
@@ -284,24 +312,17 @@ pub fn Commands(comptime App: type) type {
                 defer s.view.mutex.unlock(s.io);
                 try s.view.previewImage(path);
             } else if (localArg(line, "/pager")) |id| {
-                try s.view.mutex.lock(s.io);
-                defer s.view.mutex.unlock(s.io);
-                if (id.len == 0) {
-                    if (!try openLog(s, .pager)) return;
-                } else {
-                    const task = m.task.Id.parse(id) catch return s.view.notify(.pager_usage);
-                    // A settled result reads only its verified file; a live task its
-                    // own archive by full ID, never the slot's next occupant.
-                    var path: [128]u8 = undefined;
-                    const next = if (task_view.settled(&s.view, task)) |b|
-                        overlays.backgroundPager(s.a, s.engine, s.view.lang, b.archive, b.bg.?, null) catch |err| return s.view.noteError(err)
-                    else if (task_view.findTask(&s.view, task)) |row| blk: {
-                        const facts = row.progress orelse return s.view.note(s.view.words().no_archive_yet);
-                        break :blk overlays.backgroundPager(s.a, s.engine, s.view.lang, try Worker.livePath(&path, task, facts), facts, task) catch |err| return s.view.noteError(err);
-                    } else return s.view.note(s.view.words().no_task);
-                    s.closeOverlay();
-                    s.overlay = next;
+                {
+                    try s.view.mutex.lock(s.io);
+                    defer s.view.mutex.unlock(s.io);
+                    if (id.len == 0) {
+                        if (!try openLog(s, .pager)) return;
+                    } else {
+                        const task = m.task.Id.parse(id) catch return s.view.notify(.pager_usage);
+                        if (!try openTask(s, task, false)) return;
+                    }
                 }
+                try Worker.askWindow(s, .ask);
             } else if (std.mem.eql(u8, line, "/logs")) {
                 try s.view.mutex.lock(s.io);
                 defer s.view.mutex.unlock(s.io);
@@ -504,7 +525,7 @@ pub fn Commands(comptime App: type) type {
             var buf: [128]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buf);
             try out.print("{s}{s}", .{ w.active, modeName(w, active) });
-            if (set != active) try out.print("{s}{s}{s}{s}{s}{s}", .{ @import("ui.zig").glyph.sep, w.set[0], modeName(w, set), w.set[1], by, w.set[2] });
+            if (set != active) try out.print("{s}{s}{s}{s}{s}{s}", .{ kit.glyph.sep, w.set[0], modeName(w, set), w.set[1], by, w.set[2] });
             try s.note(out.buffered());
             s.editor.clear(s.a);
         }

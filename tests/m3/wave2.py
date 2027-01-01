@@ -24,8 +24,7 @@ def settle(term):
 def wait_ready(term, ids):
     # The foreground Guard holds these slots until the peer is released. Only
     # the owner can attest to ready (after reap, archive sync and notification).
-    start = len(term.raw)
-    needles = [(task + ' ready').encode() for task in ids]
+    patterns = [re.compile(rf'slot \d+  +{re.escape(task)}  +ready\b') for task in ids]
 
     def ready():
         # Each listing is a notice, committed (printed whole) once.
@@ -33,7 +32,8 @@ def wait_ready(term, ids):
         deadline = time.monotonic() + .1
         while time.monotonic() < deadline:
             term.pump(.02)
-            if all(term.raw.find(needle, start) >= 0 for needle in needles):
+            lines = term.screen.history()
+            if all(any(p.search(line) for line in lines) for p in patterns):
                 return True
         return False
 
@@ -94,7 +94,13 @@ def policy():
                 settle(term)
                 completed = [x for _, b in lab.wires for x in notices(b) if x.startswith('[background_result]')]
                 assert completed and not (project / 'BAD').exists()
-                term.until(0, [b'memory: '])
+                term.until(0, [b'Background('])
+                os.write(term.fd, b'\x0f')
+                wait(lambda: term.pump(.02) or ('Transcript' in '\n'.join(term.screen.lines())
+                                                and 'memory: ' in '\n'.join(term.screen.lines())), 'Ctrl+O memory diagnostics')
+                os.write(term.fd, b'\x0f')
+                wait(lambda: term.pump(.02) or (term.screen.primary is None
+                                                and 'Transcript' not in '\n'.join(term.screen.lines())), 'close Transcript')
                 if not cap:
                     assert 'fd_headroom' in completed[0], completed
                 print('PASS', label, results[-1]['output'][-300:], starts[0], completed[0], flush=True)
@@ -164,7 +170,7 @@ def tui_archive(term, task, cause, offset):
         return term.pump(.05) or next((line for line in term.screen.lines() if needle in line), None)
 
     def dock():
-        return term.pump(.05) or next((line for line in term.screen.lines() if line.startswith('▸ ' + task + ' ')), None)
+        return term.pump(.05) or next((line for line in term.screen.lines() if line.startswith('  ● ') and task in line), None)
 
     row = wait(dock, 'dock row')
     assert label in row and observed.search(row), term.screen.lines()
@@ -274,7 +280,7 @@ hanu task watch --timeout-s 120 -- 'touch BAD' > staged-id'''),
         assert len(lab.wires) == 2 and len(meta(sd)['pending_bg']) == 16
         release.set()
         wait(lambda: term.pump(.02) or meta(sd)['turn_count'] == 3, 'one automatic model request')
-        term.until(at, [b'saved'])
+        term.until(at, [b'Background('])
         meta_now, ctx, history = lab.snapshot(sd, 'results')
         results = [n['kind']['background_result'] for n in history if 'background_result' in n['kind']]
         assert [r['id'] for r in results] == ids and meta_now['auto_used'] == 1 and not meta_now['pending_bg'] and meta_now['cwd'] == str(project)

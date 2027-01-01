@@ -7,7 +7,7 @@ const counted = @import("turn_status.zig").counted;
 const A = mem.Allocator;
 
 const Str = []const u8;
-const Action = union(enum) { pr: usize, read: []const Str, search, commit, push, tests, other };
+const Action = union(enum) { pr: usize, read: []const Str, search, commit, push, tests, plan, watch, cancel, other };
 
 fn oneOf(word: Str, choices: []const Str) bool {
     for (choices) |choice| if (mem.eql(u8, word, choice)) return true;
@@ -19,22 +19,27 @@ const Words = struct {
     rest: Str,
     const separators = " \t";
 
-    fn next(w: *Words) Str {
+    fn next(w: *Words) ?Str {
         const s = mem.trimStart(u8, w.rest, separators);
         w.rest = s;
-        if (s.len == 0 or s[0] == '#') return "";
+        if (s.len == 0 or s[0] == '#') return null;
         if (s[0] == '\'' or s[0] == '"') {
-            const end = mem.findScalarPos(u8, s, 1, s[0]) orelse return "";
-            if (end == 1) return "";
-            if (end + 1 < s.len and mem.findScalar(u8, separators, s[end + 1]) == null) return "";
-            if (s[0] == '"' and mem.findAny(u8, s[1..end], "\\`$") != null) return "";
+            const end = mem.findScalarPos(u8, s, 1, s[0]) orelse return null;
+            if (end == 1) return null;
+            if (end + 1 < s.len and mem.findScalar(u8, separators, s[end + 1]) == null) return null;
+            if (s[0] == '"' and mem.findAny(u8, s[1..end], "\\`$") != null) return null;
             w.rest = s[end + 1 ..];
             return s[1..end];
         }
         const end = mem.findAny(u8, s, separators) orelse s.len;
-        if (mem.findAny(u8, s[0..end], "\r\n;|&<>\\`$*?[{~'\"()") != null) return "";
+        if (mem.findAny(u8, s[0..end], "\r\n;|&<>\\`$*?[{~'\"()") != null) return null;
         w.rest = s[end..];
         return s[0..end];
+    }
+
+    fn drain(w: *Words) bool {
+        while (w.next() != null) {}
+        return w.rest.len == 0;
     }
 };
 
@@ -44,7 +49,7 @@ fn readOption(verb: Str, flag: Str, words: *Words) bool {
     if (mem.eql(u8, verb, "less")) return mem.findNone(u8, flag[1..], "FINRSX") == null;
     if (!oneOf(verb, &.{ "head", "tail" })) return false;
     if (oneOf(flag, &.{ "-q", "-v", "-f", "-F" })) return true;
-    if (oneOf(flag, &.{ "-n", "-c", "--lines", "--bytes" })) return words.next().len != 0;
+    if (oneOf(flag, &.{ "-n", "-c", "--lines", "--bytes" })) return words.next() != null;
     const n = mem.cutPrefix(u8, flag, "--lines=") orelse mem.cutPrefix(u8, flag, "--bytes=") orelse
         mem.cutPrefix(u8, flag, "-n") orelse mem.cutPrefix(u8, flag, "-c") orelse flag[1..];
     return n.len > 0 and mem.findNone(u8, n, "+-0123456789") == null;
@@ -52,16 +57,14 @@ fn readOption(verb: Str, flag: Str, words: *Words) bool {
 
 fn readFiles(a: A, verb: Str, words: *Words) !Action {
     if (mem.eql(u8, verb, "sed")) {
-        if (!mem.eql(u8, words.next(), "-n")) return .other;
-        var script = words.next();
-        if (mem.eql(u8, script, "-e")) script = words.next();
-        if (script.len == 0 or script[0] == '-') return .other;
+        if (!mem.eql(u8, words.next() orelse return .other, "-n")) return .other;
+        var script = words.next() orelse return .other;
+        if (mem.eql(u8, script, "-e")) script = words.next() orelse return .other;
+        if (script[0] == '-') return .other;
     }
     var paths: std.ArrayList(Str) = .empty;
     var options = true;
-    while (true) {
-        const word = words.next();
-        if (word.len == 0) break;
+    while (words.next()) |word| {
         if (options and word[0] == '-') {
             if (mem.eql(u8, word, "--")) {
                 options = false;
@@ -70,8 +73,7 @@ fn readFiles(a: A, verb: Str, words: *Words) !Action {
         }
         try paths.append(a, word);
     }
-    if (paths.items.len == 0) return .other;
-    return .{ .read = paths.items };
+    return if (paths.items.len == 0) .other else .{ .read = paths.items };
 }
 
 fn prNumber(output: Str) ?usize {
@@ -92,35 +94,55 @@ fn prNumber(output: Str) ?usize {
     return null;
 }
 
+/// Only a single stdout redirection to the literal plan path. Parse the
+/// producer with the same conservative word grammar as every other action.
+fn writesPlan(cmd: Str) bool {
+    const at = mem.findScalarLast(u8, cmd, '>') orelse return false;
+    const target = mem.trimStart(u8, cmd[at + 1 ..], Words.separators);
+    if (!oneOf(target, &.{ "\"$HANU_TODO_FILE\"", "$HANU_TODO_FILE", "working/todo.md", "\"working/todo.md\"", "'working/todo.md'" })) return false;
+    const before = cmd[0 .. at - @intFromBool(at > 0 and cmd[at - 1] == '>')];
+    var words: Words = .{ .rest = before };
+    if (words.next() == null or !words.drain()) return false;
+    // A bare number touching '>' would redirect a different descriptor.
+    const last = if (mem.findLastAny(u8, before, Words.separators)) |i| before[i + 1 ..] else before;
+    return last.len == 0 or mem.findNone(u8, last, "0123456789") != null;
+}
+
 fn classify(a: A, cmd: Str, output: Str, ok: bool) !Action {
     var words = Words{ .rest = mem.trim(u8, cmd, " \t\r\n") };
+    if (ok and writesPlan(words.rest)) return .plan;
     const action = try simpleCommand(a, &words, output, ok);
     if (action == .other) return .other;
     // The exit status and output belong to the whole call, not its first command.
-    while (words.next().len != 0) {}
-    return if (words.rest.len == 0) action else .other;
+    return if (words.drain()) action else .other;
 }
 
 fn simpleCommand(a: A, words: *Words, output: Str, ok: bool) !Action {
-    const verb = words.next();
+    const verb = words.next() orelse return .other;
     if (oneOf(verb, &.{ "grep", "rg", "find", "ls" })) return .search;
     if (oneOf(verb, &.{ "cat", "head", "tail", "sed", "less" })) return readFiles(a, verb, words);
     if (mem.eql(u8, verb, "pytest")) return .tests;
-    const sub = words.next();
-    if (ok and mem.eql(u8, verb, "gh") and mem.eql(u8, sub, "pr") and mem.eql(u8, words.next(), "create")) {
+    const sub = words.next() orelse return .other;
+    if (ok and mem.eql(u8, verb, "hanu") and mem.eql(u8, sub, "task")) {
+        const op = words.next() orelse return .other;
+        const arg = words.next() orelse return .other;
+        if (oneOf(arg, &.{ "--help", "-h" })) return .other;
+        if (mem.eql(u8, op, "watch")) return .watch;
+        if (mem.eql(u8, op, "cancel") and mem.trim(u8, words.rest, Words.separators).len == 0) return .cancel;
+        return .other;
+    }
+    if (ok and mem.eql(u8, verb, "gh") and mem.eql(u8, sub, "pr") and mem.eql(u8, words.next() orelse return .other, "create")) {
         if (prNumber(output)) |n| return .{ .pr = n };
     }
     if (ok and mem.eql(u8, verb, "git") and oneOf(sub, &.{ "commit", "push" })) {
-        while (true) {
-            const arg = words.next();
-            if (arg.len == 0) break;
+        while (words.next()) |arg| {
             if (oneOf(arg, &.{ "--dry-run", "--help", "-h" }) or (mem.eql(u8, sub, "push") and mem.eql(u8, arg, "-n"))) return .other;
         }
         return if (mem.eql(u8, sub, "commit")) .commit else .push;
     }
     if (mem.eql(u8, sub, "test") and oneOf(verb, &.{ "zig", "go", "cargo", "make", "npm", "pnpm", "yarn", "bun", "deno" })) return .tests;
-    if (mem.eql(u8, verb, "zig") and mem.eql(u8, sub, "build") and mem.eql(u8, words.next(), "test")) return .tests;
-    if (oneOf(verb, &.{ "python", "python3" }) and mem.eql(u8, sub, "-m") and oneOf(words.next(), &.{ "pytest", "unittest" })) return .tests;
+    if (mem.eql(u8, verb, "zig") and mem.eql(u8, sub, "build") and mem.eql(u8, words.next() orelse return .other, "test")) return .tests;
+    if (oneOf(verb, &.{ "python", "python3" }) and mem.eql(u8, sub, "-m") and oneOf(words.next() orelse return .other, &.{ "pytest", "unittest" })) return .tests;
     return .other;
 }
 
@@ -153,6 +175,9 @@ pub fn summary(a: A, run: []const Block, text: Activity) !Str {
     var committed = false;
     var pushed = false;
     var tests = false;
+    var plan = false;
+    var started: usize = 0;
+    var cancelled: usize = 0;
     for (run) |*b| {
         if (b.dropped or b.kind != .bash or b.state == .queued) continue;
         switch (try classify(a, b.cmd, b.doc.text.items, b.state == .ok)) {
@@ -169,6 +194,9 @@ pub fn summary(a: A, run: []const Block, text: Activity) !Str {
             .commit => committed = true,
             .push => pushed = true,
             .tests => tests = true,
+            .plan => plan = true,
+            .watch => started += 1,
+            .cancel => cancelled += 1,
             .other => other += 1,
         }
     }
@@ -178,6 +206,9 @@ pub fn summary(a: A, run: []const Block, text: Activity) !Str {
     if (committed) try phrases.add(text.committed);
     if (pushed) try phrases.add(text.pushed);
     if (tests) try phrases.add(text.ran_tests);
+    if (plan) try phrases.add(text.updated_plan);
+    try phrases.count(started, text.started_one, text.started_many);
+    try phrases.count(cancelled, text.cancelled_one, text.cancelled_many);
     try phrases.count(other, text.ran_one, text.ran_many);
     return phrases.out.items;
 }
@@ -199,6 +230,10 @@ test "completed Bash group classifies simple commands, not chains or description
     const pr = "Created pull request:\nhttps://github.com/org/repo/pull/60\n";
     const Case = struct { commands: []const []const u8, want: []const u8, output: []const u8 = "", ok: bool = true, edited: usize = 0 };
     for ([_]Case{
+        .{ .commands = &.{ "printf '%s\\n' '- [>] build' > \"$HANU_TODO_FILE\"", "echo done >>working/todo.md" }, .want = "Updated plan" },
+        .{ .commands = &.{ "hanu task watch --timeout-s 30 -- 'make test'", "hanu task watch --timeout-s 5 -- 'echo one | cat'", "hanu task cancel bg-1-2-1" }, .want = "Started 2 background tasks, cancelled 1 background task" },
+        .{ .commands = &.{ "hanu task watch job | cat", "echo a && echo b > working/todo.md", "hanu task cancel bg-2-1-1; ls", "echo x 2>working/todo.md", "cat working/todo.md | tee working/todo.md", "hanu task watch $(cmd)", "echo x > '$HANU_TODO_FILE'" }, .want = "Ran 7 shell commands" },
+        .{ .commands = &.{ "echo x > working/todo.md", "hanu task cancel bg-1-2-1" }, .ok = false, .want = "Ran 2 shell commands" },
         .{ .commands = &.{"cat a b"}, .want = "Read 2 files" },
         .{ .commands = &.{"git push"}, .want = "Pushed" },
         .{ .commands = &.{"cat a\n"}, .want = "Read 1 file" },

@@ -275,20 +275,41 @@ pub fn busy(s: *const App) bool {
     return s.worker != null and !s.turn_ended.load(.acquire);
 }
 
-/// Move the snapshot, including its byte anchor and search, without reopening it.
-pub fn fitReader(s: *App, cols: u16) void {
+/// The two hosts move the same state. Neither a resize nor an intervening
+/// modal recreates the snapshot, page stack or pending confirmation.
+pub fn fitPane(s: *App, cols: u16) void {
     const ui = &s.view.ui;
     if (!ui.fullscreen) return;
     if (s.overlay) |*o| {
-        if (cols >= View.pane_min and o.* == .reader and !o.reader.transcript and o.reader.picture == null) {
-            ui.pane = .{ .file = o.reader };
-            s.overlay = null;
+        if (cols < View.pane_min) return;
+        switch (o.*) {
+            .reader => if (!o.reader.transcript and o.reader.picture == null) {
+                ui.pane = .{ .content = .{ .reader = o.reader } };
+            } else return,
+            .progress => ui.pane = .{ .content = .{ .progress = o.progress } },
+            else => return,
         }
+        s.overlay = null;
     } else if (cols < View.pane_min and ui.pane != null) {
         if (s.busy()) history.pin(&s.view, &ui.chat);
-        s.overlay = .{ .reader = ui.pane.?.file };
+        s.overlay = switch (ui.pane.?.content) {
+            .reader => |r| .{ .reader = r },
+            .progress => |p| .{ .progress = p },
+        };
         ui.pane = null;
-    }
+    } else return;
+    _ = s.opened.fetchAdd(1, .monotonic);
+}
+
+pub fn visibleProgress(s: *App) ?*@import("panel/progress.zig") {
+    if (s.overlay) |*o| return if (o.* == .progress) &o.progress else null;
+    return if (s.view.progressPane()) &s.view.ui.pane.?.content.progress else null;
+}
+
+fn closePane(s: *App) void {
+    s.view.closePane();
+    s.poll_wait = false;
+    _ = s.opened.fetchAdd(1, .monotonic);
 }
 
 pub fn picture(s: *App) ?*@import("picture.zig") {
@@ -317,7 +338,7 @@ pub fn closeOverlay(s: *App) void {
         o.deinit(s.a);
     }
     s.overlay = null;
-    s.view.task_cursor = 0;
+    s.view.task_cursor = if (!s.view.changes.close_pane and s.view.progressPane()) s.view.ui.pane.?.content.progress.cursor else 0;
 }
 
 /// Under view.mutex, in fullscreen chat.
@@ -470,6 +491,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (s.overlay == null) if (click) |entry| {
                     if (entry.target.control != .file) if (s.view.ui.pane) |*pane| {
                         pane.chat_focused = e.mouse.col < s.view.chatCols(s.terminal.screen.width);
+                        if (!pane.chat_focused and pane.content == .progress and !try pane.content.progress.resolve(&s.view, entry)) return;
                     };
                     switch (entry.target.control) {
                         .slash => s.view.ui.slash.selected = entry.target.arg,
@@ -484,7 +506,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 s.view.clearFeedback();
                 // Dismiss transient hints with the next input, without an idle timer.
                 s.view.clearHint();
-                if (s.overlay == null) s.view.ui.chat.selection.clear();
+                if (s.overlay == null and (!s.view.progressPane() or s.view.ui.pane.?.chat_focused)) s.view.ui.chat.selection.clear();
                 opening = s.opened.load(.monotonic);
                 if (click) |entry| if (entry.target.control == .file) break :blk null;
                 if (k.pasted and s.paste_overlay != null and s.paste_overlay.? != opening) return;
@@ -496,14 +518,22 @@ pub fn event(s: *App, e: framing.Event) !void {
                             pane.chat_focused = !pane.chat_focused;
                             return;
                         }
-                        if (!pane.chat_focused and (k.pasted or !k.k.matchesAny(&.{ 'c', 'o' }, .{ .ctrl = true }))) {
-                            const back = click != null and e.mouse.row == 0 and k.k.codepoint == v.Key.escape;
-                            if (!back and try pane.file.text.key(&s.view, null, true, k.k, k.pasted)) return;
-                            if (k.k.codepoint == v.Key.escape or k.k.matches('q', .{})) {
-                                s.view.closePane();
-                                _ = s.opened.fetchAdd(1, .monotonic);
+                        if (!k.pasted and k.k.matches('t', .{ .ctrl = true }) and pane.content == .progress) return s.closePane();
+                        if (!pane.chat_focused and (k.pasted or !k.k.matchesAny(&.{ 'c', 'o', 't', 'f', 'p' }, .{ .ctrl = true }))) {
+                            switch (pane.content) {
+                                .reader => |*file| {
+                                    const back = click != null and e.mouse.row == 0 and k.k.codepoint == v.Key.escape;
+                                    if (!back and try file.text.key(&s.view, null, true, k.k, k.pasted)) return;
+                                    if (k.k.codepoint == v.Key.escape or k.k.matches('q', .{})) s.closePane();
+                                    return;
+                                },
+                                .progress => |*p| {
+                                    const action = try overlays.progressKey(p, &s.view, k.k, k.pasted);
+                                    if (action == .close) return s.closePane();
+                                    if (action == .task_log) _ = try Commands.openTask(s, action.task_log, true);
+                                    break :blk action;
+                                },
                             }
-                            return;
                         }
                     }
                     if (command != null) break :blk null;
@@ -549,13 +579,23 @@ pub fn event(s: *App, e: framing.Event) !void {
                 };
                 const act: overlays.Action = if (click != null and click.?.cp == 0 and o.* == .settings)
                     overlays.Overlay.settingsAction(o.settings.pick(click.?, e.mouse.col))
+                else if (click != null and e.mouse.row == 0 and o.* == .pager and o.pager.previous != null and k.k.matches('b', .{}))
+                    .back_progress
                 else
                     o.key(&s.view, k.k, k.pasted) catch |err| close: {
                         try s.view.noteError(err);
                         break :close .close;
                     };
                 switch (act) {
-                    .none, .agents, .stats => {},
+                    .none, .agents, .stats, .cancel_task => {},
+                    .task_log => |id| _ = try Commands.openTask(s, id, true),
+                    .back_progress => {
+                        const prior = o.pager.previous.?;
+                        s.closeOverlay();
+                        s.overlay = .{ .progress = prior };
+                        s.view.task_cursor = prior.cursor;
+                        if (s.view.ui.fullscreen) s.fitPane(s.terminal.screen.width);
+                    },
                     // The overlay owns the text; keep a copy past the lock.
                     .catalog => |add| {
                         if (s.busy()) return;
@@ -606,6 +646,9 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (config_request) |req| PanelIO.configAction(s, opening, req);
                 if (action == .agents) PanelIO.readAgents(s, opening);
                 if (action == .stats) PanelIO.readStats(s, opening);
+                if (action == .cancel_task and click == null and !k.pasted and k.k.matchExact(v.Key.enter, .{}) and s.engine.opts.canTask()) {
+                    _ = Worker.ctl(s, .{ .bg = .{ .cancel = action.cancel_task } }) catch |err| return Worker.refusal(s, err);
+                }
                 if (action == .rewind) _ = try Worker.ctl(s, .{ .rewind = action.rewind });
                 if (picked) |act| try PanelIO.sessionAction(s, act);
                 if (feedback_request) |req| try PanelIO.feedbackAction(s, opening, req);
@@ -671,8 +714,11 @@ pub fn event(s: *App, e: framing.Event) !void {
                     // An observer may have replaced chat and even closed its panel again.
                     if (s.opened.load(.monotonic) != opening or s.overlay != null) return;
                     if (action == .thinking) {
+                        s.view.closePane();
                         s.closeOverlay();
                         s.overlay = overlays.progressView(&s.view);
+                        if (s.view.ui.fullscreen) s.fitPane(s.terminal.screen.width);
+                        if (s.busy() and s.overlay != null) history.pin(&s.view, &s.view.ui.chat);
                     } else if (s.view.ui.fullscreen and (action != .card or s.view.ui.pane == null)) {
                         if (action == .card) return toggleGroup(s, null);
                         try Frame.ensureTranscript(s);
@@ -737,6 +783,7 @@ pub fn draw(s: *App, frame: *std.heap.ArenaAllocator) !i32 {
     Opener.startCopy(s);
     if (s.picture()) |p| try p.prepare(s.a, w, size, s.view.tmux);
     s.view.previews.resize(size);
+    if (s.overlay == null and !s.view.progressPane()) @import("tasks_view.zig").refreshTails(&s.view, frame.allocator(), s.view.now());
     try Frame.paint(s, frame.allocator(), w, size.rows, size.cols, caret);
     if (!s.view.ready) {
         s.view.ready = true;
@@ -1225,9 +1272,9 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     // Startup lines sit under the header.
     app.view.notices = try prefs.take_log(logs.allocator());
     try taken.appendSlice(logs.allocator(), app.view.notices);
+    app.view.session_dir = dir;
     try projection.restore(&app.view, &engine);
     if (engine.session.environment_changed) _ = try app.view.block(.summary, @import("i18n.zig").of(prefs.language).environment_notice, false);
-    app.view.session_dir = dir;
     if (rt.inventory.readName(logs.allocator(), io, dir) catch null) |name| {
         if (rt.inventory.validName(name)) try app.view.session_name.appendSlice(gpa, name);
     }

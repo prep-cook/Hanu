@@ -27,7 +27,7 @@ const Mouse = @import("../decoder.zig").Mouse;
 
 /// `session` is what /resume asks of the app; its text lives as long as the overlay.
 /// `agents` and `stats` request a reader after the view lock is released.
-pub const Action = union(enum) { none, close, logs, pager, agents, stats, model: bool, catalog: bool, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action, feedback };
+pub const Action = union(enum) { none, close, logs, pager, task_log: m.task.Id, cancel_task: m.task.Id, back_progress, agents, stats, model: bool, catalog: bool, config: @import("config.zig").Action, rewind: m.NodeId, session: Sessions.Action, feedback };
 
 /// App lends the view under its mutex. Keep ordinals, never pointers into
 /// the growing transcript or copies of unselected logs.
@@ -105,7 +105,7 @@ pub const Overlay = union(enum) {
     pub fn scroll(o: *Overlay, ui: *View, by: i64) !void {
         switch (o.*) {
             .transcript => history.scroll(ui, &ui.ui.transcript, by),
-            .progress => |*p| p.list.scroll(by),
+            .progress => |*p| p.scroll(by),
             .sessions => |*p| p.scroll(by),
             .model => |*p| {
                 p.notice = .none;
@@ -185,7 +185,10 @@ pub const Overlay = union(enum) {
                 p.ledger.list.reveal = true;
             },
             .progress => |*p| return p.resolve(ui, e),
-            .pager, .command => if (e.cp == 'b' or e.cp == 'c') return o.focusedCall(ui) == id,
+            .pager, .command => {
+                if (o.* == .pager and o.pager.previous != null and e.cp == 'b') return true;
+                if (e.cp == 'b' or e.cp == 'c') return o.focusedCall(ui) == id;
+            },
             else => {},
         }
         return e.cp != 0;
@@ -205,7 +208,7 @@ pub const Overlay = union(enum) {
         const esc = k.codepoint == v.Key.escape;
         switch (o.*) {
             .transcript => return viewerKey(ui, k, pasted),
-            .progress => return progressKey(&o.progress, ui, k, pasted),
+            .progress => |*p| return progressKey(p, ui, k, pasted),
             .model => |*p| {
                 if (!pasted and p.form.mode == .model and p.form.visible and (k.matchExact('a', .{}) or (p.form.rows.len != 0 and k.matchExact('e', .{})))) return .{ .catalog = k.codepoint == 'a' };
                 const before = p.form;
@@ -251,6 +254,7 @@ pub const Overlay = union(enum) {
                 const arc = if (tag == .pager and p.archive != null) &p.archive.? else null;
                 const whole = tag != .pager or p.source == .call or (p.source.background.task == null and !p.source.background.facts.log_incomplete);
                 if (try p.text.key(ui, arc, whole, k, pasted)) return .none;
+                if (tag == .pager and p.previous != null and (esc or k.matches('b', .{}) or k.matches(v.Key.backspace, .{}))) return .back_progress;
                 if (esc and tag == .context) {
                     try o.contextOpen(ui.a, .list);
                     return .none;
@@ -306,14 +310,15 @@ pub const Overlay = union(enum) {
             .help => |*p| try p.text.render(ui, frame, win, pal, .{ .title = i18n.of(ui.lang).help_title, .marks = &p.marks }),
             .pager => |*p| {
                 const bg = p.source == .background;
-                const back = !bg and p.source.call.back != null;
+                const to_progress = p.previous != null;
                 try p.text.render(ui, frame, win, pal, .{
                     .title = if (bg) words.background_title else words.log_title,
                     .badge = if (p.archive != null) words.archive else if (bg) words.no_file else words.inline_badge,
                     .calls = o.canListCalls(ui),
                     .command = !bg and o.focusedCall(ui) != null,
                     .serial = o.focusedCall(ui) orelse 0,
-                    .back = back,
+                    .back = if (bg) to_progress else p.source.call.back != null,
+                    .to_progress = to_progress,
                 });
             },
         }
@@ -446,18 +451,14 @@ pub fn progressView(view: *View) Overlay {
     return .{ .progress = .{} };
 }
 
-/// The visible lines' IDs, for keys that select, open or follow one.
-fn progressKey(p: *Progress, view: *View, k: v.Key, pasted: bool) !Action {
+pub fn progressKey(p: *Progress, view: *View, k: v.Key, pasted: bool) !Action {
     if (pasted) return .none;
-    var ar = std.heap.ArenaAllocator.init(view.a);
-    defer ar.deinit();
-    const all = try Progress.lines(ar.allocator(), view, view.now());
-    const ids = try ar.allocator().alloc([]const u8, all.list.len);
-    for (all.list, ids) |line, *id| id.* = line.id;
-    defer view.task_cursor = p.cursor;
-    // Coalesce PgDn until the requested window arrives.
-    if (k.codepoint == v.Key.page_down and view.window_cursor != p.cursor) return .none;
-    return if (p.key(k, ids, view.window_next) == .close) .close else .none;
+    return switch (try p.key(view, k)) {
+        .none => .none,
+        .close => .close,
+        .pager => |id| .{ .task_log = id },
+        .cancel => |id| .{ .cancel_task = id },
+    };
 }
 
 fn viewerKey(view: *View, k: v.Key, pasted: bool) !Action {
@@ -499,6 +500,7 @@ fn viewerKey(view: *View, k: v.Key, pasted: bool) !Action {
 }
 
 const Pager = struct {
+    previous: ?Progress = null,
     text: TextViewer = .{},
     archive: ?Archive = null,
     source: union(enum) {

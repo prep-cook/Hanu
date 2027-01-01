@@ -182,6 +182,9 @@ def main():
         fx.records.mkdir()
         prerequisites()
         controlling_pty(tui)
+        # Run the shared, gateway-free case before starting any server threads.
+        from progress import pane_smoke
+        pane_smoke()
         fx.exe = headless
         os.environ['HANU_API_KEY'] = 'fixture-only'
         positive()
