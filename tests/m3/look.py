@@ -70,6 +70,12 @@ def startup():
             wait(lambda: term.pump(.02) or len(asked) == 2, 'both prompts')
             assert asked == ['first', 'second'], asked
             composer(term, '^❯ draft$')
+            # While an answer runs, Ctrl+C stops it instead of leaving.
+            def answered():
+                term.pump(.02)
+                text = '\n'.join(term.screen.lines())
+                return re.search(r'❯ second\n[^❯]*\bok\b', text) and 'Esc to interrupt' not in text
+            wait(answered, 'the second answer')
             leave(term)
         print('PASS look: startup order', flush=True)
     with patch.dict(os.environ, HANU_TUI=''), Lab('look-restart', reply):
