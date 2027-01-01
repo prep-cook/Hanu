@@ -285,7 +285,7 @@ pub fn Commands(comptime App: type) type {
                 const names = if (arg.len == 0) theme.listNames(s.io, s.config_dir) catch return s.note(s.view.words().list_themes) else null;
                 const name = if (names) |*list| list.next(s.view.ui.active.name.text()) else arg;
                 // Its palette needs the background first; the loop asks and installs it.
-                if (theme.background == null and std.mem.eql(u8, name, "auto")) s.follow = true else try s.chooseTheme(theme.load(s.a, s.io, s.config_dir, name) catch |err| switch (err) {
+                if (s.background == null and std.mem.eql(u8, name, "auto")) s.follow = true else try s.chooseTheme(theme.load(s.a, s.io, s.config_dir, name, s.background) catch |err| switch (err) {
                     error.InvalidTheme => return s.note(s.view.words().bad_theme),
                     else => return err,
                 });

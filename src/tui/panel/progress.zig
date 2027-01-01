@@ -86,8 +86,9 @@ fn elapsed(now: i64, start: i64) u64 {
     return @intCast(@max(0, now - start));
 }
 
-/// The main row stays first; the owner supplies live rows in slot order.
-pub fn lines(a: A, ui: *const View, now: i64, show_done: bool) !Lines {
+/// The main row stays first; the owner supplies live rows in slot order. The
+/// selected task keeps its row when it succeeds, until the selection moves.
+pub fn lines(p: *const Progress, a: A, ui: *const View, now: i64) !Lines {
     const words = &i18n.of(ui.lang).viewer;
     var list: std.ArrayList(Line) = .empty;
     var done: usize = 0;
@@ -137,7 +138,7 @@ pub fn lines(a: A, ui: *const View, now: i64, show_done: bool) !Lines {
         if (task_view.findTask(ui, id) != null) continue;
         if (b.state == .ok) {
             done += 1;
-            if (!show_done) continue;
+            if (!p.show_done and (p.follow or !std.meta.eql(p.current, id))) continue;
         }
         try list.append(a, try settledLine(a, ui, id, b));
     }
@@ -191,6 +192,8 @@ pub fn scroll(p: *Progress, by: i64) void {
 pub fn refreshTail(p: *Progress, ui: *View, now: i64) !void {
     const id = p.current orelse return;
     const task = task_view.findTask(ui, id) orelse return;
+    // Its row can outlast its result for a moment.
+    if (task_view.settled(ui, id) != null) return;
     if (task.state == .unknown or task.state == .staged or task.archive_pending) return;
     var ar = std.heap.ArenaAllocator.init(ui.a);
     defer ar.deinit();
@@ -204,7 +207,7 @@ pub fn resolve(p: *Progress, ui: *View, e: Hit.Entry) !bool {
     if (!digit and e.cp != 0 and e.cp != v.Key.enter and e.cp != 'o' and e.cp != 'p') return true;
     var ar = std.heap.ArenaAllocator.init(ui.a);
     defer ar.deinit();
-    const all = try lines(ar.allocator(), ui, ui.now(), p.show_done);
+    const all = try p.lines(ar.allocator(), ui, ui.now());
     for (all.list, 0..) |line, i| {
         if (!std.meta.eql(line.target(), e.target)) continue;
         if (digit) return e.cp - '1' == i;
@@ -232,7 +235,7 @@ pub fn key(p: *Progress, ui: *View, k: v.Key) !Action {
     if (k.matches('q', .{}) or k.matches('t', .{ .ctrl = true })) return .close;
     var ar = std.heap.ArenaAllocator.init(ui.a);
     defer ar.deinit();
-    const list = (try lines(ar.allocator(), ui, ui.now(), p.show_done)).list;
+    const list = (try p.lines(ar.allocator(), ui, ui.now())).list;
     const here = p.locate(list);
     const line = list[p.selected];
     defer ui.task_cursor = p.cursor;
@@ -401,7 +404,7 @@ pub fn render(p: *Progress, a: A, win: v.Window, ui: *View) !void {
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
     const now = ui.now();
-    return p.paint(a, win, ui, try lines(a, ui, now, p.show_done), now);
+    return p.paint(a, win, ui, try p.lines(a, ui, now), now);
 }
 
 pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64) !void {

@@ -403,8 +403,6 @@ test "Home and PgUp with an empty draft open the viewer; with a draft Home and E
 }
 
 test "theme completion, selection and cycling stay local even with a busy worker" {
-    theme.background = .dark;
-    defer theme.background = null;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -417,6 +415,7 @@ test "theme completion, selection and cycling stay local even with a busy worker
     }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
+    s.background = .dark;
     defer s.view.deinit();
     defer s.editor.deinit(s.a);
     const head = engine.session.meta.head;
@@ -464,13 +463,37 @@ test "theme completion, selection and cycling stay local even with a busy worker
     try t.expectEqual(0, s.view.blocks.items.len);
 }
 
+test "the background a terminal answers with stays with its App and reaches the settings" {
+    const t = std.testing;
+    const Config = @import("panel/config.zig");
+    const Seen = struct {
+        background: ?theme.Background = null,
+        fn apply(ctx: *const anyopaque, _: std.mem.Allocator, req: Config.Request) !Config.Result {
+            const seen: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            seen.background = req.background;
+            return error.Unexpected;
+        }
+    };
+    var seen: Seen = .{};
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    s.config = .{ .ctx = &seen, .apply = Seen.apply };
+    try s.event(.{ .background = true });
+    try t.expectEqual(.light, s.background.?);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    PanelIO.configAction(&s, s.opened.load(.monotonic), .{});
+    try t.expectEqual(.light, seen.background.?);
+    const other = testApp(undefined);
+    try t.expect(other.background == null);
+}
+
 test "user themes are discovered on demand, same-name reload is atomic and failed drafts survive" {
-    theme.background = .dark;
-    defer theme.background = null;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var s = testApp(undefined);
+    s.background = .dark;
     defer s.view.deinit();
     defer s.editor.deinit(s.a);
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", s.a);
@@ -890,6 +913,37 @@ test "during a turn the owner delivers the window Progress asked for, and a live
     try t.expectEqual(40, s.overlay.?.pager.source.background.facts.observed_bytes);
     try Worker.pollTasks(&s, now + 1000);
     try t.expectEqual(80, s.overlay.?.pager.source.background.facts.observed_bytes);
+}
+
+test "a report that closes a panel leaves the pane's task window to the TTY" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var engine = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", .{
+        .link = .{ .url = "http://fixture.invalid", .key = "" },
+        .session_id = "test",
+        .model = "m",
+    }, false, .{});
+    defer engine.deinit();
+    var s = testApp(&engine);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    const reports = [_]rt.Report{
+        .{ .inspect = .context },
+        .{ .reconciled = .{ .branch = "main", .head = engine.position().head, .action = .segment } },
+    };
+    for (reports) |report| {
+        s.closeOverlay();
+        s.view.ui.pane = .{ .content = .{ .progress = .{ .cursor = 100 } } };
+        s.overlay = .{ .logs = .init(0, null) };
+        s.view.task_cursor = 0;
+        try Worker.observe(&s, report);
+        // The pane is the TTY's: a worker reads none of it.
+        try t.expectEqual(0, s.view.task_cursor);
+        try s.view.syncUi();
+        try t.expectEqual(100, s.view.task_cursor);
+    }
 }
 
 test "during a turn Progress posts a page once, and retries a post the full queue refused at the deadline" {
@@ -1572,7 +1626,7 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
     const path = try m.task.archivePath(&buf, task_id);
     try tmp.dir.createDirPath(t.io, "artifacts/bg");
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = text });
-    try projection.update(&s.view, .{ .background_result = .{
+    try projection.update(&s.view, .{ .background_result = .{ .result = .{
         .id = task_id,
         .archive = path,
         .branch_ref = &m.BlobHash.of("main").hex(),
@@ -1583,7 +1637,7 @@ test "background pager shares copy and mouse selection but never binds a Bash ca
         .log_incomplete = false,
         .status = .exited,
         .exit_code = 0,
-    } });
+    } } });
     try Commands.submit(&s, " /pager\t" ++ task_id ++ " ");
     const o = &s.overlay.?;
     try t.expect(o.pager.source == .background and o.focusedCall(&s.view) == null);

@@ -307,12 +307,18 @@ pub fn Tasks(comptime Runtime: type) type {
                 }
                 changed = true;
                 r.budget = budget.configured(r.opts.context_window, r.opts.context_budget);
+                // A preview that cannot be copied out of its slot is left out.
+                const tails: [][]const u8 = a.alloc([]const u8, n) catch &.{};
+                for (tails, receipts[0..tails.len]) |*tail, entry| tail.* = a.dupe(u8, r.slots.get(entry.token.slot).?.tail) catch "";
                 for (receipts[0..n]) |entry| r.slots.release(entry.token.slot, false);
                 r.slots.compact();
-                refreshTasks(r);
                 const nodes = r.session.tree().nodes;
-                try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
-                for (nodes[nodes.len - n ..]) |node| try r.report(.{ .background_result = node.kind.background_result });
+                {
+                    // Results before rows, so that a view never finds a task in neither.
+                    defer refreshTasks(r);
+                    try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
+                    for (nodes[nodes.len - n ..], 0..) |node, i| try r.report(.{ .background_result = .{ .result = node.kind.background_result, .tail = if (i < tails.len) tails[i] else "" } });
+                }
                 try r.report(.{ .budget = r.budget });
                 try r.report(.{ .published = r.session.meta.head });
                 if (pause) |why| {

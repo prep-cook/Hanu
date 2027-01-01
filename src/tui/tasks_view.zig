@@ -239,7 +239,7 @@ pub fn refreshTails(s: *View, a: A, tick: i64) void {
         };
         if (t.id) |tid| if (std.meta.eql(tid, task.id) and tick - t.at < 1000) continue;
         t.* = .{ .id = task.id, .at = tick };
-        if (task.state != .running and task.state != .cancel_requested) continue;
+        if ((task.state != .running and task.state != .cancel_requested) or settled(s, task.id) != null) continue;
         var buf: [4096]u8 = undefined;
         lastLine(a, &t.line, readArchive(s, a, task.id, &buf)) catch continue;
     }
@@ -256,18 +256,13 @@ pub fn followTask(s: *View, a: A, id: m.task.Id, tick: i64) ![]const u8 {
     return f.raw.items;
 }
 
-/// Read only the verified saved prefix by full ID. Reject links and non-files;
-/// a FIFO must never block the view mutex.
+/// Read only a live task's saved prefix by full ID; a result brings its own
+/// tail. Reject links and non-files; a FIFO must never block the view mutex.
 fn readArchive(s: *const View, a: A, id: m.task.Id, buf: []u8) []const u8 {
+    const facts = (findTask(s, id) orelse return "").progress orelse return "";
+    if (!facts.hasArchive()) return "";
     var path: [128]u8 = undefined;
-    const name: []const u8, const saved: u64 = if (settled(s, id)) |b|
-        .{ b.archive orelse return "", b.bg.?.saved_bytes }
-    else blk: {
-        const facts = (findTask(s, id) orelse return "").progress orelse return "";
-        if (!facts.hasArchive()) return "";
-        break :blk .{ m.task.archivePath(&path, id.text(a) catch return "") catch return "", facts.saved_bytes };
-    };
-    return readPrefix(s, name, saved, buf);
+    return readPrefix(s, m.task.archivePath(&path, id.text(a) catch return "") catch return "", facts.saved_bytes, buf);
 }
 
 fn readPrefix(s: *const View, name: []const u8, saved: u64, buf: []u8) []const u8 {
@@ -280,16 +275,19 @@ fn readPrefix(s: *const View, name: []const u8, saved: u64, buf: []u8) []const u
     return buf[0 .. file.readPositionalAll(s.io, buf[0..n], extent - n) catch return ""];
 }
 
-/// A result owns a sanitized tail. Never look up the slot (it may already
-/// have been reused), read beyond the verified prefix or reopen during paint.
-pub fn hydrate(s: *View, b: *cells.Block) !void {
-    const facts = b.bg orelse return;
-    if (!facts.hasArchive()) return;
-    const path = b.archive orelse return;
+/// On restore only: the end of a result's own archive. Never look up the slot
+/// (it may already have been reused) or read beyond the verified prefix.
+pub fn resultTail(s: *const View, b: *const cells.Block, buf: []u8) []const u8 {
+    const facts = b.bg orelse return "";
+    if (!facts.hasArchive()) return "";
+    const path = b.archive orelse return "";
     var name: [128]u8 = undefined;
-    if (!mem.eql(u8, path, m.task.archivePath(&name, b.id) catch return)) return;
-    var buf: [4096]u8 = undefined;
-    const raw = readPrefix(s, path, facts.saved_bytes, &buf);
+    if (!mem.eql(u8, path, m.task.archivePath(&name, b.id) catch return "")) return "";
+    return readPrefix(s, path, facts.saved_bytes, buf);
+}
+
+/// A result owns a sanitized tail. Drop a preview that cannot be made.
+pub fn hydrate(s: *View, b: *cells.Block, raw: []const u8) void {
     if (raw.len == 0) return;
     var scratch = std.heap.ArenaAllocator.init(s.a);
     defer scratch.deinit();
@@ -298,16 +296,13 @@ pub fn hydrate(s: *View, b: *cells.Block) !void {
     var clean: Doc = .{};
     var input = mem.splitScalar(u8, raw, '\n');
     while (input.next()) |line| {
-        try clean.append(a, visibleLine(line));
-        try clean.append(a, "\n");
+        clean.append(a, visibleLine(line)) catch return;
+        clean.append(a, "\n") catch return;
     }
     var lines: [5][]const u8 = undefined;
-    const max: usize = if (b.state == .ok) 3 else 5;
-    for (lastRows(lines[0..max], clean.text.items)) |row| {
-        if (b.logical_lines != 0) try b.preview.append(s.a, '\n');
-        try b.preview.appendSlice(s.a, row);
-        b.logical_lines += 1;
-    }
+    const rows = lastRows(lines[0..if (b.state == .ok) 3 else 5], clean.text.items);
+    b.preview.appendSlice(s.a, mem.join(a, "\n", rows) catch return) catch return;
+    b.logical_lines = rows.len;
 }
 
 fn visibleLine(raw: []const u8) []const u8 {

@@ -137,8 +137,7 @@ fn paintPlan(d: Dock, s: *const View, a: A, w: v.Window, tick: i64) !void {
     if (compact) {
         const it = todo.items.items[todo.focus().?];
         x = kit.separator(pal, header, 0, x, .default);
-        x = pal.write(header, 0, x, kit.glyph.task, .{ .fg = pal.focus });
-        _ = pal.write(header, 0, x +| 1, try Doc.single(a, it.text), .{ .fg = pal.text, .bold = it.mark == .current });
+        kit.todoItem(pal, header, 0, x, it, try Doc.single(a, it.text), true);
     }
     for (d.items[0 .. d.plan - 1], 1..) |i, n| {
         const y: u16 = @intCast(n);

@@ -288,9 +288,9 @@ test "a background receipt is reported before its publication" {
     var received = false;
     var published: usize = 0;
     for (trace.events.items) |event| switch (event) {
-        .background_result => |result| {
+        .background_result => |settled| {
             try t.expectEqual(0, published);
-            try t.expectEqual(.exited, result.status);
+            try t.expectEqual(.exited, settled.result.status);
             received = true;
         },
         .published => |head| {

@@ -272,6 +272,8 @@ pub const Slot = struct {
     future: ?Io.Future(void) = null,
     adopted: ?*std.heap.ArenaAllocator = null,
     result: ?m.BackgroundResult = null,
+    /// The end of the verified archive, for the settlement preview. Empty when it could not be read.
+    tail: Text = "",
     start: ?task.Facts = null,
 
     fn prepare(s: *Slot, store: *Store, op: task.Op, shell: m.ShellSnapshot, cwd: Text) !void {
@@ -452,7 +454,14 @@ pub const Slot = struct {
         const pinned = f.stat(s.io) catch return s.unverified(.identity);
         if (named.inode != pinned.inode or pinned.nlink != 1 or pinned.permissions.toMode() & 0o7777 != 0o600) return s.unverified(.identity);
         if (pinned.size != archive.progress.saved_bytes) return s.unverified(.size);
+        // This worker has just synced and checked the file, so the read adds no new kind of wait.
+        s.tail = s.readTail(current, pinned.size) catch "";
         return s.path;
+    }
+
+    fn readTail(s: *Slot, file: Io.File, size: u64) !Text {
+        const buf = try s.mem.allocator().alloc(u8, @intCast(@min(size, 4096)));
+        return buf[0..try file.readPositionalAll(s.io, buf, size - buf.len)];
     }
 
     fn unverified(s: *Slot, reason: task.ArchiveError) ?Text {
@@ -470,7 +479,8 @@ test "S3 sync, replacement and size failures are not policy cuts" {
         var buf: [128]u8 = undefined;
         var vt = t.io.vtable.*;
         if (fault == .sync) vt.fileSync = Io.failingFileSync;
-        var slot: Slot = .{ .io = .{ .userdata = t.io.userdata, .vtable = &vt }, .path = try task.archivePath(&buf, id), .scratch = tmp.dir };
+        var slot: Slot = .{ .io = .{ .userdata = t.io.userdata, .vtable = &vt }, .path = try task.archivePath(&buf, id), .scratch = tmp.dir, .mem = .init(t.allocator) };
+        defer slot.mem.deinit();
         const file = try Store.createBackgroundArchive(t.io, tmp.dir, id);
         try file.writeStreamingAll(t.io, "abc");
         slot.bg.archive.progress = .{ .saved_bytes = 3, .observed_bytes = 3 };
@@ -487,6 +497,8 @@ test "S3 sync, replacement and size failures are not policy cuts" {
         try t.expectEqual(fault == .sync, path != null);
         try t.expect(progress.log_incomplete and progress.cut == null);
         try t.expectEqual(3, progress.saved_bytes);
+        // Only a verified file gives the preview.
+        try t.expectEqualStrings(if (fault == .sync) "abc" else "", slot.tail);
     }
 }
 

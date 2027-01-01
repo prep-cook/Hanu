@@ -154,8 +154,8 @@ pub fn Worker(comptime App: type) type {
                             if (b.typed == .unsent) break true;
                         } else false;
                         const serial = if (s.overlay) |*o| o.focusedCall(&s.view) else null;
-                        if (!keeps or !same) s.closeOverlay();
-                        // closeOverlay queues only the departing surface. A replacement
+                        if (!keeps or !same) s.dropOverlay();
+                        // dropOverlay queues only the departing surface. A replacement
                         // also queues a history reset; the TTY consumes both under this lock.
                         if (same) try projection.restoreState(&s.view, s.engine) else {
                             try projection.restore(&s.view, s.engine);

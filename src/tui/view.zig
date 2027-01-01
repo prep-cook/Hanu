@@ -145,7 +145,7 @@ stopping: std.AutoHashMapUnmanaged(m.task.Id, void) = .empty,
 
 // The owner publishes invalidations under mutex. Only the TTY consumes them;
 // an unpublished /resume preview has its own private View until handoff.
-changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close_pane: bool = false, close: ?cells.Surface = null } = .{},
+changes: struct { first: usize = std.math.maxInt(usize), reset: bool = false, close_pane: bool = false, close: ?cells.Surface = null, window: bool = false } = .{},
 ui: struct {
     /// Borrowed only while painting the real window.
     hits: ?*@import("hit.zig").Map = null,
@@ -211,6 +211,11 @@ pub fn progressPane(s: *const View) bool {
     return s.ui.pane != null and s.ui.pane.?.content == .progress;
 }
 
+/// The task window the Progress pane lists, else the first. TTY only.
+pub fn paneWindow(s: *const View) u32 {
+    return if (s.progressPane()) s.ui.pane.?.content.progress.cursor else 0;
+}
+
 /// Progress is beside the chat in this frame, so the chat drops the dock.
 pub fn progressShown(s: *const View) bool {
     return s.progressPane() and !s.ui.pane.?.covered;
@@ -244,7 +249,7 @@ pub fn deinit(s: *View) void {
 
 pub fn clearHistory(s: *View) void {
     UsageRow.clear(&s.usage_rows, s.a);
-    s.changes = .{ .reset = true };
+    s.changes = .{ .reset = true, .window = s.changes.window };
     for (s.blocks.items) |*b| {
         s.previews.retire(&b.doc.media_cache);
         b.free(s.a);
@@ -509,6 +514,7 @@ pub fn syncUi(s: *View) !void {
     const changes = s.changes;
     s.changes = .{};
     if (changes.close_pane) s.closePane();
+    if (changes.window) s.task_cursor = s.paneWindow();
     if (changes.reset) {
         s.ui.layout = null;
         s.ui.commit = .{};

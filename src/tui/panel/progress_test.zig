@@ -10,7 +10,6 @@ const Hit = @import("../hit.zig");
 const A = std.mem.Allocator;
 const mem = std.mem;
 const Progress = @import("progress.zig");
-const lines = Progress.lines;
 
 fn testWindow(a: A, cols: u16, rows: u16) !v.Window {
     const screen = try a.create(v.Screen);
@@ -53,7 +52,7 @@ fn press(p: *Progress, ui: *View, keys: []const u21) !Progress.Action {
 
 fn paintAt(p: *Progress, a: A, w: v.Window, ui: *View, now: i64) ![]const []const u8 {
     ui.palette().canvas(w);
-    try p.paint(a, w, ui, try lines(a, ui, now, p.show_done), now);
+    try p.paint(a, w, ui, try p.lines(a, ui, now), now);
     return screenRows(a, w);
 }
 
@@ -84,7 +83,7 @@ fn testView(a: A) !View {
     try ui.todo.update(ui.a, "- [>] read the old exporter\n- [ ] write exporter tests\n- [ ] implement\n", 0);
     try ui.todo.update(ui.a, "- [x] read the old exporter\n- [>] write exporter tests\n- [ ] implement\n", 50_000);
     // Finished tasks: one failed, two fine.
-    for ([_]struct { []const u8, ?u8 }{ .{ "bg-3-1-1", 0 }, .{ "bg-3-1-2", 1 }, .{ "bg-3-1-3", 0 } }) |r| try projection.update(&ui, .{ .background_result = .{
+    for ([_]struct { []const u8, ?u8 }{ .{ "bg-3-1-1", 0 }, .{ "bg-3-1-2", 1 }, .{ "bg-3-1-3", 0 } }) |r| try projection.update(&ui, .{ .background_result = .{ .result = .{
         .id = r[0],
         .origin_head = @fromBackingInt(@intCast(1)),
         .branch_ref = "",
@@ -95,7 +94,7 @@ fn testView(a: A) !View {
         .saved_bytes = 0,
         .archive = null,
         .log_incomplete = false,
-    } });
+    } } });
     return ui;
 }
 
@@ -106,7 +105,7 @@ test "Progress separates main from stable priority groups and folds only success
     const a = ar.allocator();
     var ui = try testView(a);
     var p: Progress = .{};
-    const all = try lines(a, &ui, 110_000, false);
+    const all = try p.lines(a, &ui, 110_000);
     const want = [_][]const u8{ "main", "bg-4-1-3", "bg-4-1-2", "bg-4-1-1", "bg-4-1-4", "bg-3-1-2" };
     try t.expectEqual(want.len, all.list.len);
     for (all.list, want) |line, id| try t.expectEqualStrings(id, line.id);
@@ -142,7 +141,7 @@ test "Progress separates main from stable priority groups and folds only success
     try t.expect(mem.startsWith(u8, rows[21], "  Enter todos · o follow") and mem.endsWith(u8, rows[21], " Esc/q close"));
     _ = try press(&p, &ui, &.{'d'});
     try t.expect(p.show_done);
-    const expanded = try lines(a, &ui, 110_000, p.show_done);
+    const expanded = try p.lines(a, &ui, 110_000);
     try t.expectEqual(8, expanded.list.len);
     for ([_][]const u8{ "bg-3-1-1", "bg-3-1-3" }, expanded.list[6..8]) |id, line| try t.expectEqualStrings(id, line.id);
     _ = try press(&p, &ui, &.{'7'});
@@ -150,6 +149,49 @@ test "Progress separates main from stable priority groups and folds only success
     for ([_]u21{ v.Key.enter, 'p' }) |code| try t.expectEqualDeep(id, (try press(&p, &ui, &.{code})).pager);
     _ = try press(&p, &ui, &.{'d'});
     try t.expect(!p.show_done);
+}
+
+test "a selected task that succeeds keeps the selection and shows its result until the selection moves" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui = try testView(a);
+    var p: Progress = .{};
+    const w = try testWindow(a, 100, 24);
+    _ = try paintAt(&p, a, w, &ui, 110_000);
+    _ = try press(&p, &ui, &.{'3'});
+    const id = try m.task.Id.parse("bg-4-1-2");
+    try t.expectEqualDeep(id, p.current.?);
+    const tasks = testTasks();
+    var left: [3]rt.TaskView = undefined;
+    var n: usize = 0;
+    for (tasks) |task| if (!std.meta.eql(task.id, id)) {
+        left[n] = task;
+        n += 1;
+    };
+    try projection.update(&ui, .{ .background_result = .{ .tail = "all green\n", .result = .{
+        .id = "bg-4-1-2",
+        .origin_head = @fromBackingInt(@intCast(1)),
+        .branch_ref = "",
+        .status = .exited,
+        .exit_code = 0,
+        .duration_ms = 9000,
+        .observed_bytes = 10,
+        .saved_bytes = 10,
+        .archive = null,
+        .log_incomplete = false,
+    } } });
+    try task_view.setTasks(&ui, .{ .rows = &left, .total = 3, .unknown = 1, .version = 9 });
+    for (0..2) |_| {
+        const rows = try paintAt(&p, a, w, &ui, 120_000);
+        try t.expectEqualDeep(id, p.current.?);
+        try t.expect(hasText(rows, "Output  bg-4-1-2") and hasText(rows, "all green") and hasText(rows, "3 done"));
+    }
+    try t.expectEqualDeep(id, (try press(&p, &ui, &.{'p'})).pager);
+    _ = try press(&p, &ui, &.{v.Key.up});
+    const moved = try paintAt(&p, a, w, &ui, 120_000);
+    try t.expect(!std.meta.eql(p.current, id) and !hasText(moved, "bg-4-1-2"));
 }
 
 test "Progress expands the plan by default, soft wraps child text and preserves the manual fold" {
@@ -214,6 +256,49 @@ test "progress follow paints a task archive's last rows, a carriage return redra
     try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
     for ([_][]const u8{ kit.glyph.elbow ++ "  line 38", "line 39", "Compiling 9/9" }, rows[3..6]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
     try t.expectEqualStrings(try a.print("saved {d}/{d} B", .{ log.items.len, log.items.len }), mem.trim(u8, rows[6], " "));
+}
+
+test "a poll between a result and the removal of its row never opens the settled archive" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ui = try testView(a);
+    ui.session_dir = tmp.dir;
+    const id = try m.task.Id.parse("bg-4-1-2");
+    var path: [128]u8 = undefined;
+    const name = try m.task.archivePath(&path, "bg-4-1-2");
+    try tmp.dir.createDirPath(t.io, std.fs.path.dirname(name).?);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "from the file\n" });
+    var tasks = testTasks();
+    for (&tasks) |*task| if (std.meta.eql(task.id, id)) {
+        task.progress = .{ .observed_bytes = 14, .saved_bytes = 14 };
+    };
+    try task_view.setTasks(&ui, .{ .rows = &tasks, .total = 4, .unknown = 1 });
+    var p: Progress = .{ .current = id };
+    for ([_]bool{ false, true }) |done| {
+        if (done) try projection.update(&ui, .{ .background_result = .{ .tail = "from the report\n", .result = .{
+            .id = "bg-4-1-2",
+            .origin_head = @fromBackingInt(@intCast(1)),
+            .branch_ref = "",
+            .status = .exited,
+            .exit_code = 0,
+            .duration_ms = 9,
+            .observed_bytes = 14,
+            .saved_bytes = 14,
+            .archive = name,
+            .log_incomplete = false,
+        } } });
+        try t.expect(task_view.findTask(&ui, id) != null);
+        ui.ui.followed.id = null;
+        ui.ui.tails = @splat(.{});
+        try p.refreshTail(&ui, 110_000);
+        task_view.refreshTails(&ui, a, 110_000);
+        try t.expectEqual(done, ui.ui.followed.id == null);
+        try t.expectEqualStrings(if (done) "" else "from the file", task_view.taskTail(&ui, id));
+    }
 }
 
 test "progress scrolls an expanded plan longer than the window to its last item" {
@@ -306,7 +391,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     const back = (try paintAt(&p, a, w, &ui, 1000))[23];
     try t.expect(mem.find(u8, back, "PgUp back 100") != null and theme.width(back) == w.width - kit.margin);
     // Main anchors each page, even while idle.
-    try t.expectEqualStrings(try rows[100].id.text(a), (try lines(a, &ui, 1000, false)).list[1].id);
+    try t.expectEqualStrings(try rows[100].id.text(a), (try p.lines(a, &ui, 1000)).list[1].id);
     try t.expectEqual(null, p.current);
     for (0..20) |_| _ = try press(&p, &ui, &.{v.Key.down});
     const selected = rows[119].id;
@@ -321,7 +406,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     try task_view.setTasks(&ui, .{ .cursor = 100, .rows = &window, .total = 149, .version = 2 });
     _ = try paintAt(&p, a, w, &ui, 1000);
     try t.expectEqualDeep(selected, p.current.?);
-    try t.expectEqualStrings(name, (try lines(a, &ui, 1000, false)).list[p.selected].id);
+    try t.expectEqualStrings(name, (try p.lines(a, &ui, 1000)).list[p.selected].id);
     // Follow it; its slot settles and a new task takes the slot: the
     // follow view stays on the settled ID with its own facts.
     _ = try press(&p, &ui, &.{'o'});
@@ -329,7 +414,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     window[18].id = .{ .epoch = 5, .call = 9, .op = 1 };
     window[18].progress = .{};
     try task_view.setTasks(&ui, .{ .cursor = 100, .rows = &window, .total = 149, .version = 3 });
-    try projection.update(&ui, .{ .background_result = .{
+    try projection.update(&ui, .{ .background_result = .{ .result = .{
         .id = name,
         .origin_head = @fromBackingInt(@intCast(1)),
         .branch_ref = "",
@@ -342,7 +427,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
         .cut_offset = 119,
         .archive = null,
         .log_incomplete = true,
-    } });
+    } } });
     const shot = try paintAt(&p, a, w, &ui, 1000);
     try t.expect(mem.startsWith(u8, shot[0], try a.print("  {s}  make", .{name})));
     try t.expect(hasText(shot, "saved 119/8000 B · cut archive_total at byte 119 (incomplete)"));

@@ -119,6 +119,8 @@ pub const Request = struct {
     preview: Text = "",
     connection: Connection.Update = .{},
     picker: ?struct { add: bool, id: Text, prefix: Text = "" } = null,
+    /// The terminal's, for the palette `auto` gives.
+    background: ?theme.Background = null,
 };
 pub const Result = struct {
     rows: []const Row,

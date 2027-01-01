@@ -187,7 +187,7 @@ pub fn start(v: *HeadlessHost, engine: *rt, version: []const u8, resumed: bool, 
         try v.line(a, try a.print("[session {s}] branch={s} head=#{d}", .{ engine.opts.session_id, meta.branch, @backingInt(meta.head) }));
         if (effects.intents.len != 0) try v.line(a, try m.feedback.pendingEffects(a, effects.intents));
         for (effects.missing) |p| try v.line(a, try m.feedback.unknownBackground(a, p.id));
-        for (recent) |result| try v.plain(a, .{ .background_result = result });
+        for (recent) |result| try v.plain(a, .{ .background_result = .{ .result = result } });
         for (restored) |edit| {
             try v.err.print("[restored #{d}] ", .{@backingInt(edit.node)});
             try v.plain(a, .{ .context_edited = edit.summary });
@@ -261,7 +261,7 @@ fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
             try v.err.print("{s}\n", .{text});
             return v.heartbeat.wrote(v.io);
         },
-        .background_result => |result| try m.feedback.background(a, result),
+        .background_result => |settled| try m.feedback.background(a, settled.result),
         .effects_unknown => |lost| try m.feedback.unknownBackground(a, lost.bg_id),
         .turn_incomplete => |turn| {
             v.call.clearRetainingCapacity();

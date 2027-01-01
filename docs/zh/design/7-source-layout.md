@@ -15,7 +15,7 @@
 
 `src/app/` 内部按职责拆分：
 
-- `settings.zig` 用启动目录、环境变量和命令行参数处理配置页请求。它不向 TUI 传递已保存的敏感值，离线校验列表和映射的修改，与 CLI 共用配置写入逻辑。`selection.zig` 生成模型选项，在保存或应用前重新核验。只有启用 TUI 时才加载 `settings_test.zig` 和 `selection_test.zig`。
+- `settings.zig` 用启动目录、环境变量和命令行参数处理配置页请求。它不向 TUI 传递已保存的敏感值，离线校验列表和映射的修改，与 CLI 共用配置写入逻辑。`selection.zig` 生成模型选项，在保存或应用前重新核验。只有启用 TUI 时才加载 `settings_test.zig`、`selection_test.zig` 和 `setup_test.zig`。三者共用仅供测试的 `sync_fault.zig`，它让目录同步失败。
 - `connection.zig` 通过 `Context` 借用启动目录、环境变量、命令行参数和 I/O。它核对配置页的模型目录和凭据绑定，准备写入，并报告已替换的文件。
 - `launch_model.zig` 为启动和运行时的模型选择提供服务商显示名称和启动计价规则，不依赖前端。`output_test.zig` 在两种构建中测试 CLI 输出。
 - `setup.zig` 判断启动时是否打开设置向导，填入初始选项，请求模型列表，核对下次启动的配置，并通过 `settings.zig` 保存。

@@ -66,6 +66,7 @@ pub const Draft = struct {
     /// Null when unchanged.
     theme: ?Text = null,
     symbols: ?m.Symbols = null,
+    background: ?theme.Background = null,
 };
 
 pub const Model = struct { id: Text, max_tokens: ?u64 = null };
@@ -127,7 +128,8 @@ pub const Options = struct {
 };
 
 /// Saved, or left without saving, with this exit code.
-pub const Outcome = union(enum) { saved, quit: u8 };
+/// A save hands over the background, if the terminal answered, for the first session.
+pub const Outcome = union(enum) { saved: ?theme.Background, quit: u8 };
 
 const Ask = enum { http, replace };
 const looks = [_]Text{ "auto", "main", "dawn" };
@@ -138,6 +140,8 @@ opts: Options,
 hooks: Hooks,
 words: *const i18n.Strings.Setup,
 active: theme.Active,
+/// The terminal's background, which `auto` follows.
+background: ?theme.Background = null,
 /// Null keeps a theme outside the three.
 look: ?usize,
 /// What `symbols` resolved to at the start, and what is shown.
@@ -193,7 +197,6 @@ pub const unanswered = App.unanswered;
 pub fn run(gpa: A, io: Io, env: *std.process.Environ.Map, opts: Options, hooks: Hooks) !Outcome {
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
-    if (symbols.console(env)) theme.background = .console;
     const signals = term.Signals.arm(fds[1]);
     defer signals.disarm();
     var buffer: [16384]u8 = undefined;
@@ -204,6 +207,10 @@ pub fn run(gpa: A, io: Io, env: *std.process.Environ.Map, opts: Options, hooks: 
     const wiping = Hidden.wiping(&gpa);
     var s = try init(gpa, wiping, io, opts, hooks, symbols.resolve(env, opts.symbols));
     defer s.deinit();
+    if (symbols.console(env)) {
+        s.background = .console;
+        try s.recolour();
+    }
     s.tty = &tty;
     s.terminal = &vx;
     s.wake_fds = fds;
@@ -215,7 +222,7 @@ pub fn run(gpa: A, io: Io, env: *std.process.Environ.Map, opts: Options, hooks: 
     }
     try enter(&s, tty.writer());
     try vx.setBracketedPaste(tty.writer(), true);
-    if (theme.background == null) {
+    if (s.background == null) {
         s.asked = s.now();
         s.decoder.cpr_pending = 1;
         try tty.writer().writeAll(v.ctlseqs.osc11_query ++ v.ctlseqs.cursor_position_request);
@@ -225,14 +232,14 @@ pub fn run(gpa: A, io: Io, env: *std.process.Environ.Map, opts: Options, hooks: 
 }
 
 pub fn init(gpa: A, wiping: A, io: Io, opts: Options, hooks: Hooks, set: symbols.Set) !Setup {
-    const own: ?theme.Active = theme.load(gpa, io, opts.config_dir, opts.theme) catch |err| if (err == error.InvalidTheme) null else return err;
+    const own: ?theme.Active = theme.load(gpa, io, opts.config_dir, opts.theme, null) catch |err| if (err == error.InvalidTheme) null else return err;
     return .{
         .a = gpa,
         .io = io,
         .opts = opts,
         .hooks = hooks,
         .words = &i18n.of(opts.language).setup,
-        .active = own orelse try theme.load(gpa, io, null, looks[0]),
+        .active = own orelse try theme.load(gpa, io, null, looks[0], null),
         .look = for (looks, 0..) |name, i| {
             if (eql(u8, name, opts.theme)) break i;
         } else if (own == null) 0 else null,
@@ -272,13 +279,18 @@ fn now(s: *Setup) i64 {
     return Io.Clock.awake.now(s.io).toMilliseconds();
 }
 
-fn loop(s: *Setup) !Outcome {
+pub fn loop(s: *Setup) !Outcome {
     var frame = std.heap.ArenaAllocator.init(s.a);
     defer frame.deinit();
     while (true) {
         if (Terminal.signaled(s)) return .{ .quit = 128 + term.Signals.last.load(.acquire) };
         if (s.hung_up) return .{ .quit = 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.HUP))) };
-        if (s.outcome) |outcome| return outcome;
+        if (s.outcome) |outcome| {
+            if (outcome != .saved) return outcome;
+            // The wait of `handBack`, before the background is handed over.
+            Terminal.takeReply(s);
+            return .{ .saved = s.background };
+        }
         if (!s.held and Terminal.foreground(s)) {
             try Terminal.take(s, enter);
             s.terminal.queueRefresh();
@@ -341,8 +353,8 @@ fn pause(s: *Setup) void {
 }
 
 pub fn event(s: *Setup, e: framing.Event) !void {
-    // Input read together with the last Enter belongs to no one.
-    if (s.outcome != null) return;
+    // Input read together with the last Enter belongs to no one. A reply is Hanu's.
+    if (s.outcome != null and e != .background) return;
     s.repaint = true;
     switch (e) {
         .key => |k| try s.press(k.k, k.pasted),
@@ -355,21 +367,21 @@ pub fn event(s: *Setup, e: framing.Event) !void {
         // Terminals answer in order: one that skipped the colour has none to give.
         .cursor_position => if (s.asked != null) try s.answer(.dark),
         .background => |light| {
-            theme.background = null;
+            s.background = null;
             try s.answer(if (light) .light else .dark);
         },
         else => {},
     }
 }
 
-fn answer(s: *Setup, background: @typeInfo(@TypeOf(theme.background)).optional.child) !void {
+fn answer(s: *Setup, background: theme.Background) !void {
     s.asked = null;
-    theme.background = theme.background orelse background;
+    s.background = s.background orelse background;
     try s.recolour();
 }
 
 fn recolour(s: *Setup) !void {
-    s.active = theme.load(s.a, s.io, s.opts.config_dir, if (s.look) |i| looks[i] else s.opts.theme) catch |err| if (err == error.InvalidTheme) theme.plain() else return err;
+    s.active = theme.load(s.a, s.io, s.opts.config_dir, if (s.look) |i| looks[i] else s.opts.theme, s.background) catch |err| if (err == error.InvalidTheme) theme.plain(s.background) else return err;
 }
 
 fn press(s: *Setup, k: Key, pasted: bool) !void {
@@ -575,6 +587,7 @@ fn choices(s: *const Setup) Draft {
         .url = s.url.text(),
         .key = .saved,
         .confirmed = s.agreed.contains(.http),
+        .background = s.background,
         .theme = if (s.look) |i| if (eql(u8, looks[i], s.opts.theme)) null else looks[i] else null,
         .symbols = if (s.set == s.offered) null else switch (s.set) {
             inline else => |set| @field(m.Symbols, @tagName(set)),
@@ -637,7 +650,7 @@ fn save(s: *Setup) !void {
     if (draft.model.len == 0) return s.fail(.bad_model);
     const to = s.hooks.destination(s.hooks.ctx, a, s.service, s.url.text()) orelse return s.fail(.bad_url);
     draft.key = s.source(to) orelse return s.fail(.no_key);
-    if (s.hooks.save(s.hooks.ctx, s.memory.allocator(), &draft)) |t| s.trouble = t else s.outcome = .saved;
+    if (s.hooks.save(s.hooks.ctx, s.memory.allocator(), &draft)) |t| s.trouble = t else s.outcome = .{ .saved = s.background };
 }
 
 fn matches(s: *const Setup, a: A) ![]const Model {
@@ -872,7 +885,7 @@ fn drawLook(s: *const Setup, p: *Page, preview: bool) !void {
     _ = p.write(2, words.look, pal.text);
     p.y += 1;
     p.gap();
-    for (words.looks, 0..) |name, i| p.row(s.look == i, name, 14, if (i == 0) words.follows[@intFromBool(theme.background == .light)] else "");
+    for (words.looks, 0..) |name, i| p.row(s.look == i, name, 14, if (i == 0) words.follows[@intFromBool(s.background == .light)] else "");
     p.gap();
     _ = p.write(4, words.symbols, pal.text);
     var x = p.write(14, kit.glyph.previous ++ " ", pal.muted);

@@ -1132,7 +1132,8 @@ def check_suspend():
             os.write(term.fd, b'stty tostop\r')
             term.until(at, [term.prompt])
             at = len(term.raw)
-            os.write(term.fd, b'kill -TERM %1; wait %1; echo "status=$?"\r')
+            # The quotes keep `status=` out of the echoed command: only the output has it.
+            os.write(term.fd, b'kill -TERM %1; wait %1; echo stat""us=$?\r')
             term.until(at, [b'status='])
             term.until(term.raw.index(b'status=', at), [term.prompt])
             after = bytes(term.raw[at:])

@@ -4,6 +4,7 @@ const Adapter = @import("settings.zig");
 const Model = @import("tui").ModelChoice;
 const Panel = @import("tui").Config;
 const rt = @import("hanu_runtime");
+const SyncFault = @import("sync_fault.zig");
 const t = std.testing;
 const Text = []const u8;
 const user = ".config/hanu/config.json";
@@ -299,8 +300,9 @@ test "selection publication: locked target fails before rename, failed sync acce
         try t.expectError(error.WouldBlock, f.choose("A", .high, true));
         try t.expectError(error.FileNotFound, f.bytes(user));
     }
-    config.files.fail_sync_at_for_test = .@"config.json";
-    defer config.files.fail_sync_at_for_test = null;
+    var fault: SyncFault = .init(.@"config.json");
+    defer fault.deinit();
+    f.adapter.source.io = fault.io();
     const result = try f.choose("A", .high, true);
     try t.expect(result.dir_sync_failed and result.install.?.effort == .high);
     try f.start();

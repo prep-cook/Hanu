@@ -241,6 +241,36 @@ test "another service starts without the key, and its URL never holds the key" {
     try t.expectEqual(0, f.requests);
 }
 
+test "Auto follows the background the terminal answers with" {
+    var f: Fake = undefined;
+    try f.init(.openai);
+    defer f.deinit();
+    try t.expectEqualDeep(theme.plain(null).colors, f.s.active.colors);
+    try f.s.event(.{ .background = true });
+    try t.expectEqualDeep(theme.plain(.light).colors, f.s.active.colors);
+    // The first session starts with it.
+    for ([_]Text{ "\r", "\r", "\r" }) |keys| try f.send(keys);
+    try f.paste(Fake.secret);
+    for ([_]Text{ "\r", "\r" }) |keys| try f.send(keys);
+    // The test terminal can only be read on Linux.
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    try t.expectEqual(.light, (try f.s.loop()).saved.?);
+}
+
+test "a background read together with the last Enter still reaches the first session" {
+    var f: Fake = undefined;
+    try f.init(.openai);
+    defer f.deinit();
+    for ([_]Text{ "\r", "\r", "\r" }) |keys| try f.send(keys);
+    try f.paste(Fake.secret);
+    for ([_]Text{ "\r", "\r" }) |keys| try f.send(keys);
+    try t.expectEqual(null, f.s.outcome.?.saved);
+    try f.s.event(.{ .background = true });
+    // The test terminal can only be read on Linux.
+    if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
+    try t.expectEqual(.light, (try f.s.loop()).saved.?);
+}
+
 test "a theme that is missing gives way to Auto, and that is saved" {
     var f: Fake = undefined;
     try f.init(.anthropic);

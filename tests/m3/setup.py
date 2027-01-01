@@ -2,7 +2,8 @@
 import contextlib, http.server, json, os, pathlib, shutil, signal, socket, stat, subprocess, sys, termios, threading, time
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import Terminal, answer, complete, exe, project, setup, wait
+from fixture import QUERY, Terminal, answer, complete, exe, project, setup, wait
+from look import DARK, LIGHT, WHITE
 from pty_overlay import reaped
 
 KEY = b'FQ7N4rKxb2Z9wGv8'
@@ -236,6 +237,53 @@ def first_run():
     print('PASS setup: first run, the next start, setup again and a changed file', flush=True)
 
 
+def light_terminal():
+    """The chat after the first setup is light from its first frame and asks nothing again."""
+    for mode in ('default', 'fullscreen'):
+        server = Server()
+        with home(HANU_TRANSPORT='sse', HANU_TUI=mode), opened('light-' + mode, 'say hello', background=WHITE) as t:
+            to_key(t, server.url)
+            send(t, ENTER, 'Connected to 127.0.0.1')
+            at = len(t.raw)
+            send(t, ENTER, 'Hello from atlas.')
+            assert LIGHT in t.raw[at:] and DARK not in t.raw[at:], mode
+            assert t.raw.count(QUERY) == 1, (mode, t.raw.count(QUERY))
+            os.write(t.fd, b'\x03\x03')
+            assert reaped(t.pid) == 0
+            t.exited = True
+    print('PASS setup: a light terminal stays light', flush=True)
+    for mode in ('default', 'fullscreen'):
+        for attempt in range(8):
+            if late_reply(mode, attempt):
+                break
+        else:
+            raise AssertionError(mode + ': setup never ended within the wait for the reply')
+    print('PASS setup: a reply after the save still counts', flush=True)
+
+
+def late_reply(mode, attempt):
+    """Save before the terminal answers; False when that took longer than Hanu waits (500 ms)."""
+    server, started = Server(), time.monotonic()
+    with home(HANU_TRANSPORT='sse', HANU_TUI=mode) as root, Terminal(
+            f'setup-late-{mode}-{attempt}', ['say hello'], silent=True, ready=QUERY) as t:
+        keys = ENTER + DOWN * 5 + ENTER + paste(server.url.encode()) + b'\t' + paste(KEY) + ENTER
+        send(t, keys, 'Connected to 127.0.0.1')
+        at = len(t.raw)
+        os.write(t.fd, ENTER)
+        wait(lambda: 'config.json' in written(root), 'save')
+        os.write(t.fd, WHITE + b'\x1b[1;1R')
+        intime = time.monotonic() - started < .45
+        t.silent = False
+        see(t, 'Hello from atlas.')
+        if intime:
+            assert LIGHT in t.raw[at:] and DARK not in t.raw[at:], mode
+            assert t.raw.count(QUERY) == 1, (mode, t.raw.count(QUERY))
+        os.write(t.fd, b'\x03\x03')
+        assert reaped(t.pid) == 0
+        t.exited = True
+        return intime
+
+
 def failures():
     server, other = Server(), Server()
     with home() as root, opened('failures') as t:
@@ -390,6 +438,6 @@ def stays_closed():
 
 if __name__ == '__main__':
     setup()
-    for case in (signals, closed_terminal, shell, first_run, failures, overrides, plain_http, repair, stays_closed):
+    for case in (signals, closed_terminal, shell, first_run, light_terminal, failures, overrides, plain_http, repair, stays_closed):
         if sys.argv[1:] in ([], [case.__name__]):
             case()
