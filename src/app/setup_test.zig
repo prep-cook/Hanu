@@ -48,7 +48,7 @@ const Fixture = struct {
         try t.expectEqual(why, trouble.why);
         try t.expectEqualStrings(detail, trouble.detail);
     }
-    fn next(f: *Fixture) !config.Gateway {
+    fn next(f: *Fixture) !config.auth.Gateway {
         return config.gateway(f.arena.allocator(), t.io, f.tmp.dir, &f.env, &.{}, .run, true);
     }
     fn opens(f: *Fixture, args: @import("cli.zig").Args) bool {

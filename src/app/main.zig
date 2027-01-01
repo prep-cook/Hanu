@@ -237,6 +237,7 @@ test {
     if (@import("features").tui) {
         _ = @import("settings.zig");
         _ = @import("selection_test.zig");
+        _ = @import("setup_test.zig");
     }
     _ = @import("main_test.zig");
 }
