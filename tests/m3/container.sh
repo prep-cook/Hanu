@@ -54,10 +54,13 @@ cp -R "$here/messages" "$input/"
 chmod 755 "$input/hanu" "$input/messages"
 chmod 644 "$input"/*.py "$input/messages"/*
 shift
+# Hanu is not dumpable, so reading its /proc environ and fd links takes this capability.
+caps=()
+case $1 in config_connection.py|fullscreen.py) caps=(--cap-add=SYS_PTRACE) ;; esac
 # The pids limit counts threads. progress.py paging peaks at 445: 108 tasks,
 # each a Bash process, its sleep and two Hanu threads (supervisor, archive).
 docker run --rm --cidfile "$stage/cid" --stop-timeout=1 --pull=never \
-    --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+    --network=none --cap-drop=ALL "${caps[@]}" --security-opt=no-new-privileges \
     --pids-limit=1024 --memory=1g --tmpfs /root:mode=0700 --tmpfs /tmp:rw,exec,nosuid,nodev,mode=0700 \
     --mount "type=bind,src=$input,dst=/case,readonly" --entrypoint bash -- "$image" -euc '
         cd /tmp

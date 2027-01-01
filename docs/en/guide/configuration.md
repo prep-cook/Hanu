@@ -66,7 +66,14 @@ chmod 600 "$HOME/.config/hanu/credentials"
 
 A saved key is tied to its URL and API: change either and save it again. Use HTTPS for remote gateways. Commands Hanu runs do not inherit the key variables. After you switch provider in `/config`, `unset` the old variable in your shell, or commands in sessions that never used it can read it.
 
-Advisor background tasks on the top-level gateway can get a separate key: set `worker_api_key_env` (or `HANU_WORKER_API_KEY_ENV`) to its variable name. Bash can read that key, never the main one.
+Those commands still run as you. On Linux, Hanu requests protection at startup: while it is in effect, your other processes need `CAP_SYS_PTRACE` to read its environment or memory, and Hanu leaves no core dump. A relaunch lifts it briefly. Commands can still read:
+
+- the saved key
+- shell startup files that export a key
+- the environment of the shell or script that started Hanu
+- on macOS, Hanu's own environment
+
+Advisor background tasks on the top-level gateway can get a separate key: set `worker_api_key_env` (or `HANU_WORKER_API_KEY_ENV`) to its variable name. Bash can read that key. Hanu does not pass it the main key.
 
 ## Look
 

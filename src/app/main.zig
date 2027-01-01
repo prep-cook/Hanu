@@ -23,6 +23,8 @@ fn crash(msg: []const u8, first_trace_addr: ?usize) noreturn {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    // Other processes of this user must not read the keys in this one. An exec resets it.
+    if (@import("builtin").os.tag == .linux) _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
     raiseDescriptors() catch |err| std.log.warn("RLIMIT_NOFILE: {t}", .{err});
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);

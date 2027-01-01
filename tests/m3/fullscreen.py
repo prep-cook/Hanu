@@ -284,6 +284,7 @@ def switch():
             sid, = sessions() - old
             assert t.screen.primary is None and mode() is None
             opened = nulls()
+            assert opened, 'no readable /dev/null descriptor'
             act(b'/effort\r', b'Esc')
             os.write(t.fd, b'\x1b[Cs')  # one level up, for this session only
             see('Message Hanu')

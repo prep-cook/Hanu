@@ -41,7 +41,9 @@ CI runs `nightly --hard-only` as a separate timed step.
 By default `HANU_M3_RUNNER=container` requires a Docker-compatible engine
 and the preloaded image above (`HANU_M3_IMAGE` may override it with a
 nonempty reference without whitespace or a leading dash). No pull,
-network, capabilities, checkout or host HOME mount. The read-only mount
+network, capabilities, checkout or host HOME mount. Only
+`config_connection.py` and `fullscreen.py` get `SYS_PTRACE`, to inspect
+Hanu through `/proc`. The read-only mount
 contains the staged Hanu binary and Python inputs. The Zig tests run Git in a temporary repository on the host.
 Records disappear with the container. For example, with a previously built TUI binary:
 
@@ -68,6 +70,7 @@ rm -rf "$scratch"
 inodes, mounts private `/tmp`, sysfs and PTYs, masks `/root` and buses,
 and raises private loopback. `fixture.py` checks PID 1, mounts, environment,
 absence of sockets and only `lo` UP before starting any loopback peer.
+`config_connection.py` and `fullscreen.py` also need `CAP_SYS_PTRACE` with this runner.
 Never run M3 Python cases directly. `hc-ui` requires a private copy of the
 binary from `$HANU_M3_HC` or `/root/.local/bin/herdr-core`; `container.sh`
 rejects `ui.py`. There is no automatic fallback or skip.
