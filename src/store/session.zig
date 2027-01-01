@@ -601,7 +601,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         }
     }
     const summary = if (edited != null) try c.editSummary(s.gpa, g.snapshot.bytes, edit.bytes) else null;
-    var cut = false;
+    var cut: enum { none, tail, state } = .none;
     var notice_sealed = last_tool != null and g.limits.announce.count() != 0;
     const budget = while (true) {
         const nodes = if (edited != null) storage else storage[1..];
@@ -615,9 +615,14 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             tool.head_tail_output = try a.print("{s}\n[cancelled: context edits and staged background tasks from this batch were not applied]", .{tool.head_tail_output});
         };
         // Each tail still holds what the cancel did to the call and the meter.
-        if (cut) for (storage[1..]) |*n| if (n.kind == .tool_exec and n.kind.tool_exec.task_id == null) {
-            const text = n.kind.tool_exec.head_tail_output;
+        if (cut != .none) for (storage[1..]) |*n| if (n.kind == .tool_exec and n.kind.tool_exec.task_id == null) {
+            const tool = n.kind.tool_exec;
+            const text = tool.head_tail_output;
+            const ending = if (tool.cancelled) "\n" ++ m.ToolExec.stopped else "\n[meter ";
             var start = text.len -| 1024;
+            if (cut == .state) if (mem.findLast(u8, text, ending)) |i| {
+                start = i + @intFromBool(i != 0);
+            };
             while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
             if (start != 0) n.kind.tool_exec.head_tail_output = try a.print("[output cut: the context is full]\n{s}", .{text[start..]});
         };
@@ -653,8 +658,8 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
                 diagnosis = .{ .err = err, .at = .projection };
                 continue;
             }
-            if (g.cancelled and !cut) {
-                cut = true;
+            if (g.cancelled and cut != .state) {
+                cut = if (cut == .none) .tail else .state;
                 continue;
             }
             // A full baseline may fit the result but not its extra rejection annotation.

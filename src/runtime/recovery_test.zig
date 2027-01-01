@@ -827,24 +827,26 @@ fn exchange(listener: *Io.net.Server, a: A, reply: []const u8) ![]const u8 {
     return body;
 }
 
-/// `second` must be `first` with the input `expected`, after `notices` background notices of the host.
-fn expectRequest(a: A, first: []const u8, second: []const u8, notices: usize, expected: []const u8) !void {
+/// `-` for a measurement, and any other text as it is.
+fn amount(text: []const u8) []const u8 {
+    if (std.mem.eql(u8, text, "unknown")) return "-";
+    _ = std.fmt.parseFloat(f64, std.mem.cutSuffix(u8, text, " GiB") orelse return text) catch return text;
+    return "-";
+}
+
+/// `second` must be `first` with the input `expected`, where a background notice has `-` for each amount of memory.
+fn expectRequest(a: A, first: []const u8, second: []const u8, expected: []const u8) !void {
     var want = try std.json.parseFromSliceLeaky(std.json.Value, a, first, .{});
     var got = try std.json.parseFromSliceLeaky(std.json.Value, a, second, .{});
-    const input = got.object.getPtr("input").?;
-    var seen: usize = 0;
-    var i: usize = 0;
-    // A notice holds the free memory of the machine.
-    while (i < input.array.items.len) {
-        const item = input.array.items[i].object;
-        const role = item.get("role");
-        if (role != null and std.mem.eql(u8, role.?.string, "developer")) {
-            try t.expect(std.mem.startsWith(u8, item.get("content").?.string, "[background] running: 0\n"));
-            _ = input.array.orderedRemove(i);
-            seen += 1;
-        } else i += 1;
+    for (got.object.get("input").?.array.items) |*item| {
+        const role = item.object.get("role") orelse continue;
+        if (!std.mem.eql(u8, role.string, "developer")) continue;
+        const content = item.object.getPtr("content").?;
+        const before, const rest = std.mem.cut(u8, content.string, "\nmemory: ").?;
+        const available, const tail = std.mem.cut(u8, rest, " available of ").?;
+        const total, const after = std.mem.cut(u8, tail, "\n").?;
+        content.* = .{ .string = try a.print("{s}\nmemory: {s} available of {s}\n{s}", .{ before, amount(available), amount(total), after }) };
     }
-    try t.expectEqual(notices, seen);
     want.object.getPtr("input").?.* = try std.json.parseFromSliceLeaky(std.json.Value, a, expected, .{});
     try t.expectEqualStrings(try std.json.Stringify.valueAlloc(a, want, .{}), try std.json.Stringify.valueAlloc(a, got, .{}));
 }
@@ -927,7 +929,7 @@ test "a cancel at join keeps the response: completed calls get results, a failed
         defer _ = next.cancel(t.io) catch {};
         try r.run(.human, "next");
         try t.expectEqual(2, race.requests);
-        try expectRequest(a, first, try next.await(t.io), 0, switch (i) {
+        try expectRequest(a, first, try next.await(t.io), switch (i) {
             1 =>
             \\[{"role":"user","content":"go"},{"role":"assistant","content":"draft\n\n[The user interrupted this response here.]"},{"role":"user","content":"next"}]
             ,
@@ -960,6 +962,7 @@ const CancelTwo = struct {
     summaries: usize = 0,
     code: ?u8 = null,
     calls: ?[3]m.CallState = null,
+    planned: usize = 3,
 
     fn receive(ptr: *anyopaque, e: R.Report) !void {
         const s: *CancelTwo = @ptrCast(@alignCast(ptr));
@@ -985,9 +988,9 @@ const CancelTwo = struct {
                 if (s.fail) return error.ObserverFailed;
             },
             .interrupted => |event| {
-                try t.expectEqual(3, event.calls.len);
+                try t.expectEqual(s.planned, event.calls.len);
                 s.calls = undefined;
-                for (&s.calls.?, event.calls) |*state, call| state.* = call.state;
+                for (&s.calls.?, event.calls[0..3]) |*state, call| state.* = call.state;
             },
             else => {},
         }
@@ -1009,11 +1012,16 @@ const CancelTwo = struct {
 };
 
 fn threeCalls(a: A, one: []const u8, two: []const u8) ![]const u8 {
-    return a.print("data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[" ++
-        "{{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"one\",\"arguments\":\"{{\\\"command\\\":\\\"{s}\\\"}}\"}}," ++
-        "{{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"two\",\"arguments\":\"{{\\\"command\\\":\\\"{s}\\\"}}\"}}," ++
-        "{{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"three\",\"arguments\":\"{{\\\"command\\\":\\\"touch never\\\"}}\"}}" ++
-        "],\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}}}\n\n", .{ one, two });
+    return bashCalls(a, &.{ .{ "one", one }, .{ "two", two }, .{ "three", "touch never" } });
+}
+
+/// Each call is an ID and a command.
+fn bashCalls(a: A, calls: []const [2][]const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[");
+    for (calls, 0..) |call, i| try out.print(a, "{s}{{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"{s}\",\"arguments\":\"{{\\\"command\\\":\\\"{s}\\\"}}\"}}", .{ if (i == 0) "" else ",", call[0], call[1] });
+    try out.appendSlice(a, "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n");
+    return out.items;
 }
 
 test "a cancel during call two of three keeps every call, and the next request carries their results" {
@@ -1106,7 +1114,7 @@ test "a cancel during call two of three keeps every call, and the next request c
         const second = try peer.await(t.io);
         try t.expectEqual(2, stop.requests);
         if (case.command == .rewind) {
-            try expectRequest(a, first, second, 0,
+            try expectRequest(a, first, second,
                 \\[{"role":"user","content":"next"}]
             );
             continue;
@@ -1114,47 +1122,73 @@ test "a cancel during call two of three keeps every call, and the next request c
         try t.expectEqual(i == 3, std.mem.find(u8, outputs[0], "staged for batch publication") != null);
         try t.expectEqual(case.at == .running, std.mem.find(u8, outputs[1], "busy\n") != null and std.mem.find(u8, outputs[1], "\n[cancelled; it may have had side effects]\n[meter ") != null);
         for (outputs, 0..) |output, n| try t.expectEqual(n == 2, std.mem.endsWith(u8, output, "\n[cancelled: context edits and staged background tasks from this batch were not applied]"));
-        try expectRequest(a, first, second, @intFromBool(case.advisor), try a.print(
-            \\[{{"role":"user","content":"go"}},{{"type":"function_call","call_id":"one","name":"bash","arguments":"{{\"command\":\"{s}\",\"timeout_s\":120}}"}},{{"type":"function_call","call_id":"two","name":"bash","arguments":"{{\"command\":\"{s}\",\"timeout_s\":120}}"}},{{"type":"function_call","call_id":"three","name":"bash","arguments":"{{\"command\":\"touch never\",\"timeout_s\":120}}"}},{{"type":"function_call_output","call_id":"one","output":{f}}},{{"type":"function_call_output","call_id":"two","output":{f}}},{{"type":"function_call_output","call_id":"three","output":{f}}},{{"role":"user","content":"next"}}]
-        , .{ one, two, std.json.fmt(outputs[0], .{}), std.json.fmt(outputs[1], .{}), std.json.fmt(outputs[2], .{}) }));
+        const notice = if (case.advisor) try a.print("{{\"role\":\"developer\",\"content\":{f}}},", .{std.json.fmt("[background] running: 0\nmemory: - available of -\n" ++ m.feedback.host_caution, .{})}) else "";
+        try expectRequest(a, first, second, try a.print(
+            \\[{{"role":"user","content":"go"}},{{"type":"function_call","call_id":"one","name":"bash","arguments":"{{\"command\":\"{s}\",\"timeout_s\":120}}"}},{{"type":"function_call","call_id":"two","name":"bash","arguments":"{{\"command\":\"{s}\",\"timeout_s\":120}}"}},{{"type":"function_call","call_id":"three","name":"bash","arguments":"{{\"command\":\"touch never\",\"timeout_s\":120}}"}},{{"type":"function_call_output","call_id":"one","output":{f}}},{{"type":"function_call_output","call_id":"two","output":{f}}},{{"type":"function_call_output","call_id":"three","output":{f}}},{s}{{"role":"user","content":"next"}}]
+        , .{ one, two, std.json.fmt(outputs[0], .{}), std.json.fmt(outputs[1], .{}), std.json.fmt(outputs[2], .{}), notice }));
     }
 }
 
 test "a cancel whose output does not fit the context keeps the turn with cut results" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try addr.listen(t.io, .{});
-    defer listener.deinit(t.io);
-    var env = std.process.Environ.Map.init(a);
-    try env.put("PATH", t.environ.getPosix("PATH").?);
-    var stop: CancelTwo = .{};
-    var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
-        .model = "local",
-        .session_id = "s",
-        .interactive = true,
-        .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse },
-    }, false, .{ .ptr = &stop, .receive = CancelTwo.receive });
-    defer r.deinit();
-    stop.r = &r;
-    const payload = try a.alloc(u8, m.context.max_bytes - 12_000);
-    @memset(payload, 'x');
-    _ = try r.session.commit(try r.session.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 0);
-    var peer = try t.io.concurrent(exchange, .{ &listener, a, try threeCalls(a, "printf %040000d 7", "echo busy; sleep 30") });
-    defer _ = peer.cancel(t.io) catch {};
-    try t.expectError(error.Canceled, r.run(.human, "go"));
-    _ = try peer.await(t.io);
-    try t.expect(r.session.meta.intents.len == 0 and !r.session.unknown());
-    const nodes = r.session.tree().nodes;
-    try t.expectEqual(7, nodes.len);
-    const long = nodes[4].kind.tool_exec.head_tail_output;
-    try t.expect(long.len < 1100 and std.mem.startsWith(u8, long, "[output cut: the context is full]\n0"));
-    try t.expect(std.mem.find(u8, long, "7\n[meter ") != null);
-    try t.expect(std.mem.find(u8, nodes[5].kind.tool_exec.head_tail_output, "busy\n") != null);
-    try t.expect(nodes[6].kind.tool_exec.neverStarted());
+    const thirteen = comptime blk: {
+        var list: [13][2][]const u8 = undefined;
+        for (list[0..12], 'a'..) |*call, id| call.* = .{ &.{id}, "printf %04000d 7" };
+        list[12] = .{ "two", "echo busy; sleep 30" };
+        break :blk list;
+    };
+    // The 1 KiB tails of thirteen calls do not fit either: only the states stay.
+    for ([_]bool{ false, true }) |many| {
+        const calls: []const [2][]const u8 = if (many)
+            &thirteen
+        else
+            &.{ .{ "one", "printf %040000d 7" }, .{ "two", "echo busy; sleep 30" }, .{ "three", "touch never" } };
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PATH", t.environ.getPosix("PATH").?);
+        var stop: CancelTwo = .{ .planned = calls.len };
+        var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
+            .model = "local",
+            .session_id = "s",
+            .interactive = true,
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse },
+        }, false, .{ .ptr = &stop, .receive = CancelTwo.receive });
+        defer r.deinit();
+        stop.r = &r;
+        const payload = try a.alloc(u8, m.context.max_bytes - 12_000);
+        @memset(payload, 'x');
+        _ = try r.session.commit(try r.session.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 0);
+        var peer = try t.io.concurrent(exchange, .{ &listener, a, try bashCalls(a, calls) });
+        defer _ = peer.cancel(t.io) catch {};
+        try t.expectError(error.Canceled, r.run(.human, "go"));
+        _ = try peer.await(t.io);
+        try t.expect(r.session.meta.intents.len == 0 and !r.session.unknown());
+        const nodes = r.session.tree().nodes;
+        try t.expectEqual(4 + calls.len, nodes.len);
+        for (nodes[4..], calls) |node, call| {
+            const tool = node.kind.tool_exec;
+            const text = tool.head_tail_output;
+            if (std.mem.eql(u8, call[0], "three")) {
+                try t.expect(tool.neverStarted());
+            } else if (!many) {
+                try t.expect(text.len < 1100);
+                if (tool.cancelled) try t.expect(std.mem.find(u8, text, "busy\n") != null) else {
+                    try t.expect(std.mem.startsWith(u8, text, "[output cut: the context is full]\n0"));
+                    try t.expect(std.mem.find(u8, text, "7\n[meter ") != null);
+                }
+            } else {
+                const state = if (tool.cancelled) m.ToolExec.stopped ++ "\n[meter " else "[meter ";
+                try t.expect(std.mem.startsWith(u8, text, try a.print("[output cut: the context is full]\n{s}", .{state})));
+                try t.expect(std.mem.find(u8, text, if (tool.cancelled) " result=cancelled" else " result=exit:0") != null);
+            }
+        }
+    }
 }
 
 test "interruption resets a live WS chain and replays the full history without measuring the partial" {

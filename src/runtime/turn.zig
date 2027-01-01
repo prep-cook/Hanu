@@ -353,7 +353,7 @@ pub fn Turn(comptime Runtime: type) type {
         fn closeCalls(r: *Runtime, a: A, b: *Batch) !void {
             b.calls = try b.facts(a, r.session.tree());
             for (b.results.items) |*tool| if (tool.cancelled and !tool.neverStarted()) {
-                tool.head_tail_output = try a.print("{s}\n[cancelled; it may have had side effects]", .{tool.head_tail_output});
+                tool.head_tail_output = try a.print("{s}\n" ++ m.ToolExec.stopped, .{tool.head_tail_output});
             };
             for (b.planned[b.results.items.len..]) |call| b.results.appendAssumeCapacity(.{
                 .call_id = call.call_id,
