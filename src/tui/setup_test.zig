@@ -283,18 +283,23 @@ test "a background read together with the last Enter still reaches the first ses
     try t.expectEqual(.light, (try f.s.loop()).saved.?);
 }
 
-test "Ctrl+A, Ctrl+E and Ctrl+K edit the URL, the key and the filter; a cut key leaves no bytes" {
+test "Ctrl+A, Ctrl+E, Ctrl+K and Ctrl+W edit the URL, the key and the filter; a cut key leaves no bytes" {
     var f: Fake = undefined;
     try f.init(.compatible);
     defer f.deinit();
-    const cut = "\x05zz\x1b[D\x1b[D\x0b";
+    // Ctrl+W takes the word and leaves the space before it.
+    const cuts = [_]Text{ "\x05zz\x1b[D\x1b[D\x0b", "\x05 zz\x17\x7f" };
+    const cut = cuts[0] ++ cuts[1];
     for (0..2) |_| try f.send("\r");
     try f.send("relay.example/v1\x01https://" ++ cut);
     try t.expectEqualStrings("https://relay.example/v1", f.s.url.text());
-    try f.send("\t" ++ Fake.secret[3..] ++ "\x01" ++ Fake.secret[0..3] ++ cut);
+    try f.send("\t" ++ Fake.secret[3..] ++ "\x01" ++ Fake.secret[0..3]);
     const key = &f.s.key.line;
-    try t.expectEqualStrings(Fake.secret, key.text());
-    try t.expect(std.mem.allEqual(u8, key.buf[key.len..], 0));
+    for (cuts) |keys| {
+        try f.send(keys);
+        try t.expectEqualStrings(Fake.secret, key.text());
+        try t.expect(std.mem.allEqual(u8, key.buf[key.len..], 0));
+    }
     try f.send("\r");
     try t.expectEqual(.typed, f.key);
     // The cursor is drawn where the next key acts.

@@ -18,6 +18,7 @@ const publicText = @import("panel/connection.zig").publicText;
 const substitute = @import("turn_status.zig").substitute;
 const duration = @import("turn_status.zig").duration;
 const LineInput = @import("line_input.zig").LineInput;
+const word = @import("editor.zig").word;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Text = []const u8;
@@ -529,6 +530,8 @@ fn type_(line: anytype, k: Key, pasted: bool) bool {
                 line.cursor = line.len;
             } else if (k.matchExact('k', .{ .ctrl = true })) {
                 line.len = line.cursor;
+            } else if (k.matchExact('w', .{ .ctrl = true })) {
+                line.cut(word(line.text()[0..line.cursor], false), line.cursor);
             } else if (!k.mods.ctrl and !k.mods.alt) break :text,
         }
         return line.len != before;

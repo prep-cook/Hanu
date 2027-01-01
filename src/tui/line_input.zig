@@ -40,8 +40,11 @@ pub fn LineInput(comptime capacity: usize) type {
         pub fn remove(l: *Line, back: bool) void {
             const old = l.cursor;
             l.step(!back);
-            const first = @min(old, l.cursor);
-            const end = @max(old, l.cursor);
+            l.cut(@min(old, l.cursor), @max(old, l.cursor));
+        }
+
+        /// Delete [first, end), whole graphemes, and put the cursor there.
+        pub fn cut(l: *Line, first: usize, end: usize) void {
             std.mem.copyForwards(u8, l.buf[first..], l.text()[end..]);
             l.len -= end - first;
             l.cursor = first;
