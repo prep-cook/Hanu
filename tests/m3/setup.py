@@ -288,7 +288,7 @@ def failures():
     server, other = Server(), Server()
     with home() as root, opened('failures') as t:
         to_key(t, server.url)
-        for reply, text in [((401, {}, {}), 'Wrong key (401)'), ((403, {}, {}), 'refused this key (403)'), ((404, {}, {}), 'No model list at this URL'),
+        for reply, text in [((401, {}, {}), 'Wrong key (401)'), ((403, {}, {}), 'refused this key (403)'), ((404, {}, {}), 'No model list at this URL; check its path, such as /v1'),
                             ((500, {'error': 'leaked-body'}, {}), 'HTTP status 500'), ((302, {}, {'Location': other.url + '/models'}), 'No model list at this URL'),
                             ((200, {'data': []}, {}), 'there are no models'), ((200, b'<html>', {'Content-Type': 'text/html'}), 'No model list at this URL'),
                             ((200, {'data': [{'name': 'x'}]}, {}), 'The model list is unreadable'), ((200, b'{"data"', {}), 'The model list is unreadable')]:

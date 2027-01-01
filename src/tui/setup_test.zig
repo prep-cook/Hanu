@@ -89,10 +89,22 @@ const Fake = struct {
         if (f.s.work != null) f.s.finish();
     }
 
-    fn screenAt(f: *Fake, cols: u16, rows: u16) !Text {
+    fn drawn(f: *Fake, cols: u16, rows: u16) !v.Screen {
         const a = f.ar.allocator();
         var screen = try v.Screen.init(a, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
         try f.s.draw(a, .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = cols, .height = rows, .screen = &screen });
+        return screen;
+    }
+
+    fn cursorCol(f: *Fake) !u16 {
+        const screen = try f.drawn(100, 30);
+        try t.expect(screen.cursor_vis);
+        return screen.cursor.col;
+    }
+
+    fn screenAt(f: *Fake, cols: u16, rows: u16) !Text {
+        const a = f.ar.allocator();
+        const screen = try f.drawn(cols, rows);
         var out: std.ArrayList(u8) = .empty;
         for (0..rows) |y| {
             var x: u16 = 0;
@@ -269,6 +281,29 @@ test "a background read together with the last Enter still reaches the first ses
     // The test terminal can only be read on Linux.
     if (comptime !@hasField(v.Tty, "pipe_write")) return error.SkipZigTest;
     try t.expectEqual(.light, (try f.s.loop()).saved.?);
+}
+
+test "Ctrl+A, Ctrl+E and Ctrl+K edit the URL, the key and the filter; a cut key leaves no bytes" {
+    var f: Fake = undefined;
+    try f.init(.compatible);
+    defer f.deinit();
+    const cut = "\x05zz\x1b[D\x1b[D\x0b";
+    for (0..2) |_| try f.send("\r");
+    try f.send("relay.example/v1\x01https://" ++ cut);
+    try t.expectEqualStrings("https://relay.example/v1", f.s.url.text());
+    try f.send("\t" ++ Fake.secret[3..] ++ "\x01" ++ Fake.secret[0..3] ++ cut);
+    const key = &f.s.key.line;
+    try t.expectEqualStrings(Fake.secret, key.text());
+    try t.expect(std.mem.allEqual(u8, key.buf[key.len..], 0));
+    try f.send("\r");
+    try t.expectEqual(.typed, f.key);
+    // The cursor is drawn where the next key acts.
+    for ([_]struct { Text, u16 }{ .{ "las-1", 11 }, .{ "\x01", 6 }, .{ "at", 8 }, .{ "\x05", 13 } }) |case| {
+        try f.send(case[0]);
+        try t.expectEqual(case[1], try f.cursorCol());
+    }
+    try f.send("\x01" ++ cut ++ "\r");
+    try t.expectEqualStrings("atlas-1", f.model);
 }
 
 test "a theme that is missing gives way to Auto, and that is saved" {

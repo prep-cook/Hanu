@@ -519,7 +519,15 @@ fn type_(line: anytype, k: Key, pasted: bool) bool {
             Key.home => line.cursor = 0,
             Key.end => line.cursor = line.len,
             Key.backspace, Key.delete => line.remove(k.codepoint == Key.backspace),
-            else => if (k.matchExact('u', .{ .ctrl = true })) line.set("") else if (!k.mods.ctrl and !k.mods.alt) break :text,
+            else => if (k.matchExact('u', .{ .ctrl = true })) {
+                line.set("");
+            } else if (k.matchExact('a', .{ .ctrl = true })) {
+                line.cursor = 0;
+            } else if (k.matchExact('e', .{ .ctrl = true })) {
+                line.cursor = line.len;
+            } else if (k.matchExact('k', .{ .ctrl = true })) {
+                line.len = line.cursor;
+            } else if (!k.mods.ctrl and !k.mods.alt) break :text,
         }
         return line.len != before;
     }
@@ -861,8 +869,9 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
             if (rows.len == 0) p.row(true, try substitute(a, words.use, s.input.text()), w.width, "");
             var at: u16 = 4;
             if (s.input.len != 0) {
-                at = p.write(p.write(at, kit.glyph.search ++ " ", pal.muted), s.input.text(), pal.text);
-                w.showCursor(@min(at, w.width -| 1), p.y);
+                at = p.write(at, kit.glyph.search ++ " ", pal.muted);
+                w.showCursor(@min(at + theme.width(s.input.text()[0..s.input.cursor]), w.width -| 1), p.y);
+                at = p.write(at, s.input.text(), pal.text);
                 at = p.write(at, kit.glyph.sep, pal.muted);
                 _ = p.write(at, if (rows.len == 0) words.no_match else try substitute(a, words.models[@intFromBool(rows.len != 1)], try a.print("{d}", .{rows.len})), pal.muted);
             } else if (more) _ = p.write(at, try substitute(a, words.more, try a.print("{d}", .{rows.len - s.list.page})), pal.muted);
