@@ -211,6 +211,10 @@ pub const Chat = struct {
     connect_refused: []const u8,
     connect_timeout: []const u8,
     response_timeout: []const u8,
+    call_gap: []const u8,
+    no_data: []const u8,
+    /// From the second timeout of one request on.
+    timeouts: []const u8,
     billed: []const u8,
     /// The runtime's refusals of /ack-effects.
     ack_busy: []const u8,

@@ -91,6 +91,19 @@ pub fn fail(x: *Exchange, f: seg.Failure) void {
     }
 }
 
+/// Explain and count an idle timeout after a full send.
+pub fn idled(x: *const Exchange, err: anyerror, f: seg.Failure, earlier: u8) seg.Failure {
+    // The wait for the reason of a definitive rejection is not the idle timeout.
+    if (err != error.Timeout or x.phase != .sent or (f.kind == .http and seg.definitive(f.status))) return f;
+    var why = f;
+    why.timeouts = earlier + 1;
+    if (f.excerpt.len == 0) {
+        var buf: [32]u8 = undefined;
+        why.excerpt = .fromText(std.fmt.bufPrint(&buf, "no data for {d} s", .{x.deadline.idle_ms / 1000}) catch unreachable, .{});
+    }
+    return why;
+}
+
 pub fn uploading(x: *Exchange) void {
     x.phase = .upload;
     x.deadline.beat();

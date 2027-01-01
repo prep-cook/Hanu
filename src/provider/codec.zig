@@ -247,6 +247,7 @@ const Packet = struct {
     arguments: ?[]const u8 = null,
     @"error": std.json.Value = .null,
     code: std.json.Value = .null,
+    message: std.json.Value = .null,
 };
 
 fn strCode(name: []const u8) common.FailureCode {
@@ -472,6 +473,7 @@ pub const Stream = struct {
                 if (u != null and u.?.writes != null) s.recordUsage(u.?) else s.latest_usage = error.InvalidUsage;
             };
             const fault = if (p.@"error" != .null) p.@"error" else if (p.response) |r| r.@"error" else .null;
+            const excerpt: common.Excerpt = .fromFault(fault, s.secrets);
             return .{ .failed = .{
                 .code = if (incomplete and p.response != null and valueCode(common.field(p.response.?.incomplete_details, "reason")) == .context_length_exceeded)
                     .context_length_exceeded
@@ -480,7 +482,7 @@ pub const Stream = struct {
                 .status = faultStatus(p.status, fault),
                 .incomplete = incomplete,
                 .retry_after = retryAfterHeader(p.headers),
-                .excerpt = .fromFault(fault, s.secrets),
+                .excerpt = if (excerpt.len != 0) excerpt else .fromFault(p.message, s.secrets),
             } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");

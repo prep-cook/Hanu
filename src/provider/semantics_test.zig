@@ -828,9 +828,9 @@ test "HTTP redaction matches full decoded headers before escaping or cutting at 
     } };
     const decoded = common.Excerpt.fromBody(arena.allocator(),
         \\{"error":{"message":"fixture\nfixture\u002dproxy"}}
-    , secrets);
+    , true, secrets);
     try t.expect(std.mem.eql(u8, decoded.bytes[0..decoded.len], "[redacted]\\n[redacted]"));
-    const truncated = common.Excerpt.fromBody(arena.allocator(), &@as([195]u8, @splat('a')) ++ "fixture-proxy", secrets);
+    const truncated = common.Excerpt.fromBody(arena.allocator(), &@as([195]u8, @splat('a')) ++ "fixture-proxy", true, secrets);
     try t.expectEqual(195, truncated.len);
 }
 
@@ -842,7 +842,7 @@ test "fault redaction matches beyond the remaining excerpt budget" {
     try t.expectEqualStrings(prefix ++ "[redacted]", excerpt.bytes[0..excerpt.len]);
 }
 
-test "stream faults accept bare strings but HTTP JSON requires error.message" {
+test "stream faults and HTTP bodies yield one redacted message" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -861,9 +861,50 @@ test "stream faults accept bare strings but HTTP JSON requires error.message" {
         const fault = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
         try t.expectEqual(0, common.Excerpt.fromFault(fault, secrets).len);
     }
-    try t.expectEqual(0, common.Excerpt.fromBody(a, "{\"error\":\"ignored\"}", secrets).len);
-    const plain = common.Excerpt.fromBody(a, "busy fixture\r\nignored", secrets);
-    try t.expectEqualStrings("busy [redacted]", plain.bytes[0..plain.len]);
+    for ([_][2][]const u8{
+        .{ "{\"error\":\"busy fixture\"}", "busy [redacted]" },
+        .{ "{\"detail\":\"busy fixture\"}", "busy [redacted]" },
+        .{ "{\"message\":\"busy fixture\"}", "busy [redacted]" },
+        .{ "{\"error\":{\"message\":\"first\"},\"message\":\"second\"}", "first" },
+        .{ "{\"error\":{\"code\":7},\"message\":\"second\"}", "second" },
+        .{ "{\"error\":\"Not Found\",\"message\":\"No route\"}", "No route" },
+        .{ "{\"detail\":[{\"msg\":\"field required\"}]}", "" },
+        .{ "busy fixture\r\nignored", "busy [redacted]" },
+        .{ "\n<!DOCTYPE html>\n<html><head><TITLE lang=en>\n 502 fixture\u{202e} </Title></head>", "502 [redacted]\\u202e" },
+        .{ "<html><title></title>\nbody", "<html><title></title>" },
+        .{ "<html><title>cut", "<html><title>cut" },
+        .{ "see <title>x</title>", "see <title>x</title>" },
+    }) |case| {
+        const excerpt = common.Excerpt.fromBody(a, case[0], true, secrets);
+        try t.expectEqualStrings(case[1], excerpt.bytes[0..excerpt.len]);
+    }
+    for ([_][2][]const u8{
+        .{ "{\"message\":\"busy fixture\"}", "busy [redacted]" },
+        .{ "{\"message\":\"busy fixtu", "" },
+        .{ "busy fixtu", "" },
+        .{ "<title>busy fixture</title>", "" },
+    }) |case| {
+        const excerpt = common.Excerpt.fromBody(a, case[0], false, secrets);
+        try t.expectEqualStrings(case[1], excerpt.bytes[0..excerpt.len]);
+    }
+}
+
+test "a header value with outer spaces stays hidden in titles, fields and first lines" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const secrets: common.Secrets = .{ .headers = &.{ .{ .name = "X-Proxy", .value = " private " }, .{ .name = "X-Blank", .value = "  " } } };
+    for ([_][2][]const u8{
+        .{ "<!DOCTYPE html>\n<title>private </title>", "[redacted]" },
+        .{ "<title> bad private</title>", "bad [redacted]" },
+        .{ "{\"message\":\"private\"}", "[redacted]" },
+        .{ "{\"detail\":\"bad private now\"}", "bad [redacted] now" },
+        .{ "bad private\nmore", "bad [redacted]" },
+    }) |case| {
+        const excerpt = common.Excerpt.fromBody(a, case[0], true, secrets);
+        try t.expectEqualStrings(case[1], excerpt.bytes[0..excerpt.len]);
+    }
+    try t.expect(secrets.reflected("a private b") and !secrets.reflected("a  b"));
 }
 
 test "system_fingerprint validates printable ASCII up to 128 B and ignores invalid or reflected values" {

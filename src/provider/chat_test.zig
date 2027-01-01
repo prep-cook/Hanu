@@ -363,6 +363,27 @@ test "Chat rejects gaps, duplicate IDs, bad Bash arguments and non-string argume
     }
 }
 
+test "Chat names a gap in the tool call numbering and publishes no call" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try stream(ar.allocator());
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"y","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]}}]}
+    );
+    try t.expectError(error.ToolCallIndexGap, feed(&s, tools));
+    try t.expectEqual(0, s.partial().tool_calls.len);
+}
+
+test "Chat names an empty tool call that leaves no gap" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s = try stream(ar.allocator());
+    _ = try feed(&s,
+        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":""}}]}}]}
+    );
+    try t.expectError(error.EmptyToolCall, feed(&s, tools));
+}
+
 test "Chat maps non-success finishes and never publishes blobs on failure" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

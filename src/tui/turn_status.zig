@@ -48,6 +48,13 @@ pub fn problem(a: A, lang: m.Language, msg: Text) !Text {
         rest = head;
         billed = try a.print(" · {s}", .{words.billed});
     }
+    if (std.mem.cut(u8, rest, " attempts timed out: ")) |parts| if (std.mem.cutLast(u8, parts[0], ": ")) |said| {
+        if (std.fmt.parseUnsigned(u8, said[1], 10)) |n| {
+            const text = try a.print("{s}{s}{s}", .{ try counted(a, words.timeouts, n), sep, try timeout(a, words, parts[1]) orelse parts[1] });
+            if (std.mem.eql(u8, said[0], "drop")) return a.print("{s}{s}", .{ text, billed });
+            rest = try a.print("{s}: {s}", .{ said[0], text });
+        } else |_| {}
+    };
     // After an HTTP status comes the provider's own text.
     const own = !std.mem.startsWith(u8, rest, "http ");
     if (own) {
@@ -59,7 +66,8 @@ pub fn problem(a: A, lang: m.Language, msg: Text) !Text {
         const hint = if (std.mem.startsWith(u8, parts[1], "connection refused")) words.connect_refused else if (std.mem.find(u8, parts[1], "timed out") != null) words.connect_timeout else parts[1];
         return a.print("{s}{s}{s}", .{ try substitute(a, trouble.unreachable_host, parts[0]), sep, hint });
     };
-    if (own and std.mem.endsWith(u8, rest, "response headers timed out")) return a.print("{s}{s}", .{ words.response_timeout, billed });
+    if (std.mem.cutPrefix(u8, rest, "drop: ")) |text| if (try timeout(a, words, text)) |said| return a.print("{s}{s}", .{ said, billed });
+    if (std.mem.startsWith(u8, rest, "protocol: sse ToolCallIndexGap")) return a.print("{s}{s}", .{ words.call_gap, billed });
     const known: []const struct { Text, Text } = &.{ .{ "http 401", trouble.rejected }, .{ "http 403", trouble.refused }, .{ "http 429", words.limited } };
     for (known) |k| {
         const tail = std.mem.cutPrefix(u8, rest, k[0]) orelse continue;
@@ -67,6 +75,13 @@ pub fn problem(a: A, lang: m.Language, msg: Text) !Text {
         return a.print("{s}{s}{s}", .{ k[1], tail, billed });
     }
     return a.print("{s}{s}", .{ rest, billed });
+}
+
+/// Hanu's own words for a wait that ran out.
+fn timeout(a: A, words: *const i18n.Strings.Chat, text: Text) !?Text {
+    if (std.mem.eql(u8, text, "response headers timed out")) return words.response_timeout;
+    const n = std.mem.cutSuffix(u8, std.mem.cutPrefix(u8, text, "no data for ") orelse return null, " s") orelse return null;
+    return try substitute(a, words.no_data, n);
 }
 
 /// `pattern` with its placeholder `N` replaced by `value`. `N` stands alone,
@@ -283,8 +298,18 @@ test "a status error translates its fixed words and keeps the provider's message
         .{ "http 429: slow down", "請求過多（429）：slow down" },
         .{ "cannot connect to http://127.0.0.1:1: connection refused; set base_url or run a gateway there", "連不上 http://127.0.0.1:1：連線被拒 · 檢查 base_url" },
         .{ "drop: response headers timed out; attempt may have been billed; cost unknown", "回應逾時 · 本次嘗試可能已計費，費用未知" },
+        .{ "protocol: sse ToolCallIndexGap (type=function); attempt may have been billed; cost unknown", "工具呼叫編號有空缺，未執行 · 本次嘗試可能已計費，費用未知" },
+        .{ "http 400: protocol: sse ToolCallIndexGap", "http 400: protocol: sse ToolCallIndexGap" },
+        .{ "drop: no data for 300 s; attempt may have been billed; cost unknown", "300 秒內無資料 · 本次嘗試可能已計費，費用未知" },
+        .{ "drop: 2 attempts timed out: no data for 300 s; attempt may have been billed; cost unknown", "2 次逾時：300 秒內無資料 · 本次嘗試可能已計費，費用未知" },
+        .{ "drop: 2 attempts timed out: response headers timed out", "2 次逾時：回應逾時" },
+        .{ "http 503: 2 attempts timed out: no data for 300 s", "http 503: 2 次逾時：300 秒內無資料" },
+        .{ "http 503: 2 attempts timed out: busy", "http 503: 2 次逾時：busy" },
+        .{ "http 429: 2 attempts timed out: no data for 300 s", "請求過多（429）：2 次逾時：300 秒內無資料" },
+        .{ "http 500: many attempts timed out: busy", "http 500: many attempts timed out: busy" },
         .{ "http 500: oops", "http 500: oops" },
         .{ "http 429: upstream response headers timed out, trace 4", "請求過多（429）：upstream response headers timed out, trace 4" },
         .{ "http 504: response headers timed out", "http 504: response headers timed out" },
     }) |case| try std.testing.expectEqualStrings(case[1], try problem(a, .@"zh-TW", case[0]));
+    try std.testing.expectEqualStrings("2 次超时：300 秒内无数据", try problem(a, .@"zh-CN", "drop: 2 attempts timed out: no data for 300 s"));
 }
