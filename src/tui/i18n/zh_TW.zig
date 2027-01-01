@@ -178,6 +178,7 @@ pub const strings: Strings = .{
         .connect_refused = "連線被拒 · 檢查 base_url",
         .connect_timeout = "連線逾時 · 檢查 base_url",
         .response_timeout = "回應逾時",
+        .call_gap = "工具呼叫編號有空缺，未執行",
         .billed = "本次嘗試可能已計費，費用未知",
         .ack_busy = "回合進行中，無法執行 /ack-effects",
         .ack_none = "沒有待確認的變更",

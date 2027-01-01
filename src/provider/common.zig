@@ -126,11 +126,17 @@ pub const Secrets = struct {
     key: []const u8 = "",
     headers: []const std.http.Header = &.{},
 
+    /// A peer drops spaces around a header value, so it reflects the value without them.
+    fn sentValue(h: std.http.Header) []const u8 {
+        return std.mem.trim(u8, h.value, " \t");
+    }
+
     fn prefix(secrets: Secrets, text: []const u8) usize {
         // A short header can be a prefix of another value or of the key.
         var len: usize = if (std.mem.startsWith(u8, text, secrets.key)) secrets.key.len else 0;
         for (secrets.headers) |h| {
-            if (h.value.len > len and std.mem.startsWith(u8, text, h.value)) len = h.value.len;
+            const value = sentValue(h);
+            if (value.len > len and std.mem.startsWith(u8, text, value)) len = value.len;
         }
         return len;
     }
@@ -138,7 +144,8 @@ pub const Secrets = struct {
     pub fn reflected(secrets: Secrets, text: []const u8) bool {
         if (secrets.key.len != 0 and std.mem.find(u8, text, secrets.key) != null) return true;
         for (secrets.headers) |h| {
-            if (h.value.len != 0 and std.mem.find(u8, text, h.value) != null) return true;
+            const value = sentValue(h);
+            if (value.len != 0 and std.mem.find(u8, text, value) != null) return true;
         }
         return false;
     }
@@ -153,11 +160,23 @@ pub const Excerpt = struct {
     pub fn fromBody(a: A, body: []const u8, secrets: Secrets) Excerpt {
         // Keep diagnostics independent of the API-specific retry code parser.
         const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false, .duplicate_field_behavior = .use_first }) catch {
-            return fromText(body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], secrets);
+            return fromText(htmlTitle(body) orelse body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], secrets);
         };
-        // HTTP only exposes error.message, not a bare error string.
         const fault = field(root, "error");
-        return if (fault == .object) fromFault(fault, secrets) else .{};
+        // A bare error string comes last: some servers put only the status name there.
+        for ([_]std.json.Value{ if (fault == .object) fault else .null, field(root, "message"), field(root, "detail"), fault }) |value| {
+            const excerpt = fromFault(value, secrets);
+            if (excerpt.len != 0) return excerpt;
+        }
+        return .{};
+    }
+
+    fn htmlTitle(body: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, body, " \t\r\n"), "<")) return null;
+        const tag = body[std.ascii.findIgnoreCase(body, "<title") orelse return null ..];
+        const text = tag[(std.mem.findScalar(u8, tag, '>') orelse return null) + 1 ..];
+        const title = std.mem.trim(u8, text[0 .. std.ascii.findIgnoreCase(text, "</title") orelse return null], " \t\r\n");
+        return if (title.len == 0) null else title;
     }
 
     /// Stream faults can be a bare string or an object with a string message.

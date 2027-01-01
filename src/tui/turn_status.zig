@@ -60,6 +60,7 @@ pub fn problem(a: A, lang: m.Language, msg: Text) !Text {
         return a.print("{s}{s}{s}", .{ try substitute(a, trouble.unreachable_host, parts[0]), sep, hint });
     };
     if (own and std.mem.endsWith(u8, rest, "response headers timed out")) return a.print("{s}{s}", .{ words.response_timeout, billed });
+    if (std.mem.startsWith(u8, rest, "protocol: sse ToolCallIndexGap")) return a.print("{s}{s}", .{ words.call_gap, billed });
     const known: []const struct { Text, Text } = &.{ .{ "http 401", trouble.rejected }, .{ "http 403", trouble.refused }, .{ "http 429", words.limited } };
     for (known) |k| {
         const tail = std.mem.cutPrefix(u8, rest, k[0]) orelse continue;
@@ -283,6 +284,8 @@ test "a status error translates its fixed words and keeps the provider's message
         .{ "http 429: slow down", "請求過多（429）：slow down" },
         .{ "cannot connect to http://127.0.0.1:1: connection refused; set base_url or run a gateway there", "連不上 http://127.0.0.1:1：連線被拒 · 檢查 base_url" },
         .{ "drop: response headers timed out; attempt may have been billed; cost unknown", "回應逾時 · 本次嘗試可能已計費，費用未知" },
+        .{ "protocol: sse ToolCallIndexGap (type=function); attempt may have been billed; cost unknown", "工具呼叫編號有空缺，未執行 · 本次嘗試可能已計費，費用未知" },
+        .{ "http 400: protocol: sse ToolCallIndexGap", "http 400: protocol: sse ToolCallIndexGap" },
         .{ "http 500: oops", "http 500: oops" },
         .{ "http 429: upstream response headers timed out, trace 4", "請求過多（429）：upstream response headers timed out, trace 4" },
         .{ "http 504: response headers timed out", "http 504: response headers timed out" },

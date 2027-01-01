@@ -178,6 +178,7 @@ pub const strings: Strings = .{
         .connect_refused = "connection refused; check base_url",
         .connect_timeout = "connection timed out; check base_url",
         .response_timeout = "response timed out",
+        .call_gap = "gap in tool call numbering; no call was run",
         .billed = "attempt may have been billed; cost unknown",
         .ack_busy = "Turn active; /ack-effects refused",
         .ack_none = "No pending effects to acknowledge",

@@ -261,6 +261,8 @@ const Slot = struct {
     id: ?[]const u8 = null,
     name: ?[]const u8 = null,
     args: std.ArrayList(u8) = .empty,
+    /// False for a slot that only fills a gap in the numbering.
+    sent: bool = false,
 };
 
 // A peer can split a code point between two JSON string deltas. On those frames
@@ -354,6 +356,7 @@ pub const Stream = struct {
         if (try string(d, "type")) |kind| if (!eq(u8, kind, "function")) return error.InvalidCall;
         while (s.slots.items.len <= index) try s.slots.append(s.arena, .{});
         const slot = &s.slots.items[@intCast(index)];
+        slot.sent = true;
         try stable(s.arena, &slot.id, try toolIdentity(d, "id"), shielded);
         const f = try object(d, "function");
         try stable(s.arena, &slot.name, try toolIdentity(f, "name"), shielded);
@@ -365,6 +368,8 @@ pub const Stream = struct {
         const calls = try s.arena.alloc(m.Call, s.slots.items.len);
         var ids = std.StringHashMap(void).init(s.arena);
         for (s.slots.items, calls) |slot, *call| {
+            if (!slot.sent) return error.ToolCallIndexGap;
+            if (slot.id == null and slot.name == null and slot.args.items.len == 0) return error.EmptyToolCall;
             call.* = try common.asCall(s.arena, slot.id, slot.name, slot.args.items);
             if ((try ids.getOrPut(call.call_id)).found_existing) return error.DuplicateCall;
         }

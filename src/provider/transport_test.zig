@@ -335,6 +335,22 @@ test "Responses error frames tolerate numeric codes, string errors, gRPC status,
     ));
 }
 
+test "a flat Responses error event keeps its redacted message" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_][2][]const u8{
+        .{ "{\"type\":\"error\",\"code\":\"server_error\",\"message\":\"busy secret\"}", "server_error: busy [redacted]" },
+        .{ "{\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"nested\"},\"message\":\"flat\"}", "server_error: nested" },
+        .{ "{\"type\":\"error\",\"code\":\"server_error\",\"message\":7}", "server_error" },
+    }) |case| {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = ar.allocator(), .secrets = .{ .key = "secret" } } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedResponses(case[0]);
+        var buf: [seg.Failure.description_limit]u8 = undefined;
+        try t.expectEqualStrings(case[1], try x.result.?.failed.why.describe(&buf, false));
+    }
+}
+
 test "Chat and Messages error frames tolerate numeric codes and bare string errors" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
