@@ -593,6 +593,7 @@ const Feedback = FeedbackMod.Feedback(Runtime);
 pub const flushFeedback = Feedback.flushFeedback;
 pub const shutdownFeedback = Feedback.shutdownFeedback;
 pub const feedbackTargets = Feedback.feedbackTargets;
+pub const drainReceipts = Feedback.drainReceipts;
 
 const Turn = @import("turn.zig").Turn(Runtime);
 pub const run = Turn.run;
@@ -800,17 +801,18 @@ pub fn stopCommands(r: *Runtime) bool {
 }
 
 /// One mailbox observation; never consumes mail or joins a worker.
-pub fn mail(r: *Runtime) struct { tail: u64, cancel_through: u64, commands: bool, work: bool, files: bool, steering: bool } {
+pub fn mail(r: *Runtime) struct { tail: u64, cancel_through: u64, commands: bool, work: bool, files: bool, receipts: bool, steering: bool } {
     const q = &r.queue;
     q.mutex.lockUncancelable(r.io);
     defer q.mutex.unlock(r.io);
     return .{
         .tail = q.input_tail,
         .files = q.files != null,
+        .receipts = q.receipts.first != null,
         .cancel_through = q.cancel_through,
         .steering = q.commandIndex(.any_input) != null,
         .commands = q.cancel_pending or q.commandIndex(.all) != null,
-        .work = q.files != null or q.completed.count() != 0 or q.cancel_pending or q.commandIndex(.live) != null,
+        .work = q.files != null or q.receipts.first != null or q.completed.count() != 0 or q.cancel_pending or q.commandIndex(.live) != null,
     };
 }
 

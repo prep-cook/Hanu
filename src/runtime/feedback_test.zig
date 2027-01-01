@@ -53,6 +53,11 @@ const FeedbackObserver = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     acks: std.ArrayList(AckRec) = .empty,
+    owner: std.Thread.Id,
+    foreign_acks: usize = 0,
+    ack_gate: ?*Io.Event = null,
+    /// Returned for every acknowledgment after recording it.
+    ack_error: ?anyerror = null,
     target_snapshots: usize = 0,
     last_first_live: bool = false,
     last_first_type: ?uf.TargetType = null,
@@ -71,7 +76,7 @@ const FeedbackObserver = struct {
     }
 
     fn observer(o: *FeedbackObserver) Runtime.Observer {
-        return .{ .ptr = o, .receive = receive, .feedback_targets = receiveTargets };
+        return .{ .ptr = o, .receive = receive, .feedback_targets = receiveTargets, .notifyIdle = notifyIdle };
     }
 
     fn arm(o: *FeedbackObserver, text_cmds: []const Mail.Command, tool_cmds: []const Mail.Command, gate: ?*Io.Event) void {
@@ -82,18 +87,29 @@ const FeedbackObserver = struct {
         o.tool_fired = false;
     }
 
+    fn notifyIdle(ptr: *anyopaque) void {
+        const o: *FeedbackObserver = @ptrCast(@alignCast(ptr));
+        o.mutex.lockUncancelable(o.io);
+        defer o.mutex.unlock(o.io);
+        o.cond.broadcast(o.io);
+    }
+
     fn receive(ptr: *anyopaque, e: Runtime.Report) !void {
         const o: *FeedbackObserver = @ptrCast(@alignCast(ptr));
         switch (e) {
             .feedback_ack => |ack| {
-                o.mutex.lockUncancelable(o.io);
-                defer o.mutex.unlock(o.io);
-                const id = try o.a.dupe(u8, ack.id);
-                errdefer o.a.free(id);
-                const err_copy = if (ack.@"error") |msg| try o.a.dupe(u8, msg) else null;
-                errdefer if (err_copy) |msg| o.a.free(msg);
-                try o.acks.append(o.a, .{ .id = id, .saved = ack.saved, .binding = ack.binding, .deduplicated = ack.deduplicated, .err = err_copy });
-                o.cond.broadcast(o.io);
+                {
+                    o.mutex.lockUncancelable(o.io);
+                    defer o.mutex.unlock(o.io);
+                    const id = try o.a.dupe(u8, ack.id);
+                    errdefer o.a.free(id);
+                    const err_copy = if (ack.@"error") |msg| try o.a.dupe(u8, msg) else null;
+                    errdefer if (err_copy) |msg| o.a.free(msg);
+                    try o.acks.append(o.a, .{ .id = id, .saved = ack.saved, .binding = ack.binding, .deduplicated = ack.deduplicated, .err = err_copy });
+                }
+                if (std.Thread.getCurrentId() != o.owner) o.foreign_acks += 1;
+                if (o.ack_gate) |gate| gate.set(o.io);
+                if (o.ack_error) |err| return err;
             },
             .text => if (!o.text_fired and o.text_cmds.len != 0) {
                 o.text_fired = true;
@@ -127,9 +143,14 @@ const FeedbackObserver = struct {
             .clock = .awake,
             .raw = .fromNanoseconds((@as(i96, Io.Clock.awake.now(o.io).toMilliseconds()) + @as(i96, @intCast(timeout_ms))) * std.time.ns_per_ms),
         };
-        o.mutex.lockUncancelable(o.io);
-        defer o.mutex.unlock(o.io);
-        while (o.acks.items.len < want) try o.cond.waitTimeout(o.io, &o.mutex, .{ .deadline = until });
+        while (true) {
+            try o.r.drainReceipts();
+            if (o.acks.items.len >= want) break;
+            o.mutex.lockUncancelable(o.io);
+            defer o.mutex.unlock(o.io);
+            while (!o.r.mail().receipts) try o.cond.waitTimeout(o.io, &o.mutex, .{ .deadline = until });
+        }
+        try std.testing.expectEqual(0, o.foreign_acks);
     }
 };
 
@@ -148,7 +169,7 @@ const TestRig = struct {
         const t = std.testing;
         rig.te = try TestEnv.init(t.allocator, t.io, sid);
         errdefer rig.te.deinit(t.allocator, t.io);
-        rig.obs = .{ .a = t.allocator, .io = t.io };
+        rig.obs = .{ .a = t.allocator, .io = t.io, .owner = std.Thread.getCurrentId() };
         errdefer rig.obs.deinit();
         var opts = rig.te.options(url, sid, cfg.purpose);
         opts.interactive = cfg.interactive;
@@ -742,6 +763,154 @@ test "mid-run feedback during streaming and during Bash call records pending the
     try t.expectEqualStrings("gpt-live-srv", call_show.entry.provenance.served_model.?);
 }
 
+test "the owner delivers a writer's acknowledgment during the turn, and losing it does not stop the turn" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-ack-owner", lb.url, .{});
+    defer rig.deinit();
+
+    // The answer ends only after the acknowledgment arrived.
+    var gate: Io.Event = .unset;
+    rig.obs.arm(&.{.{ .feedback = .{ .id = "fb-owner", .rating = .up } }}, &.{}, null);
+    rig.obs.ack_gate = &gate;
+    rig.obs.ack_error = error.WriteFailed;
+    const body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n";
+    const tail = try completedResponsesSse(a, "gpt-test", null, try assistantItem(a, "done"));
+    var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = body, .gate = &gate, .tail = tail } });
+    defer {
+        gate.set(t.io);
+        _ = peer.cancel(t.io) catch {};
+    }
+    const Release = struct {
+        fn run(g: *Io.Event) bool {
+            g.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+                g.set(std.testing.io);
+                return false;
+            };
+            return true;
+        }
+    };
+    var release = try t.io.concurrent(Release.run, .{&gate});
+    defer _ = release.await(t.io);
+    try rig.r.run(.human, "ack me");
+    try t.expect(release.await(t.io));
+    try t.expectEqual(1, rig.obs.acks.items.len);
+    try t.expect(rig.obs.acks.items[0].saved);
+    try t.expectEqual(0, rig.obs.foreign_acks);
+}
+
+test "undelivered receipts count towards the submission limit, and teardown releases every one" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const capacity = @import("feedback.zig").queue_cap;
+    var rig: TestRig = undefined;
+    try rig.init("sess-receipts", "http://127.0.0.1:9/responses", .{});
+    defer rig.deinit();
+    const w = &rig.r.feedback_writer;
+
+    // pollControls handles commands like a turn does, without delivering receipts.
+    for (0..capacity) |i| try rig.r.post(.{ .feedback = .{ .id = try a.print("fb-{d}", .{i}), .rating = .up } });
+    try rig.r.pollControls();
+    {
+        w.mutex.lockUncancelable(t.io);
+        defer w.mutex.unlock(t.io);
+        while (w.count != 0 or w.busy) try w.cond.waitTimeout(t.io, &w.mutex, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    }
+    try t.expectEqual(0, rig.obs.acks.items.len);
+    try rig.r.post(.{ .feedback = .{ .id = "fb-over", .rating = .up } });
+    try rig.r.pollControls();
+    try t.expectEqual(1, rig.obs.acks.items.len);
+    try t.expectEqualStrings("FeedbackQueueFull", rig.obs.acks.items[0].err.?);
+
+    try rig.r.drainReceipts();
+    try t.expectEqual(1 + capacity, rig.obs.acks.items.len);
+    for ([_][]const u8{ "fb-last-1", "fb-last-2", "fb-last-3" }) |id| try rig.r.post(.{ .feedback = .{ .id = id, .rating = .up } });
+    try rig.r.pollControls();
+    // The testing allocator reports any receipt that a cancelled report leaves behind.
+    rig.obs.ack_error = error.Canceled;
+    rig.r.shutdownFeedback();
+    try t.expectEqual(1 + capacity + 3, rig.obs.acks.items.len);
+    try t.expectEqualStrings("fb-last-3", rig.obs.acks.items[capacity + 3].id);
+}
+
+test "a feedback error during a turn is a refusal; cancellation and out of memory still end the turn" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const Fault = struct {
+        r: *Runtime,
+        gate: *Io.Event,
+        fail: anyerror,
+        refusals: usize = 0,
+        posted: bool = false,
+
+        fn receive(ptr: *anyopaque, e: Runtime.Report) !void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            switch (e) {
+                .text => if (!f.posted) {
+                    f.posted = true;
+                    try f.r.post(.feedback_targets);
+                    // The note is invalid, so its refusal comes from the owner during the turn.
+                    try f.r.post(.{ .feedback = .{ .id = "fb-fault", .rating = .down, .note = "a\x00b" } });
+                },
+                .feedback_ack => |ack| {
+                    try std.testing.expect(!ack.saved);
+                    return f.fail;
+                },
+                .diagnostic => |text| {
+                    try std.testing.expectEqualStrings(@errorName(f.fail), text);
+                    f.refusals += 1;
+                    // The answer ends only after both errors had their chance to stop the turn.
+                    if (f.refusals == 2) f.gate.set(std.testing.io);
+                    return error.WriteFailed;
+                },
+                else => {},
+            }
+        }
+
+        fn targets(ptr: *anyopaque, _: []const Runtime.FeedbackTargetChoice) !void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            return f.fail;
+        }
+    };
+
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    // TaskUnavailable is also an ordinary command's refusal, whose report may fail the turn.
+    for ([_]anyerror{ error.WriteFailed, error.TaskUnavailable, error.Canceled, error.OutOfMemory }, 0..) |fail, i| {
+        var rig: TestRig = undefined;
+        try rig.init(try a.print("sess-fault-{d}", .{i}), lb.url, .{});
+        defer rig.deinit();
+        var gate: Io.Event = .unset;
+        var fault: Fault = .{ .r = &rig.r, .gate = &gate, .fail = fail };
+        rig.r.observer = .{ .ptr = &fault, .receive = Fault.receive, .feedback_targets = Fault.targets };
+        const body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n";
+        const tail = try completedResponsesSse(a, "gpt-test", null, try assistantItem(a, "still done"));
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = body, .gate = &gate, .tail = tail } });
+        defer {
+            gate.set(t.io);
+            _ = peer.cancel(t.io) catch {};
+        }
+        if (fail != error.Canceled and fail != error.OutOfMemory) {
+            try rig.r.run(.human, "keep going");
+            try t.expectEqual(2, fault.refusals);
+            try t.expect(rig.r.session.hasTurnEnd(rig.r.session.meta.head));
+        } else {
+            try t.expectError(fail, rig.r.run(.human, "keep going"));
+            try t.expectEqual(0, fault.refusals);
+        }
+    }
+}
+
 test "mid-run feedback binds to the turn a cancel publishes; failure or rewind leaves it unbound" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -865,7 +1034,7 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
     defer ar.deinit();
     const a = ar.allocator();
 
-    // One in flight does not consume any of the 32 pending user slots.
+    // The one in flight counts towards the limit too.
     const capacity = @import("feedback.zig").queue_cap;
     try t.expectEqual(@as(usize, 32), capacity);
     {
@@ -883,7 +1052,7 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
         try rig.r.drainCommands();
         try entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
-        for (1..capacity + 1) |i| try rig.r.post(.{ .feedback = .{ .id = try a.print("fb-{d:0>2}", .{i}), .rating = .up } });
+        for (1..capacity) |i| try rig.r.post(.{ .feedback = .{ .id = try a.print("fb-{d:0>2}", .{i}), .rating = .up } });
         try rig.r.post(.{ .feedback = .{ .id = "fb-overflow", .rating = .down } });
         try rig.r.drainCommands();
 
@@ -895,7 +1064,7 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
 
         pause.set(t.io);
         try t.expectEqualDeep(Runtime.FlushSummary{ .failed = 1 }, rig.r.flushFeedback(5000));
-        try rig.obs.waitAcks(capacity + 2, 5000);
+        try rig.obs.waitAcks(capacity + 1, 5000);
         for (rig.obs.acks.items[1..], 0..) |ack, i| {
             try t.expect(ack.saved);
             try t.expectEqualStrings(try a.print("fb-{d:0>2}", .{i}), ack.id);
@@ -906,11 +1075,12 @@ test "bounded async FIFO writer enforces cap 32 and flushFeedback reports timeou
     {
         var te = try TestEnv.init(t.allocator, t.io, "sess-timeout");
         defer te.deinit(t.allocator, t.io);
-        var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io };
+        var obs: FeedbackObserver = .{ .a = t.allocator, .io = t.io, .owner = std.Thread.getCurrentId() };
         defer obs.deinit();
         {
             var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, te.options("http://127.0.0.1:9/responses", "sess-timeout", .normal), false, obs.observer());
             defer r.deinit();
+            obs.r = &r;
 
             var pause: Io.Event = .unset;
             defer pause.set(t.io);

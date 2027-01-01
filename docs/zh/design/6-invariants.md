@@ -66,7 +66,7 @@
 | L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
 | L1 `store/feedback` | 分段轮转 / `route.json` / `turn_end` 标注 / 显式导出 | 每个 `<stem>.jsonl` `16 MiB` / `16 KiB` / `1 KiB` / 最新 `200` 个分段且 JSONL 共 `1 MiB`（含为 `export_meta` 预留的 `512 B`）| 在 `<stem>.lock` 下将活动日志轮转为 `<stem>.NNNNNN.jsonl`。导出按整段截断并报告 `truncated`、覆盖时间区间、省略计数和 `skipped_corrupt`。 |
 | L1 `store/signals` | 挖掘扫描的会话分段 / 保留的 `handoff/*.json` 读取 / `--include-implicit` 组合导出 | 最新 `200` 个会话分段 / 每个普通文件 `1 MiB`（`O_NOFOLLOW`）/ 最新 `200` 个分段且 JSONL 共 `1 MiB`（含为 `export_meta` 预留的 `512 B`）| 严格只读且无锁运行（绝不获取 `session.jsonl` 锁或打开 `blobs/`、`credentials`）。按准确计数跳过损坏和未发布记录，按整段截断并报告覆盖区间元数据。 |
-| L2 `runtime/feedback` | 异步 FIFO 写入队列 / 退出刷新 | 排队 `32` 条用户提交，另可有 `1` 条正在写入（环形缓冲 `64` 槽，含后续 `bind`）/ `2 s` | 队满时同步返回 `FeedbackQueueFull` 而不阻塞模型请求；轮次结束而没有匹配的提交时，将未决绑定记为 `unbound`，绝不猜测 `head`。 |
+| L2 `runtime/feedback` | 异步 FIFO 写入队列 / 退出刷新 | 用户提交 `32` 条，每条计入上限，直到 owner 报告其确认（环形缓冲 `64` 槽，含后续 `bind`）/ `2 s` | 队满时同步返回 `FeedbackQueueFull` 而不阻塞模型请求；轮次结束而没有匹配的提交时，将未决绑定记为 `unbound`，绝不猜测 `head`。 |
 | L2 `turn` | 图片 | 每张 `10 MiB` / 选定历史与待发送输入合计 `16 MiB`，按 base64 编码前计算（编码后约 `21.4 MiB`） | 检查全部文件的大小后才读取内容。新图片超限时，在轮次开始前拒绝。每次请求前累加记录的字节数，读取 blob 时不超过其记录的大小。 |
 | L3 `config` | Skills 索引（不是扫描时间） | `64` 条 / 每条 `160` 个码点 | 排序去重。`hanu skill list` 对截断发出警告。 |
 
@@ -103,7 +103,7 @@
 - 绝不重试丢失的 `tools/call` 回复。在命令诊断中标记 `effects_unknown`。在 stderr 按服务、方法和数字错误码报告 RPC 错误，绝不报告对端的消息或数据。
 - 预留描述符不能保证启动成功。只结算失败的任务。若进程已经启动但缺少终态证据，则保留 `EffectsUnknown`。
 - 以 `0700` 创建 `feedback/` 与 `models/<route_key>/` 目录，以 `0600` 创建所有反馈日志、锁文件、`route.json` 及导出文件，并通过 `hanu_ownership` 校验已打开描述符（有效用户所有、普通文件、单一硬链接、`O_NOFOLLOW`）。写入方只获取短时的按日志独立锁 `feedback/<stem>.lock`（绝不获取会话日志锁），在锁下修复残缺 EOF 尾部、遇内部损坏拒绝追加，且仅在 `sync()` 后报告 `saved`。读取方无锁扫描并忽略残缺尾部。
-- 反馈导出对 `private_env` 键名与值、活动凭据、worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，取消的轮次提交后也是如此；切换 `head`、失败或退出后没有匹配的提交时写入 `unbound`，绝不猜测 `head`。
+- 反馈导出对 `private_env` 键名与值、环境变量中的网关密钥和 worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`，因此无法对已保存的密钥脱敏。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，取消的轮次提交后也是如此；切换 `head`、失败或退出后没有匹配的提交时写入 `unbound`，绝不猜测 `head`。
 - 任务挖掘（`signals.mine`）与隐式组合导出（`signals.exportBundle`）严格以只读、无锁方式运行，绝不获取 `session.jsonl` 写锁，也绝不打开 `blobs/` 或 `credentials`。两者通过树祖先批次哈希链去重分叉与分支前缀，按准确计数排除损坏与未发布记录，将缺失的 token/费用/耗时及缺失或部分 `turn_files` 计数保持为 `null`（绝不填零），绝不从 `incomplete` 轮次推断 `verification` `pass`/`fail` 或 `EffectsUnknown`，并将 `eval`/`rsi` 流量排除在日常汇总与漂移提示之外。
 - `store/private.zig` 仅在读取时重试原子替换引起的 `nlink == 0`，绝不接受多重硬链接文件。无锁扫描 `history.jsonl` 遇轮转时重试，不返回不完整的修订列表。两者各最多尝试四次（耗尽时分别返回 `FileReplaced` / `HistoryChanged`）。
 - [绑定文件的原子重命名](3-dataplanes.md#model-profiles-and-bindings)是唯一生效点。`resolveActive` 加载全局绑定后复查项目。固定基线或项目绑定损坏均阻断继承。恢复时不能激活待发布的候选或重复写入已提交事件。`memory.intent.json` 只能为匹配的已提交快照补写历史，绝不能替换快照。记忆与观测数据不影响提示词或 WS 前缀。

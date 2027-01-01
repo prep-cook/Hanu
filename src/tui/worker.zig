@@ -196,9 +196,10 @@ pub fn Worker(comptime App: type) type {
                             s.fb_in_flight -|= 1;
                             if (!ack.saved) {
                                 s.fb_failed += 1;
-                                if (s.fb_submit_thread) |tid| {
+                                // An earlier write can fail while this thread submits the next one.
+                                if (!ack.written) if (s.fb_submit_thread) |tid| {
                                     if (tid == std.Thread.getCurrentId()) s.fb_sync_refused = true;
-                                }
+                                };
                             }
                         }
                         try projection.update(&s.view, e);

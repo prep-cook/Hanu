@@ -132,6 +132,10 @@ def run_cases():
         elif not sent_after and row.get('result', {}).get('turn') == 1:
             sent_after = True
             stdin.write(json.dumps({'feedback': {'id': 'fb-node-1', 'rating': 'up', 'node_id': row['result']['head']}}) + '\n')
+            stdin.flush()
+        elif row.get('feedback_ack', {}).get('id') == 'fb-node-1':
+            # The idle controller delivered it without another line. Now end the input right after one.
+            stdin.write(json.dumps({'feedback': {'id': 'fb-eof', 'rating': 'up', 'target_type': 'host'}}) + '\n')
             stdin.close()
 
     with fx.Lab('fb-live', tool_reply, mode='sse'):
@@ -143,6 +147,7 @@ def run_cases():
     assert acks == {
         'fb-live-1': {'id': 'fb-live-1', 'saved': True, 'binding': 'pending', 'deduplicated': False},
         'fb-node-1': {'id': 'fb-node-1', 'saved': True, 'binding': 'bound', 'deduplicated': False},
+        'fb-eof': {'id': 'fb-eof', 'saved': True, 'binding': 'bound', 'deduplicated': False},
     }, acks
     proj = fold_by_id(load_envelopes(project_key()))
     assert proj['fb-live-1']['binding'] == 'bound' and proj['fb-live-1']['target']['type'] == 'tool_call'

@@ -26,7 +26,7 @@ fn makeRoute(a: A, io: Io, data_root: Io.Dir, base_url: []const u8, wire_model: 
         .profile = null,
         .wire_model = wire_model,
     };
-    const rk = try id.key(a);
+    const rk = try uf.routeKey(a, id);
     try fb.ensureRoute(t.allocator, io, data_root, id.descriptor(&rk));
     return rk;
 }
@@ -865,7 +865,7 @@ test "signals: mine, exportBundle and exportExplicit redact secrets, pseudonymiz
     try env.put("HANU_WORKER_KEY", worker_secret);
     try env.put("HANU_EXTRA_HEADERS", "{\"X-Secret\":\"" ++ hdr_secret ++ "\"}");
 
-    const secrets: sig.RedactSecrets = .{ .secret_values = &.{ api_secret, other_secret }, .extra_header_values = &.{hdr_secret}, .env = &env };
+    const secrets: sig.RedactSecrets = .{ .extra_header_values = &.{ hdr_secret, api_secret, other_secret }, .env = &env };
     const scope: sig.Scope = .{ .stem = &proj_a };
     const rep = try sig.mine(t.allocator, a, t.io, tmp.dir, .{ .scope = scope, .secrets = secrets });
     const bundle = try sig.exportBundle(t.allocator, a, t.io, tmp.dir, .{ .scope = scope, .secrets = secrets });

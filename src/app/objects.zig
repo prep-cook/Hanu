@@ -72,21 +72,6 @@ pub fn openDataRootOptional(cx: Context) !?Io.Dir {
     };
 }
 
-fn collectSettingsSecrets(a: A, cfg: *const config.schema.Settings, secrets: *runtime.feedback.RedactSecrets) !void {
-    var headers: std.ArrayList(Text) = .empty;
-    for (cfg.extra_headers) |h| {
-        if (h.value.len != 0) try headers.append(a, h.value);
-    }
-    for (cfg.providers.entries.values()) |provider| {
-        for (provider.extra_headers) |h| {
-            if (h.value.len != 0) try headers.append(a, h.value);
-        }
-    }
-    secrets.extra_header_values = headers.items;
-    // Includes every provider's api_key_env; the redactor resolves values via secrets.env.
-    secrets.private_env_names = try cfg.credentialNames(a, secrets.private_env_names);
-}
-
 pub fn collectRedactSecrets(cx: Context) !runtime.feedback.RedactSecrets {
     const a = cx.arena;
     var names: std.ArrayList(Text) = .empty;
@@ -94,27 +79,20 @@ pub fn collectRedactSecrets(cx: Context) !runtime.feedback.RedactSecrets {
     for ([_]Text{ "HANU_API_KEY_ENV", "HANU_WORKER_API_KEY_ENV", "HANU_AA_API_KEY_ENV" }) |indirect| {
         if (cx.env.get(indirect)) |name| if (name.len != 0) try names.append(a, name);
     }
-    var secrets: runtime.feedback.RedactSecrets = .{ .private_env_names = names.items, .env = cx.env };
-
-    // Resolve offline. A missing credential must not prevent export, but without the settings
-    // the redactor would not know which header values are secret, so their error ends the export.
-    const resolved_gw = config.gateway(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .run }, true) catch
-        config.gateway(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models }, true) catch null;
-    if (resolved_gw) |*gw| {
-        var values: std.ArrayList(Text) = .empty;
-        if (gw.credential.key.len != 0) try values.append(a, gw.credential.key);
-        if (gw.aa_key.len != 0) try values.append(a, gw.aa_key);
-        if (gw.worker) |w| switch (w) {
-            .delegated => |k| if (k.len != 0) try values.append(a, k),
-            else => {},
-        } else |_| {}
-        secrets.secret_values = values.items;
-        try collectSettingsSecrets(a, &gw.cfg.settings, &secrets);
-    } else {
-        const cfg = try config.resolve(a, cx.io, cx.project, cx.env, &.{}, .{ .purpose = .models });
-        try collectSettingsSecrets(a, &cfg.settings, &secrets);
+    // Never authenticate here: that reads the saved key. Take the settings before a named provider
+    // replaces the flat headers. The variables can replace what the config file names, so read the
+    // file alone too. Any error ends the export: the redactor would miss secrets.
+    var files_env: std.process.Environ.Map = .init(a);
+    for ([_]Text{ "HOME", "XDG_CONFIG_HOME" }) |name| if (cx.env.get(name)) |v| try files_env.put(name, v);
+    var headers: std.ArrayList(Text) = .empty;
+    var private: []const Text = names.items;
+    for ([_]*const std.process.Environ.Map{ cx.env, &files_env }) |env| {
+        const in = try config.inputs(a, cx.io, cx.project, env, &.{}, .{ .purpose = .run, .diagnostic = cx.config_diagnostic, .project = env == cx.env }, false);
+        for (in.settings.extra_headers) |h| try headers.append(a, h.value);
+        for (in.settings.providers.entries.values()) |p| for (p.extra_headers) |h| try headers.append(a, h.value);
+        private = try in.settings.credentialNames(a, private);
     }
-    return secrets;
+    return .{ .extra_header_values = headers.items, .private_env_names = private, .env = cx.env };
 }
 
 /// Column names for this output: -c, else the table defaults, else every column.

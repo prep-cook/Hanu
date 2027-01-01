@@ -269,7 +269,7 @@ const commands = .{
         .formats = &jsonl_md,
         .project = true,
         .brief = "export redacted feedback as JSONL or Markdown",
-        .summary = "Export explicit feedback (and implicit episodes with --include-implicit)\nwith active credentials, extra_headers and private_env redacted,\nexcluding blobs/ and credentials. Bounded to 200 segments and 1 MiB JSONL.",
+        .summary = "Export explicit feedback (and implicit episodes with --include-implicit)\nwith keys from the environment, extra_headers and private_env redacted,\nexcluding blobs/ and credentials. Bounded to 200 segments and 1 MiB JSONL.",
         .example = "hanu feedback export --all --since 30d -f md",
     },
     .feedback_mine = Spec{

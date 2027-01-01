@@ -317,6 +317,7 @@ fn next(c: *Controller) !?Work {
     var observed_expired = false;
     poll: while (true) {
         r.drainFiles();
+        try r.drainReceipts();
         // Only inspect predicates and claim work under turn_lock. Joining
         // a file worker or emitting a report here can block its producer.
         const step: enum { observe_idle, observe_and_stop, take_steering } = blk: {
@@ -332,7 +333,8 @@ fn next(c: *Controller) !?Work {
             }
             while (c.len == 0 and !c.eof and !c.interrupted) {
                 if (c.expired and !observed_expired) break :blk .observe_idle;
-                if (r.mail().files) continue :poll;
+                const mail = r.mail();
+                if (mail.files or mail.receipts) continue :poll;
                 try c.v.changed.wait(r.io, &c.v.turn_lock);
             }
             if (c.interrupted or c.len == 0) return null;

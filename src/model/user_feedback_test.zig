@@ -360,7 +360,7 @@ test "routeKey is deterministic, sensitive to every tuple component, and matches
         .wire_model = "gpt-5.4",
     };
     const k1 = try uf.routeKey(t.allocator, base);
-    try t.expectEqualStrings(&k1, &(try base.key(t.allocator)));
+    try t.expectEqualStrings(&k1, &(try uf.routeKey(t.allocator, base)));
     try t.expectEqualStrings(&m.BlobHash.of("[1,\"https://api.example.test/v1\",\"responses\",null,\"gpt-5.4\"]").hex(), &k1);
 
     // Every field (and null vs empty profile) changes routeKey.
@@ -388,7 +388,7 @@ test "routeKey is deterministic, sensitive to every tuple component, and matches
         .profile = "glm",
         .wire_model = "glm-4.7",
     };
-    const kp = try profiled.key(t.allocator);
+    const kp = try uf.routeKey(t.allocator, profiled);
     const desc_prof = profiled.descriptor(&kp);
     try desc_prof.verify(t.allocator);
     const json_prof = try std.json.Stringify.valueAlloc(a, desc_prof, .{});

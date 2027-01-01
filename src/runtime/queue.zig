@@ -53,6 +53,7 @@ pub const Event = struct {
         preview: p.codec.Notice,
         output: struct { id: []const u8, text: []const u8, total: u64 },
         background_ready, // synthesized only by take; never occupies a slot
+        receipts_ready, // likewise
         spawned: Movable,
         ended: Kind,
         wake: ?p.transport.Ticket,
@@ -82,6 +83,8 @@ pub const FileResult = struct {
 items: [256]Event = undefined,
 // Like background completion, this single receipt never consumes a control slot.
 files: ?FileResult = null,
+// Feedback receipts are linked through their own jobs and take no slot either.
+receipts: std.DoublyLinkedList = .{},
 len: usize = 0,
 mutex: Io.Mutex = .init,
 ready: Io.Condition = .init,
@@ -263,6 +266,19 @@ pub fn takeFiles(q: *Q, io: Io) ?FileResult {
     return q.files;
 }
 
+pub fn postReceipt(q: *Q, io: Io, receipt: *fb.Receipt) void {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    q.receipts.append(&receipt.node);
+    q.ready.signal(io);
+}
+
+pub fn takeReceipt(q: *Q, io: Io) ?*fb.Receipt {
+    q.mutex.lockUncancelable(io);
+    defer q.mutex.unlock(io);
+    return @fieldParentPtr("node", q.receipts.popFirst() orelse return null);
+}
+
 pub fn popCommandMatching(q: *Q, io: Io, mode: CommandMode) ?Event {
     q.mutex.lockUncancelable(io);
     defer q.mutex.unlock(io);
@@ -320,6 +336,7 @@ pub fn countFeedback(q: *Q, io: Io) usize {
 
 // A notification is not a receipt: leave the level intact for collect.
 fn edgeLocked(q: *Q) ?Event {
+    if (q.receipts.first != null) return .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .receipts_ready };
     if (q.completed.count() == 0 or q.observed_seq == q.completion_seq) return null;
     q.observed_seq = q.completion_seq;
     return .{ .key = .{ .epoch = .initial, .attempt = 0 }, .data = .background_ready };
@@ -334,7 +351,7 @@ pub fn take(q: *Q, io: Io, want: Kind, joining: bool) !Event {
             if (q.edgeLocked()) |e| return e;
         }
         for (q.items[0..q.len], 0..) |e, i| switch (e.data) {
-            .background_ready => unreachable,
+            .background_ready, .receipts_ready => unreachable,
             .command => {},
             .preview => if (want == .model) return q.remove(i),
             .spawned, .output => if (want == .exec) return q.remove(i),

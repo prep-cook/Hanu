@@ -409,10 +409,10 @@ test "feedback: pending -> bind -> resolution folding, target provenance, and mi
     const a = ar.allocator();
 
     const route1_id: uf.RouteIdentity = .{ .normalized_base_url = "https://api.example.test/v1", .api = "responses", .profile = null, .wire_model = "gpt-5.4" };
-    const rk1 = try route1_id.key(a);
+    const rk1 = try uf.routeKey(a, route1_id);
     try fb.ensureRoute(t.allocator, t.io, tmp.dir, route1_id.descriptor(&rk1));
     const route2_id: uf.RouteIdentity = .{ .normalized_base_url = "https://api.z.ai/api/paas/v4", .api = "chat_completions", .profile = "glm", .wire_model = "glm-4.7" };
-    const rk2 = try route2_id.key(a);
+    const rk2 = try uf.routeKey(a, route2_id);
     try fb.ensureRoute(t.allocator, t.io, tmp.dir, route2_id.descriptor(&rk2));
 
     const prompt_hash = m.BlobHash.of("effective-prompt-v1").hex();
@@ -567,7 +567,7 @@ test "feedback: route.json is write-once, ownership-checked, and tolerates concu
         .profile = "kimi",
         .wire_model = "kimi-k2.5",
     };
-    const rk = try id.key(a);
+    const rk = try uf.routeKey(a, id);
     const desc = id.descriptor(&rk);
 
     try t.expect(try fb.readRoute(a, t.io, tmp.dir, &rk) == null);
@@ -676,8 +676,7 @@ test "feedback: export redacts private_env keys/values, active secrets and extra
     const res = try fb.exportExplicit(t.allocator, a, t.io, tmp.dir, .{
         .scope = .{ .stem = &proj_a },
         .secrets = .{
-            .secret_values = &.{ "sk-live-secret-999", "wk-secret-888" },
-            .extra_header_values = &.{"hdr-secret-777"},
+            .extra_header_values = &.{ "hdr-secret-777", "sk-live-secret-999", "wk-secret-888" },
             .env = &env,
         },
     });

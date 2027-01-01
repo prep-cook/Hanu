@@ -845,11 +845,9 @@ pub fn findStem(gpa: A, arena: A, io: Io, data_root: Io.Dir, project_key: ?[]con
     return null;
 }
 
-/// Caller-supplied active credentials and private environment data for export redaction.
+/// Caller-supplied header values and private environment data for export redaction.
 /// `hanu_store` never imports `config` or reads `credentials` / `blobs/`.
 pub const RedactSecrets = struct {
-    /// Active credential values (API key, worker key, AA key, etc.).
-    secret_values: []const []const u8 = &.{},
     /// Nonempty values from active `extra_headers`.
     extra_header_values: []const []const u8 = &.{},
     /// Additional private environment variable names to redact.
@@ -923,7 +921,6 @@ pub const Redactor = struct {
     }
 
     pub fn addSecrets(r: *Redactor, s: RedactSecrets) !void {
-        for (s.secret_values) |v| try r.addValue(v);
         for (s.extra_header_values) |v| try r.addValue(v);
         for (s.private_env_names) |k| try r.addKey(k, s.env);
         for (s.private_env_entries) |entry| {

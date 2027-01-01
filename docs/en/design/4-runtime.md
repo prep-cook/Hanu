@@ -20,6 +20,8 @@ Create `HeadlessHost` before `Runtime.init` and retain it through `deinit`. The 
 
 After posting a file receipt the worker releases the mailbox lock, then calls `notifyIdle`. The host broadcasts `changed` under the turn lock. The controller checks the mailbox predicate under that same lock before waiting and drains files outside it. This covers a post between the check and the wait without requiring a second mailbox.
 
+The feedback writer posts each acknowledgment the same way. It waits in the mailbox inside the finished job’s own memory, so posting neither allocates nor takes an event slot. The owner reports it during a turn, while idle and on exit. A frontend error while reporting it is dropped, except cancellation.
+
 One JSON controller owns `Runtime.run`, `drainCommands`, meter resets and turn numbering. The controller never nests the turn lock and the stream lock or holds the turn lock across `takeSteering()`, `observeLimits()`, `drainFiles()` or stream writes. When `Runtime.run` succeeds and no cancel is pending, it checks for steering under the turn lock, takes steering commands in order outside it (skipping task window requests and stopping at any other control) and continues the turn unless a cancel arrived. Once the controller fixes the outcome and marks the turn finishing under the turn lock, input during export and output belongs to the next turn. It emits `result` (or plain-mode final output) under the stream lock only, then clears the active and finishing flags under the turn lock. Pending navigation then runs in order. `reconciled` follows `result`.
 
 ## Turn file capture
