@@ -205,7 +205,7 @@ class Lab:
 
 
 def locate(sid=None):
-    matches=list(P('/tmp/data/hanu/sessions').glob('*/'+(sid or '*')+'/meta.json'));assert len(matches)==1,matches;return matches[0].parent
+    matches=list((P(os.environ.get('XDG_DATA_HOME','/tmp/data'))/'hanu/sessions').glob('*/'+(sid or '*')+'/meta.json'));assert len(matches)==1,matches;return matches[0].parent
 
 
 def click(rows, y, label):
