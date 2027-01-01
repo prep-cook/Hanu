@@ -28,7 +28,7 @@
 | 参数 | 作用 |
 |---|---|
 | `--max-turns N` | 已完成的模型响应数，1–10000 |
-| `--max-cost USD` | 需要 `price.input` 和 `price.output`（[价格](configuration.md#限额与价格)）；Kimi 和 Messages 还需 `price.cache_write`。计入 worker 上报的费用 |
+| `--max-cost USD` | 需要 `price.input` 和 `price.output`（[价格](configuration.md#限额与价格)）；Kimi 和 Messages 还需 `price.cache_write`。Responses 未设置它也能启动，但响应报告了缓存写入量时，费用未知。计入 worker 上报的费用 |
 | `--timeout DURATION` | 进程运行时间（含空闲），如 `30m` |
 | `--hard-limits` | 阻止下一次请求（退出码 `3`），超时则取消（`124`） |
 | `--heartbeat DURATION` | 报告长时间无输出的轮次，`1s` 到 `1h`；写入 JSON 事件流，`-p` 下写入 stderr |

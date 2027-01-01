@@ -166,6 +166,8 @@ Kimi 可以在结束事件与 `[DONE]` 之间发送带 `choices:[]` 的用量。
 
 Chat 接受 `prompt_tokens_details.cached_tokens`、根 `cached_tokens` 和 `prompt_cache_hit_tokens`。所有提供的读取计数必须一致。若存在 `prompt_cache_miss_tokens`，它必须等于输入减去读取数（没有读取时按零计）。
 
+Responses 读取 `input_tokens_details.cached_tokens` 和 `input_tokens_details.cache_write_tokens`。OpenAI 的 `input_tokens` 包含这两项（见 [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)），Hanu 对所有网关都按此约定计算。缺少写入量时按零计。读取与写入之和超过输入量时，完整回答保留 token 计数，费用记为未知；失败事件的这份报告视为不可用。
+
 对 Kimi，写入量使用 `prompt_tokens_details.cache_write_tokens`，参见 [Moonshot 缓存指南](https://platform.moonshot.ai/docs/guide/context-caching.md)。Moonshot 只对计费写入的模型报告写入量。缺少写入量时按零计；未报告的写入会使费用成为下界。其他 profile 的写入量按零计。
 
 **Anthropic Messages。** Hanu 在 `POST /v1/messages` 和查询模型目录的 GET 请求中都发送 `anthropic-version: 2023-06-01`。[`2026-10-21` 版 API](https://platform.claude.com/docs/en/api/versioning) 对所有模型都拒绝 `temperature`、`top_p` 和 `top_k`。Hanu 不发送这三个参数。

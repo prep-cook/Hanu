@@ -195,16 +195,20 @@ pub fn encode(a: A, wire: @import("segment.zig").Wire, in: common.Input, previou
     return body.written();
 }
 
-// Responses has no billed writes. Never decode the internal write count from the wire.
 fn responseUsage(raw: std.json.Value) !common.Usage {
     if (raw != .object) return error.InvalidUsage;
     const input = try usageDetails(raw, "input_tokens_details");
     const output = try usageDetails(raw, "output_tokens_details");
+    const total = try common.count(raw.object, "input_tokens") orelse return error.InvalidUsage;
+    const reads = try common.count(input, "cached_tokens");
+    const writes = try common.count(input, "cache_write_tokens") orelse 0;
     const usage: common.Usage = .{
-        .input_tokens = try common.count(raw.object, "input_tokens") orelse return error.InvalidUsage,
+        .input_tokens = total,
         .output_tokens = try common.count(raw.object, "output_tokens") orelse return error.InvalidUsage,
         .total_tokens = try common.count(raw.object, "total_tokens"),
-        .reads = try common.count(input, "cached_tokens"),
+        .reads = reads,
+        // Input includes both. A gateway that leaves writes out cannot be priced.
+        .writes = if (writes > total -| (reads orelse 0)) null else writes,
         .reasoning_tokens = try common.count(output, "reasoning_tokens") orelse 0,
     };
     try usage.validate();
@@ -464,7 +468,8 @@ pub const Stream = struct {
         if (incomplete or eq(u8, p.type, "response.failed") or eq(u8, p.type, "error")) {
             s.finished = true;
             if (p.response) |r| if (r.usage != .null) {
-                if (responseUsage(r.usage) catch null) |u| s.recordUsage(u) else s.latest_usage = error.InvalidUsage;
+                const u: ?common.Usage = responseUsage(r.usage) catch null;
+                if (u != null and u.?.writes != null) s.recordUsage(u.?) else s.latest_usage = error.InvalidUsage;
             };
             const fault = if (p.@"error" != .null) p.@"error" else if (p.response) |r| r.@"error" else .null;
             return .{ .failed = .{

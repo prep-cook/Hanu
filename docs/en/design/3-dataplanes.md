@@ -154,6 +154,8 @@ Kimi can send usage with `choices:[]` between finish and `[DONE]`. Prefer root `
 
 Chat accepts `prompt_tokens_details.cached_tokens`, root `cached_tokens` and `prompt_cache_hit_tokens`. All supplied read counts must agree. If present, `prompt_cache_miss_tokens` must equal input minus reads (zero reads if absent).
 
+Responses reads `input_tokens_details.cached_tokens` and `input_tokens_details.cache_write_tokens`. OpenAI counts both inside `input_tokens` ([prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)), and Hanu assumes the same of every gateway. Count a missing write count as zero. If reads plus writes exceed the input, a complete answer keeps its token counts with an unknown cost. On a failed event the report is unusable.
+
 For Kimi writes use `prompt_tokens_details.cache_write_tokens` per [Moonshot’s caching guide](https://platform.moonshot.ai/docs/guide/context-caching.md). Moonshot reports writes only for models that bill them. Count missing writes as zero; unreported writes would make cost a lower bound. Other profiles count zero writes.
 
 **Anthropic Messages.** Hanu sends `anthropic-version: 2023-06-01` on both `POST /v1/messages` and catalog GETs. [Version `2026-10-21`](https://platform.claude.com/docs/en/api/versioning) rejects `temperature`, `top_p` and `top_k` on all models. Hanu sends none of them.

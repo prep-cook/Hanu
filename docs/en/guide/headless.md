@@ -28,7 +28,7 @@ With `-p` or `--json-events`:
 | Flag | Effect |
 |---|---|
 | `--max-turns N` | Completed model responses, 1–10000 |
-| `--max-cost USD` | Needs `price.input` and `price.output` ([prices](configuration.md#limits-and-prices)); Kimi and Messages also `price.cache_write`. Includes reported worker costs |
+| `--max-cost USD` | Needs `price.input` and `price.output` ([prices](configuration.md#limits-and-prices)); Kimi and Messages also `price.cache_write`. Responses starts without it, but a reported cache write then makes the cost unknown. Includes reported worker costs |
 | `--timeout DURATION` | Process time including idle, such as `30m` |
 | `--hard-limits` | Block the next request (exit `3`) or cancel on timeout (`124`) |
 | `--heartbeat DURATION` | Report a quiet turn, `1s` to `1h`; to the JSON stream, or stderr with `-p` |

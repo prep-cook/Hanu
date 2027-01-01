@@ -105,7 +105,7 @@ To show cost, add a `price` in USD per million tokens to the model in your user 
 {"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}
 ```
 
-These rates are examples. `input` and `output` are required; `cached_input` defaults to `input`. Kimi and Messages also need `cache_write`. A `price` in a project catalog makes that model's cost unknown. The meter shows `?` for unknown cost and `~` for an estimate. See [pricing](../design/5.1-config.md#pricing).
+These rates are examples. `input` and `output` are required; `cached_input` defaults to `input`. Kimi and Messages also need `cache_write`. So does a Responses model that reports cache writes; without it, the cost of those responses is unknown. A `price` in a project catalog makes that model's cost unknown. The meter shows `?` for unknown cost and `~` for an estimate. See [pricing](../design/5.1-config.md#pricing).
 
 Advisor background tasks:
 

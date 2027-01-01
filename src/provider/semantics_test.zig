@@ -81,6 +81,36 @@ test "Responses keeps an answer without usable usage, but a failed event is neve
     try t.expectEqual(2, done.usage.?.output_tokens);
 }
 
+test "Responses charges cache writes once and never at the input rate" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const scale = m.Price.scale;
+    const full: m.Price = .{ .input = 4 * scale, .cached_input = scale, .cache_write = 5 * scale, .output = 8 * scale };
+    var bare = full;
+    bare.cache_write = null;
+    // Ten input tokens include three reads and the writes.
+    inline for (.{ "", ",\"cache_write_tokens\":null", ",\"cache_write_tokens\":0", ",\"cache_write_tokens\":2", ",\"cache_write_tokens\":7", ",\"cache_write_tokens\":8" }, [_]?u64{ 87, 87, 87, 89, 94, null }, [_]?u64{ 87, 87, 87, null, null, null }) |writes, cost, unpriced| {
+        const report = "\"usage\":{\"input_tokens\":10,\"output_tokens\":7,\"total_tokens\":17,\"input_tokens_details\":{\"cached_tokens\":3" ++ writes ++ "}}";
+        var s: c.Stream = .{ .arena = ar.allocator() };
+        const done = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]," ++ report ++ "}}")).completed;
+        var failed: c.Stream = .{ .arena = ar.allocator() };
+        _ = try failed.feed("{\"type\":\"response.failed\",\"response\":{" ++ report ++ "}}");
+        const u = done.usage.?;
+        // An impossible split keeps the token counts of an answer only.
+        if (u.writes == null) try t.expectError(error.InvalidUsage, failed.latest_usage) else try t.expectEqualDeep(u, (try failed.latest_usage).?);
+        for ([_]m.Price{ full, bare }, [_]?u64{ cost, unpriced }) |price, want| {
+            var meter = u.snapshot();
+            price.charge(&meter, u.reads != null, u.writes);
+            try t.expectEqualDeep(m.MeterSnapshot{ .input = 10, .context = 10, .cached = 3, .output = 7, .cost_microusd = want }, meter);
+        }
+    }
+    inline for (.{ "-1", "\"2\"", "{}", "18446744073709551616.0" }) |bad| {
+        var s: c.Stream = .{ .arena = ar.allocator() };
+        const done = (try s.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":7,\"input_tokens_details\":{\"cache_write_tokens\":" ++ bad ++ "}}}}")).completed;
+        try t.expect(done.usage == null);
+    }
+}
+
 test "one codec: hydrate authorized reasoning, full vs incremental input and exact usage" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

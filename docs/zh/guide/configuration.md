@@ -105,7 +105,7 @@ chmod 600 "$HOME/.config/hanu/credentials"
 {"price": {"input": 4, "cached_input": 1, "cache_write": 5, "output": 8}}
 ```
 
-以上单价仅为示例。`input` 和 `output` 必填；`cached_input` 默认等于 `input`。Kimi 和 Messages 还需要 `cache_write`。项目目录中写了 `price` 的模型，费用视为未知。计量行用 `?` 表示费用未知，`~` 表示估算。见[定价](../design/5.1-config.md#pricing)。
+以上单价仅为示例。`input` 和 `output` 必填；`cached_input` 默认等于 `input`。Kimi 和 Messages 还需要 `cache_write`。会报告缓存写入量的 Responses 模型也需要设置它，否则这些响应的费用未知。项目目录中写了 `price` 的模型，费用视为未知。计量行用 `?` 表示费用未知，`~` 表示估算。见[定价](../design/5.1-config.md#pricing)。
 
 Advisor 后台任务：
 
