@@ -2419,9 +2419,17 @@ test "interactive model exec and retry cancellation park A B until C resumes FIF
         try r.post(.{ .steer = "C" });
         try r.run(.human, null);
         const body = try peer.await(t.io);
-        try t.expectEqual(3, std.mem.count(u8, body, "\"role\":\"user\""));
+        try t.expectEqual(4, std.mem.count(u8, body, "\"role\":\"user\""));
         const items = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object.get("input").?.array.items;
-        for (r.session.tree().nodes[1..4], [_][]const u8{ "A", "B", "C" }, 0..) |node, text, i| {
+        try t.expectEqualStrings("cancel me", items[0].object.get("content").?.string);
+        if (mode == .exec) {
+            try t.expectEqualStrings("one", items[1].object.get("call_id").?.string);
+            try t.expectEqualStrings("one", items[2].object.get("call_id").?.string);
+            try t.expect(items[2].object.contains("output")); // the cancel can come before or after the process
+        } else try t.expectEqualStrings("(no answer yet)\n\n[The user interrupted this response here.]", items[1].object.get("content").?.string);
+        try t.expectEqual(@as(usize, if (mode == .exec) 7 else 6), items.len); // with one background notice
+        const nodes = r.session.tree().nodes;
+        for (nodes[nodes.len - 4 .. nodes.len - 1], [_][]const u8{ "A", "B", "C" }, 0..) |node, text, i| {
             try t.expectEqualStrings(text, items[items.len - 3 + i].object.get("content").?.string);
             try t.expectEqualStrings(text, node.kind.user_message.text);
             try t.expect(node.kind.user_message.source == .steer);

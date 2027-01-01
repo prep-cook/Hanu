@@ -13,7 +13,7 @@ In an empty composer, type `/` to list commands (`Tab` completes, `Enter` runs o
 | `@` | List files and folders here. Type to narrow, `Tab` or `Enter` inserts the path, `Esc` closes. The model reads the file itself |
 | `! COMMAND` | [Run a command yourself](#run-a-command-yourself) |
 | `Alt+↑` on an empty draft | Take back the newest queued message |
-| `Esc`, `Ctrl+C`, `/cancel` | Stop the turn and pause the queue. Hanu keeps any answer text so you can ask it to continue. Queued messages go first when you send again |
+| `Esc`, `Ctrl+C`, `/cancel` | Stop the turn and pause the queue. Hanu keeps your message, any answer text and the commands with their results, so you can ask it to continue. A stopped command may have changed files. Queued messages go first when you send again |
 | `Ctrl+C` when idle | Clear the draft. Twice within 1.5 s on an empty draft exits |
 | `/exit` | Exit. Queued messages are not saved |
 | `Ctrl+Z` | Suspend; `fg` returns |

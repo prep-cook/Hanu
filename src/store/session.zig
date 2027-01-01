@@ -61,6 +61,9 @@ pub const Origin = enum { human, background };
 pub const Guard = struct {
     origin: Origin,
     reset_auto: bool = false,
+    /// The user cancelled this batch. Commit ignores the live draft and accepts
+    /// cancelled results without an intent for calls that never started.
+    cancelled: bool = false,
     epoch: m.Epoch,
     pre_head: m.NodeId,
     moves: usize = 0,
@@ -563,9 +566,10 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         .model_turn => |v| complete = v.status == .completed,
         .context_edit, .session_init, .background_result, .bash_handover => return error.InvalidBatch,
         .tool_exec => |tool| {
+            last_tool = i;
+            if (g.cancelled and executed == ids.len and tool.cancelled and tool.task_id == null) continue;
             if (!s.matchesReceipt(g, ids, executed, tool)) return error.MissingIntent;
             executed += 1;
-            last_tool = i;
         },
     };
     const reset_auto = g.origin == .human and g.reset_auto and human and complete;
@@ -575,7 +579,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
     var diagnosis: ?c.Rejection = null;
     // Cancellation closes the staged messages against the Guard, never the live draft.
     const last = turn[turn.len - 1];
-    const edit = if (last == .model_turn and last.model_turn.status == .interrupted)
+    const edit = if (g.cancelled or (last == .model_turn and last.model_turn.status == .interrupted))
         fs.Read{ .bytes = g.snapshot.bytes, .oversize = false }
     else
         s.readEdit(a, g) catch |err| switch (err) {
@@ -597,6 +601,7 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
         }
     }
     const summary = if (edited != null) try c.editSummary(s.gpa, g.snapshot.bytes, edit.bytes) else null;
+    var cut = false;
     var notice_sealed = last_tool != null and g.limits.announce.count() != 0;
     const budget = while (true) {
         const nodes = if (edited != null) storage else storage[1..];
@@ -605,6 +610,17 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             const tool = &storage[1 + last_tool.?].kind.tool_exec;
             tool.head_tail_output = try a.print("{s}\n{s}", .{ tool.head_tail_output, try m.feedback.notice(a, g.limits) });
         }
+        if (g.cancelled) if (last_tool) |i| {
+            const tool = &storage[1 + i].kind.tool_exec;
+            tool.head_tail_output = try a.print("{s}\n[cancelled: context edits and staged background tasks from this batch were not applied]", .{tool.head_tail_output});
+        };
+        // Each tail still holds what the cancel did to the call and the meter.
+        if (cut) for (storage[1..]) |*n| if (n.kind == .tool_exec and n.kind.tool_exec.task_id == null) {
+            const text = n.kind.tool_exec.head_tail_output;
+            var start = text.len -| 1024;
+            while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
+            if (start != 0) n.kind.tool_exec.head_tail_output = try a.print("[output cut: the context is full]\n{s}", .{text[start..]});
+        };
         if (diagnosis) |why| {
             fs.atomic(s.io, s.working, "context.jsonl.rejected", edit.bytes) catch {};
             try fs.atomic(s.io, s.working, "context.jsonl", g.snapshot.bytes);
@@ -635,6 +651,10 @@ pub fn commit(s: *Session, g: Guard, turn: []const m.NodeKind, ts_ms: i64) !Comm
             if (edited != null) {
                 edited = null;
                 diagnosis = .{ .err = err, .at = .projection };
+                continue;
+            }
+            if (g.cancelled and !cut) {
+                cut = true;
                 continue;
             }
             // A full baseline may fit the result but not its extra rejection annotation.

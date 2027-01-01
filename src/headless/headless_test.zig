@@ -2282,7 +2282,7 @@ test "headless JSONL idle feedback emits acks without starting a turn, auto-gene
     try t.expectEqualStrings("warning: feedback shutdown: 1 failed\n", err.written());
 }
 
-test "headless JSONL live mid-turn feedback binds on commit, handles explicit node_id and unbinds on cancel" {
+test "headless JSONL live mid-turn feedback binds on commit, handles explicit node_id and binds to a cancelled turn" {
     const t = std.testing;
     const LiveHook = struct {
         ctl: *Controller,
@@ -2377,7 +2377,7 @@ test "headless JSONL live mid-turn feedback binds on commit, handles explicit no
         }
     }
 
-    // 2. Live feedback on a cancelled turn exits 130 and transitions pending to unbound(cancelled).
+    // 2. Live feedback on a cancelled turn exits 130 and binds to the interrupted answer.
     {
         var rig: FeedbackRig = undefined;
         try rig.init("fb-cancel", url);
@@ -2427,8 +2427,12 @@ test "headless JSONL live mid-turn feedback binds on commit, handles explicit no
         const data_dir = try rt.feedback.openDataRoot(t.io, rig.fe.data_root, false);
         defer data_dir.close(t.io);
         const q = try rt.feedback.query(t.allocator, a, t.io, data_dir, .{ .scope = .{ .stem = fb_project_key } });
-        try t.expect(q.entries.len == 1 and q.entries[0].folded.binding == .unbound);
-        try t.expectEqualStrings("cancelled", q.entries[0].folded.latest_bind.?.reason.?);
+        try t.expect(q.entries.len == 1 and q.entries[0].folded.binding == .bound);
+        const nodes = rig.r.session.tree().nodes;
+        try t.expectEqual(3, nodes.len);
+        try t.expectEqualStrings("cancel me", nodes[1].kind.user_message.text);
+        try t.expect(nodes[2].kind.model_turn.status == .interrupted);
+        try t.expectEqualStrings("working", nodes[2].kind.model_turn.assistant_text);
     }
 }
 

@@ -694,6 +694,36 @@ test "sealed cards and both partial captions survive live rollback and replay" {
     }
 }
 
+test "a call cancelled before it started reads the same live and restored" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const call: m.Call = .{ .call_id = "x", .args = .{ .command = "touch never" } };
+    for ([_]bool{ true, false }) |skipped| {
+        var tool: m.ToolExec = .{ .call_id = "x", .command = call.args.command, .effective_cwd = "/", .cancelled = true, .head_tail_output = m.ToolExec.never_started };
+        // A command that prints the same text did start.
+        if (!skipped) tool.total_bytes = tool.head_tail_output.len;
+        for ([_]bool{ false, true }) |restored| {
+            var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+            try projection.update(&view, .{ .tool_call = call });
+            if (restored) {
+                var sealed = tool;
+                sealed.head_tail_output = try m.feedback.formatForModel(a, .{}, tool, null, .{});
+                try projection.restoreNode(&view, a, .{ .tool_exec = sealed });
+            } else try projection.update(&view, rt.Report.tool(tool, tool.head_tail_output));
+            const w = try testWindow(a, 80, 4);
+            try transcript.paint(&view, &view.ui.chat, a, w, 0);
+            try t.expectEqual(if (skipped) m.CallState.not_started else .cancelled, view.callAt(0).state);
+            if (skipped) {
+                try t.expectEqualStrings("○ Bash(touch never)", try rowText(a, w, 0));
+                try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 1));
+                try t.expectEqualStrings("", try rowText(a, w, 2));
+            } else try t.expect(mem.find(u8, try rowText(a, w, 1), "cancelled after") != null);
+        }
+    }
+}
+
 test "incomplete output stays visible on the command and in logs" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

@@ -406,7 +406,9 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .tool_summary => |result| {
             const b = try card(s, result.id);
-            b.state = if (result.task_id != null) .handed_to_background else m.CallState.terminal(result.code, result.timed_out, result.cancelled);
+            const receipt: m.ToolExec = .{ .call_id = result.id, .cancelled = result.cancelled, .total_bytes = result.bytes, .head_tail_output = result.output };
+            const skipped = receipt.neverStarted();
+            b.state = if (skipped) .not_started else if (result.task_id != null) .handed_to_background else m.CallState.terminal(result.code, result.timed_out, result.cancelled);
             b.staged = false;
             b.log_incomplete = result.log_incomplete;
             b.code = result.code;
@@ -418,7 +420,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.movable = null;
             // No commit follows a command the user typed, and a later cancel must not drop it.
             if (b.typed != null) s.published_upto = s.blocks.items.len;
-            try replaceOutput(s, b, result.output, result.bytes, result.task_id);
+            try replaceOutput(s, b, if (skipped) "" else result.output, result.bytes, result.task_id);
         },
         .tool_finished => {},
         .budget => |budget| {

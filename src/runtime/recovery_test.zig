@@ -129,8 +129,9 @@ fn exercise(trace: *Trace, dir: Io.Dir, replies: []const []const u8, failure: ?a
         try t.expect(head.kind == .model_turn and head.kind.model_turn.status == .interrupted);
         try t.expect((try r.session.tree().get(head.parent_id.?)).kind == .tool_exec);
     } else if (failure != null and failure.? == error.Canceled) {
-        try t.expectEqual(m.NodeId.root, r.session.meta.head);
-        try t.expectEqualDeep(m.Budget{}, r.budget);
+        try t.expectEqual(trace.published.?, r.session.meta.head);
+        try t.expectEqualStrings("go", r.session.tree().nodes[1].kind.user_message.text);
+        try t.expectEqual(1, r.budget.lineage_users);
     }
 }
 
@@ -210,7 +211,7 @@ test "a batch is published after the summary of every call in it" {
     try t.expectEqual(2, heads.items.len);
 }
 
-test "a cancel during call two reconciles the old head without publishing" {
+test "a cancel during call two publishes the batch before it reconciles" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -218,20 +219,22 @@ test "a cancel during call two reconciles the old head without publishing" {
     var trace: Trace = .{ .a = ar.allocator(), .stop_at = .tool_preview };
     try tmp.dir.createDirPath(t.io, "sub/nested");
     try exercise(&trace, tmp.dir, &.{running}, error.Canceled);
-    var summary = false;
-    var budget = false;
+    var summaries: usize = 0;
+    var published: ?m.NodeId = null;
     var reconciled = false;
     for (trace.events.items) |event| switch (event) {
-        .published => return error.UnexpectedPublication,
-        .tool_summary => summary = true,
-        .budget => budget = budget or (summary and !reconciled),
+        .published => |head| {
+            try t.expect(published == null and summaries == 1 and !reconciled);
+            published = head;
+        },
+        .tool_summary => summaries += 1,
         .reconciled => |nav| {
-            try t.expectEqual(m.NodeId.root, nav.head);
+            try t.expectEqual(published.?, nav.head);
             reconciled = true;
         },
         else => {},
     };
-    try t.expect(summary and budget and reconciled);
+    try t.expect(reconciled);
 }
 
 test "answer and incomplete reports follow the publication of their batch" {
@@ -807,15 +810,61 @@ test "interactive interruption keeps only public text and parks steering even wi
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "never", .{}));
 }
 
-test "interruption at join keeps a racing completion but not a provider failure, blank text, exit or another command" {
+/// Read one request, send `reply` and close. The body belongs to the caller.
+fn exchange(listener: *Io.net.Server, a: A, reply: []const u8) ![]const u8 {
+    const stream = try listener.accept(t.io);
+    defer stream.close(t.io);
+    var in: [8192]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var reader = stream.reader(t.io, &in);
+    var writer = stream.writer(t.io, &out);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var req = try server.receiveHead();
+    const body = try req.readerExpectNone(&.{}).allocRemaining(a, .limited(24 * 1024 * 1024));
+    try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+    try writer.interface.writeAll(reply);
+    try writer.interface.flush();
+    return body;
+}
+
+/// `second` must be `first` with the input `expected`, after `notices` background notices of the host.
+fn expectRequest(a: A, first: []const u8, second: []const u8, notices: usize, expected: []const u8) !void {
+    var want = try std.json.parseFromSliceLeaky(std.json.Value, a, first, .{});
+    var got = try std.json.parseFromSliceLeaky(std.json.Value, a, second, .{});
+    const input = got.object.getPtr("input").?;
+    var seen: usize = 0;
+    var i: usize = 0;
+    // A notice holds the free memory of the machine.
+    while (i < input.array.items.len) {
+        const item = input.array.items[i].object;
+        const role = item.get("role");
+        if (role != null and std.mem.eql(u8, role.?.string, "developer")) {
+            try t.expect(std.mem.startsWith(u8, item.get("content").?.string, "[background] running: 0\n"));
+            _ = input.array.orderedRemove(i);
+            seen += 1;
+        } else i += 1;
+    }
+    try t.expectEqual(notices, seen);
+    want.object.getPtr("input").?.* = try std.json.parseFromSliceLeaky(std.json.Value, a, expected, .{});
+    try t.expectEqualStrings(try std.json.Stringify.valueAlloc(a, want, .{}), try std.json.Stringify.valueAlloc(a, got, .{}));
+}
+
+test "a cancel at join keeps the response: completed calls get results, a failed one keeps its text, another command drops it" {
     const Race = struct {
         r: *R = undefined,
         exit: bool = false,
-        command: R.Command = .cancel,
+        command: ?R.Command = .cancel,
+        requests: usize = 0,
         fn cancel(ptr: *anyopaque, _: m.MeterSnapshot, _: ?R.ServedModel) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            const cmd = self.command orelse return;
+            self.command = null;
             self.r.exiting.store(self.exit, .release);
-            @import("controls.zig").Controls(R).command(self.r, self.command) catch unreachable;
+            @import("controls.zig").Controls(R).command(self.r, cmd) catch unreachable;
+        }
+        fn receive(ptr: *anyopaque, e: R.Report) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (e == .connecting) self.requests += 1;
         }
     };
     const done = complete(
@@ -830,6 +879,7 @@ test "interruption at join keeps a racing completion but not a provider failure,
         ),
         done, done,
     }, 0..) |reply, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -845,31 +895,266 @@ test "interruption at join keeps a racing completion but not a provider failure,
         } };
         var race: Race = .{ .exit = i == 3, .command = if (i == 4) .segment else .cancel };
         const env = std.process.Environ.Map.init(a);
-        var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = &race, .charged = Race.cancel });
+        var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), opts, false, .{ .ptr = &race, .charged = Race.cancel, .receive = Race.receive });
         defer r.deinit();
         race.r = &r;
-        var peer = try t.io.concurrent(serve, .{ &listener, &.{reply}, false });
-        defer peer.cancel(t.io) catch {};
+        var peer = try t.io.concurrent(exchange, .{ &listener, a, reply });
+        defer _ = peer.cancel(t.io) catch {};
         try t.expectError(error.Canceled, r.run(.human, "go"));
-        try peer.await(t.io);
+        const first = try peer.await(t.io);
         try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "never", .{}));
-        try t.expectEqual(0, r.budget.usage.turn);
-        if (i == 0) {
-            try t.expectEqual(1, r.spend.turns);
-            try t.expectEqual(2, r.spend.output);
-            const node = try r.session.tree().get(r.session.meta.head);
-            try t.expect(node.kind == .model_turn);
-            try t.expectEqualDeep(m.ModelTurn{
-                .model = "local",
-                .effort = .medium,
-                .assistant_text = "final",
-                .status = .interrupted,
-                .route_key = r.currentRouteKey(),
-                .effective_prompt_hash = r.currentPromptHash(),
-                .run_purpose = .normal,
-            }, node.kind.model_turn);
-        } else try t.expectEqual(m.NodeId.root, r.session.meta.head);
+        try t.expectEqual(1, race.requests);
+        try t.expectEqual(@intFromBool(i != 1), r.spend.turns);
+        try t.expectEqual(@as(u64, if (i == 1) 0 else 2), r.spend.output);
+        try t.expectEqual(@intFromBool(i != 1 and i != 4), r.budget.usage.turn);
+        var output: []const u8 = "";
+        {
+            const nodes = r.session.tree().nodes;
+            try t.expectEqual(([_]usize{ 4, 3, 3, 4, 1 })[i], nodes.len);
+            try t.expectEqual(nodes[nodes.len - 1].id, r.session.meta.head);
+            if (nodes.len > 1) {
+                try t.expectEqualStrings("go", nodes[1].kind.user_message.text);
+                try t.expectEqual(i == 1, nodes[2].kind.model_turn.status == .interrupted);
+            }
+            if (nodes.len > 3) {
+                try t.expectEqual(1, nodes[2].kind.model_turn.opaque_blobs.len);
+                try t.expect(nodes[3].kind.tool_exec.neverStarted());
+                output = try a.dupe(u8, nodes[3].kind.tool_exec.head_tail_output);
+            }
+        }
+        r.exiting.store(false, .release);
+        var next = try t.io.concurrent(exchange, .{ &listener, a, complete("") });
+        defer _ = next.cancel(t.io) catch {};
+        try r.run(.human, "next");
+        try t.expectEqual(2, race.requests);
+        try expectRequest(a, first, try next.await(t.io), 0, switch (i) {
+            1 =>
+            \\[{"role":"user","content":"go"},{"role":"assistant","content":"draft\n\n[The user interrupted this response here.]"},{"role":"user","content":"next"}]
+            ,
+            2 =>
+            \\[{"role":"user","content":"go"},{"role":"assistant","content":"  "},{"role":"user","content":"next"}]
+            ,
+            4 =>
+            \\[{"role":"user","content":"next"}]
+            ,
+            else => try a.print(
+                \\[{{"role":"user","content":"go"}},{{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"cipher"}},{{"role":"assistant","content":"final"}},{{"type":"function_call","call_id":"x","name":"bash","arguments":"{{\"command\":\"touch never\",\"timeout_s\":120}}"}},{{"type":"function_call_output","call_id":"x","output":{f}}},{{"role":"user","content":"next"}}]
+            , .{std.json.fmt(output, .{})}),
+        });
     }
+}
+
+/// Cancels the second of three calls at a chosen moment.
+const CancelTwo = struct {
+    r: *R = undefined,
+    interactive: bool = true,
+    advisor: bool = false,
+    exit: bool = false,
+    command: R.Command = .cancel,
+    at: enum { launching, running, finished } = .running,
+    /// Fail on the summary of the cancelled call.
+    fail: bool = false,
+    sent: bool = false,
+    requests: usize = 0,
+    started: usize = 0,
+    summaries: usize = 0,
+    code: ?u8 = null,
+    calls: ?[3]m.CallState = null,
+
+    fn receive(ptr: *anyopaque, e: R.Report) !void {
+        const s: *CancelTwo = @ptrCast(@alignCast(ptr));
+        switch (e) {
+            .connecting => s.requests += 1,
+            .tool_started => |id| {
+                s.started += 1;
+                if (s.at != .launching or !std.mem.eql(u8, id, "two")) return;
+                s.r.exiting.store(s.exit, .release);
+                // The stop is set before the worker exists.
+                try @import("controls.zig").Controls(R).command(s.r, s.command);
+            },
+            .tool_preview => |preview| {
+                if (s.at != .running or s.sent or !std.mem.eql(u8, preview.id, "two")) return;
+                s.sent = true;
+                s.r.exiting.store(s.exit, .release);
+                try s.r.post(s.command);
+            },
+            .tool_summary => |result| {
+                s.summaries += 1;
+                if (!std.mem.eql(u8, result.id, "two")) return;
+                s.code = result.code;
+                if (s.fail) return error.ObserverFailed;
+            },
+            .interrupted => |event| {
+                try t.expectEqual(3, event.calls.len);
+                s.calls = undefined;
+                for (&s.calls.?, event.calls) |*state, call| state.* = call.state;
+            },
+            else => {},
+        }
+    }
+
+    /// The process exists. Let it finish, then let the cancel overtake its result.
+    fn movable(ptr: *anyopaque, info: R.Movable) !void {
+        const s: *CancelTwo = @ptrCast(@alignCast(ptr));
+        if (s.at != .finished or info.token.ordinal != 2) return;
+        while (true) {
+            s.r.queue.mutex.lockUncancelable(t.io);
+            const left = s.r.command_count;
+            s.r.queue.mutex.unlock(t.io);
+            if (left == 0) break;
+            try t.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try s.r.post(s.command);
+    }
+};
+
+fn threeCalls(a: A, one: []const u8, two: []const u8) ![]const u8 {
+    return a.print("data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[" ++
+        "{{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"one\",\"arguments\":\"{{\\\"command\\\":\\\"{s}\\\"}}\"}}," ++
+        "{{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"two\",\"arguments\":\"{{\\\"command\\\":\\\"{s}\\\"}}\"}}," ++
+        "{{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"three\",\"arguments\":\"{{\\\"command\\\":\\\"touch never\\\"}}\"}}" ++
+        "],\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}}}\n\n", .{ one, two });
+}
+
+test "a cancel during call two of three keeps every call, and the next request carries their results" {
+    // Case 3 also edits the context and stages a background task in the first call.
+    const stage =
+        \\echo junk >>"$HANU_CONTEXT_FILE"
+        \\epoch=$(sed 's/.*"epoch":\([0-9]*\).*/\1/' "$HANU_TASK_STAGING")
+        \\op='{"op":"watch","id":"bg-'$epoch'-1-1","command":"touch staged","timeout_s":60}'
+        \\ops=$(sed "s/\"ops\":\[\]/\"ops\":[$op]/" "$HANU_TASK_STAGING")
+        \\printf %s "$ops" >"$HANU_TASK_STAGING"
+    ;
+    for ([_]CancelTwo{
+        .{}, // Esc
+        .{ .exit = true }, // quitting, or a signal in the TUI
+        .{ .interactive = false, .exit = true }, // a signal
+        .{ .advisor = true },
+        .{ .at = .launching },
+        .{ .at = .launching, .interactive = false, .exit = true },
+        .{ .at = .finished, .advisor = true },
+        .{ .fail = true },
+        .{ .command = .{ .rewind = .root } },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var stop = case;
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PATH", t.environ.getPosix("PATH").?);
+        var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
+            .model = "local",
+            .session_id = "s",
+            .interactive = case.interactive,
+            .identity = .{ .role = if (case.advisor) .advisor else .agent },
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse },
+        }, false, .{ .ptr = &stop, .receive = CancelTwo.receive, .movable = CancelTwo.movable });
+        defer r.deinit();
+        stop.r = &r;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "stage.sh", .data = stage });
+        const one = if (i == 3) "bash stage.sh" else "true";
+        const two = if (case.at == .finished) "echo busy" else "echo busy; sleep 30";
+        const first = blk: {
+            var peer = try t.io.concurrent(exchange, .{ &listener, a, try threeCalls(a, one, two) });
+            defer _ = peer.cancel(t.io) catch {};
+            try t.expectError(if (case.fail) error.ObserverFailed else error.Canceled, r.run(.human, "go"));
+            break :blk try peer.await(t.io);
+        };
+        const two_state: m.CallState = switch (case.at) {
+            .launching => .not_started,
+            .running => .cancelled,
+            .finished => .ok,
+        };
+        if (!case.fail) try t.expectEqualSlices(m.CallState, &.{ .ok, two_state, .not_started }, &stop.calls.?);
+        try t.expect(stop.requests == 1 and stop.started == 2);
+        try t.expect(r.spend.turns == 1 and r.spend.output == 2);
+        // Every live card gets its result, so it matches the restored one.
+        const cards: usize = if (!case.interactive or case.command == .rewind) 1 else if (case.fail) 2 else 3;
+        try t.expectEqual(cards, stop.summaries);
+        try t.expectEqual(@as(?u8, if (case.at == .finished) 0 else null), stop.code);
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "never", .{}));
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "staged", .{}));
+        try t.expect(!r.session.active and r.session.meta.intents.len == 0 and !r.session.unknown());
+        try t.expect(r.session.meta.pending_bg.len == 0 and r.slots.ids.count() == 0);
+        var outputs: [3][]const u8 = undefined;
+        {
+            const nodes = r.session.tree().nodes;
+            if (case.command == .rewind) {
+                try t.expectEqual(1, nodes.len);
+            } else {
+                try t.expectEqual(6, nodes.len); // no context edit
+                try t.expectEqual(nodes[5].id, r.session.meta.head);
+                try t.expectEqual(1, r.budget.lineage_users);
+                try t.expect(nodes[1].kind == .user_message and nodes[2].kind.model_turn.status == .completed);
+                for (nodes[3..], &outputs) |node, *output| output.* = try a.dupe(u8, node.kind.tool_exec.head_tail_output);
+                try t.expect(!nodes[3].kind.tool_exec.cancelled and nodes[5].kind.tool_exec.neverStarted());
+                try t.expectEqual(case.at == .launching, nodes[4].kind.tool_exec.neverStarted());
+                try t.expectEqual(case.at != .finished, nodes[4].kind.tool_exec.cancelled);
+            }
+        }
+
+        r.exiting.store(false, .release);
+        var peer = try t.io.concurrent(exchange, .{ &listener, a, complete("") });
+        defer _ = peer.cancel(t.io) catch {};
+        try r.run(.human, "next");
+        const second = try peer.await(t.io);
+        try t.expectEqual(2, stop.requests);
+        if (case.command == .rewind) {
+            try expectRequest(a, first, second, 0,
+                \\[{"role":"user","content":"next"}]
+            );
+            continue;
+        }
+        try t.expectEqual(i == 3, std.mem.find(u8, outputs[0], "staged for batch publication") != null);
+        try t.expectEqual(case.at == .running, std.mem.find(u8, outputs[1], "busy\n") != null and std.mem.find(u8, outputs[1], "\n[cancelled; it may have had side effects]\n[meter ") != null);
+        for (outputs, 0..) |output, n| try t.expectEqual(n == 2, std.mem.endsWith(u8, output, "\n[cancelled: context edits and staged background tasks from this batch were not applied]"));
+        try expectRequest(a, first, second, @intFromBool(case.advisor), try a.print(
+            \\[{{"role":"user","content":"go"}},{{"type":"function_call","call_id":"one","name":"bash","arguments":"{{\"command\":\"{s}\",\"timeout_s\":120}}"}},{{"type":"function_call","call_id":"two","name":"bash","arguments":"{{\"command\":\"{s}\",\"timeout_s\":120}}"}},{{"type":"function_call","call_id":"three","name":"bash","arguments":"{{\"command\":\"touch never\",\"timeout_s\":120}}"}},{{"type":"function_call_output","call_id":"one","output":{f}}},{{"type":"function_call_output","call_id":"two","output":{f}}},{{"type":"function_call_output","call_id":"three","output":{f}}},{{"role":"user","content":"next"}}]
+        , .{ one, two, std.json.fmt(outputs[0], .{}), std.json.fmt(outputs[1], .{}), std.json.fmt(outputs[2], .{}) }));
+    }
+}
+
+test "a cancel whose output does not fit the context keeps the turn with cut results" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    var stop: CancelTwo = .{};
+    var r = try R.init(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
+        .model = "local",
+        .session_id = "s",
+        .interactive = true,
+        .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse },
+    }, false, .{ .ptr = &stop, .receive = CancelTwo.receive });
+    defer r.deinit();
+    stop.r = &r;
+    const payload = try a.alloc(u8, m.context.max_bytes - 12_000);
+    @memset(payload, 'x');
+    _ = try r.session.commit(try r.session.begin(a, .human), &.{.{ .model_turn = .{ .assistant_text = payload } }}, 0);
+    var peer = try t.io.concurrent(exchange, .{ &listener, a, try threeCalls(a, "printf %040000d 7", "echo busy; sleep 30") });
+    defer _ = peer.cancel(t.io) catch {};
+    try t.expectError(error.Canceled, r.run(.human, "go"));
+    _ = try peer.await(t.io);
+    try t.expect(r.session.meta.intents.len == 0 and !r.session.unknown());
+    const nodes = r.session.tree().nodes;
+    try t.expectEqual(7, nodes.len);
+    const long = nodes[4].kind.tool_exec.head_tail_output;
+    try t.expect(long.len < 1100 and std.mem.startsWith(u8, long, "[output cut: the context is full]\n0"));
+    try t.expect(std.mem.find(u8, long, "7\n[meter ") != null);
+    try t.expect(std.mem.find(u8, nodes[5].kind.tool_exec.head_tail_output, "busy\n") != null);
+    try t.expect(nodes[6].kind.tool_exec.neverStarted());
 }
 
 test "interruption resets a live WS chain and replays the full history without measuring the partial" {

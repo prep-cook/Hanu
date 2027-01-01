@@ -26,7 +26,13 @@ pub fn Turn(comptime Runtime: type) type {
             first_node: usize = 0,
             planned: []const m.Call = &.{},
             interrupted: ?[]const u8 = null,
+            /// Facts of a published cancel, taken before its commit: the tree then
+            /// holds these receipts too, and results for calls that never started.
+            calls: ?[]const m.CallFact = null,
             results: std.ArrayList(m.ToolExec) = .empty,
+            /// How many calls the frontend saw start, and how many results.
+            launched: usize = 0,
+            shown: usize = 0,
 
             pub fn facts(b: *const Batch, a: A, tree: m.EventTree) ![]const m.CallFact {
                 var calls: std.ArrayList(m.CallFact) = .empty;
@@ -283,6 +289,7 @@ pub fn Turn(comptime Runtime: type) type {
                     at.current_call_id = null;
                     at.current_call_cmd = null;
                 };
+                b.launched = index;
                 try r.report(.{ .tool_call = call });
                 try r.report(.{ .tool_started = call.call_id });
                 var f = try r.io.concurrent(ExecJob.run, .{job});
@@ -310,6 +317,7 @@ pub fn Turn(comptime Runtime: type) type {
                     b.results.appendAssumeCapacity(receipt);
                     if (r.observer.handed_over) |notify| notify(r.observer.ptr.?, token, b.guard.pre_head, receipt);
                     Tasks.refreshTasks(r);
+                    b.shown = b.results.items.len;
                     try r.report(Runtime.Report.tool(receipt, receipt.head_tail_output));
                     try r.report(.{ .tool_finished = call.call_id });
                     continue;
@@ -319,7 +327,9 @@ pub fn Turn(comptime Runtime: type) type {
                         error.FileNotFound, error.NotDir, error.InvalidCommand, error.NoExecutable, error.PermissionDenied, error.AccessDenied, error.Canceled => {},
                         else => return err, // its effects are unknown
                     };
-                    break :blk try launchFailure(a, call, cwd, err);
+                    var failed = try launchFailure(a, call, cwd, err);
+                    if (!job.started and failed.cancelled) failed.head_tail_output = m.ToolExec.never_started;
+                    break :blk failed;
                 };
                 b.results.appendAssumeCapacity(result);
                 if (result.spill_path == null) try r.session.dir.deleteFile(r.io, log.name);
@@ -332,10 +342,37 @@ pub fn Turn(comptime Runtime: type) type {
                     if (receipt) |msg| b.results.items[b.results.items.len - 1].head_tail_output = try a.print("{s}\n[host: {s}]", .{ result.head_tail_output, msg });
                 }
                 b.shell = try m.context.afterTool(b.shell, result);
+                b.shown = b.results.items.len;
                 try r.report(Runtime.Report.tool(result, b.results.items[b.results.items.len - 1].head_tail_output));
                 try r.report(.{ .tool_finished = call.call_id });
             }
             try r.pollControls();
+        }
+
+        /// Give every call of a cancelled batch a result that says what happened to it.
+        fn closeCalls(r: *Runtime, a: A, b: *Batch) !void {
+            b.calls = try b.facts(a, r.session.tree());
+            for (b.results.items) |*tool| if (tool.cancelled and !tool.neverStarted()) {
+                tool.head_tail_output = try a.print("{s}\n[cancelled; it may have had side effects]", .{tool.head_tail_output});
+            };
+            for (b.planned[b.results.items.len..]) |call| b.results.appendAssumeCapacity(.{
+                .call_id = call.call_id,
+                .command = call.args.command,
+                .description = call.args.description,
+                .effective_cwd = exec.effectiveCwd(a, b.shell, call.args) catch b.shell.cwd,
+                .cancelled = true,
+                .head_tail_output = m.ToolExec.never_started,
+            });
+        }
+
+        /// Finish the live cards of a published cancel. JSONL already lists these
+        /// calls in the interrupted event.
+        fn showCalls(r: *Runtime, b: *const Batch) !void {
+            if (!r.opts.interactive) return;
+            for (b.planned[b.shown..], b.results.items[b.shown..], b.shown..) |call, tool, i| {
+                if (i >= b.launched) try r.report(.{ .tool_call = call });
+                try r.report(Runtime.Report.tool(tool, tool.head_tail_output));
+            }
         }
 
         pub fn prepare(
@@ -441,15 +478,20 @@ pub fn Turn(comptime Runtime: type) type {
             if (r.capture.active) r.capture.head = result.head;
         }
 
-        fn interruptedTurn(result: anyerror!tr.Outcome) ?m.ModelTurn {
-            const turn = switch (result catch return null) {
-                .complete => |v| v.model,
-                .failed => |f| if (f.why.kind == .canceled) f.partial else return null,
+        /// Publish what a cancel before the end of a response leaves: the staged
+        /// messages and the public text so far. Calls in it never started.
+        fn keepInterrupted(r: *Runtime, a: A, b: *Batch, nodes: *std.ArrayList(m.NodeKind), carried: usize, partial: ?m.ModelTurn) !void {
+            const turn: m.ModelTurn = partial orelse .{
+                .model = r.opts.model,
+                .provider = r.opts.provider_name,
+                .effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?,
             };
-            if (m.isBlank(turn.assistant_text)) return null;
-            return .{
+            const blank = m.isBlank(turn.assistant_text);
+            if (blank and nodes.items.len == 0) return;
+            const calls = try b.facts(a, r.session.tree());
+            try nodes.append(a, .{ .model_turn = .{
                 .status = .interrupted,
-                .assistant_text = turn.assistant_text,
+                .assistant_text = if (blank) "(no answer yet)" else turn.assistant_text,
                 .model = turn.model,
                 .provider = turn.provider,
                 .effort = turn.effort,
@@ -459,7 +501,16 @@ pub fn Turn(comptime Runtime: type) type {
                 .served_model = turn.served_model,
                 .system_fingerprint = turn.system_fingerprint,
                 .profile_hash = turn.profile_hash,
-            };
+            } });
+            const committed = try r.session.commit(b.guard, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
+            b.calls = calls;
+            if (carried != 0) r.unsent.clear();
+            r.target.?.head = committed.head;
+            if (r.opts.interactive) {
+                if (!blank) b.interrupted = turn.assistant_text;
+                try r.report(.rollback);
+            }
+            try reportCommit(r, committed);
         }
 
         fn loop(r: *Runtime, origin: Store.Origin, prompt: ?[]const u8, files: []const []const u8) !void {
@@ -601,20 +652,11 @@ pub fn Turn(comptime Runtime: type) type {
                     } else |_| &.{};
                     // Keep ownership of the target until publication succeeds. On failure
                     // the ordinary Guard cleanup and run error path still own it.
-                    if (r.target) |*nav| {
-                        if (r.opts.interactive and nav.action == .cancel and !r.exiting.load(.acquire)) {
-                            if (interruptedTurn(job.out)) |turn| {
-                                try nodes.append(a, .{ .model_turn = turn });
-                                const committed = try r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds());
-                                if (carried != 0) r.unsent.clear();
-                                nav.head = committed.head;
-                                batch.interrupted = turn.assistant_text;
-                                try r.report(.rollback);
-                                try reportCommit(r, committed);
-                            }
-                        }
+                    const completed = if (job.out) |out| out == .complete else |_| false;
+                    if (r.target) |nav| if (nav.action != .cancel or !completed) {
+                        if (nav.action == .cancel) try keepInterrupted(r, a, &batch, &nodes, carried, if (job.out) |out| out.failed.partial else |_| null);
                         return Controls.reconcileTo(r, Controls.takeTarget(r).?, &batch);
-                    }
+                    };
                     if (r.link.last_wire) |wire| try r.report(.{ .link_state = .{ .name = @tagName(wire), .seq = r.link.segment_seq } });
                     switch (try job.out) {
                         .failed => |failure| {
@@ -664,7 +706,10 @@ pub fn Turn(comptime Runtime: type) type {
                                     const retry_key: Mail.Key = .{ .epoch = r.epoch, .attempt = ticket.generation };
                                     var waiter = try r.io.concurrent(timer, .{ Publish{ .rt = r, .key = retry_key }, ticket, @min(ms, Accounting.retryLeft(r)) });
                                     const wake = try wait(r, retry_key, .timer, &waiter);
-                                    if (Controls.takeTarget(r)) |nav| return Controls.reconcileTo(r, nav, &batch);
+                                    if (r.target) |nav| {
+                                        if (nav.action == .cancel) try keepInterrupted(r, a, &batch, &nodes, carried, null);
+                                        return Controls.reconcileTo(r, Controls.takeTarget(r).?, &batch);
+                                    }
                                     if (!r.link.opts.policy.enabled) return error.RetryDisabled;
                                     ticket = wake orelse return error.Canceled;
                                     if (Accounting.retryLeft(r) != 0) continue;
@@ -685,27 +730,33 @@ pub fn Turn(comptime Runtime: type) type {
                             try nodes.append(a, .{ .model_turn = recorded });
                             try dispatch(r, a, &batch, key, recorded.usage);
                             g = batch.guard;
-                            if (Controls.takeTarget(r)) |nav| return Controls.reconcileTo(r, nav, &batch);
+                            if (r.target) |nav| {
+                                if (nav.action != .cancel) return Controls.reconcileTo(r, Controls.takeTarget(r).?, &batch);
+                                // A cancelled batch is published like any other, except
+                                // for its context edits and staged background tasks.
+                                try closeCalls(r, a, &batch);
+                                g.cancelled = true;
+                            }
                             for (batch.results.items) |result| try nodes.append(a, .{ .tool_exec = result });
-                            g.background = try batch.plan.delta(a, &r.slots);
+                            if (!g.cancelled) g.background = try batch.plan.delta(a, &r.slots);
                             try r.queue.reserve(r.io, r.gpa, g.background.new.len);
                             _ = start_mem.reset(.retain_capacity);
                             const sa = start_mem.allocator();
                             const next_starts = try sa.alloc(m.task.Start, g.background.new.len);
                             for (next_starts, g.background.new) |*dst, reg| dst.* = .{ .id = try sa.dupe(u8, reg.id) };
                             starts = next_starts;
-                            g.reset_auto = current == .human and msgs.items.len != 0;
+                            g.reset_auto = current == .human and msgs.items.len != 0 and !g.cancelled;
                             g.limits = Accounting.limitView(r, r.costs());
                             for (std.enums.values(m.LimitKind)) |kind| {
                                 if (r.opts.limits.hard or r.limit_state.get(kind).noticed) g.limits.announce.remove(kind);
                             }
                             const committed = r.session.commit(g, nodes.items, Io.Clock.real.now(r.io).toMilliseconds()) catch |err| {
-                                if (r.session.usable and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items });
+                                if (r.session.usable and r.session.active) _ = try r.session.selectHead(r.session.meta.branch, g.pre_head, .{ .guard = g, .results = batch.results.items[0 .. r.session.meta.intents.len + g.moves] });
                                 return err;
                             };
                             if (carried != 0) r.unsent.clear();
                             if (committed.reset_auto) r.armed = r.opts.canTask();
-                            Tasks.activate(r, &batch.plan, committed.head);
+                            if (!g.cancelled) Tasks.activate(r, &batch.plan, committed.head);
                             try Tasks.acknowledge(r, g.background.new, next_starts);
                             if (committed.notice_sealed) {
                                 var notices = g.limits.announce.iterator();
@@ -714,11 +765,19 @@ pub fn Turn(comptime Runtime: type) type {
                                 r.limit_hit = Accounting.strongest(g.limits.announce);
                             }
                             try r.observeLimits(false);
+                            // Cards come before their publication, but a failing frontend
+                            // must not leave the runtime behind the committed head.
+                            const cards: anyerror!void = if (g.cancelled) showCalls(r, &batch) else {};
                             try reportCommit(r, committed);
+                            try cards;
                             if (g.background.new.len != 0) try r.report(.{ .bg_count = r.session.meta.pending_bg.len });
                             for (batch.results.items) |result| summary.include(result);
                             if (!std.mem.eql(u8, batch.shell.cwd, snap.shell.cwd)) try r.report(.{ .cwd = batch.shell.cwd });
                             if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
+                            if (g.cancelled) {
+                                r.target.?.head = committed.head;
+                                return Controls.reconcileTo(r, Controls.takeTarget(r).?, &batch);
+                            }
                             new_outputs = v.model.tool_calls.len;
                             finishing = new_outputs == 0;
                             if (finishing and r.steered == 0) return finish(r, a, summary, &ended);

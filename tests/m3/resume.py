@@ -4,6 +4,11 @@ sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, P, answer, complete, dump, exe, locate, project, setup, tool, users, wait
 
 
+def walk(v):
+    if isinstance(v,dict):yield v
+    for x in v.values() if isinstance(v,dict) else v if isinstance(v,list) else ():yield from walk(x)
+
+
 def main():
     setup();(project/'state').mkdir();check=project/'checked';active=project/'started';pending=threading.Event();release=threading.Event();state=['normal']
     verify = f'printf "%s:%s:%s:%s:%s" "$PWD" "$KEPT" "$TERM" "$DISPLAY" "$SSH_AUTH_SOCK" > {check}'
@@ -67,10 +72,17 @@ def main():
                     assert result < nav and seen[result]['result']['stop_reason'] == 'cancelled', seen
                     lab.record({'work':work,'control':cmd,'statuses':statuses,'exit':rc})
                     assert any('working' in s for s in statuses) and statuses[-1]=={'idle':{}},(work,cmd,statuses)
-                    m,ctx,h=lab.snapshot(sd,work+'-'+cmd.split()[0][1:]);assert m['status']=='idle' and m['intents']==[] and not any(n['kind'].get('user_message',{}).get('text')=='ACTIVE' for n in h);assert m['head']==('root' if cmd.startswith(('/branch','/clear')) else meta1['head']);assert not ctx if m['head']=='root' else ctx==ctx1
+                    m,ctx,h=lab.snapshot(sd,work+'-'+cmd.split()[0][1:]);assert m['status']=='idle' and m['intents']==[]
+                    kept=cmd=='/segment' # it starts at the head the cancel published; the others leave it
+                    assert any(n['kind'].get('user_message',{}).get('text')=='ACTIVE' for n in h)==kept
+                    if kept:assert m['head']==h[-1]['id']!=meta1['head'] and ctx!=ctx1
+                    else:assert m['head']==('root' if cmd.startswith(('/branch','/clear')) else meta1['head']);assert not ctx if m['head']=='root' else ctx==ctx1
                     if work=='bash':
                         started, = [e['tool_started'] for e in seen if 'tool_started' in e]
-                        assert started in m['retired_call_ids'], m
+                        # The cancelled result is durable even where the control then left it.
+                        records=[json.loads(ln) for ln in (sd/'session.jsonl').read_text().splitlines()]
+                        done=[v for v in walk(records) if v.get('call_id')==started and 'head_tail_output' in v]
+                        assert len(done)==1 and done[0]['cancelled'], done
                     if work=='retry':assert lab.gets==before
                     print(work,cmd,'->',m['branch'],m['head'],f'{elapsed:.3f}s',flush=True)
                 finally:
