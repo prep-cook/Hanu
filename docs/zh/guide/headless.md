@@ -1,6 +1,6 @@
 # Headless 模式
 
-`hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。加 `-c` 或 `--resume SID` 可接续会话。
+`hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。本轮结束后，若 stdin 管道中仍有数据，Hanu 会在 stderr 发出警告。加 `-c` 或 `--resume SID` 可接续会话。
 
 提示为空白、以 `/usage` 或 `/model gpt-6` 这类终端界面命令开头，或只有一个 `/claer` 这样的未知命令时，Hanu 不发送请求，以退出码 `2` 退出。要发送这类文本，请在前面加一个词。`/etc/hosts is wrong` 这类文本照常发送。
 

@@ -1406,6 +1406,48 @@ test "a last response without text to print fails the turn" {
     };
 }
 
+test "a plain run warns about a pipe on stdin that still holds data, and leaves the data there" {
+    const t = std.testing;
+    const warning = "warning: stdin was not read\n";
+    for ([_]enum { data, ended, silent, empty, file, full }{ .data, .ended, .silent, .empty, .file, .full }) |case| for ([_]bool{ true, false }) |answers| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const ends = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        const pipe: Io.File = .{ .handle = ends[0], .flags = .{ .nonblocking = false } };
+        defer pipe.close(t.io);
+        const writer: Io.File = .{ .handle = ends[1], .flags = .{ .nonblocking = false } };
+        if (case == .data or case == .ended or case == .full) try writer.writeStreamingAll(t.io, "log");
+        const open = case == .data or case == .silent or case == .full;
+        if (!open) writer.close(t.io);
+        defer if (open) writer.close(t.io);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "log" });
+        const file = try tmp.dir.openFile(t.io, "input", .{});
+        defer file.close(t.io);
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var err: Io.Writer.Allocating = .init(t.allocator);
+        defer err.deinit();
+        // The stderr that takes the line only if it has room; `full` has none.
+        const stderr = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        defer for (stderr) |fd| Io.Threaded.closeFd(fd);
+        if (case == .full) try fillBlockingPipe(stderr[1]);
+        const reply = if (answers) TestPeer.answered else TestPeer.complete("");
+        try runFixture(tmp.dir, .{ .in = if (case == .file) file else pipe, .out = &out.writer, .err = &err.writer, .heartbeat_fd = stderr[1], .version = "test", .prompt = "go" }, &.{reply}, @intFromBool(!answers));
+        const warns = case == .data or case == .ended;
+        try t.expectEqual(0, std.mem.count(u8, err.written(), warning));
+        var ready = [_]posix.pollfd{.{ .fd = stderr[0], .events = posix.POLL.IN }};
+        try t.expectEqual(@intFromBool(warns or case == .full), try posix.poll(&ready, 0));
+        var line: [64]u8 = undefined;
+        if (warns) try t.expectEqualStrings(warning, line[0..try posix.read(stderr[0], &line)]);
+        try t.expectEqualStrings(if (answers) "ok\n" else "", out.written());
+        if (!warns) continue;
+        var left: [3]u8 = undefined;
+        try t.expectEqual(3, try pipe.readStreaming(t.io, &.{&left}));
+        try t.expectEqualStrings("log", &left);
+    };
+}
+
 test "plain output says what a cancel or navigation did, once" {
     const t = std.testing;
     const calls = [_]m.CallFact{.{ .call_id = "a", .command = "true", .state = .not_started }};

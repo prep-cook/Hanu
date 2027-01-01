@@ -1,6 +1,6 @@
 # Headless mode
 
-`hanu -p 'PROMPT'` runs one turn: the final answer goes to stdout, diagnostics to stderr, and stdin is not read. Add `-c` or `--resume SID` to continue a session.
+`hanu -p 'PROMPT'` runs one turn: the final answer goes to stdout, diagnostics to stderr, and stdin is not read. After the turn, Hanu warns on stderr if a pipe on stdin still holds data. Add `-c` or `--resume SID` to continue a session.
 
 Hanu exits `2` without a request when the prompt is blank, starts with a command of the terminal interface such as `/usage` or `/model gpt-6`, or is a single unknown word such as `/claer`. To send such text, put a word before it. Text such as `/etc/hosts is wrong` is sent as it is.
 

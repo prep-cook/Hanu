@@ -96,8 +96,22 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
     if (control != null) return initial_code;
     const prompt = launch.prompt orelse return 0;
     const code = try c.turn(prompt);
+    if (unread(r.io, launch.in) and c.v.stream_lock.tryLock()) {
+        defer c.v.stream_lock.unlock(r.io);
+        c.v.tryLine("warning: stdin was not read\n");
+    }
     r.drainCommands() catch |err| if (code == 0) return err;
     return code;
+}
+
+/// Whether a pipe holds bytes nobody read. Asks the kernel; never reads or waits.
+fn unread(io: Io, file: Io.File) bool {
+    // std defines no FIONREAD for Darwin.
+    const code = if (@import("builtin").os.tag.isDarwin()) 0x4004667f else posix.T.FIONREAD;
+    var count: c_int = 0;
+    const res = io.operate(.{ .device_io_control = .{ .file = file, .code = code, .arg = &count } }) catch return false;
+    if (res.device_io_control < 0 or count <= 0) return false;
+    return (file.stat(io) catch return false).kind == .named_pipe;
 }
 
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch) !u8 {
