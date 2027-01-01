@@ -112,6 +112,8 @@ pub fn foreignWorktree(io: std.Io, from: []const u8, to: []const u8) !?[]const u
 pub const Launch = struct {
     sid: ?[]const u8 = null,
     started: bool = false,
+    /// The terminal's background, from the setup that ran first.
+    background: if (@import("features").tui) ?@import("tui").theme.Background else void = if (@import("features").tui) null else {},
 };
 
 pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.models.CatalogDiagnostic) !u8 {
@@ -348,6 +350,7 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
             .display = .{ .requested = @tagName(cfg.settings.tui), .source = @tagName(cfg.settings.sources[comptime config.schema.keyIndex("tui")]) },
             .status = try runningStatus(arena, cfg, credential.source),
             .theme = cfg.settings.theme,
+            .background = launch.background,
             .symbols = cfg.settings.symbols,
             .notify = cfg.settings.notify,
             .language = cfg.settings.language.?,

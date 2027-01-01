@@ -600,7 +600,7 @@ test "switching palettes repaints the canvas and cached Markdown without a resiz
     };
     for (cases) |case| {
         const name, const fg = case;
-        s.ui.active = try theme.load(a, t.io, null, @tagName(name));
+        s.ui.active = try theme.load(a, t.io, null, @tagName(name), null);
         s.palette().canvas(win);
         try transcript.paint(&s, &s.ui.chat, a, win, 0);
         const pal = s.palette();

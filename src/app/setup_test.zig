@@ -3,6 +3,7 @@ const config = @import("config");
 const Self = @import("setup.zig");
 const Setup = @import("tui").Setup;
 const Hidden = @import("tui").Config.Hidden;
+const SyncFault = @import("sync_fault.zig");
 const t = std.testing;
 const Text = []const u8;
 
@@ -196,21 +197,22 @@ test "a save stops on changed or unsafe files, reflections and named providers, 
     var plain = f.draft(.compatible, "orion");
     plain.url = "http://relay.invalid/v1";
     try f.refuses(plain, .failed, "InsecureHttp");
-    config.files.fail_sync_at_for_test = .credentials;
+    var late: SyncFault = .init(.credentials);
+    defer late.deinit();
+    f.s.files.source.io = late.io();
     try f.refuses(f.draft(.openai, "orion"), .partial, "models.json, credentials");
     // Never again from the same snapshot.
-    config.files.fail_sync_at_for_test = null;
     try f.refuses(f.draft(.openai, "orion"), .changed, "");
     try t.expectError(error.FileNotFound, f.read("config.json"));
 
     // OpenAI and compatible gateways share one saved record.
     _ = try f.open(&.{});
     try t.expectEqualStrings("https://api.openai.com/v1", f.s.offers.get(.compatible).record.?);
-    config.files.fail_sync_at_for_test = .@"config.json";
-    defer config.files.fail_sync_at_for_test = null;
+    var last: SyncFault = .init(.@"config.json");
+    defer last.deinit();
+    f.s.files.source.io = last.io();
     plain.confirmed = true;
     try t.expectEqual(null, try f.save(plain)); // written, only the sync failed
-    config.files.fail_sync_at_for_test = null;
 
     try f.put(dir ++ "config.json",
         \\{"providers":{"one":{"base_url":"https://one.invalid","api_key_env":"ONE"}}}

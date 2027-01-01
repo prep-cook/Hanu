@@ -273,6 +273,7 @@ pub fn PanelIO(comptime App: type) type {
             var hint: ?m.Refusal = null;
             var request = req;
             request.hint = &hint;
+            request.background = s.background;
             const result: anyerror!Config.Result = if (preview) previewTheme(s, req.preview) else service.apply(service.ctx, ar.allocator(), request);
             s.view.mutex.lockUncancelable(s.io);
             defer s.view.mutex.unlock(s.io);
@@ -328,7 +329,7 @@ pub fn PanelIO(comptime App: type) type {
         }
 
         fn previewTheme(s: *App, name: []const u8) !Config.Result {
-            return .{ .rows = &.{}, .version = null, .palette = try @import("theme.zig").load(s.a, s.io, s.config_dir, name) };
+            return .{ .rows = &.{}, .version = null, .palette = try @import("theme.zig").load(s.a, s.io, s.config_dir, name, s.background) };
         }
 
         pub fn installFeedback(s: *App, choices: []const rt.FeedbackTargetChoice) !void {

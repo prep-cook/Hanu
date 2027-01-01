@@ -134,6 +134,8 @@ focused: ?bool = null,
 /// When the last key or paste arrived.
 last_key: i64 = 0,
 page_break: bool = false,
+/// The terminal's background, which `auto` follows. TTY only.
+background: ?theme.Background = null,
 /// `auto` waits for the background to choose its palette.
 follow: bool = false,
 /// When the background query without an answer yet was sent.
@@ -436,11 +438,11 @@ pub fn event(s: *App, e: framing.Event) !void {
         .cursor_position => |p| {
             s.caret = .{ p.row, p.col };
             // Terminals answer in order: one that skipped the colour has none to give.
-            if (s.asked != null) theme.background = theme.background orelse .dark;
+            if (s.asked != null) s.background = s.background orelse .dark;
             s.asked = null;
         },
         .background => |light| {
-            theme.background = if (light) .light else .dark;
+            s.background = if (light) .light else .dark;
             s.follow = s.follow or s.view.ui.active.name.auto();
         },
         .query => {
@@ -848,22 +850,22 @@ fn askBackground(s: *App) !void {
 /// No answer in time counts as dark.
 fn followBackground(s: *App) !void {
     const running = s.view.ui.active.name.auto();
-    if (theme.background == null) {
+    if (s.background == null) {
         if (!running and !s.follow) return;
         if (s.asked == null) {
             try s.askBackground();
             return s.askCaret();
         }
         if (s.unanswered(answer_ms) != 0) return;
-        theme.background = .dark;
+        s.background = .dark;
     }
     if (!s.follow) return;
     s.follow = false;
-    const active = theme.load(s.a, s.io, s.config_dir, "auto") catch |err| switch (err) {
+    const active = theme.load(s.a, s.io, s.config_dir, "auto", s.background) catch |err| switch (err) {
         error.InvalidTheme => blk: {
             try s.note(s.view.words().bad_theme);
             if (!running) return;
-            break :blk theme.plain();
+            break :blk theme.plain(s.background);
         },
         else => return err,
     };
@@ -1056,6 +1058,8 @@ pub const Preferences = struct {
     status: Status.Data = .{},
     started: ?*bool = null,
     theme: []const u8,
+    /// What the setup before this session found out.
+    background: ?theme.Background = null,
     symbols: m.Symbols = .auto,
     notify: m.Notify = .auto,
     language: m.Language,
@@ -1154,8 +1158,8 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     };
     const set = symbols.resolve(base, prefs.symbols);
     // Never ask the console: an old kernel prints an OSC it does not know.
-    if (symbols.console(base)) theme.background = .console;
-    const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme);
+    const background: ?theme.Background = if (symbols.console(base)) .console else prefs.background;
+    const active = try theme.load(gpa, io, prefs.config_dir, prefs.theme, background);
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch return error.NoWakeDescriptor;
     defer for (fds) |fd| Io.Threaded.closeFd(fd);
     const signals = term.Signals.arm(fds[1]);
@@ -1228,6 +1232,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             .effort = opts.reasoning_effort,
         },
         .config_dir = prefs.config_dir,
+        .background = background,
         .config = prefs.config,
         .selection = prefs.selection,
         .display = prefs.display,
@@ -1313,7 +1318,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     if (prefs.started) |ready| ready.* = true;
     defer next.* = app.next;
     if (!app.view.ui.fullscreen) {
-        if (theme.background == null and active.name.auto()) try app.askBackground();
+        if (app.background == null and active.name.auto()) try app.askBackground();
         const caret = try app.awaitCaret(answer_ms);
         if (app.quitting) return;
         // After a Ctrl+Z read while waiting, the loop starts the region on `fg`.

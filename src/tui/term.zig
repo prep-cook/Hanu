@@ -242,11 +242,12 @@ pub fn Terminal(comptime App: type) type {
         pub fn takeReply(s: *App) void {
             if (comptime !@hasField(v.Tty, "termios")) return;
             const Replies = struct {
-                pub fn event(_: *@This(), e: decoder.Event) !void {
-                    if (e == .background) theme.background = if (e.background) .light else .dark;
+                app: *App,
+                pub fn event(r: *@This(), e: decoder.Event) !void {
+                    if (e == .background) r.app.background = if (e.background) .light else .dark;
                 }
             };
-            var replies: Replies = .{};
+            var replies: Replies = .{ .app = s };
             var d: decoder.Decoder = .{ .cpr_pending = s.decoder.cpr_pending };
             var buf: [256]u8 = undefined;
             defer std.crypto.secureZero(u8, &buf);

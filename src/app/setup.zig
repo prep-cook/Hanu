@@ -65,14 +65,14 @@ pub fn opens(a: A, io: std.Io, project: std.Io.Dir, env: *const Env, parsed: cli
     return s.sources[comptime schema.keyIndex("base_url")] == .default or !has(env, s.api_key_env);
 }
 
-/// Null when the chat goes on.
-pub fn run(gpa: A, io: std.Io, project: std.Io.Dir, env: *Env, flags: []const Text, first: bool, out: *std.Io.Writer) !?u8 {
+/// `.saved` when the chat goes on.
+pub fn run(gpa: A, io: std.Io, project: std.Io.Dir, env: *Env, flags: []const Text, first: bool, out: *std.Io.Writer) !Setup.Outcome {
     var memory = std.heap.ArenaAllocator.init(Panel.Hidden.wiping(&gpa));
     defer memory.deinit();
     var s: Self = undefined;
     const service = try s.init(memory.allocator(), gpa, io, project, env, flags);
     const settings = &s.current.settings;
-    switch (try Setup.run(gpa, io, env, .{
+    const outcome = try Setup.run(gpa, io, env, .{
         .language = settings.language.?,
         .version = @import("features").version,
         .config_dir = s.current.config_dir,
@@ -82,13 +82,11 @@ pub fn run(gpa: A, io: std.Io, project: std.Io.Dir, env: *Env, flags: []const Te
         .offers = s.offers,
         .start = s.start,
         .first = first,
-    }, s.hooks())) {
-        .quit => |code| return code,
-        .saved => if (first) return null,
-    }
+    }, s.hooks());
+    if (first or outcome == .quit) return outcome;
     try out.print("{s}\n", .{Setup.done(settings.language.?)});
     try out.flush();
-    return 0;
+    return .{ .quit = 0 };
 }
 
 pub fn init(s: *Self, a: A, gpa: A, io: std.Io, project: std.Io.Dir, env: *const Env, flags: []const Text) !Setup.Service {
@@ -382,7 +380,7 @@ fn write(s: *Self, a: A, d: *const Setup.Draft, hint: config.files.Hint) !Panel.
     const now = &next.settings;
     _ = try config.auth.environment(next, s.env);
     _ = config.auth.workerKey(s.env, now, try s.keyOf(a, d)) catch return error.BadWorkerKey;
-    _ = tui.theme.load(a, s.io, next.config_dir, now.theme) catch |err| return if (s.outside(now, "theme", "--theme")) error.Overridden else err;
+    _ = tui.theme.load(a, s.io, next.config_dir, now.theme, d.background) catch |err| return if (s.outside(now, "theme", "--theme")) error.Overridden else err;
     req.action = .save;
     req.connection.patch = null;
     req.connection.catalog = staged.state.catalog;

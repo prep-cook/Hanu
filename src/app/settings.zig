@@ -319,9 +319,9 @@ fn apply(ptr: *const anyopaque, a: A, req: Panel.Request) !Panel.Result {
                 if (row.is("notify")) result.notify = std.meta.stringToEnum(schema.Notify, row.value).?;
                 if (row.is("theme")) {
                     if (field) |name| {
-                        if (!std.mem.eql(u8, name, row.value)) _ = try tui.theme.load(tmp, self.source.io, self.config_dir, name);
+                        if (!std.mem.eql(u8, name, row.value)) _ = try tui.theme.load(tmp, self.source.io, self.config_dir, name, req.background);
                     }
-                    result.palette = try tui.theme.load(tmp, self.source.io, self.config_dir, row.value);
+                    result.palette = try tui.theme.load(tmp, self.source.io, self.config_dir, row.value, req.background);
                 }
             }
             if (row.collection and row.entries.len == 0) row.entries = try projectEntries(a, tmp, row.*, root);

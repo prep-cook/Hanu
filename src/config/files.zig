@@ -324,8 +324,6 @@ fn checkOriginal(a: A, io: Io, dir: Io.Dir, dest: Destination, w: Write, hint: H
     } else if (w.original != null) return error.FileChanged;
 }
 
-pub threadlocal var fail_sync_at_for_test: ?Destination = null;
-
 /// Prepare every destination before the first rename. A directory sync can fail
 /// after replacement, so record the name as soon as the file becomes visible.
 pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Completed, hint: Hint) !void {
@@ -362,7 +360,6 @@ pub fn publish(a: A, io: Io, project: Io.Dir, writes: Writes, completed: *Comple
         }
         if (w.original == null) try p.tmp.link(io) else try p.tmp.replace(io);
         completed.insert(dest);
-        if (@import("builtin").is_test and fail_sync_at_for_test == dest) return error.DirectorySyncFailed;
         try syncDir(p.dir);
     }
 }

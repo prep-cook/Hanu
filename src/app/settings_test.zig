@@ -1,4 +1,5 @@
 const std = @import("std");
+const SyncFault = @import("sync_fault.zig");
 const t = std.testing;
 const config = @import("config");
 const schema = config.schema;
@@ -133,7 +134,7 @@ test "directory sync failure after replace accepts the saved file without offeri
     const a = ar.allocator();
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
-    const adapter: Adapter = .{ .gpa = t.allocator, .source = .{ .io = t.io, .project = tmp.dir, .env = &env, .flags = &.{} }, .config_dir = null };
+    var adapter: Adapter = .{ .gpa = t.allocator, .source = .{ .io = t.io, .project = tmp.dir, .env = &env, .flags = &.{} }, .config_dir = null };
     const service = adapter.service();
     try config.set(a, t.io, tmp.dir, &env, .user, &.{.{ .name = "store", .text = "false" }});
     const data = try service.apply(service.ctx, a, .{ .scope = .user });
@@ -143,8 +144,9 @@ test "directory sync failure after replace accepts the saved file without offeri
         .version = data.version,
         .changes = &.{.{ .key = "store", .text = "true", .original = "false" }},
     };
-    config.files.fail_sync_at_for_test = .@"config.json";
-    defer config.files.fail_sync_at_for_test = null;
+    var fault: SyncFault = .init(.@"config.json");
+    defer fault.deinit();
+    adapter.source.io = fault.io();
     var panel: Panel = .{ .mode = .review };
     defer panel.deinit();
     var saved = std.heap.ArenaAllocator.init(t.allocator);
@@ -376,7 +378,7 @@ test "connection reports each prefix of a three-file publication and never retri
         const a = ar.allocator();
         var env = std.process.Environ.Map.init(a);
         try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
-        const adapter: Adapter = .{ .gpa = t.allocator, .source = .{ .io = t.io, .project = tmp.dir, .env = &env, .flags = &.{} }, .config_dir = null };
+        var adapter: Adapter = .{ .gpa = t.allocator, .source = .{ .io = t.io, .project = tmp.dir, .env = &env, .flags = &.{} }, .config_dir = null };
         const service = adapter.service();
         const loaded = try service.apply(service.ctx, a, .{});
         var secret: Panel.Secret = .{ .bytes = try a.dupe(u8, "offlineTestKey") };
@@ -389,8 +391,9 @@ test "connection reports each prefix of a three-file publication and never retri
         req.connection.patch = null;
         req.connection.catalog = staged.state.catalog;
         req.action = .save;
-        config.files.fail_sync_at_for_test = at;
-        defer config.files.fail_sync_at_for_test = null;
+        var fault: SyncFault = .init(at);
+        defer fault.deinit();
+        adapter.source.io = fault.io();
         const result = try service.apply(service.ctx, a, req);
         try t.expectEqualStrings(([_]Text{ "models.json", "models.json, credentials", "" })[i], result.partial);
         try t.expectEqual(i == 2, result.restart);

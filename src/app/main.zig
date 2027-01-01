@@ -57,15 +57,17 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const project = std.Io.Dir.cwd().openDir(init.io, ".", .{}) catch |err| return agent.startFailure(parsed.json, out, err);
     defer project.close(init.io);
+    var launch: agent.Launch = .{};
     if (has_tui and command == .run and agent.runsTui(parsed, tty)) {
         const first = @import("setup.zig");
         if (first.opens(arena, init.io, project, init.environ_map, parsed)) {
-            const quit = first.run(init.gpa, init.io, project, init.environ_map, parsed.flags, true, out) catch |err| return agent.startFailure(false, out, err);
-            if (quit) |code| return code;
+            switch (first.run(init.gpa, init.io, project, init.environ_map, parsed.flags, true, out) catch |err| return agent.startFailure(false, out, err)) {
+                .quit => |code| return code,
+                .saved => |background| launch.background = background,
+            }
         }
     }
     var config_diagnostic: ?config.models.CatalogDiagnostic = null;
-    var launch: agent.Launch = .{};
     const json = command == .run and parsed.json;
     const code = switch (command) {
         .object => objects.run(.{
@@ -123,7 +125,7 @@ fn setup(init: std.process.Init, project: std.Io.Dir, flags: []const []const u8,
         std.log.err("hanu setup is for the user, not for an agent's Bash tool", .{});
         return 2;
     }
-    if (@import("features").tui and tty) return (try @import("setup.zig").run(init.gpa, init.io, project, init.environ_map, flags, false, out)).?;
+    if (@import("features").tui and tty) return (try @import("setup.zig").run(init.gpa, init.io, project, init.environ_map, flags, false, out)).quit;
     std.log.err("hanu setup needs a terminal; in scripts, export HANU_BASE_URL and HANU_API_KEY", .{});
     return 2;
 }

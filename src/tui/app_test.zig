@@ -403,8 +403,6 @@ test "Home and PgUp with an empty draft open the viewer; with a draft Home and E
 }
 
 test "theme completion, selection and cycling stay local even with a busy worker" {
-    theme.background = .dark;
-    defer theme.background = null;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -417,6 +415,7 @@ test "theme completion, selection and cycling stay local even with a busy worker
     }, false, .{});
     defer engine.deinit();
     var s = testApp(&engine);
+    s.background = .dark;
     defer s.view.deinit();
     defer s.editor.deinit(s.a);
     const head = engine.session.meta.head;
@@ -464,13 +463,37 @@ test "theme completion, selection and cycling stay local even with a busy worker
     try t.expectEqual(0, s.view.blocks.items.len);
 }
 
+test "the background a terminal answers with stays with its App and reaches the settings" {
+    const t = std.testing;
+    const Config = @import("panel/config.zig");
+    const Seen = struct {
+        background: ?theme.Background = null,
+        fn apply(ctx: *const anyopaque, _: std.mem.Allocator, req: Config.Request) !Config.Result {
+            const seen: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            seen.background = req.background;
+            return error.Unexpected;
+        }
+    };
+    var seen: Seen = .{};
+    var s = testApp(undefined);
+    defer s.view.deinit();
+    defer s.closeOverlay();
+    s.config = .{ .ctx = &seen, .apply = Seen.apply };
+    try s.event(.{ .background = true });
+    try t.expectEqual(.light, s.background.?);
+    s.overlay = .{ .settings = .{ .tab = .config } };
+    PanelIO.configAction(&s, s.opened.load(.monotonic), .{});
+    try t.expectEqual(.light, seen.background.?);
+    const other = testApp(undefined);
+    try t.expect(other.background == null);
+}
+
 test "user themes are discovered on demand, same-name reload is atomic and failed drafts survive" {
-    theme.background = .dark;
-    defer theme.background = null;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var s = testApp(undefined);
+    s.background = .dark;
     defer s.view.deinit();
     defer s.editor.deinit(s.a);
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", s.a);

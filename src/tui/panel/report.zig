@@ -133,14 +133,21 @@ pub fn dollars(a: A, micro: ?u64, estimated: bool) ![]const u8 {
     return a.print("{s}{s}", .{ if (estimated) "~" else "", m.feedback.dollars(&buf, n) });
 }
 
-/// `812`, `41.2k`, `12.3M`, `1.2B`.
-fn count(a: A, n: u64) ![]const u8 {
+/// `812`, `41.2k`, `12.3M`, `1.2B`, `1.0T`. Rounding moves on to the next unit.
+pub fn count(a: A, n: u64) ![]const u8 {
     if (n < 1000) return a.print("{d}", .{n});
-    const x: f64 = @floatFromInt(n);
-    // Rounding must not reach 1000.0 of a unit.
-    if (n < 999_950) return a.print("{d:.1}k", .{x / 1e3});
-    if (n < 999_950_000) return a.print("{d:.1}M", .{x / 1e6});
-    return a.print("{d:.1}B", .{x / 1e9});
+    var unit: u64 = 1000;
+    for ("kMBTPE") |suffix| {
+        const tenths = scale(n, 10, unit);
+        if (tenths < 10_000) return a.print("{d}.{d}{c}", .{ tenths / 10, tenths % 10, suffix });
+        unit *= 1000;
+    }
+    unreachable;
+}
+
+/// `n * multiplier / divisor`, rounded.
+pub fn scale(n: u64, multiplier: u64, divisor: u64) u64 {
+    return @intCast((@as(u128, n) * multiplier + divisor / 2) / divisor);
 }
 
 /// Measure formatted cells, including headers and totals, before choosing columns.
@@ -269,6 +276,6 @@ test "a count rounds into the next unit instead of reaching 1000.0" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    for ([_]u64{ 999, 41_200, 999_949, 999_960, 999_949_999, 999_960_000 }, [_][]const u8{ "999", "41.2k", "999.9k", "1.0M", "999.9M", "1.0B" }) |n, want|
+    for ([_]u64{ 999, 41_200, 999_949, 999_960, 999_949_999, 999_960_000, 1_000_000_000_000, std.math.maxInt(u64) }, [_][]const u8{ "999", "41.2k", "999.9k", "1.0M", "999.9M", "1.0B", "1.0T", "18.4E" }) |n, want|
         try t.expectEqualStrings(want, try count(ar.allocator(), n));
 }

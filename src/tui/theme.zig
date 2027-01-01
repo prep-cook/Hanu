@@ -9,8 +9,8 @@ const A = mem.Allocator;
 
 pub const Builtin = enum { main, moon, dawn, mist };
 
-/// What `auto` follows, or null before anyone asked. Only the TTY thread uses it.
-pub var background: ?enum { dark, light, console } = null;
+/// What `auto` follows. Null until the terminal has answered.
+pub const Background = enum { dark, light, console };
 
 pub const Palette = struct {
     text: v.Color,
@@ -383,7 +383,7 @@ fn loadUser(a: A, io: Io, config_dir: ?[]const u8, name: Name) !Palette {
 
 /// `auto` in Hanu's own colours: the background is not known yet, or the
 /// user's file for it is broken.
-pub fn plain() Active {
+pub fn plain(background: ?Background) Active {
     return .{ .name = Name.init("auto").?, .colors = switch (background orelse .dark) {
         .dark => palette(.main).*,
         .light => palette(.dawn).*,
@@ -391,9 +391,9 @@ pub fn plain() Active {
     } };
 }
 
-pub fn load(a: A, io: Io, config_dir: ?[]const u8, raw: []const u8) !Active {
+pub fn load(a: A, io: Io, config_dir: ?[]const u8, raw: []const u8, background: ?Background) !Active {
     const name = Name.init(raw) orelse return error.InvalidTheme;
-    if (name.auto() and (background == null or background == .console)) return plain();
+    if (name.auto() and (background == null or background == .console)) return plain(background);
     const file = if (!name.auto()) name else Name.init(if (background == .light) "dawn" else "main").?;
     const colors = loadUser(a, io, config_dir, file) catch |err| switch (err) {
         error.FileNotFound => palette(std.meta.stringToEnum(Builtin, file.text()) orelse return error.InvalidTheme).*,
@@ -535,9 +535,9 @@ test "only missing files fall back to builtins; a bad shadow, oversized file or 
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(root);
-    try t.expectEqualDeep(palette(.main).*, (try load(t.allocator, t.io, root, "main")).colors);
-    try t.expectError(error.InvalidTheme, load(t.allocator, t.io, null, "absent"));
-    try t.expectError(error.InvalidTheme, load(t.allocator, t.io, root, "../main"));
+    try t.expectEqualDeep(palette(.main).*, (try load(t.allocator, t.io, root, "main", null)).colors);
+    try t.expectError(error.InvalidTheme, load(t.allocator, t.io, null, "absent", null));
+    try t.expectError(error.InvalidTheme, load(t.allocator, t.io, root, "../main", null));
     try tmp.dir.createDir(t.io, "themes", .default_dir);
     const path = "themes/main.json";
     const json =
@@ -546,28 +546,26 @@ test "only missing files fall back to builtins; a bad shadow, oversized file or 
     var buf: [file_limit + 1]u8 = @splat(' ');
     @memcpy(buf[0..json.len], json);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = buf[0..file_limit] });
-    try t.expectEqual(rgb(0x123456), (try load(t.allocator, t.io, root, "main")).colors.text);
+    try t.expectEqual(rgb(0x123456), (try load(t.allocator, t.io, root, "main", null)).colors.text);
     for ([_][]const u8{ "{", "{}", &buf }) |data| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = data });
-        try t.expectError(error.InvalidTheme, load(t.allocator, t.io, root, "main"));
+        try t.expectError(error.InvalidTheme, load(t.allocator, t.io, root, "main", null));
     }
     try tmp.dir.deleteFile(t.io, path);
-    try t.expectEqualDeep(palette(.main).*, (try load(t.allocator, t.io, root, "main")).colors);
+    try t.expectEqualDeep(palette(.main).*, (try load(t.allocator, t.io, root, "main", null)).colors);
     var fifo = try std.process.spawn(t.io, .{ .argv = &.{ "mkfifo", path }, .cwd = .{ .dir = tmp.dir } });
     try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try fifo.wait(t.io));
-    try t.expectError(error.InvalidTheme, load(t.allocator, t.io, root, "main"));
+    try t.expectError(error.InvalidTheme, load(t.allocator, t.io, root, "main", null));
 }
 
 test "auto takes the user's own main or dawn after the background, and is never a file" {
     const t = std.testing;
-    defer background = null;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(root);
-    for ([_]@TypeOf(background){ null, .dark, .light }, [_]Builtin{ .main, .main, .dawn }) |found, name| {
-        background = found;
-        const active = try load(t.allocator, t.io, root, "auto");
+    for ([_]?Background{ null, .dark, .light }, [_]Builtin{ .main, .main, .dawn }) |found, name| {
+        const active = try load(t.allocator, t.io, root, "auto", found);
         try t.expect(active.name.auto());
         try t.expectEqualDeep(palette(name).*, active.colors);
     }
@@ -576,14 +574,13 @@ test "auto takes the user's own main or dawn after the background, and is never 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "themes/dawn.json", .data =
         \\{"base":"dawn","colors":{"text":"#123456"}}
     });
-    try t.expectEqual(rgb(0x123456), (try load(t.allocator, t.io, root, "auto")).colors.text);
+    try t.expectEqual(rgb(0x123456), (try load(t.allocator, t.io, root, "auto", .light)).colors.text);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "themes/main.json", .data = "{" });
-    background = null; // main.json may not be the one to read
-    try t.expectEqualDeep(plain().colors, (try load(t.allocator, t.io, root, "auto")).colors);
+    // main.json may not be the one to read.
+    try t.expectEqualDeep(plain(null).colors, (try load(t.allocator, t.io, root, "auto", null)).colors);
     try tmp.dir.deleteFile(t.io, "themes/main.json");
-    background = .console;
-    try t.expectEqualDeep(console_palette, (try load(t.allocator, t.io, root, "auto")).colors);
-    try t.expectEqual(palette(.main).text, (try load(t.allocator, t.io, root, "main")).colors.text);
+    try t.expectEqualDeep(console_palette, (try load(t.allocator, t.io, root, "auto", .console)).colors);
+    try t.expectEqual(palette(.main).text, (try load(t.allocator, t.io, root, "main", .console)).colors.text);
 }
 
 test "dawn is legible on white" {

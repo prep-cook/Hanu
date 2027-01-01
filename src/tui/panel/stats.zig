@@ -11,6 +11,7 @@ const Lines = report.Lines;
 const Line = report.Line;
 const Table = report.Table;
 const dollars = report.dollars;
+const scale = report.scale;
 const Stats = @This();
 const Range = rt.stats.Range;
 const Summary = rt.stats.Summary;
@@ -110,14 +111,7 @@ fn rangeName(u: *const Stats, words: *const Words) []const u8 {
 const Format = enum { screen, copy };
 
 fn tokenCount(a: A, n: u64, format: Format) ![]const u8 {
-    if (format == .copy or n < 1000) return a.print("{d}", .{n});
-    var unit: u64 = 1000;
-    for ("kMBTPE") |suffix| {
-        const tenths = scale(n, 10, unit);
-        if (tenths < 10_000) return a.print("{d}.{d}{c}", .{ tenths / 10, tenths % 10, suffix });
-        unit *= 1000;
-    }
-    unreachable;
+    return if (format == .copy) a.print("{d}", .{n}) else report.count(a, n);
 }
 
 fn duration(a: A, ms: u64, words: *const Words, format: Format) ![]const u8 {
@@ -376,10 +370,6 @@ fn stroke(from: usize, to: usize, row: usize) []const u8 {
     if (row == from) return if (to < from) kit.glyph.bottom_right else kit.glyph.top_right;
     if (row == to) return if (to < from) kit.glyph.top_left else kit.glyph.bottom_left;
     return kit.glyph.gutter;
-}
-
-fn scale(n: u64, multiplier: u64, divisor: u64) u64 {
-    return @intCast((@as(u128, n) * multiplier + divisor / 2) / divisor);
 }
 
 fn axisLabel(a: A, n: u64) ![]const u8 {
