@@ -52,7 +52,7 @@
 
 - Responses 存储密文。Chat 的推理内容和 Messages 的思考文本都**以明文存入磁盘**。Chat 保留原始参数字符串，并区分 `null` 与空内容。恢复这些字段前，它检查 profile、投影文本和调用，以及前一条助手消息的哈希。
 - Kimi 重放整条助手消息，包括没有调用时的 `null` 内容。其他 Chat profile 在内容缺失时发送 `""`，除非该消息包含工具调用。
-- 全量重放发送每一行，但省略来自其他 API、端点或模型的私有推理内容。切回后，下一次全量重放恢复原生产者的推理内容。未绑定的旧 blob 只发给 Responses。WS 续传跳过之前的 blob。
+- 全量重放发送每一行，但省略来自其他 API、端点或模型的私有推理内容。切回后，下一次全量重放恢复原生产者的推理内容。思考内容之前发送的任何内容改变后，Messages 也省略该思考内容（[§3.2](3-dataplanes.md#32-provider-transport-hanu_provider)）。未绑定的旧 blob 只发给 Responses。WS 续传跳过之前的 blob。
 - 在选定历史中，引用格式错误，或 blob 缺失、损坏时，会在任何请求、重试或提交之前于本地停止重放：`PrivateHistoryMismatch: restore original settings, rewind before private history or start fresh`。
 - 读取日志时，如果 `steer` 消息带有图片，或图片超过[大小上限](6-invariants.md#61-resource-limits)，则以 `InvalidBatch` 拒绝。
 - 选定历史中的图片缺失、损坏，或大小、类型与描述符不符时，同样在本地停止重放，报告 `ImageUnavailable`。绝不静默省略图片。

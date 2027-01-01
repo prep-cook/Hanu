@@ -2,7 +2,7 @@
 import hashlib, json, os, pathlib, subprocess, sys, threading
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from apis import ARGS, GLM, PRIVATE, events, final, run
-from fixture import Lab, Reject, answer, complete, exe, locate, project, setup
+from fixture import Lab, Reject, answer, complete, exe, locate, project, setup, tool
 
 
 FX = pathlib.Path(__file__).with_name('messages')
@@ -196,7 +196,9 @@ def resume():
         assert PRIVATE not in str(body) and 'responses-secret' not in str(body)
         if i == 1:
             return paused(lab), False
-        assert messages[1] == dict(role='assistant', content=calls)
+        # Later runs take no live input. That changes the system prompt, which the signatures cover.
+        kept = calls if i == 2 else [calls[0], calls[3]]
+        assert messages[1] == dict(role='assistant', content=kept)
         results = messages[2]['content']
         assert [r['tool_use_id'] for r in results[:2]] == [calls[0]['id'], calls[3]['id']]
         assert results[0]['content'].startswith('/tmp/project\n')
@@ -232,6 +234,45 @@ def resume():
     with Lab('endpoint', lambda *_: (stream('answer'), False), mode='auto') as lab:
         lab.cli('--resume', sd.name, *ARGS)
         assert all(secret not in str(lab.wires) for secret in secrets)
+
+
+def call(command):
+    # Replace only the command, so a premature or duplicate spawn leaves evidence.
+    data = stream('tool')
+    parts = [e['delta'] for e in data if 'partial_json' in e.get('delta', {})]
+    for part in parts:
+        part['partial_json'] = ''
+    parts[-1]['partial_json'] = json.dumps(dict(command=command))
+    return data
+
+
+def edits():
+    signed = blocks('signed')
+
+    def reply(body, i, conn):
+        if i <= 2:
+            # Responses calls Bash without any reasoning item.
+            return [complete(f'r{i}', tool('plain', 'true') if i == 1 else answer('done'))], False
+        messages = check(body)
+        used = messages[1]['content'][0]
+        assert (used['type'], used['id'], used['input']['command']) == ('tool_use', 'plain', 'true')
+        if i == 3:
+            return stream('signed'), False
+        if i == 4:
+            assert messages[-2] == dict(role='assistant', content=signed)
+            return call("""sed -i '1s/"go"/"edited"/' "$HANU_CONTEXT_FILE"; echo done"""), False
+        assert messages[0]['content'] == [dict(type='text', text='edited')]
+        assert signed[0]['signature'] not in str(body)
+        assert dict(role='assistant', content=signed[1:]) in messages
+        return stream('answer'), False
+
+    with Lab('edits', reply, mode='sse') as lab:
+        rows = lab.cli('--model', 'fixture', *ARGS)
+        for _ in range(2):
+            lab.cli('--resume', rows[0]['start']['session_id'], '--model', OPUS, *ARGS)
+        assert lab.posts == 6
+        _, _, hist = lab.snapshot(locate(rows[0]['start']['session_id']), 'edits')
+        assert len(events(hist, 'context_edit')) == 1
 
 
 def errors():
@@ -280,12 +321,7 @@ def drops():
             if i == 3:
                 return stream('answer'), False
             assert not marker.exists()
-            data = stream('tool')
-            # Replace only the command, so a premature or duplicate spawn leaves evidence.
-            parts = [e['delta'] for e in data if 'partial_json' in e.get('delta', {})]
-            for part in parts:
-                part['partial_json'] = ''
-            parts[-1]['partial_json'] = json.dumps(dict(command=f'echo x >> {name}'))
+            data = call(f'echo x >> {name}')
             return (data[:-2], True) if i == 1 else (data, False)
 
         with Lab('drop-' + name, reply, mode='auto', retry={'retry_on_midstream_drop': name == 'retry'}) as lab:
@@ -339,7 +375,7 @@ if __name__ == '__main__':
     models['unpriced'] = dict(api='messages', price=dict(input=4, output=8))
     models[GLM] = dict(api='chat_completions', profile='glm')
     (pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'hanu/models.json').write_text(json.dumps(dict(version=1, models=models)))
-    for case in (catalog, catalog_limit, fallback_limit, unsupported_effort, probe, recorded, resume, errors, drops, limits):
+    for case in (catalog, catalog_limit, fallback_limit, unsupported_effort, probe, recorded, resume, edits, errors, drops, limits):
         if len(sys.argv) == 1 or case.__name__ in sys.argv[1:]:
             case()
             print('PASS Messages', case.__name__, flush=True)
