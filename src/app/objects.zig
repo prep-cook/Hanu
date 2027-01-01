@@ -518,6 +518,15 @@ fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
             try cx.err.print("hanu: {f}\n", .{hint orelse return err});
             return 1;
         };
+        if (@import("features").tui and std.mem.eql(u8, args.targets[0], "theme")) {
+            const user = config.schema.location(cx.env, "XDG_CONFIG_HOME", config.schema.absolute(cx.env, "HOME") orelse "", ".config/hanu");
+            const config_dir = if (user) |path| try Io.Dir.path.join(a, &.{ path.root, path.relative }) else null;
+            _ = @import("tui").theme.load(a, cx.io, config_dir, args.targets[1], null) catch |err| {
+                if (err != error.InvalidTheme) return err;
+                try cx.err.print("error: cannot load theme '{f}'\n", .{output.safe(args.targets[1])});
+                return 1;
+            };
+        }
         try edit.publish(a, cx.io, cx.project);
         return 0;
     }
