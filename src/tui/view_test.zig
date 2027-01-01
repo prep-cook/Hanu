@@ -719,7 +719,7 @@ test "a call cancelled before it started reads the same live and restored" {
                 try t.expectEqualStrings("○ Bash(touch never)", try rowText(a, w, 0));
                 try t.expectEqualStrings("  ⎿  not started", try rowText(a, w, 1));
                 try t.expectEqualStrings("", try rowText(a, w, 2));
-            } else try t.expect(mem.find(u8, try rowText(a, w, 1), "cancelled after") != null);
+            } else try t.expect(mem.find(u8, try rowText(a, w, 1), "Cancelled while running") != null);
         }
     }
 }
@@ -742,6 +742,65 @@ test "incomplete output stays visible on the command and in logs" {
         try transcript.paint(&view, &view.ui.chat, a, w, 0);
         try @import("panel/picker.zig").logRow(&view, a, w, 5, 0, .{}, .{});
         for ([_]u16{ 1, 5 }) |y| try t.expect(mem.find(u8, try rowText(a, w, y), "incomplete") != null);
+    }
+}
+
+test "a cancelled turn names its calls once: on their cards, or in the notice without cards" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const stopped: m.ToolExec = .{ .call_id = "one", .command = "sleep 30", .effective_cwd = "/", .cancelled = true, .duration_ms = 1200, .total_bytes = 5, .head_tail_output = "busy\n\n" ++ m.ToolExec.stopped };
+    const Case = struct { lang: m.Language, label: []const u8, cancel: []const u8, rewind: []const u8, fact: []const u8 };
+    for ([_]Case{
+        .{ .lang = .en, .label = "  ⎿  Cancelled while running; partial side effects possible · 1.2s", .cancel = "Interrupted (/cancel)\nWorkspace files and Git are not reverted.", .rewind = "\nRewinds the conversation only. Workspace files and Git are not reverted.", .fact = "Cancelled while running; partial side effects possible: Bash \"one\"" },
+        .{ .lang = .@"zh-TW", .label = "  ⎿  執行中取消，可能已造成變更 · 1.2s", .cancel = "回合已中斷 (/cancel)\n工作區檔案和 Git 未還原", .rewind = "\n只回溯對話 · 工作區檔案和 Git 不會還原", .fact = "執行中取消，可能已造成變更：Bash \"one\"" },
+    }) |case| {
+        for ([_]bool{ false, true }) |restored| {
+            var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = case.lang };
+            try projection.update(&view, .{ .tool_call = .{ .call_id = "one", .args = .{ .command = "sleep 30" } } });
+            if (restored) {
+                var sealed = stopped;
+                sealed.head_tail_output = try a.print("{s}\n[cancelled: context edits and staged background tasks from this batch were not applied]", .{try m.feedback.formatForModel(a, .{}, stopped, null, .{})});
+                try projection.restoreNode(&view, a, .{ .tool_exec = sealed });
+            } else try projection.update(&view, rt.Report.tool(stopped, stopped.head_tail_output));
+            const w = try testWindow(a, 80, 10);
+            try transcript.paint(&view, &view.ui.chat, a, w, 0);
+            try t.expectEqualStrings(case.label, try rowText(a, w, 1));
+            try t.expectEqualStrings("     busy", try rowText(a, w, 2));
+            for (3..10) |y| try t.expectEqualStrings("", try rowText(a, w, @intCast(y)));
+            try t.expect(mem.find(u8, view.callAt(0).doc.text.items, "[cancelled") == null);
+            try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .calls = &.{.finished(stopped)} } });
+            try t.expectEqualStrings(case.cancel, view.blocks.getLast().doc.text.items);
+        }
+        // A rewind drops the turn, and a cancel whose turn was rolled back has no cards.
+        for ([_]m.Action{ .cancel, .rewind }) |action| {
+            var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = case.lang };
+            try projection.update(&view, .{ .interrupted = .{ .action = action, .calls = &.{.finished(stopped)} } });
+            const text = view.blocks.getLast().doc.text.items;
+            try t.expect(mem.find(u8, text, case.fact) != null);
+            try t.expectEqual(action == .rewind, mem.endsWith(u8, text, case.rewind));
+        }
+    }
+}
+
+test "a cancelled ! command that prints the marker keeps its whole output" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const text = "before\n" ++ m.ToolExec.stopped ++ "\nafter\n";
+    const tool: m.ToolExec = .{ .call_id = "x", .command = "make", .effective_cwd = "/", .cancelled = true, .total_bytes = text.len, .head_tail_output = text };
+    for ([_]bool{ false, true }) |restored| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+        if (restored) {
+            try projection.restoreNode(&view, a, .{ .user_message = .{ .text = "", .shell = tool } });
+        } else {
+            try projection.update(&view, .{ .user_command = .{ .call_id = "x", .args = .{ .command = "make" } } });
+            try projection.update(&view, rt.Report.tool(tool, tool.head_tail_output));
+        }
+        try t.expectEqual(m.CallState.cancelled, view.callAt(0).state);
+        try t.expectEqualStrings(text, view.callAt(0).doc.text.items);
     }
 }
 

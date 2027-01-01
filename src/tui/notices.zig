@@ -38,7 +38,7 @@ pub fn interrupted(s: *const View, event: m.Interruption) !Text {
         }
         try out.print(s.a, " · {f}", .{std.json.fmt(call.command, .{})});
     }
-    try out.print(s.a, "\n{s}", .{viewer.navigation});
+    try out.print(s.a, "\n{s}", .{if (event.action == .rewind or event.action == .clear) viewer.navigation else w.workspace});
     return out.toOwnedSlice(s.a);
 }
 

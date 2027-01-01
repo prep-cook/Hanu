@@ -140,8 +140,8 @@ test "a cancelled call is muted with three lines; running hides output; queued a
     const pal = theme.palette(.main);
     const c: Ctx = .{ .gpa = a, .a = a, .pal = pal };
     var cancelled = try testBash(a, "sleep 9", .cancelled, 5);
-    const stopped = try render(a, &cancelled, c, 60);
-    try t.expectEqualStrings("  ⎿  cancelled after 1.2s · partial output", stopped[1]);
+    const stopped = try render(a, &cancelled, c, 80);
+    try t.expectEqualStrings("  ⎿  Cancelled while running; partial side effects possible · 1.2s", stopped[1]);
     try t.expectEqualStrings("     … +2 earlier lines (Ctrl+O to expand)", stopped[2]);
     try t.expectEqualStrings("     row-5", stopped[5]);
     try t.expectEqual(7, stopped.len);
@@ -304,9 +304,9 @@ test "a group counts failed calls: a non-zero exit, no exit code, a timeout and 
     var c: Ctx = .{ .blocks = blocks, .gpa = a, .a = a, .pal = theme.palette(.main) };
     try t.expectEqualStrings("● Ran 7 shell commands · 4 failed (Ctrl+O to expand)", (try render(a, &blocks[0], c, 60))[0]);
     // Each failure, and the cancel, keeps its tail under a label naming the call.
-    const labels = [_]?[]const u8{ null, "$ step 2 · exit 1 (Ctrl+P logs)", "$ step 3 · no exit code (Ctrl+P logs)", "$ step 4 · timed out after 30s (Ctrl+P logs)", "$ step 5 · outcome unknown (Ctrl+P logs)", "$ step 6 · cancelled after 1.2s · partial output", null };
+    const labels = [_]?[]const u8{ null, "$ step 2 · exit 1 (Ctrl+P logs)", "$ step 3 · no exit code (Ctrl+P logs)", "$ step 4 · timed out after 30s (Ctrl+P logs)", "$ step 5 · outcome unknown (Ctrl+P logs)", "$ step 6 · Cancelled while running; partial side effects possible · 1.2s", null };
     for (blocks, labels) |*b, label| {
-        const cell = try render(a, b, c, 60);
+        const cell = try render(a, b, c, 80);
         const first = if (b.group.role == .head) cell[1..] else cell;
         if (label) |text| try t.expectEqualStrings(text, first[0]["  ⎿  ".len..]) else try t.expect(first.len == @intFromBool(b.group.last) and (first.len == 0 or first[0].len == 0));
     }

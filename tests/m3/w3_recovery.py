@@ -151,7 +151,7 @@ def cancel(lab):
             os.write(t.fd, b'\x1b')
             t.until(at, [t.osc('idle')])
             ui = frame(t)
-            assert 'partial side effects possible: Bash "live" · cancelled' in ui, ui
+            assert 'partial side effects possible · ' in ui and 'Bash "live"' not in ui and WORKSPACE in ui, ui
             (project / 'started').unlink()
         print('Esc cancelled Bash:', name, flush=True)
 
@@ -193,10 +193,14 @@ def cancel(lab):
         t.until(at, [t.osc('idle')])
         ui = frame(t)
     assert marker.read_text() == '12'
-    for rendered in [ui, text]:
-        for fact in ['Result available: Bash "first" · ok', 'partial side effects possible: Bash "live" · cancelled',
-                     'never started; no side effects: Bash "last" · not_started', WORKSPACE]:
+    # The cards show the calls on screen; plain text has no cards and lists them.
+    for rendered, facts in [(ui, ['partial side effects possible · ', 'not started']),
+                            (text, ['Result available: Bash "first" · ok', 'partial side effects possible: Bash "live" · cancelled',
+                                    'never started; no side effects: Bash "last" · not_started'])]:
+        for fact in facts + [WORKSPACE]:
             assert fact in rendered, (fact, rendered)
+        assert 'Rewinds the conversation' not in rendered, rendered
+    assert 'Result available' not in ui, ui
     print('Bash batch: Esc and both SIGINTs agree on ok/cancelled/not_started; only prefix 12 occurred')
 
 
