@@ -1150,7 +1150,7 @@ test "plan retires only at turn end; identical reads never resurrect it and Prog
         try view.todo.update(a, pending, 0);
         try projection.update(&view, .{ .status = .idle });
         const idle = try chatText(a, &view, &.{}, 80);
-        try t.expect(mem.find(u8, idle, "1/2 · ▸ next") != null and mem.count(u8, idle, "Ctrl+T") == 1);
+        try t.expect(mem.find(u8, idle, "1/2 ·   ○ next") != null and mem.count(u8, idle, "Ctrl+T") == 1);
         try projection.update(&view, .{ .status = .{ .working = .{} } });
         try projection.update(&view, .{ .status = .{ .done = .{} } });
         try t.expect(mem.endsWith(u8, view.blocks.items[0].doc.text.items, try a.print(" · {s} 1/2", .{label})));
@@ -1171,7 +1171,7 @@ test "plan retires only at turn end; identical reads never resurrect it and Prog
         try view.todo.update(a, finished, 77_000);
         try t.expectEqual(0, Dock.layout(12, &view, 100, 1).rows);
         try t.expect(mem.find(u8, try chatText(a, &view, &.{}, 80), "todo 2/2") == null);
-        const progress = try @import("panel/progress.zig").lines(a, &view, 78_000, false);
+        const progress = try (@import("panel/progress.zig"){}).lines(a, &view, 78_000);
         try t.expectEqual(2, progress.list[0].todo.?.done());
         try t.expectEqual(50_000, view.todo.items.items[1].ended.?);
         try projection.update(&view, .{ .status = .{ .done = .{} } });
@@ -3788,7 +3788,7 @@ test "silent tasks reserve no archive row or pager hint but keep failures" {
             const dock = try chatText(a, &view, &.{}, 120);
             try t.expectEqual(failed, mem.find(u8, dock, "open") != null);
             if (!failed) try t.expect(mem.find(u8, dock, "0/0 B") == null and mem.find(u8, dock, "/pager") == null);
-            const lines = try @import("panel/progress.zig").lines(a, &view, 3000, false);
+            const lines = try (@import("panel/progress.zig"){}).lines(a, &view, 3000);
             try t.expectEqual(failed, lines.list[1].facts != null);
         }
     }
