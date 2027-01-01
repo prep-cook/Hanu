@@ -989,8 +989,9 @@ const CancelTwo = struct {
             },
             .interrupted => |event| {
                 try t.expectEqual(s.planned, event.calls.len);
-                s.calls = undefined;
-                for (&s.calls.?, event.calls[0..3]) |*state, call| state.* = call.state;
+                var states: [3]m.CallState = undefined;
+                for (&states, event.calls[0..3]) |*state, call| state.* = call.state;
+                s.calls = states;
             },
             else => {},
         }

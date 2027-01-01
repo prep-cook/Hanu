@@ -177,7 +177,8 @@ def exits():
                 assert os.waitpid(t.pid, os.WNOHANG) == (0, 0)
                 t.restored()
                 os.kill(t.pid, sig)
-                t.finish(0 if sig == signal.SIGTERM else None)
+                # The cancelled turn stays, so there is a session to resume.
+                t.finish(1 if sig == signal.SIGTERM else None)
         with Full('exec') as t:
             t.key(b'/resume\r', 'Resume session')
             t.key(b'alp ', SECRET + '-old')
