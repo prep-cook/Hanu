@@ -621,6 +621,8 @@ pub const Folder = struct {
             },
             .bind => |b| {
                 const st = f.entries.getPtr(b.fb_id) orelse return;
+                // The first bind settles the target. A later one comes from a retry or a reused ID.
+                if (st.binding != .pending) return;
                 st.binding = switch (b.status) {
                     .bound => .bound,
                     .unbound => .unbound,

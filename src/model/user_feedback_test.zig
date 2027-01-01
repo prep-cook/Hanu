@@ -299,6 +299,9 @@ test "fold reduces pending, bind and open/closed resolution transitions in appen
         .{ .resolution = .{ .id = "res-2", .fb_id = "fb-1", .ts_ms = 40, .status = .promoted, .proposal_id = "prop-1" } },
         .{ .resolution = .{ .id = "res-3", .fb_id = "fb-1", .ts_ms = 50, .status = .reverted, .proposal_id = "prop-1", .note = "regressed" } },
         .{ .resolution = .{ .id = "res-4", .fb_id = "fb-1", .ts_ms = 60, .status = .wontfix, .note = "obsolete" } },
+        // Binds opened by a retry or a reused ID change nothing.
+        .{ .bind = .{ .id = "bind-3", .fb_id = "fb-1", .ts_ms = 70, .status = .unbound, .reason = "late" } },
+        .{ .bind = .{ .id = "bind-4", .fb_id = "fb-2", .ts_ms = 71, .status = .bound, .target = .{ .type = .episode, .project_key = "p1", .session_id = "s1", .start_node = 20, .end_node = 21 } } },
     };
 
     // Step Folder.apply incrementally and verify every open/closed transition on fb-1.
@@ -310,7 +313,7 @@ test "fold reduces pending, bind and open/closed resolution transitions in appen
         .{ .len = 7, .status = .triaged, .open = true },
         .{ .len = 9, .status = .promoted, .open = false },
         .{ .len = 10, .status = .reverted, .open = true },
-        .{ .len = 11, .status = .wontfix, .open = false },
+        .{ .len = records.len, .status = .wontfix, .open = false },
     }) |st| {
         while (applied < st.len) : (applied += 1) try folder.apply(t.allocator, records[applied]);
         try t.expectEqual(@as(usize, 2), folder.entries.count());

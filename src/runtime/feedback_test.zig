@@ -1052,6 +1052,44 @@ test "mid-run idempotent retry emits one bind and conflicting ID does not suppre
     try t.expect(show.entry.folded.target.start_node != null and show.entry.folded.target.end_node != null);
 }
 
+test "feedback refused for a reused ID leaves the original on its own turn" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-reused-id", lb.url, .{});
+    defer rig.deinit();
+
+    const notes = [_][]const u8{ "first", "other" };
+    for (notes) |note| {
+        var gate: Io.Event = .unset;
+        rig.obs.arm(&.{.{ .feedback = .{ .id = "fb-reused", .rating = .down, .note = note } }}, &.{}, &gate);
+        const tail = try completedResponsesSse(a, "gpt-test", "fp1", try assistantItem(a, "done"));
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n", .gate = &gate, .tail = tail } });
+        defer {
+            gate.set(t.io);
+            _ = peer.cancel(t.io) catch {};
+        }
+        try rig.r.run(.human, "run task");
+        try peer.await(t.io);
+    }
+    try t.expectEqualDeep(Runtime.FlushSummary{ .failed = 1 }, rig.r.flushFeedback(5000));
+    try rig.obs.waitAcks(2, 5000);
+    try t.expect(rig.obs.acks.items[0].saved);
+    try t.expectEqualStrings("ConflictingSubmissionId", rig.obs.acks.items[1].err.?);
+
+    var data_dir = try rig.openRoot();
+    defer data_dir.close(t.io);
+    const show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-reused")).?;
+    try t.expectEqualStrings("first", show.entry.folded.feedback.note.?);
+    try t.expectEqual(uf.BindState.bound, show.entry.binding);
+    try t.expectEqual(@as(?u64, 1), show.entry.folded.target.turn_seq);
+}
+
 test "corrupt active feedback log fails write ack and skips orphan bind" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

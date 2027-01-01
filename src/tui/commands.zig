@@ -366,7 +366,8 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// `/fb [+|-|bug|model] [NOTE]` submits feedback non-blocking; bare `/fb` opens
-        /// the target picker. Refusals keep the draft and cursor intact.
+        /// the target picker. Refusals keep the draft and cursor intact, except a late one
+        /// during a turn: that line is in the history.
         fn feedback(s: *App, arg: []const u8) !bool {
             const words = &i18n.of(s.view.lang).feedback;
             if (arg.len == 0) return PanelIO.openFeedback(s);
