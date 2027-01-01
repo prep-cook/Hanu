@@ -193,6 +193,32 @@ fn expectProvenance(r: *const Runtime, turn: m.ModelTurn, purpose: m.RunPurpose,
     if (profile_hash) |want| try t.expectEqualStrings(want, turn.profile_hash.?) else try t.expect(turn.profile_hash == null);
 }
 
+test "route.json is not written when the URL or the model contains a secret" {
+    const t = std.testing;
+    const secret = "fixture-route-secret";
+    const Case = struct { url: []const u8, model: []const u8, saved: bool };
+    for ([_]Case{
+        .{ .url = "https://api.example.test/" ++ secret ++ "/v1", .model = "openai/gpt-test", .saved = false },
+        .{ .url = "https://api.example.test/v1", .model = "openai/gpt-" ++ secret, .saved = false },
+        .{ .url = "https://api.example.test/v1", .model = "openai/gpt-test", .saved = true },
+    }) |case| {
+        var te = try TestEnv.init(t.allocator, t.io, "sess-secret");
+        defer te.deinit(t.allocator, t.io);
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        var opts = te.options("https://api.example.test/v1/responses", "sess-secret", .normal);
+        opts.link.key = secret;
+        opts.base_url = case.url;
+        opts.model = case.model;
+        var r = try Runtime.init(t.allocator, t.io, te.session_dir, &te.base, te.cwd, opts, false, .{});
+        defer r.deinit();
+        var data_dir = try Runtime.feedback.openDataRoot(t.io, te.data_root_path, true);
+        defer data_dir.close(t.io);
+        const route = try Runtime.feedback.readRoute(ar.allocator(), t.io, data_dir, r.currentRouteKey());
+        try t.expectEqual(case.saved, route != null);
+    }
+}
+
 test "init and install write route.json best-effort and track route_key changes" {
     const t = std.testing;
     var te = try TestEnv.init(t.allocator, t.io, "sess-route");

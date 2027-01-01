@@ -437,6 +437,8 @@ fn ensureRouteBestEffort(gpa: A, io: Io, opts: Options, route_key: *const [64]u8
     };
     defer root_dir.close(io);
     const id = routeIdentity(opts);
+    const secrets = opts.link.secrets();
+    if (secrets.reflected(id.normalized_base_url) or secrets.reflected(id.wire_model)) return;
     Store.feedback.ensureRoute(gpa, io, root_dir, id.descriptor(route_key)) catch |err| {
         std.log.warn("route.json: {t}", .{err});
     };
