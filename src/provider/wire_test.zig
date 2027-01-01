@@ -68,8 +68,6 @@ test "SSE: multi-line completion and usage, not status code or EOF" {
     try t.expectEqual(@as(u64, 2), (try st.feed(data)).completed.usage.?.input_tokens);
     var eof = Io.Reader.fixed("data: [DONE]\n\n");
     try t.expectError(error.IncompleteResponse, c.sseData(try frames.next(t.allocator, &eof)));
-    var bad: c.Stream = .{ .arena = ar.allocator() };
-    try t.expectError(error.MissingUsage, bad.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}"));
 }
 
 test "WS requires upgrade proof and a completed event; client masks pong" {
@@ -569,14 +567,14 @@ test "WS live exchange: numeric 503 error retries with Retry-After, idle frame r
             try writer.interface.flush();
             _ = try socket.readSmallMessage();
             try socket.writeMessage(
-                \\{"type":"response.completed","response":{"id":"r2","status":"completed","output":[]}}
+                \\{"type":"response.completed","response":{"id":"r2","status":"queued","output":[]}}
             , .text);
             try writer.interface.flush();
         }
         const why = (try job.await(io)).failed.why;
         var buf: [256]u8 = undefined;
         try t.expectEqual(.protocol, why.kind);
-        try t.expectEqualStrings("protocol: responses MissingUsage (type=response.completed)", try why.describe(&buf, false));
+        try t.expectEqualStrings("protocol: responses UnexpectedResponse (type=response.completed)", try why.describe(&buf, false));
         try t.expectEqual(seg.Decision.stop, s.afterFailure(&budget, why, false));
     }
 }

@@ -216,6 +216,17 @@ test "outcome, friction, and ratings stay strictly separated with conflict prese
     try t.expectApproxEqAbs(@as(f64, 2.0 / 3.0), combined.verifiedPassRate().?, 1e-12);
 }
 
+test "a completed turn without usable usage counts as missing tokens, not zero" {
+    var usage: m.MeterSnapshot = .unreported;
+    usage.elapsed_s = 4;
+    const rec = ep.ResponseRecord.fromModelTurn(2, chainHex('1'), 1000, .{ .model = "m", .status = .completed, .usage = usage }, false, false);
+    const cost = ep.EpisodeCost.fromResponses(&.{rec}, 1, null);
+    try t.expectEqual(1, cost.missing_tokens_responses);
+    try t.expectEqual(1, cost.missing_cost_responses);
+    try t.expectEqual(null, cost.completeTokens());
+    try t.expectEqual(4000, cost.completeDurationMs());
+}
+
 test "cost honesty preserves missing gaps as null, uses monotonic elapsed deltas, and never zero-fills incomplete turns" {
     const completed_mt: m.ModelTurn = .{
         .model = "openai/gpt-5.4",

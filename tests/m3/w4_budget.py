@@ -415,6 +415,8 @@ def costs():
         ('unknown', None, 10, 3, {'cached_tokens': 4}, None, '?'),
         ('known', price, 10, 3, {'cached_tokens': 4}, 38, '$0.000038'),
         ('fallback', {'input': 1.25, 'output': 10}, 10, 3, {'cached_tokens': 4}, 43, '$0.000043'),
+        ('writes', {'input': 1.25, 'cached_input': 0.125, 'cache_write': 2.5, 'output': 10}, 10, 3, {'cached_tokens': 4, 'cache_write_tokens': 2}, 41, '$0.000041'),
+        ('unpriced-writes', price, 10, 3, {'cached_tokens': 4, 'cache_write_tokens': 2}, None, '?'),
         ('half-up', {'input': 0.15, 'output': 0.05}, 3, 1, {'cached_tokens': 0}, 1, '$0.000001'),
         ('below-half', {'input': 0.15, 'output': 0.049999999}, 3, 1, {'cached_tokens': 0}, 0, '$0'),
         ('free', {'input': 0, 'cached_input': 0, 'output': 0}, 10, 3, {'cached_tokens': 4}, 0, '$0'),

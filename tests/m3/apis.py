@@ -202,7 +202,8 @@ def kimi_limits():
         assert error['start_error']['code'] == 'CostUnenforceable' and lab.posts == 1 and not lab.gets
         assert 'price.cache_write' in error['start_error']['message']
 
-    for writes, cost in [(0, 87), (2, 89), (None, 87)]:
+    # Eight writes and three reads exceed the ten input tokens.
+    for writes, cost in [(0, 87), (2, 89), (None, 87), (8, None)]:
         def capped(body, i, conn):
             check(body, KIMI)
             if i > 1:
@@ -216,16 +217,16 @@ def kimi_limits():
             return batch + ['[DONE]'], False
 
         with Lab(f'kimi-cap-{writes}', capped, mode='auto') as lab:
-            rows = lab.cli('--model', KIMI, *ARGS, '--max-cost', '0.000088', '--hard-limits', code=0 if cost < 88 else 3)
+            rows = lab.cli('--model', KIMI, *ARGS, '--max-cost', '0.000088', '--hard-limits', code=0 if cost == 87 else 3)
             assert rows[0]['start']['limits']['cost_enforced']
             result = rows[-1]['result']
             hist = lab.cli('session', 'log', rows[0]['start']['session_id'])
             assert events(hist, 'model_turn')[0]['usage']['cost_microusd'] == cost
-            if cost < 88:
+            if cost == 87:
                 assert lab.posts == 2 and result['cost_microusd'] == cost + 89
             else:
                 assert lab.posts == 1 and result['stop_reason'] == 'cost_limit' and result['cost_microusd'] == cost
-    print('PASS Kimi missing price, soft warning, hard cap and exact charges for omitted, zero and nonzero writes', flush=True)
+    print('PASS Kimi missing price, soft warning, hard cap and charges for omitted, zero, nonzero and invalid writes', flush=True)
 
 
 def redirects():
@@ -275,7 +276,7 @@ def failures(model):
     profile = PROFILES[model]
     cost = 89 if model == KIMI else 87
     cases = ['429', '401', 'remote', 'filter', 'early', 'late', 'rollback']
-    cases += ['400', 'quota', 'invalid'] if model == KIMI else ['402']
+    cases += ['400', 'quota'] if model == KIMI else ['402']
     for case in cases:
         name = profile + '-' + case
         marker = project / name
@@ -288,9 +289,6 @@ def failures(model):
                     return Reject(400, {'error': {'type': 'content_filter', 'message': 'invalid input', 'data': PRIVATE}})
                 if case == 'quota':
                     return Reject(429, {'error': {'type': 'quota', 'message': 'quota exceeded', 'data': PRIVATE}})
-                if case == 'invalid':
-                    batch[-1]['usage']['prompt_tokens_details']['cache_write_tokens'] = 8
-                    return batch + ['[DONE]'], False
                 if case in ('429', '401', '402'):
                     # A retryable body code must not override a permanent HTTP status.
                     code = dict(type='rate_limit_reached_error') if model == KIMI else dict(code='1302')
@@ -306,7 +304,7 @@ def failures(model):
                 return batch + ['[DONE]'], False
             return final(profile)
 
-        failed = case in ('400', '401', '402', 'filter', 'early', 'late', 'invalid')
+        failed = case in ('400', '401', '402', 'filter', 'early', 'late')
         with Lab('chat-' + name, reply, mode='auto', retry={'retry_on_midstream_drop': case == 'rollback'}) as lab:
             rows = lab.cli('--model', model, *ARGS, code=int(failed))
             sd = locate(rows[0]['start']['session_id'])

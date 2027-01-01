@@ -74,7 +74,7 @@ pub fn Turn(comptime Runtime: type) type {
 
         pub fn attemptUsage(result: anyerror!tr.Outcome, sent: bool, price: ?m.Price) ?m.MeterSnapshot {
             const usage = if (result) |out| switch (out) {
-                .complete => |v| v.usage orelse return .{},
+                .complete => |v| v.usage orelse return .unreported,
                 .failed => |f| (f.usage catch return .{}) orelse {
                     if (!sent or f.why.handshake or f.why.kind == .http or f.why.status != 0) return null;
                     return .{};

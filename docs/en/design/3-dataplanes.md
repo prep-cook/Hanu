@@ -145,12 +145,16 @@ Responses shares `provider/codec.zig` across WS and HTTP SSE. Chat Completions u
 `wire_sse.Frames.next` returns `{event?, data}`. Skip an initial UTF-8 BOM. Comment lines signal liveness without dispatching or clearing a pending frame. Accept LF, CRLF and CR. A blank line ends a frame. With at least one `data` field, return the last event name and the data values joined by LF. Pass `[DONE]` through as data.
 
 - Responses reads the event type from JSON, ignoring the SSE name. `[DONE]` before a terminal event means disconnect, not success.
-- Chat requires a successful finish and a usage report before `[DONE]`. One finish may seal several calls. Drain all ready previews before reading the next frame.
-- DeepSeek and GLM can complete with invalid reports. For Kimi, any invalid report (for example, reads plus writes exceeding input) rejects an otherwise successful finish before Bash. Charge the latest valid report or mark cost unknown if all reports are invalid.
+- Chat requires a successful finish before `[DONE]`. One finish may seal several calls. Drain all ready previews before reading the next frame.
+- Responses and Chat keep a complete answer whose usage report is absent or unusable (a count is missing, mistyped or contradictory) and mark its cost unknown. A reported zero remains zero.
+- Chat counts are cumulative, so the last report decides. An unusable report after a valid one also makes the cost unknown.
+- An unusable report on a failed Responses event makes its cost unknown, not zero.
 
 Kimi can send usage with `choices:[]` between finish and `[DONE]`. Prefer root `usage`, then choice 0. `prompt_tokens` includes reads and writes. `completion_tokens` includes reasoning.
 
 Chat accepts `prompt_tokens_details.cached_tokens`, root `cached_tokens` and `prompt_cache_hit_tokens`. All supplied read counts must agree. If present, `prompt_cache_miss_tokens` must equal input minus reads (zero reads if absent).
+
+Responses reads `input_tokens_details.cached_tokens` and `input_tokens_details.cache_write_tokens`. OpenAI counts both inside `input_tokens` ([prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)), and Hanu assumes the same of every gateway. Count a missing write count as zero. If reads plus writes exceed the input, a complete answer keeps its token counts with an unknown cost. On a failed event the report is unusable.
 
 For Kimi writes use `prompt_tokens_details.cache_write_tokens` per [Moonshot’s caching guide](https://platform.moonshot.ai/docs/guide/context-caching.md). Moonshot reports writes only for models that bill them. Count missing writes as zero; unreported writes would make cost a lower bound. Other profiles count zero writes.
 

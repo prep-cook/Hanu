@@ -520,6 +520,14 @@ test "unknown measurement, capacity, cost and cache denominator are not zero" {
         try t.expect(std.mem.find(u8, summary, "cost=?") != null and std.mem.find(u8, summary, "$0") == null);
         if (b.usage.turn == 0) try t.expect(std.mem.startsWith(u8, summary, "last_in=?/? last_cached=? last_out=?"));
     }
+    const absent = uncounted: {
+        const before = root.configured(100, 10).measured(.{ .input = 50, .cached = 5, .output = 3, .cost_microusd = 7 });
+        break :uncounted before.measured(.unreported);
+    };
+    try t.expect(absent.last_in == null and absent.last_cached == null and absent.last_out == null);
+    try t.expect(absent.inputPercent() == null and absent.softPercent() == null and !absent.softExceeded());
+    try t.expect(absent.usage.turn == 2 and absent.usage.input == 50 and absent.usage.cost_microusd == null and !absent.usage.cost_estimated);
+    try t.expectEqual(0, root.measured(.{}).last_in.?);
     const uncached = zero.measured(.{ .input = 1 });
     try t.expect(uncached.cachePercent() == 0 and uncached.inputPercent() == null);
     try t.expectEqual(@as(?u8, 100), uncached.measured(.{ .input = std.math.maxInt(u64), .cached = std.math.maxInt(u64) }).cachePercent());

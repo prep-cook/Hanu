@@ -429,26 +429,53 @@ test "Chat prefers root usage, falls back to choice zero and tracks absent cache
     }
 }
 
-test "Chat keeps the latest valid usage through completion despite invalid reports" {
+test "Chat charges the last usage report, or an unknown amount if it is unusable" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var s = try stream(ar.allocator());
-    const invalid =
-        \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":17}}
+    const interim =
+        \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1}}
     ;
-    _ = try feed(&s, stop);
-    _ = try feed(&s, invalid);
-    _ = try feed(&s,
-        \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4}}
-    );
-    _ = try feed(&s, trailer);
-    _ = try feed(&s, invalid);
-    const valid = (try s.latest_usage).?;
-    try t.expectEqual(7, valid.output_tokens);
-    const done = (try feed(&s, "[DONE]")).completed;
-    try t.expectEqualDeep(valid, done.usage.?);
-    try t.expectEqualDeep(valid.snapshot(), done.model.usage);
-    try t.expectEqualDeep(valid, (try s.latest_usage).?);
+    for ([_][]const u8{
+        \\{"choices":[],"usage":{"prompt_tokens":10}}
+        ,
+        \\{"choices":[],"usage":{}}
+        ,
+        \\{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":17}}
+        ,
+    }) |unusable| {
+        var s = try stream(ar.allocator());
+        _ = try feed(&s, stop);
+        _ = try feed(&s, unusable);
+        _ = try feed(&s, interim);
+        _ = try feed(&s, trailer);
+        const valid = (try s.latest_usage).?;
+        try t.expectEqual(7, valid.output_tokens);
+        const done = (try feed(&s, "[DONE]")).completed;
+        try t.expectEqualDeep(valid, done.usage.?);
+        try t.expectEqualDeep(valid.snapshot(), done.model.usage);
+
+        var late = try stream(ar.allocator());
+        _ = try feed(&late, stop);
+        _ = try feed(&late, interim);
+        _ = try feed(&late, unusable);
+        try t.expect((try feed(&late, "[DONE]")).completed.usage == null);
+        try t.expectError(error.InvalidUsage, late.latest_usage);
+    }
+}
+
+test "Chat completes without a usage report on every profile" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    for ([_]c.Profile{ .deepseek, .glm, .kimi }) |profile| {
+        var s = (try chat.encode(ar.allocator(), profile, endpoint, .{ .model = "m" })).stream;
+        _ = try feed(&s,
+            \\{"id":"r","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}
+        );
+        const done = (try feed(&s, "[DONE]")).completed;
+        try t.expectEqualStrings("ok", done.model.assistant_text);
+        try t.expect(done.usage == null and try s.latest_usage == null);
+        try t.expectEqualDeep(m.MeterSnapshot{}, done.model.usage);
+    }
 }
 
 test "Chat completes with unknown cost when all usage reports are invalid" {
@@ -484,9 +511,6 @@ test "Chat completes with unknown cost when all usage reports are invalid" {
         try t.expectEqualDeep(m.MeterSnapshot{}, done.model.usage);
         try t.expectError(error.InvalidUsage, s.latest_usage);
     }
-    var s = try stream(a);
-    _ = try feed(&s, stop);
-    try t.expectError(error.MissingUsage, feed(&s, "[DONE]"));
 }
 
 test "Chat recognizes remote errors before payloads, without WS recovery codes" {
@@ -738,7 +762,7 @@ test "Kimi counts repeated stream usage once" {
     }
 }
 
-test "Kimi rejects invalid write counts before dispatch without wrapping" {
+test "Kimi completes with unknown cost on invalid write counts without wrapping" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -762,7 +786,8 @@ test "Kimi rejects invalid write counts before dispatch without wrapping" {
             details,
             "}}",
         }));
-        try t.expectError(error.InvalidUsage, feed(&s, "[DONE]"));
+        const done = (try feed(&s, "[DONE]")).completed;
+        try t.expect(done.usage == null and done.model.tool_calls.len != 0);
         try t.expectError(error.InvalidUsage, s.latest_usage);
     }
 }
