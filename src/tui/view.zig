@@ -158,6 +158,8 @@ ui: struct {
     pane: ?struct {
         content: union(enum) { reader: @import("panel/reader.zig"), progress: @import("panel/progress.zig") },
         chat_focused: bool = false,
+        /// The last frame painted an overlay instead of the pane.
+        covered: bool = false,
     } = null,
     chat: Viewport = .{ .surface = .chat },
     transcript: Viewport = .{ .surface = .transcript },
@@ -207,6 +209,11 @@ pub fn closePane(s: *View) void {
 
 pub fn progressPane(s: *const View) bool {
     return s.ui.pane != null and s.ui.pane.?.content == .progress;
+}
+
+/// Progress is beside the chat in this frame, so the chat drops the dock.
+pub fn progressShown(s: *const View) bool {
+    return s.progressPane() and !s.ui.pane.?.covered;
 }
 
 pub const pane_min = 121;

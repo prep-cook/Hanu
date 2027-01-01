@@ -90,7 +90,7 @@ fn identity(s: *View, a: A, w: v.Window, cwd: []const u8, model: []const u8, edi
         hints.appendAssumeCapacity(.{ .text = words.newline, .key = .{ .codepoint = v.Key.enter, .mods = .{ .alt = true } } });
     }
     const progress: kit.Hint = .{ .text = words.progress, .key = kit.ctrl('t') };
-    const want_progress = !s.progressPane() and dock.rows == 0;
+    const want_progress = !s.progressShown() and dock.rows == 0;
     if (want_progress and (busy or dock.count != 0 or s.todo.active())) hints.appendAssumeCapacity(progress);
     if (draft.len == 0) {
         hints.appendAssumeCapacity(.{ .text = "/context", .target = .command(.context, null) });
@@ -351,7 +351,7 @@ fn hasStatus(s: *const View, dock: Dock) bool {
     return s.status == .working or s.status == .@"error" or s.status == .blocked or s.retry_at != 0 or
         s.unknown_effects != 0 or s.unknown_bg != 0 or dock.unknown != 0 or s.feedback.items.len != 0 or
         s.hint.items.len != 0 or (dock.inputs == 0 and s.queued != 0) or
-        (!s.progressPane() and ((dock.bg == 0 and dock.count != dock.unknown) or (dock.plan == 0 and s.todo.active() and s.todo.focus() != null)));
+        (!s.progressShown() and ((dock.bg == 0 and dock.count != dock.unknown) or (dock.plan == 0 and s.todo.active() and s.todo.focus() != null)));
 }
 
 const Input = struct { searching: bool = false, popup: bool = false, command: bool = false };
@@ -392,12 +392,12 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
         break :blk .{ try a.print("{s} {s}" ++ kit.glyph.ellipsis, .{ spinner, if (s.turn.command) lang.shell.running else words.live[s.turn.verb] }), pal.warning };
     } else .{ "", pal.focus };
     const busy = s.status == .working and s.retry_at == 0 and !warning;
-    const plan = if (!s.progressPane() and dock.plan == 0 and s.todo.active() and (busy or s.todo.focus() != null))
+    const plan = if (!s.progressShown() and dock.plan == 0 and s.todo.active() and (busy or s.todo.focus() != null))
         try a.print("{s} {d}/{d}", .{ words.todo, s.todo.done(), s.todo.items.items.len })
     else
         "";
     const known = dock.count - dock.unknown;
-    const bg = if (!s.progressPane() and dock.bg == 0 and known != 0) try a.print("{s} {d}", .{ chat.bg, known }) else "";
+    const bg = if (!s.progressShown() and dock.bg == 0 and known != 0) try a.print("{s} {d}", .{ chat.bg, known }) else "";
     const steer = if (s.queued == 0) "" else if (s.steering.held and w.width >= 24) try a.print("{s} {d} {s}", .{ chat.steer, s.queued, chat.paused }) else try a.print("{s} {d}", .{ chat.steer, s.queued });
     const steer_width = theme.width(steer);
     const show_steer = dock.inputs == 0 and steer_width > 0 and w.width >= steer_width + 2 and

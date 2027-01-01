@@ -66,6 +66,8 @@ current: ?Id = null, // null selects main
 selected: usize = 0,
 show_done: bool = false,
 confirm: ?Id = null,
+/// The task whose confirmation prompt, with its full ID, the last frame showed.
+prompted: ?Id = null,
 follow: bool = false,
 list: ListCursor = .{},
 /// The first slot of the task window listed: PgDn past the end of a window
@@ -238,7 +240,7 @@ pub fn key(p: *Progress, ui: *View, k: v.Key) !Action {
         const valid = here and p.validTarget(ui, line);
         p.confirm = null;
         if (k.codepoint == v.Key.escape) return .none;
-        if (k.codepoint == v.Key.enter) return if (valid and k.matchExact(v.Key.enter, .{})) .{ .cancel = id } else .none;
+        if (k.codepoint == v.Key.enter) return if (valid and std.meta.eql(p.prompted, id) and k.matchExact(v.Key.enter, .{})) .{ .cancel = id } else .none;
     }
     if (p.follow) {
         if (k.codepoint == v.Key.escape) p.follow = false;
@@ -391,6 +393,7 @@ fn startFooter(a: A, ui: *const View, win: v.Window, y: u16, close: []const u8) 
 }
 
 pub fn render(p: *Progress, a: A, win: v.Window, ui: *View) !void {
+    p.prompted = null;
     ui.palette().canvas(win);
     win.hideCursor();
     if (win.width == 0 or win.height == 0) return;
@@ -482,8 +485,12 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     }
     if (rows.footer == win.height) return;
     if (p.confirm) |id| {
-        const prompt = try Turn.substitute(a, words.confirm_task, try id.text(a));
-        _ = pal.write(body, rows.footer, kit.lead(win.width), prompt, .{ .fg = pal.warning, .bold = true });
+        const name = try id.text(a);
+        const prompt = try Turn.substitute(a, words.confirm_task, name);
+        const x = kit.lead(win.width);
+        _ = pal.write(body, rows.footer, x, prompt, .{ .fg = pal.warning, .bold = true });
+        // More text follows the ID, so a full row ends in an ellipsis.
+        if (x + theme.width(prompt[0 .. mem.find(u8, prompt, name).? + name.len]) < body.width) p.prompted = id;
         return; // no clickable confirmation
     }
     var f = (try startFooter(a, ui, win, rows.footer, words.close)) orelse return;

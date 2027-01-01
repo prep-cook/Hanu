@@ -37,7 +37,7 @@ pub fn layout(edge: u16, s: *const View, width: u16, keep: u16) Dock {
         d.unknown += @intFromBool(task.state == .unknown);
     };
     const busy = s.status == .working;
-    const pane = s.progressPane();
+    const pane = s.progressShown();
     const open = s.todo.focus() != null;
     const plan = !pane and s.todo.active() and (busy or open);
     const both = plan and d.count != 0;
@@ -53,6 +53,11 @@ pub fn layout(edge: u16, s: *const View, width: u16, keep: u16) Dock {
     if (!pane and d.count != 0) {
         const space = if (d.split) @min(4, free) else if (both) @min(5, free) - d.plan else free;
         d.bg = @intCast(@min(space, s.tasks.len + 1, d.count + 1));
+        // A cut heading would hide the count: status shows `bg N` instead.
+        const words = s.words();
+        const hidden = d.count + 1 - d.bg;
+        const more = if (hidden == 0) 0 else 2 + theme.width(words.more) - 1 + std.fmt.count("{d}", .{hidden});
+        if (theme.width(words.background) + more > width) d.bg = 0;
     }
     d.rows = if (d.split) @max(d.plan, d.bg) else d.plan + d.bg;
     d.top -= d.rows + d.inputs;

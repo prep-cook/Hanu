@@ -136,6 +136,10 @@ pub fn Frame(comptime App: type) type {
             try s.view.syncUi();
             const vx = s.terminal;
             s.fitPane(cols);
+            if (s.view.ui.pane) |*pane| {
+                pane.covered = s.overlay != null;
+                if (pane.content == .progress) pane.content.progress.prompted = null;
+            }
             const modal = fullWindow(s);
             // A bottom panel, /model, /effort or /resume, takes the mouse while open.
             const bottom = panel(s) != null;
