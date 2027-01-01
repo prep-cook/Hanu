@@ -488,3 +488,37 @@ test "missing credential identifies the provider, variable and gateway setup" {
     try p.env.put("HANU_API_KEY_ENV", "TEST_KEY");
     try p.failure(&fork, 77, "MissingCredential", "export TEST_KEY");
 }
+
+test "model show names the model the gateway answered 404 for; JSON keeps its error" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    try p.env.put("HANU_BASE_URL", try p.a.print("http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()}));
+    const absent = "error: the gateway answered 404 for model 'nope'; check the name and base_url\n";
+    for ([_]std.http.Status{ .not_found, .not_found, .internal_server_error }, [_]Text{ "json", "table", "table" }, [_]Text{ "", absent, "error: CatalogUnavailable\n" }) |status, format, want| {
+        var peer = try t.io.concurrent(refuseModel, .{ &listener, status });
+        defer _ = peer.cancel(t.io) catch {};
+        const r = try p.run(&.{ "model", "show", "nope", "--refresh", "-f", format }, 1);
+        try peer.await(t.io);
+        try t.expect(std.mem.endsWith(u8, r.stderr, want));
+        if (want.len == 0) try t.expect(std.mem.find(u8, r.stdout, "\"error\":\"CatalogUnavailable\"") != null);
+    }
+}
+
+fn refuseModel(listener: *std.Io.net.Server, status: std.http.Status) !void {
+    const stream = try listener.accept(t.io);
+    defer stream.close(t.io);
+    var in: [4096]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var reader = stream.reader(t.io, &in);
+    var writer = stream.writer(t.io, &out);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try server.receiveHead();
+    try t.expectEqualStrings("/v1/models/nope", request.head.target);
+    try request.respond("{}", .{ .status = status, .keep_alive = false });
+}
