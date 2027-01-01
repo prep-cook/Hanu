@@ -214,6 +214,7 @@ pub const Chat = struct {
     connect_timeout: []const u8,
     response_timeout: []const u8,
     call_gap: []const u8,
+    invalid_calls: []const u8,
     no_data: []const u8,
     /// From the second timeout of one request on.
     timeouts: []const u8,

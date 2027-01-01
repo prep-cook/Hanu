@@ -361,14 +361,16 @@ test "partial keeps only sealed calls in output order, one per ID" {
             .arguments = item.arguments,
         }, .{}));
     }
-    try t.expectError(error.InvalidArguments, stream.feed(
+    const refused = (try stream.feed(
         \\{"type":"response.function_call_arguments.done","output_index":4,"arguments":"{\"command\":\"invalid\",\"timeout_s\":0}"}
-    ));
+    )).notice.ready;
+    try t.expect(refused.invalid != null and refused.args.command.len == 0);
     const partial = stream.partial();
     try t.expect(partial.status == .incomplete);
-    try t.expectEqual(2, partial.tool_calls.len);
+    try t.expectEqual(3, partial.tool_calls.len);
     try t.expectEqualStrings("echo 1", partial.tool_calls[0].args.command);
     try t.expectEqualStrings("other", partial.tool_calls[1].call_id);
+    try t.expectEqualStrings("open", partial.tool_calls[2].call_id);
 }
 
 test "developer background replay is typed and cannot promote command or stdout sentinels" {
@@ -765,7 +767,8 @@ test "Bash description rejects non-strings including null and byte arrays" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     inline for (.{ "null", "false", "12", "{}", "[65]" }) |value| {
-        try t.expectError(error.InvalidArguments, common.asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":" ++ value ++ "}"));
+        const call = try common.asCall(ar.allocator(), "id", "bash", "{\"command\":\"pwd\",\"description\":" ++ value ++ "}");
+        try t.expect(std.mem.startsWith(u8, call.invalid.?, "InvalidToolCall: \"description\" must be a string. No command ran."));
     }
 }
 
@@ -777,12 +780,100 @@ test "Bash arguments ignore unknown keys and still check the known ones" {
         \\{"note":{"command":"no"},"command":"pwd","timeout":5,"cwd":"/tmp","run_in_background":true}
     );
     try t.expectEqualDeep(m.CommandSpec{ .command = "pwd", .cwd = "/tmp" }, call.args);
-    try t.expectError(error.MissingField, common.asCall(a, "id", "bash",
-        \\{"cmd":"pwd"}
-    ));
-    try t.expectError(error.InvalidArguments, common.asCall(a, "id", "bash",
-        \\{"command":"pwd","timeout_s":0,"note":1}
-    ));
+}
+
+test "a refused call names the fault and keeps only its ID; a call without a usable ID is an error" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const timeout = "\"timeout_s\" must be an integer from 1 to 86400";
+    for ([_][2][]const u8{
+        .{ "", "the arguments are not valid JSON (UnexpectedEndOfInput)" },
+        .{ "{\"command\":\"ls\"", "the arguments are not valid JSON (UnexpectedEndOfInput)" },
+        .{ "{command:1}", "the arguments are not valid JSON (SyntaxError)" },
+        .{ "\"ls\"", "the arguments must be a JSON object" },
+        .{ "[\"ls\"]", "the arguments must be a JSON object" },
+        .{ "null", "the arguments must be a JSON object" },
+        .{ "{\"cmd\":\"ls\"}", "\"command\" is missing" },
+        .{ "{\"command\":5}", "\"command\" must be a string" },
+        .{ "{\"command\":null}", "\"command\" must be a string" },
+        .{ "{\"command\":[108,115]}", "\"command\" must be a string" },
+        .{ "{\"command\":\"l\\u0000s\"}", "\"command\" contains a NUL byte" },
+        .{ "{\"command\":\"ls\",\"cwd\":[47]}", "\"cwd\" must be a string" },
+        .{ "{\"command\":\"ls\",\"cwd\":\"\"}", "\"cwd\" is empty or contains a NUL byte" },
+        .{ "{\"command\":\"ls\",\"timeout_s\":0,\"note\":1}", timeout },
+        .{ "{\"command\":\"ls\",\"timeout_s\":86401}", timeout },
+        .{ "{\"command\":\"ls\",\"timeout_s\":1.5}", timeout },
+        .{ "{\"command\":\"ls\",\"timeout_s\":null}", timeout },
+    }) |case| {
+        const call = try common.asCall(a, "id", "bash", case[0]);
+        const received = if (case[0].len == 0) "" else try a.print(" Received {d} bytes: {s}", .{ case[0].len, case[0] });
+        try t.expectEqualStrings(try a.print("InvalidToolCall: {s}. No command ran.{s}", .{ case[1], received }), call.invalid.?);
+        // The journal and the digests of older sessions never see the reason.
+        try t.expectEqualStrings(
+            \\{"call_id":"id","name":"bash","args":{"command":"","timeout_s":120,"cwd":null}}
+        , try std.json.Stringify.valueAlloc(a, call, .{}));
+    }
+    // A stored or edited call cannot claim to be invalid. The field is unknown there.
+    const edited = "{\"call_id\":\"id\",\"args\":{\"command\":\"ls\"},\"invalid\":\"no\"}";
+    try t.expectError(error.UnknownField, std.json.parseFromSliceLeaky(m.Call, a, edited, .{}));
+    try t.expect((try std.json.parseFromSliceLeaky(m.Call, a, edited, .{ .ignore_unknown_fields = true })).invalid == null);
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, a, edited, .{});
+    try t.expectError(error.UnknownField, std.json.parseFromValueLeaky(m.Call, a, value, .{}));
+    const named = try common.asCall(a, "id", "read\n_file", "{\"command\":\"ls\"}");
+    try t.expectEqualStrings("InvalidToolCall: there is no tool \"read\\n_file\", only \"bash\". No command ran. Received 16 bytes: {\"command\":\"ls\"}", named.invalid.?);
+    try t.expectEqualStrings("bash", named.name);
+    const long = try a.alloc(u8, 100_000);
+    @memset(long, 'x');
+    try t.expect((try common.asCall(a, "id", long, long)).invalid.?.len < 600);
+    for ([_]?[]const u8{ null, "", long[0..257] }) |id| try t.expectError(error.InvalidCall, common.asCall(a, id, "bash", "{"));
+}
+
+test "Responses answers calls whose arguments are missing or no string, streamed or not" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][2][]const u8{
+        .{ "", "the arguments are missing" },
+        .{ ",\"arguments\":null", "the arguments are missing" },
+        .{ ",\"arguments\":{\"command\":\"ls\"}", "the arguments must be a string that holds a JSON object" },
+    }) |case| for ([_]bool{ false, true }) |streamed| {
+        var s: c.Stream = .{ .arena = a };
+        const item = try a.print("{{\"type\":\"function_call\",\"call_id\":\"x\",\"name\":\"bash\"{s}}}", .{case[0]});
+        const want = try a.print("InvalidToolCall: {s}. No command ran.", .{case[1]});
+        if (streamed) {
+            const ready = (try s.feed(try a.print("{{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{s}}}", .{item}))).notice.ready;
+            try t.expectEqualStrings(want, ready.invalid.?);
+        }
+        const done = (try s.feed(try a.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{s}]}}}}", .{item}))).completed;
+        try t.expectEqual(1, done.model.tool_calls.len);
+        try t.expectEqualStrings(want, done.model.tool_calls[0].invalid.?);
+    };
+}
+
+test "a refused Responses call stays refused, whatever later items say about its name or arguments" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ls = ",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"";
+    const Case = struct { added: []const u8 = ",\"name\":\"bash\"", sent: []const u8 = ls, done: []const u8, last: ?[]const u8, why: []const u8 };
+    for ([_]Case{
+        .{ .added = ",\"name\":\"other\"", .done = ls, .last = ",\"name\":\"bash\"" ++ ls, .why = "there is no tool \"other\"" },
+        .{ .added = "", .done = ",\"name\":\"bash\"" ++ ls, .last = ",\"name\":\"bash\"" ++ ls, .why = "there is no tool \"\"" },
+        .{ .added = ",\"name\":\"other\"", .done = ",\"name\":\"bash\"" ++ ls, .last = null, .why = "there is no tool \"other\"" },
+        .{ .sent = "", .done = ",\"name\":\"bash\"" ++ ls, .last = ",\"name\":\"bash\"" ++ ls, .why = "the arguments are missing" },
+        .{ .sent = ",\"arguments\":\"{\"", .done = "", .last = ",\"name\":\"bash\"" ++ ls, .why = "the arguments are not valid JSON" },
+    }) |case| {
+        var s: c.Stream = .{ .arena = a };
+        _ = try s.feed(try a.print("{{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"function_call\",\"call_id\":\"x\"{s}}}}}", .{case.added}));
+        const ready = (try s.feed(try a.print("{{\"type\":\"response.function_call_arguments.done\",\"output_index\":0{s}}}", .{case.sent}))).notice.ready;
+        try t.expect(std.mem.startsWith(u8, ready.invalid.?["InvalidToolCall: ".len..], case.why));
+        _ = try s.feed(try a.print("{{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"function_call\"{s}}}}}", .{case.done}));
+        const output = if (case.last) |last| try a.print(",\"output\":[{{\"type\":\"function_call\",\"call_id\":\"x\"{s}}}]", .{last}) else "";
+        const done = (try s.feed(try a.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"{s}}}}}", .{output}))).completed;
+        try t.expectEqual(1, done.model.tool_calls.len);
+        try t.expectEqualDeep(ready, done.model.tool_calls[0]);
+    }
 }
 
 test "private replay omits foreign items and treats legacy items as Responses" {

@@ -70,6 +70,7 @@ pub fn problem(a: A, lang: m.Language, msg: Text) !Text {
     };
     if (std.mem.cutPrefix(u8, rest, "drop: ")) |text| if (try timeout(a, words, text)) |said| return a.print("{s}{s}", .{ said, billed });
     if (std.mem.startsWith(u8, rest, "protocol: sse ToolCallIndexGap")) return a.print("{s}{s}", .{ words.call_gap, billed });
+    if (std.mem.startsWith(u8, rest, "InvalidToolCalls: ")) return words.invalid_calls;
     const known: []const struct { Text, Text } = &.{ .{ "http 401", trouble.rejected }, .{ "http 403", trouble.refused }, .{ "http 429", words.limited } };
     for (known) |k| {
         const tail = std.mem.cutPrefix(u8, rest, k[0]) orelse continue;
@@ -301,6 +302,7 @@ test "a status error translates its fixed words and keeps the provider's message
         .{ "cannot connect to http://127.0.0.1:1: connection refused; set base_url or run a gateway there", "連不上 http://127.0.0.1:1：連線被拒 · 檢查 base_url" },
         .{ "drop: response headers timed out; attempt may have been billed; cost unknown", "回應逾時 · 本次嘗試可能已計費，費用未知" },
         .{ "protocol: sse ToolCallIndexGap (type=function); attempt may have been billed; cost unknown", "工具呼叫編號有空缺，未執行 · 本次嘗試可能已計費，費用未知" },
+        .{ "InvalidToolCalls: 3 consecutive responses had only invalid tool calls", "連續 3 次回應只有無效的工具呼叫，均未執行" },
         .{ "http 400: protocol: sse ToolCallIndexGap", "http 400: protocol: sse ToolCallIndexGap" },
         .{ "drop: no data for 300 s; attempt may have been billed; cost unknown", "300 秒內無資料 · 本次嘗試可能已計費，費用未知" },
         .{ "drop: 2 attempts timed out: no data for 300 s; attempt may have been billed; cost unknown", "2 次逾時：300 秒內無資料 · 本次嘗試可能已計費，費用未知" },

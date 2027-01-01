@@ -96,7 +96,8 @@
 - V0 允许自主后台守护进程。若子进程显式脱离 PGID（例如通过 `setsid` 或 `set -m`），只回收仍在组内的后代，绝不回收无关的宿主机进程。
 - 只回退 `EventTree`、`working/context.jsonl`、`ShellSnapshot` 和 WS 链。在选择器中警告 Git 和工作区文件保持不变。
 - `cook-router` 重启或 `store: false` 缓存驱逐不能清除本地 `WorkingSnapshot` 或 `blobs/`。[全量重放](3-dataplanes.md#replay-and-segment-boundaries)要求有效的私有引用。
-- 硬运行上限不允许额外的模型轮次。最后一次尝试可能在用量到达前就已超过上限。上限是尽力而为的，无法防篡改。严格预算必须在网关执行。
+- 连续三次响应只有[无效调用](2-model.md#from-preview-to-commit)时，以错误 `InvalidToolCalls` 结束本轮，结果保留在历史中。响应中有有效调用时重新计数。
+- 硬运行上限不允许额外的模型轮次，也不为更正无效调用破例。最后一次尝试可能在用量到达前就已超过上限。上限是尽力而为的，无法防篡改。严格预算必须在网关执行。
 - 如果网关返回的模型目录字符串包含请求密钥或非空的额外请求头值，Hanu 拒绝这次响应，不缓存也不显示。向 Artificial Analysis 发请求时，只用对应的环境变量密钥，不发送网关的额外请求头。
 - Hanu 从 Bash 环境及其快照中排除所有服务商当前和已记录的密钥变量以及 `HANU_EXTRA_HEADERS`。worker 密钥不能与父进程实际使用的密钥相同，即使父进程使用的是已保存的密钥。只有使用顶层网关的父进程才会传递密钥。worker 只能在同一顶层网关使用该密钥，且不能再向下传递。以同一用户身份运行的 Bash 和 MCP 程序仍可读取明文凭据文件。
 - 使用顶层网关时，每条 Bash 命令都能读取已配置的 worker 密钥。环境变量过滤不是沙箱。Bash 子进程仍可在 Linux 通过 `/proc/<pid>/environ`、在 macOS 通过 `ps` 读取父进程环境。若模型把 worker 密钥复制到另一个导出变量，会话会将其记录在 `env_delta`。

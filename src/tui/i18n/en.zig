@@ -181,6 +181,7 @@ pub const strings: Strings = .{
         .connect_timeout = "connection timed out; check base_url",
         .response_timeout = "response timed out",
         .call_gap = "gap in tool call numbering; no call was run",
+        .invalid_calls = "3 consecutive responses had only invalid tool calls; none was run",
         .no_data = "no data for N seconds",
         .timeouts = "N attempts timed out",
         .billed = "attempt may have been billed; cost unknown",

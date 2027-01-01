@@ -349,7 +349,7 @@ pub const Stream = struct {
                 if (fields.contains("signature")) try b.signature.appendSlice(s.arena, try string(fields, "signature"));
             },
             .redacted_thinking => if ((try string(fields, "data")).len == 0) return error.InvalidBlock,
-            .tool_use => _ = try object(fields, "input"),
+            .tool_use => {},
         }
         s.seen = true;
         return .content;
@@ -374,7 +374,8 @@ pub const Stream = struct {
                 } else return error.InvalidBlock;
             },
             .tool_use => {
-                if (!eq(u8, kind, "input_json_delta") or (try object(b.fields, "input")).count() != 0) return error.InvalidBlock;
+                const input = b.fields.get("input") orelse .null;
+                if (!eq(u8, kind, "input_json_delta") or (input == .object and input.object.count() != 0)) return error.InvalidBlock;
                 try b.data.appendSlice(s.arena, try string(d, "partial_json"));
             },
             .redacted_thinking => return error.InvalidBlock,
@@ -395,11 +396,15 @@ pub const Stream = struct {
             },
             .redacted_thinking => {},
             .tool_use => {
-                if (b.data.items.len != 0) {
-                    const input = try std.json.parseFromSliceLeaky(Value, a, b.data.items, .{ .parse_numbers = false });
-                    try b.fields.put(a, "input", input);
-                }
-                const call = try common.callFromValue(a, try string(b.fields, "id"), try string(b.fields, "name"), b.fields.get("input").?);
+                const sent = b.data.items;
+                const header = b.fields.get("input") orelse .null;
+                const input: anyerror!Value = if (header != .object or sent.len == 0) header else std.json.parseFromSliceLeaky(Value, a, sent, .{ .parse_numbers = false });
+                const call = try common.callFromValue(a, try string(b.fields, "id"), if ((b.fields.get("name") orelse .null) == .null) null else try string(b.fields, "name"), input, sent);
+                // The API refuses a request whose history has another tool or an input that is no object.
+                // `assistant` refuses to replay a block that is nested too deep.
+                const keep = if (input) |v| v == .object and !std.meta.isError(checkDepth(v, 1)) else |_| false;
+                try b.fields.put(a, "input", if (keep) try input else .{ .object = .empty });
+                if (call.invalid != null) try b.fields.put(a, "name", .{ .string = call.name });
                 if ((try s.ids.getOrPut(a, call.call_id)).found_existing) return error.DuplicateCall;
                 try s.calls.append(a, call);
                 update = .{ .notice = .{ .ready = call } };

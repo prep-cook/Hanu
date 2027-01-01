@@ -19,7 +19,7 @@ const Item = struct {
     id: ?[]const u8 = null,
     call_id: ?[]const u8 = null,
     name: ?[]const u8 = null,
-    arguments: ?[]const u8 = null,
+    arguments: std.json.Value = .null,
     status: ?[]const u8 = null,
     content: []const Part = &.{},
     summary: []const Part = &.{},
@@ -244,7 +244,7 @@ const Packet = struct {
     item: ?Item = null,
     item_id: ?[]const u8 = null,
     output_index: ?usize = null,
-    arguments: ?[]const u8 = null,
+    arguments: std.json.Value = .null,
     @"error": std.json.Value = .null,
     code: std.json.Value = .null,
     message: std.json.Value = .null,
@@ -335,6 +335,8 @@ const Slot = struct {
     args: std.ArrayList(u8) = .empty,
     done: bool = false,
     sealed_args: ?[]const u8 = null,
+    /// The call as it was refused. No later event or final item can turn it into a command.
+    refused: ?m.Call = null,
 };
 
 pub const Stream = struct {
@@ -374,11 +376,15 @@ pub const Stream = struct {
 
     // Capture only validated calls at the same boundary as .ready. Unlike the
     // advisory mailbox this receipt is lossless, including on cancellation.
-    fn seal(s: *Stream, v: *Slot, args: []const u8) !common.Update {
-        if (v.args.items.len != 0 and !eq(u8, args, v.args.items)) return error.ArgumentMismatch;
-        const call = try common.asCall(s.arena, v.item.call_id, v.item.name, args);
+    fn seal(s: *Stream, v: *Slot, args: std.json.Value) !common.Update {
+        if (args == .string and v.args.items.len != 0 and !eq(u8, args.string, v.args.items)) return error.ArgumentMismatch;
+        const call = try asCall(s.arena, v.item, args);
         const update: common.Update = .{ .notice = .{ .ready = call } };
-        v.sealed_args = args;
+        v.sealed_args = argText(args);
+        if (call.invalid != null) {
+            v.refused = call;
+            v.item.name = null; // a later name does not matter
+        }
         for (s.ready.items(.call), 0..) |old, i| if (eq(u8, old.call_id, call.call_id)) {
             if (s.ready.items(.index)[i] < v.index) return update;
             s.ready.orderedRemove(i);
@@ -388,6 +394,18 @@ pub const Stream = struct {
         while (at > 0 and s.ready.items(.index)[at - 1] > v.index) at -= 1;
         try s.ready.insert(s.arena, at, .{ .index = v.index, .call = call });
         return update;
+    }
+
+    fn argText(args: std.json.Value) []const u8 {
+        return if (args == .string) args.string else "";
+    }
+
+    fn asCall(a: A, item: Item, args: std.json.Value) !m.Call {
+        return switch (args) {
+            .string => |text| common.asCall(a, item.call_id, item.name, text),
+            .null => common.callFromValue(a, item.call_id, item.name, error.MissingArguments, ""),
+            else => common.callFromValue(a, item.call_id, item.name, error.ArgumentsNotString, ""),
+        };
     }
 
     fn slot(s: *Stream, i: usize) ?*Slot {
@@ -414,12 +432,12 @@ pub const Stream = struct {
             const item = if (r.output) |out| out[i] else if (staged) |v| if (v.done) v.item else return error.UnfinishedItem else return error.MissingItem;
             if (staged) |v| {
                 if (!sameItem(v.item, item)) return error.ItemMismatch;
-                if (v.sealed_args) |args| if (!eq(u8, args, item.arguments orelse "")) return error.ArgumentMismatch;
-                if (v.done and v.item.arguments != null and !eq(u8, v.item.arguments.?, item.arguments orelse "")) return error.ArgumentMismatch;
+                if (v.refused == null) if (v.sealed_args) |args| if (!eq(u8, args, argText(item.arguments))) return error.ArgumentMismatch;
+                if (v.refused == null and v.done and v.item.arguments == .string and !eq(u8, v.item.arguments.string, argText(item.arguments))) return error.ArgumentMismatch;
             }
             if (item.status) |status| if (!eq(u8, status, "completed")) return error.UnfinishedItem;
             if (eq(u8, item.type, "function_call")) {
-                const call = try common.asCall(s.arena, item.call_id, item.name, item.arguments orelse return error.InvalidArguments);
+                const call = (if (staged) |v| v.refused else null) orelse try asCall(s.arena, item, item.arguments);
                 for (calls.items) |old| if (eq(u8, old.call_id, call.call_id)) return error.DuplicateCall;
                 try calls.append(s.arena, call);
             } else if (eq(u8, item.type, "message")) {
@@ -507,13 +525,17 @@ pub const Stream = struct {
             if (v.done or !sameItem(v.item, item)) return error.ItemMismatch;
             v.item = item;
             v.done = done;
+            if (v.refused) |call| {
+                v.item.name = null;
+                v.item.call_id = call.call_id;
+                return .none;
+            }
             if (done and eq(u8, item.type, "function_call")) {
-                const args = item.arguments orelse return error.InvalidArguments;
                 if (v.sealed_args) |prior| {
-                    if (!eq(u8, prior, args)) return error.ArgumentMismatch;
+                    if (!eq(u8, prior, argText(item.arguments))) return error.ArgumentMismatch;
                     return .none;
                 }
-                return s.seal(v, args);
+                return s.seal(v, item.arguments);
             }
             return .content;
         }
@@ -523,7 +545,7 @@ pub const Stream = struct {
             const v = s.slot(p.output_index orelse return error.MissingIndex) orelse return error.MissingItem;
             if (v.done or v.sealed_args != null or !eq(u8, v.item.type, "function_call")) return error.ItemMismatch;
             if (p.item_id) |id| if (!eq(u8, v.item.id orelse "", id)) return error.ItemMismatch;
-            if (args_done) return s.seal(v, p.arguments orelse return error.InvalidArguments);
+            if (args_done) return s.seal(v, p.arguments);
             const delta = p.delta orelse return error.MissingDelta;
             try v.args.appendSlice(s.arena, delta);
             if (delta.len != 0) return .content;

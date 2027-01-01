@@ -380,21 +380,56 @@ fn cleanDescription(a: A, text: []const u8) !?[]const u8 {
 
 pub fn asCall(a: A, call_id: ?[]const u8, name: ?[]const u8, args: []const u8) !m.Call {
     // A typed optional byte slice would also accept explicit null and JSON arrays.
-    const value = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{ .parse_numbers = false });
-    return callFromValue(a, call_id, name, value);
+    return callFromValue(a, call_id, name, std.json.parseFromSliceLeaky(std.json.Value, a, args, .{ .parse_numbers = false }), args);
 }
 
-pub fn callFromValue(a: A, call_id: ?[]const u8, name: ?[]const u8, value: std.json.Value) !m.Call {
+/// A call that cannot run keeps its ID and carries its own result, so that the
+/// model can correct it. Without a usable ID no result can name the call.
+/// `sent` is the text of the arguments, if there was any.
+pub fn callFromValue(a: A, call_id: ?[]const u8, name: ?[]const u8, parsed: anyerror!std.json.Value, sent: []const u8) !m.Call {
     const id = call_id orelse return error.InvalidCall;
-    if (id.len == 0 or id.len > 256 or !eq(u8, name orelse "", "bash")) return error.InvalidCall;
-    if (value != .object) return error.InvalidArguments;
-    if (value.object.get("description")) |d| if (d != .string) return error.InvalidArguments;
+    if (id.len == 0 or id.len > 256) return error.InvalidCall;
+    var call: m.Call = .{ .call_id = id, .args = .{ .command = "" } };
+    const reason = if (!eq(u8, name orelse "", "bash"))
+        try a.print("there is no tool \"{s}\", only \"bash\"", .{try quote(a, name orelse "")})
+    else if (parsed) |value| switch (try commandSpec(a, value)) {
+        .spec => |spec| return .{ .call_id = id, .args = spec },
+        .refused => |why| why,
+    } else |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.MissingArguments => "the arguments are missing",
+        error.ArgumentsNotString => "the arguments must be a string that holds a JSON object",
+        else => try a.print("the arguments are not valid JSON ({t})", .{err}),
+    };
+    const received = if (sent.len == 0) "" else try a.print(" Received {d} bytes: {s}", .{ sent.len, try quote(a, sent) });
+    call.invalid = try a.print("InvalidToolCall: {s}. No command ran.{s}", .{ reason, received });
+    return call;
+}
+
+/// The start of what the model sent, on one line.
+fn quote(a: A, text: []const u8) ![]const u8 {
+    const excerpt: Excerpt = .fromText(text, .{});
+    return a.dupe(u8, excerpt.bytes[0..excerpt.len]);
+}
+
+fn commandSpec(a: A, value: std.json.Value) !union(enum) { spec: m.CommandSpec, refused: []const u8 } {
+    if (value != .object) return .{ .refused = "the arguments must be a JSON object" };
+    const fields = value.object;
+    if (!fields.contains("command")) return .{ .refused = "\"command\" is missing" };
+    for ([_][]const u8{ "command", "description", "cwd" }) |key| if (fields.get(key)) |v| {
+        if (v != .string and (v != .null or !eq(u8, key, "cwd"))) return .{ .refused = try a.print("\"{s}\" must be a string", .{key}) };
+    };
+    const bad_timeout = "\"timeout_s\" must be an integer from 1 to 86400";
     // Some models add keys although the schema forbids them.
-    var command = try std.json.parseFromValueLeaky(m.CommandSpec, a, value, .{ .ignore_unknown_fields = true });
+    var command = std.json.parseFromValueLeaky(m.CommandSpec, a, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .{ .refused = bad_timeout }, // the only field that is not a string
+    };
+    if (command.timeout_s == 0 or command.timeout_s > 86400) return .{ .refused = bad_timeout };
+    if (std.mem.findScalar(u8, command.command, 0) != null) return .{ .refused = "\"command\" contains a NUL byte" };
+    if (command.cwd) |p| if (p.len == 0 or std.mem.findScalar(u8, p, 0) != null) return .{ .refused = "\"cwd\" is empty or contains a NUL byte" };
     if (command.description) |text| command.description = try cleanDescription(a, text);
-    if (command.timeout_s == 0 or command.timeout_s > 86400 or std.mem.findScalar(u8, command.command, 0) != null) return error.InvalidArguments;
-    if (command.cwd) |p| if (p.len == 0 or std.mem.findScalar(u8, p, 0) != null) return error.InvalidArguments;
-    return .{ .call_id = id, .args = command };
+    return .{ .spec = command };
 }
 
 pub fn assistantDigest(a: A, text: []const u8, calls: []const m.Call) ![]const u8 {

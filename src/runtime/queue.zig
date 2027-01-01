@@ -191,6 +191,7 @@ pub fn post(q: *Q, io: Io, a: std.mem.Allocator, in: Event) !void {
                 args.command = try g.dupe(u8, args.command);
                 if (args.description) |text| args.description = try g.dupe(u8, text);
                 if (args.cwd) |cwd| args.cwd = try g.dupe(u8, cwd);
+                v.invalid = null; // a preview can outlive the attempt
             },
         },
         else => {},

@@ -467,7 +467,30 @@ pub const CommandSpec = struct {
 
     pub const jsonStringify = writeCallFields;
 };
-pub const Call = struct { call_id: []const u8, name: []const u8 = "bash", args: CommandSpec };
+pub const Call = struct {
+    call_id: []const u8,
+    name: []const u8 = "bash",
+    args: CommandSpec,
+    /// The result of a call the host refuses to run, until its turn is committed.
+    /// Neither written nor read: digests of older sessions cover the other fields only.
+    invalid: ?[]const u8 = null,
+
+    const Stored = struct { call_id: []const u8, name: []const u8 = "bash", args: CommandSpec };
+
+    pub fn jsonStringify(call: Call, j: *std.json.Stringify) !void {
+        try j.write(Stored{ .call_id = call.call_id, .name = call.name, .args = call.args });
+    }
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Call {
+        const v = try std.json.innerParse(Stored, a, source, options);
+        return .{ .call_id = v.call_id, .name = v.name, .args = v.args };
+    }
+
+    pub fn jsonParseFromValue(a: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !Call {
+        const v = try std.json.innerParseFromValue(Stored, a, source, options);
+        return .{ .call_id = v.call_id, .name = v.name, .args = v.args };
+    }
+};
 
 pub const Intent = struct {
     call_id: []const u8,

@@ -181,6 +181,7 @@ pub const strings: Strings = .{
         .connect_timeout = "连接超时 · 检查 base_url",
         .response_timeout = "响应超时",
         .call_gap = "工具调用编号有空缺，未执行",
+        .invalid_calls = "连续 3 次响应只有无效的工具调用，均未执行",
         .no_data = "N 秒内无数据",
         .timeouts = "N 次超时",
         .billed = "本次尝试可能已计费，费用未知",

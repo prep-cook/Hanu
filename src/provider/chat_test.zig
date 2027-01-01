@@ -337,7 +337,7 @@ test "Chat rejects identity conflicts, legacy calls and contradictory finishes" 
     }
 }
 
-test "Chat rejects gaps, duplicate IDs, bad Bash arguments and non-string argument fragments" {
+test "Chat rejects gaps, duplicate IDs and indexes out of range" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -345,12 +345,6 @@ test "Chat rejects gaps, duplicate IDs, bad Bash arguments and non-string argume
         \\{"index":2,"id":"y","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}
         ,
         \\{"index":1,"id":"x","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}
-        ,
-        \\{"index":1,"id":"y","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}
-        ,
-        \\{"index":1,"id":"y","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\",\"timeout_s\":0}"}}
-        ,
-        \\{"index":1,"id":"y","type":"function","function":{"name":"bash","arguments":{}}}
         ,
         \\{"index":1024,"id":"y"}
         ,
@@ -360,6 +354,41 @@ test "Chat rejects gaps, duplicate IDs, bad Bash arguments and non-string argume
         const chunk = try std.mem.concat(a, u8, &.{ "{\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[", bad, "]},\"finish_reason\":\"tool_calls\"}]}" });
         if (feed(&s, chunk)) |_| return error.AcceptedInvalidCall else |_| {}
         try t.expectEqual(0, s.partial().tool_calls.len);
+    }
+}
+
+test "Chat answers a call with bad arguments and replays it as valid JSON" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][2][]const u8{
+        .{ "\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"", "the arguments are not valid JSON (UnexpectedEndOfInput)" },
+        .{ "\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":5}\"", "\"command\" must be a string" },
+        .{ "\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}", "the arguments must be a string that holds a JSON object" },
+        .{ "\"name\":\"bash\",\"arguments\":[123,125]", "the arguments must be a string that holds a JSON object" },
+        .{ "\"name\":\"bash\"", "the arguments are not valid JSON (UnexpectedEndOfInput)" },
+        .{ "\"name\":\"ls\",\"arguments\":\"{}\"", "there is no tool \"ls\", only \"bash\"" },
+    }) |case| {
+        var s = try stream(a);
+        _ = try feed(&s, call);
+        _ = try feed(&s, try a.print("{{\"id\":\"r\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":1,\"id\":\"y\",\"type\":\"function\",\"function\":{{{s}}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}", .{case[0]}));
+        const done = (try s.feed(.{ .data = "[DONE]", .event = null })).completed;
+        const got = done.model.tool_calls;
+        try t.expect(got.len == 2 and got[0].invalid == null);
+        try t.expect(std.mem.startsWith(u8, got[1].invalid.?, try a.print("InvalidToolCall: {s}. No command ran.", .{case[1]})));
+        const ref = done.blobs[0].hash.hex();
+        const body = (try chat.encode(a, .deepseek, endpoint, .{ .model = "m", .blobs = done.blobs, .history = &.{
+            .{ .kind = .user, .text = "go" },
+            .{ .kind = .assistant, .text = "", .tool_calls = got, .opaque_ref = &ref },
+            .{ .kind = .tool_output, .call_id = got[0].call_id, .output = "ok" },
+            .{ .kind = .tool_output, .call_id = got[1].call_id, .output = got[1].invalid.? },
+        } })).body;
+        const messages = (try json(a, body)).get("messages").?.array.items;
+        const sent = messages[1].object.get("tool_calls").?.array.items;
+        try expectJson(a,
+            \\{"id":"y","type":"function","function":{"name":"bash","arguments":"{\"command\":\"\",\"timeout_s\":120}"}}
+        , sent[1]);
+        try t.expectEqualStrings(s.slots.items[0].args.items, sent[0].object.get("function").?.object.get("arguments").?.string);
     }
 }
 
@@ -606,13 +635,9 @@ test "Chat late refusal retracts sealed previews before DONE" {
     try t.expectEqual(3, (try s.latest_usage).?.reads.?);
 }
 
-test "Chat refuses byte arrays as argument strings and preserves the error over a malformed choice" {
+test "Chat preserves the error over a malformed choice" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
-    var s = try stream(ar.allocator());
-    try t.expectError(error.UnexpectedToken, feed(&s,
-        \\{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"bash","arguments":[123,125]}}]}}]}
-    ));
     var other = try stream(ar.allocator());
     const err = (try feed(&other,
         \\{"error":{"type":"server_error"},"choices":[{}],"usage":{"total_tokens":17}}
