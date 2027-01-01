@@ -261,7 +261,10 @@ pub fn key(p: *Progress, ui: *View, k: v.Key) !Action {
     } else if (k.matches('o', .{})) {
         p.follow = true;
     } else if (k.matches('x', .{})) {
-        if (here and p.cursor == ui.window_cursor and line.cancellable(ui)) p.confirm = line.task;
+        if (here and p.cursor == ui.window_cursor and line.cancellable(ui)) {
+            p.confirm = line.task;
+            p.prompted = null; // an earlier prompt does not count
+        }
     } else if (k.matches('p', .{}) or k.codepoint == v.Key.enter) {
         if (!here) return .none;
         if (line.task) |id| return .{ .pager = id };

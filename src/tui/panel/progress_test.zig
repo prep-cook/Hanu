@@ -405,6 +405,8 @@ test "Enter cancels only after a frame showed the prompt with the whole ID" {
         try t.expectEqual(size.shown, hasText(try screenRows(a, w), try id.text(a)) and hasText(try screenRows(a, w), "Cancel"));
         const act = try press(&p, &ui, &.{v.Key.enter});
         try t.expectEqualDeep(if (size.shown) Progress.Action{ .cancel = id } else .none, act);
+        // A new `x` needs its own frame, even right after an earlier prompt.
+        try t.expectEqual(.none, try press(&p, &ui, &.{ 'x', v.Key.enter }));
     }
 }
 
