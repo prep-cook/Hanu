@@ -50,6 +50,8 @@ Rewinding is not `git reset`: file edits, Git refs and other side effects stay.
 | `hanu session rm SID`, `hanu session prune --older 30d` | Delete; running sessions are kept |
 | `hanu usage --agents [SID]` | Worker usage in micro-USD |
 
+The list includes sessions that workers started in this directory. `hanu usage --agents SID` shows the session IDs of the non-interactive workers that session `SID` started.
+
 Sessions are stored under `${XDG_DATA_HOME:-~/.local/share}/hanu/sessions/`.
 
 The JSON export also lists `changed_files` per turn: paths and line counts of the net worktree changes made while a command ran ([format](../design/5.1-config.md#sessions)). The match uses file times, so it is not exact ([limits](../design/4-runtime.md)). A change that another program makes during a command is listed too. A file that another program changes again after the command is not listed.

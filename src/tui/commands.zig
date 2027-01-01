@@ -154,6 +154,7 @@ pub fn Commands(comptime App: type) type {
                 }
             }
             if (std.mem.cutPrefix(u8, prefix, "/skill ")) |name| {
+                if (s.skills.len == 0) return s.notify(.no_skills);
                 for (s.skills) |line| {
                     const skill = std.mem.sliceTo(line, ' ');
                     if (std.mem.startsWith(u8, skill, name)) {
@@ -333,14 +334,14 @@ pub fn Commands(comptime App: type) type {
                 else if (std.mem.eql(u8, line, "/context"))
                     .{ .inspect = .context }
                 else
-                    rt.control(line) catch return s.notify(.invalid);
+                    rt.control(line) catch return s.notify(if (localArg(line, "/branch") != null) .branch_usage else .invalid);
                 var temp = std.heap.ArenaAllocator.init(s.a);
                 defer temp.deinit();
                 if (cmd == null) {
                     // A command without arguments never becomes a message.
                     if (std.mem.findAny(u8, line, &std.ascii.whitespace)) |end| if (slash.find(line[0..end])) |c| if (c.args == .none) return s.note(s.view.words().invalid);
                     const msg = if (localArg(line, "/skill") != null)
-                        (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.notify(.skill_hint)
+                        (try skillPrompt(temp.allocator(), s.skills, line)) orelse return s.notify(if (s.skills.len == 0) .no_skills else .skill_hint)
                     else
                         (try compactPrompt(temp.allocator(), line)) orelse raw;
                     if (msg.len > Editor.limit or raw.len > Editor.limit) return s.note(s.view.words().too_long);

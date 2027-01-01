@@ -106,7 +106,7 @@ set -g allow-passthrough on
 | `/ack-effects` | 崩溃后，核对过实际执行了什么再解锁 |
 | `/segment` | 开始新的服务商连接分段 |
 
-`/rewind` 和 `/branch` 的 `ID` 是 `/rewind` 列表中显示的编号。
+`/rewind` 和 `/branch` 的 `ID` 是 `/rewind` 列表中显示的编号。要修改较早的消息，先回到它的上一轮（第一条消息用 `/rewind root`），再按 `↑` 直到该消息出现，修改后发送。前提是该消息仍在输入历史中。
 
 ### 导出对话
 

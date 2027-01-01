@@ -17,7 +17,7 @@ const Fake = struct {
     confirmed: bool = false,
     model: Text = "",
     theme: ?Text = null,
-    reply: Setup.Hooks.Reply = .{ .found = .{ .host = "relay.example", .models = &.{ .{ .id = "atlas-2" }, .{ .id = "atlas-1" }, .{ .id = "borealis" } } } },
+    reply: Setup.Hooks.Reply = .{ .found = .{ .host = "relay.example", .models = &.{ .{ .id = "atlas-2" }, .{ .id = "atlas-1" }, .{ .id = "borealis" } }, .first = 0 } },
     saving: ?Setup.Trouble = null,
 
     const secret = "offline-fixture-key";
@@ -89,10 +89,22 @@ const Fake = struct {
         if (f.s.work != null) f.s.finish();
     }
 
-    fn screenAt(f: *Fake, cols: u16, rows: u16) !Text {
+    fn drawn(f: *Fake, cols: u16, rows: u16) !v.Screen {
         const a = f.ar.allocator();
         var screen = try v.Screen.init(a, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
         try f.s.draw(a, .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = cols, .height = rows, .screen = &screen });
+        return screen;
+    }
+
+    fn cursorCol(f: *Fake) !u16 {
+        const screen = try f.drawn(100, 30);
+        try t.expect(screen.cursor_vis);
+        return screen.cursor.col;
+    }
+
+    fn screenAt(f: *Fake, cols: u16, rows: u16) !Text {
+        const a = f.ar.allocator();
+        const screen = try f.drawn(cols, rows);
         var out: std.ArrayList(u8) = .empty;
         for (0..rows) |y| {
             var x: u16 = 0;
@@ -271,6 +283,29 @@ test "a background read together with the last Enter still reaches the first ses
     try t.expectEqual(.light, (try f.s.loop()).saved.?);
 }
 
+test "Ctrl+A, Ctrl+E and Ctrl+K edit the URL, the key and the filter; a cut key leaves no bytes" {
+    var f: Fake = undefined;
+    try f.init(.compatible);
+    defer f.deinit();
+    const cut = "\x05zz\x1b[D\x1b[D\x0b";
+    for (0..2) |_| try f.send("\r");
+    try f.send("relay.example/v1\x01https://" ++ cut);
+    try t.expectEqualStrings("https://relay.example/v1", f.s.url.text());
+    try f.send("\t" ++ Fake.secret[3..] ++ "\x01" ++ Fake.secret[0..3] ++ cut);
+    const key = &f.s.key.line;
+    try t.expectEqualStrings(Fake.secret, key.text());
+    try t.expect(std.mem.allEqual(u8, key.buf[key.len..], 0));
+    try f.send("\r");
+    try t.expectEqual(.typed, f.key);
+    // The cursor is drawn where the next key acts.
+    for ([_]struct { Text, u16 }{ .{ "las-1", 11 }, .{ "\x01", 6 }, .{ "at", 8 }, .{ "\x05", 13 } }) |case| {
+        try f.send(case[0]);
+        try t.expectEqual(case[1], try f.cursorCol());
+    }
+    try f.send("\x01" ++ cut ++ "\r");
+    try t.expectEqualStrings("atlas-1", f.model);
+}
+
 test "a theme that is missing gives way to Auto, and that is saved" {
     var f: Fake = undefined;
     try f.init(.anthropic);
@@ -293,6 +328,28 @@ test "typing a filter selects its first match" {
     try f.send("\x1b[B");
     try f.send("atlas\r");
     try t.expectEqualStrings("atlas-2", f.model);
+}
+
+test "without a usual model no row is selected and Enter only asks for a choice" {
+    for ([_]struct { Text, Text }{ .{ "\x1b[B", "atlas-2" }, .{ "\x1b[A", "atlas-2" }, .{ "\x1b[6~", "atlas-2" }, .{ "bor", "borealis" } }) |case| {
+        var f: Fake = undefined;
+        try f.init(.anthropic);
+        defer f.deinit();
+        f.reply.found.first = null;
+        for (0..3) |_| try f.send("\r");
+        try f.see("  atlas-2");
+        // A filter typed and cleared chooses nothing either.
+        try f.send("bor");
+        try f.send("\x15");
+        try t.expect(std.mem.find(u8, try f.screenAt(100, 30), "❯") == null);
+        try f.send("\r");
+        try t.expect(f.s.outcome == null and f.saves == 0);
+        for ([_]u16{ 3, 5, 30 }) |rows| try t.expect(std.mem.find(u8, try f.screenAt(20, rows), "Choose a model") != null);
+        try f.send(case[0]);
+        try t.expect(std.mem.find(u8, try f.screenAt(100, 30), "Choose a model") == null);
+        try f.send("\r");
+        try t.expectEqualStrings(case[1], f.model);
+    }
 }
 
 test "a filter without a match saves the typed ID from one selected row" {

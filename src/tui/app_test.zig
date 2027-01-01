@@ -1846,6 +1846,78 @@ test "Alt-Up byte sequences recall only unsent input, never history or a live dr
     try t.expect(s.request == serial and r.steered == 1);
 }
 
+test "a refused /skill or /branch names the next step and keeps the draft" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", edit_opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer s.editor.deinit(s.a);
+    // Busy, so anything sent would reach the queue instead of a provider.
+    s.worker = .{ .any_future = null, .result = {} };
+    defer s.worker = null;
+    const loaded = s.skills;
+    const none = "No Skills loaded; add NAME/SKILL.md to a skills_dirs folder";
+    const branch = "Usage: /branch NAME [ID]; NAME is 1 to 96 ASCII letters, digits or - . _ /";
+    for ([_]struct { []const []const u8, []const u8, []const u8, []const u8 }{
+        .{ &.{}, "/skill sample", "\r", none },
+        .{ &.{}, "/skill ", "\t", none },
+        .{ loaded, "/skill missing", "\r", "Tab completes skill name in /skill" },
+        .{ loaded, "/skill missing", "\t", "no completion" },
+        .{ loaded, "/branch 分支", "\r", branch },
+        .{ loaded, "/branch " ++ @as([97]u8, @splat('x')), "\r", branch },
+        .{ loaded, "/branch next nan", "\r", branch },
+        .{ loaded, "/clear now", "\r", "Invalid control; see /help" },
+    }) |case| {
+        s.skills = case[0];
+        try s.editor.set(s.a, case[1]);
+        try s.decoder.feed(&s, case[2]);
+        try t.expectEqualStrings(case[3], s.view.hint.items);
+        try t.expectEqualStrings(case[1], s.editor.bytes.items);
+        try t.expect(r.queue.popCommandMatching(t.io, .all) == null);
+    }
+    // A row too short for the notice cuts it, also beside a long error.
+    var frame = std.heap.ArenaAllocator.init(t.allocator);
+    defer frame.deinit();
+    const a = frame.allocator();
+    for ([_]struct { []const []const u8, []const u8, u16, []const u8, []const u8 }{
+        .{ &.{}, "/skill missing", 50, none[0..49] ++ "…", " · " ++ none[0..21] ++ "…" },
+        .{ loaded, "/branch 分支", 60, branch[0..59] ++ "…", " · " ++ branch[0..26] ++ "…" },
+    }) |case| {
+        s.skills = case[0];
+        try s.editor.set(s.a, case[1]);
+        try s.decoder.feed(&s, "\r");
+        const w = try Frame.sheet(a, case[2], 1);
+        s.view.status = .idle;
+        try chrome.statusLine(&s.view, a, w, 0, 0, .{}, .{});
+        try t.expectEqualStrings(case[3], try screenRow(a, w, 0));
+        s.view.status = .@"error";
+        try @TypeOf(s.view).put(s.a, &s.view.problem, "the gateway closed the connection before it sent the whole answer");
+        w.clear();
+        try chrome.statusLine(&s.view, a, w, 0, 0, .{}, .{});
+        const row = try screenRow(a, w, 0);
+        try t.expect(std.mem.startsWith(u8, row, "▲ error the gateway") and std.mem.endsWith(u8, row, case[4]));
+    }
+    // An error stays whole while ten columns are left, after any count on the row.
+    try @TypeOf(s.view).put(s.a, &s.view.problem, "authentication failed: expired token");
+    const whole = "▲ error authentication failed: expired token · ";
+    const shared = "▲ error authentication fail… · ";
+    for ([_]struct { u16, u16, []const u8 }{
+        .{ 100, 0, whole ++ branch[0..52] ++ "…" },
+        .{ 60, 0, whole ++ branch[0..12] ++ "…" },
+        .{ 57, 0, whole ++ branch[0..9] ++ "…" },
+        .{ 56, 0, shared ++ branch[0..24] ++ "…" },
+        .{ 57, 2, shared ++ "bg 2 · " ++ branch[0..18] ++ "…" },
+    }) |case| {
+        const w = try Frame.sheet(a, case[0], 1);
+        try chrome.statusLine(&s.view, a, w, 0, 0, .{ .count = case[1] }, .{});
+        try t.expectEqualStrings(case[2], try screenRow(a, w, 0));
+    }
+}
+
 test "same packet Enter Alt-Up targets the submitted skill; a key paste or modal can revoke the loan" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

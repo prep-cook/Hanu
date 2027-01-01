@@ -424,7 +424,12 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
     const crowded = busy and hint.len != 0 and theme.width(state) +| 3 +| theme.width(hint) > label_width;
     const label = if (crowded or available < 3 or (busy and plan.len != 0 and label_width < 6)) mem.sliceTo(state, ' ') else state;
     // A long error or retry gives way to an answer, but its first words stay.
-    const beside = label_width -| (3 +| theme.width(hint));
+    const whole = label_width -| (3 +| theme.width(hint));
+    // These say what to type instead, so they are cut rather than left out.
+    const clip = s.feedback.items.len == 0 and (s.prompt == .branch_usage or s.prompt == .no_skills);
+    var least: u16 = 3 + 10;
+    for ([_][]const u8{ bg, plan }) |part| least +|= if (part.len == 0) 0 else theme.width(part) +| gap;
+    const beside = if (clip and theme.width(state) +| least <= label_width) label_width else if (clip and whole < 8) label_width / 2 else whole;
     const label_room = if (busy or warning or hint.len == 0 or beside < 8) label_width else beside;
     var used = pal.write(theme.strip(room, 0, label_room), y, 0, label, .{ .fg = if (busy) pal.text else accent });
     if (busy) {
@@ -455,7 +460,7 @@ pub fn statusLine(s: *View, a: A, w: v.Window, y: u16, tick: i64, dock: Dock, in
     if (hint.len > 0 and w.width -| used > 3) {
         const action = if (s.feedback.items.len != 0) s.prompt == .copy_usage else s.prompt != null and s.prompt != .editor_limit and s.prompt != .paste_limit;
         const space = w.width -| used -| @as(u16, if (used == 0) 0 else 3);
-        if (!action or theme.width(hint) <= space) {
+        if (!action or clip or theme.width(hint) <= space) {
             if (used != 0) used = kit.separator(pal, w, y, used, .default);
             used = pal.write(w, y, used, hint, .{ .fg = if (action) pal.muted else pal.focus });
         }

@@ -333,7 +333,7 @@ fn list(s: *Self, a: A, d: *const Setup.Draft, failure: *provider.catalog.Failur
     return .{
         .host = host(base),
         .models = models,
-        .first = first orelse usual orelse 0,
+        .first = first orelse usual,
     };
 }
 
