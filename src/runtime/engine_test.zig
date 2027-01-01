@@ -2461,8 +2461,11 @@ test "interactive model exec and retry cancellation park A B until C resumes FIF
             \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
         ;
         {
-            var peer = try t.io.concurrent(TestPeer.respond, .{ &listener, a, if (mode == .timer) std.http.Status.service_unavailable else std.http.Status.ok, if (mode == .exec) cmd else "" });
-            defer _ = peer.cancel(t.io) catch {};
+            // Nobody answers the model request: an answer could come before the cancel.
+            var peer = if (mode == .model) null else try t.io.concurrent(TestPeer.respond, .{ &listener, a, if (mode == .timer) std.http.Status.service_unavailable else std.http.Status.ok, if (mode == .exec) cmd else "" });
+            defer if (peer) |*p| {
+                _ = p.cancel(t.io) catch {};
+            };
             try t.expectError(error.Canceled, r.run(.human, "cancel me"));
         }
         try t.expect(r.held and trace.view.held and r.steered == 2 and trace.view.len == 2);
