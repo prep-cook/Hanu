@@ -20,6 +20,13 @@ if case.startswith('probe-'):
     request('server/discover', 1)
     if case == 'probe-silent':
         cancelled(1)
+    elif case == 'probe-exit':
+        sys.exit(7)
+    elif case == 'probe-killed':
+        os.kill(os.getpid(), signal.SIGKILL)
+    elif case == 'probe-stuck':
+        os.close(1)
+        time.sleep(60)
     elif case == 'probe-closed':
         os.close(0)
         send(reply(1, discovered))

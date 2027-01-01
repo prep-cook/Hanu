@@ -487,4 +487,144 @@ test "missing credential identifies the provider, variable and gateway setup" {
     for ([_]Text{ "Responses", "HANU_API_KEY", "run hanu setup" }) |part| try t.expect(std.mem.find(u8, first.stderr, part) != null);
     try p.env.put("HANU_API_KEY_ENV", "TEST_KEY");
     try p.failure(&fork, 77, "MissingCredential", "export TEST_KEY");
+
+    // A worker never receives the main key, so exporting its variable cannot help.
+    try p.env.put("HANU_AGENT_RUN", "run");
+    const worker = try p.run(&.{ "-p", "hello" }, 77);
+    try t.expectEqualStrings("SKIP: Responses: no gateway request sent; set worker_api_key_env to the variable that holds the worker key and restart Hanu\n", worker.stderr);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"model":"gw/m","providers":{"gw":{"base_url":"http://127.0.0.1:9/v1","api_key_env":"GW_KEY"}}}
+    });
+    const named = try p.run(&.{ "-p", "hello" }, 77);
+    try t.expect(std.mem.endsWith(u8, named.stderr, "GW_KEY is unset or empty; worker keys are for the flat gateway only\n"));
+}
+
+test "model show names the model the gateway answered 404 for; JSON keeps its error" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    try p.env.put("HANU_BASE_URL", try p.a.print("http://127.0.0.1:{d}/v1", .{listener.socket.address.getPort()}));
+    const absent = "error: the gateway answered 404 for model 'nope'; check the name and base_url\n";
+    for ([_]std.http.Status{ .not_found, .not_found, .internal_server_error }, [_]Text{ "json", "table", "table" }, [_]Text{ "", absent, "error: CatalogUnavailable\n" }) |status, format, want| {
+        var peer = try t.io.concurrent(refuseModel, .{ &listener, status });
+        defer _ = peer.cancel(t.io) catch {};
+        const r = try p.run(&.{ "model", "show", "nope", "--refresh", "-f", format }, 1);
+        try peer.await(t.io);
+        try t.expect(std.mem.endsWith(u8, r.stderr, want));
+        if (want.len == 0) try t.expect(std.mem.find(u8, r.stdout, "\"error\":\"CatalogUnavailable\"") != null);
+    }
+}
+
+fn refuseModel(listener: *std.Io.net.Server, status: std.http.Status) !void {
+    const stream = try listener.accept(t.io);
+    defer stream.close(t.io);
+    var in: [4096]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var reader = stream.reader(t.io, &in);
+    var writer = stream.writer(t.io, &out);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try server.receiveHead();
+    try t.expectEqualStrings("/v1/models/nope", request.head.target);
+    try request.respond("{}", .{ .status = status, .keep_alive = false });
+}
+
+test "mcp ls reports how a server ended before the handshake, never what it printed" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"mcp_servers":{"db":{"transport":"stdio","command":"/bin/sh","args":["-c","echo private >&2; exit 7"]}}}
+    });
+    const r = try p.run(&.{ "mcp", "ls" }, 1);
+    // The write of the first request can also fail, so the error name varies.
+    try t.expect(std.mem.startsWith(u8, r.stderr, "error: db: server/discover: "));
+    try t.expect(std.mem.endsWith(u8, r.stderr, "; the server exited with code 7\n"));
+    try t.expect(std.mem.find(u8, r.stderr, "private") == null);
+}
+
+test "a refused setting is named with what it accepts, never its value" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var p = try Project.init(a, tmp.dir);
+    const url = "an http or https URL without credentials, query or fragment";
+    const efforts = "one of none, minimal, low, medium, high, xhigh, max";
+    // Parsed values, then values refused after parsing.
+    for ([_][3]Text{
+        .{ "HANU_STORE", "private", "true or false" },
+        .{ "HANU_TRANSPORT", "private", "one of auto, ws, sse" },
+        .{ "HANU_LANGUAGE", "private", "one of en, zh-TW, zh-CN" },
+        .{ "HANU_RETRY_MAX", "private", "a whole number from 1 to 64" },
+        .{ "HANU_CONTEXT_BUDGET", "private", "0, a number of tokens or a ratio, as in 0.8" },
+        .{ "HANU_EXTRA_HEADERS", "{\"Authorization\":\"private\"}", "a JSON object of text headers that Hanu does not set itself" },
+        .{ "HANU_RETRY_MAX", "65", "a whole number from 1 to 64" },
+        .{ "HANU_WS_IDLE_TTL_S", "0", "a whole number of seconds from 1 to 4294967295" },
+        .{ "HANU_REASONING_EFFORT", "private", efforts },
+        .{ "HANU_BASE_URL", "private", url },
+        .{ "HANU_AA_API_KEY_ENV", "private-", "the name of an environment variable" },
+    }) |case| {
+        try p.env.put(case[0], case[1]);
+        const r = try p.run(&.{"status"}, 1);
+        try t.expectEqualStrings(try a.print("hanu: {s} must be {s}\n", .{ case[0], case[2] }), r.stderr);
+        _ = p.env.swapRemove(case[0]);
+    }
+    try p.env.put("HANU_RSI_MODE", "private");
+    try t.expectEqualStrings("hanu: HANU_RSI_MODE must be one of off, manual\n", (try p.run(&.{ "feedback", "list" }, 1)).stderr);
+    _ = p.env.swapRemove("HANU_RSI_MODE");
+    for ([_][3]Text{ .{ "--effort", "private", efforts }, .{ "--base-url", "private", url }, .{ "--retry-max", "0", "a whole number from 1 to 64" }, .{ "--extra-headers", "[]", "a JSON object of text headers that Hanu does not set itself" } }) |case| {
+        const r = try p.run(&.{ "-p", "x", case[0], case[1], "--json-events" }, 1);
+        const want = try a.print("{s} must be {s}", .{ case[0], case[2] });
+        try t.expectEqualStrings(try a.print("hanu: {s}\n", .{want}), r.stderr);
+        try t.expect(std.mem.find(u8, r.stdout, want) != null);
+    }
+    for ([_][3]Text{
+        .{ "tui", "private", "one of default, fullscreen" },
+        .{ "theme", "Private", "a name of up to 32 lowercase letters, digits, - or _, starting with a letter" },
+        .{ "retry.max_attempts", "256", "a whole number from 1 to 64" },
+        .{ "retry.max_attempts", "0", "a whole number from 1 to 64" },
+        .{ "background.archive_max", "0", "a size above 0, as in 65536 or 64 KiB" },
+        .{ "base_url", "private", url },
+        .{ "retry.max_delay_ms", "300001", "a whole number up to 300000" },
+        .{ "retry.backoff_factor", "nan", "a number of at least 1" },
+        .{ "retry.backoff_factor", "inf", "a number of at least 1" },
+        .{ "retry.backoff_factor", "0.5", "a number of at least 1" },
+        .{ "background.auto_limit", "4294967296", "a whole number up to 4294967295" },
+        .{ "reasoning_effort", "private", efforts },
+        .{ "transport", "1", "one of auto, ws, sse" },
+        .{ "extra_headers", "{\"Authorization\":\"private\"}", "a JSON object of text headers that Hanu does not set itself" },
+        .{ "providers", "{\"private\":{}}", "a JSON object in the documented form" },
+        .{ "skills_dirs", "private", "a JSON array of paths" },
+        .{ "skills_dirs", "[1]", "a JSON array of paths" },
+        .{ "mcp_servers", "private", "a JSON object in the documented form" },
+    }) |case| {
+        const r = try p.run(&.{ "config", "set", case[0], case[1] }, 1);
+        try t.expectEqualStrings(try a.print("hanu: {s} must be {s}\n", .{ case[0], case[2] }), r.stderr);
+    }
+
+    // Another bad key in the file is not blamed on the key being set.
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"retry\":{\"max_attempts\":0}}" });
+    try t.expectEqualStrings("error: InvalidConfig\n", (try p.run(&.{ "config", "set", "tui", "default" }, 1)).stderr);
+    try t.expect(std.mem.endsWith(u8, (try p.run(&.{"status"}, 1)).stderr, "config.json does not work: InvalidRetry; correct it or run hanu setup\n"));
+    for ([_]Text{ "{\n  \"store\": true,\n  \"tui\" private\n}", "{\n  \"store\": true,\n  \"context_budget\": 1.}" }) |bad| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = bad });
+        for ([_][]const Text{ &.{ "config", "set", "store", "true" }, &.{"status"} }) |argv|
+            try t.expect(std.mem.endsWith(u8, (try p.run(argv, 1)).stderr, "/.config/hanu/config.json does not work: not valid JSON at line 3; correct it or run hanu setup\n"));
+    }
+    try tmp.dir.deleteFile(t.io, ".config/hanu/config.json");
+    try tmp.dir.createDirPath(t.io, ".hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\n,}" });
+    for ([_][]const Text{ &.{ "config", "set", "--project", "model", "m" }, &.{ "mcp", "ls" } }) |argv|
+        try t.expectEqualStrings("hanu: .hanu/config.json does not work: not valid JSON at line 2; correct it\n", (try p.run(argv, 1)).stderr);
 }

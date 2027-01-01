@@ -59,7 +59,7 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
 }
 
 pub fn rsiEnabled(cx: Context, args: cli.Args) !bool {
-    if (try config.rsiMode(cx.arena, cx.io, cx.project, cx.env, args.flags) != .off) return true;
+    if (try config.rsiMode(cx.arena, cx.io, cx.project, cx.env, args.flags, cx.config_diagnostic) != .off) return true;
     try cx.err.writeAll("error: RsiDisabled: RSI is disabled (rsi.mode = off); pass --rsi-mode manual, set HANU_RSI_MODE=manual, or run 'hanu config set rsi.mode manual'\n");
     return false;
 }
@@ -356,7 +356,12 @@ fn model(cx: Context, args: cli.Args, c: cli.Command) !u8 {
         try cx.out.print("{s:<" ++ std.fmt.comptimePrint("{d}", .{show_key_width}) ++ "}{f}\n", .{ "sources", std.json.fmt(row.field_sources, .{ .emit_null_optional_fields = false }) });
         try writeBenchmarks(cx.out, row);
     };
-    if (r.problem) |p| try cx.err.print("error: {s}\n", .{p});
+    if (r.problem) |p| {
+        if (r.query != null and r.sources.gateway.reason == .detail_unavailable)
+            try cx.err.print("error: the gateway answered 404 for model '{f}'; check the name and base_url\n", .{output.safe(r.query.?)})
+        else
+            try cx.err.print("error: {s}\n", .{p});
+    }
     return r.code();
 }
 
@@ -438,6 +443,7 @@ fn options(cx: Context, server: config.mcp.Server) !?mcp.Options {
 fn failure(w: *Writer, name: Text, diag: mcp.Diagnostic, err: anyerror) !void {
     try w.print("error: {s}: {s}: {t}", .{ name, diag.method, err });
     if (diag.code) |code| try w.print(" ({d})", .{code});
+    if (diag.term) |term| try w.print("; the server {f}", .{term});
     if (diag.effects_unknown) try w.writeAll("; effects unknown, check before retrying");
     try w.writeByte('\n');
 }
@@ -523,7 +529,7 @@ fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     const a = cx.arena;
     if (c == .config_set) {
         var hint: ?config.files.Refusal = null;
-        const edit = config.Edit.prepare(a, cx.io, cx.project, cx.env, if (args.project) .project else .user, &.{.{ .name = args.targets[0], .text = args.targets[1] }}, &hint) catch |err| {
+        const edit = config.Edit.prepare(a, cx.io, cx.project, cx.env, if (args.project) .project else .user, &.{.{ .name = args.targets[0], .text = args.targets[1], .diagnostic = cx.config_diagnostic }}, &hint) catch |err| {
             try cx.err.print("hanu: {f}\n", .{hint orelse return err});
             return 1;
         };

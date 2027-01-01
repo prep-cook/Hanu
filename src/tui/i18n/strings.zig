@@ -201,6 +201,8 @@ pub const Chat = struct {
     /// Around an error name, a status error's fixed words, and /logs badges.
     failed_with: []const u8,
     no_request: []const u8,
+    no_worker_key: []const u8,
+    flat_worker_key: []const u8,
     /// `/export`: the word before the path has no space; why nothing was written.
     exported: []const u8,
     export_exists: []const u8,

@@ -61,6 +61,8 @@ pub fn problem(a: A, lang: m.Language, msg: Text) !Text {
         if (std.mem.cut(u8, rest, ": no gateway request sent; run hanu setup, or export ")) |parts| {
             if (std.mem.cut(u8, parts[1], " with your API key")) |env| return substitute(a, words.no_request, env[0]);
         }
+        if (std.mem.find(u8, rest, ": no gateway request sent; set worker_api_key_env to ") != null) return a.dupe(u8, words.no_worker_key);
+        if (std.mem.find(u8, rest, ": no gateway request sent; ") != null and std.mem.endsWith(u8, rest, "; worker keys are for the flat gateway only")) return a.dupe(u8, words.flat_worker_key);
     }
     if (std.mem.cutPrefix(u8, rest, "cannot connect to ")) |target| if (std.mem.cutLast(u8, target, ": ")) |parts| {
         const hint = if (std.mem.startsWith(u8, parts[1], "connection refused")) words.connect_refused else if (std.mem.find(u8, parts[1], "timed out") != null) words.connect_timeout else parts[1];
@@ -312,4 +314,13 @@ test "a status error translates its fixed words and keeps the provider's message
         .{ "http 504: response headers timed out", "http 504: response headers timed out" },
     }) |case| try std.testing.expectEqualStrings(case[1], try problem(a, .@"zh-TW", case[0]));
     try std.testing.expectEqualStrings("2 次超时：300 秒内无数据", try problem(a, .@"zh-CN", "drop: 2 attempts timed out: no data for 300 s"));
+    const no_key = "Responses: no gateway request sent; set worker_api_key_env to the variable that holds the worker key and restart Hanu";
+    const flat_only = "gw: no gateway request sent; GW_KEY is unset or empty; worker keys are for the flat gateway only";
+    for ([_]i18n.Language{ .@"zh-TW", .@"zh-CN" }, [_][2]Text{
+        .{ "尚未送出 · 未設定 worker 金鑰（worker_api_key_env）", "尚未送出 · worker 金鑰僅適用於頂層 base_url" },
+        .{ "尚未发送 · 未设置 worker 密钥（worker_api_key_env）", "尚未发送 · worker 密钥仅适用于顶层 base_url" },
+    }) |lang, want| {
+        try std.testing.expectEqualStrings(want[0], try problem(a, lang, no_key));
+        try std.testing.expectEqualStrings(want[1], try problem(a, lang, flat_only));
+    }
 }

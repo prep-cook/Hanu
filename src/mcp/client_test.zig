@@ -116,7 +116,7 @@ test "probe: read buffered lines at cutoff and retain an incomplete frame" {
         .environ = &env,
         .version = "1.2.3",
     }, 30_000);
-    defer conn.close();
+    defer _ = conn.close();
     const data = "first\nsecond\npartial";
     @memcpy(conn.buffers.rx[0..data.len], data);
     conn.end = data.len;
@@ -222,6 +222,18 @@ test "probe: modern errors never fall back" {
         try t.expectError(if (i == 3) error.NewerRevisionRequired else error.RpcError, f.cmd.list(f.arena.allocator(), opts));
         try t.expectEqualStrings("server/discover", f.cmd.diagnostic.method);
         try t.expectEqual(code, f.cmd.diagnostic.code.?);
+        try f.reaped("");
+    }
+}
+
+test "only a server that ends on its own before the handshake leaves an exit status" {
+    const Term = std.process.Child.Term;
+    for ([_]Text{ "probe-exit", "probe-killed", "probe-stuck", "probe-cap", "partial" }, [_]?Term{ .{ .exited = 7 }, .{ .signal = .KILL }, null, null, null }) |case, want| {
+        var f = Fixture.init();
+        defer f.deinit();
+        const opts = try f.fault(case);
+        try t.expectError(if (std.mem.eql(u8, case, "probe-cap")) error.ProtocolError else error.EndOfStream, f.cmd.list(f.arena.allocator(), opts));
+        try t.expectEqual(want, f.cmd.diagnostic.term);
         try f.reaped("");
     }
 }

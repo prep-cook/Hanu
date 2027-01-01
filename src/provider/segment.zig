@@ -16,8 +16,19 @@ pub const Policy = struct {
     respect_retry_after: bool = true,
     retry_on_midstream_drop: bool = true,
 
+    pub const most_attempts = 64;
+    pub const longest_delay_ms = 300000;
+
+    /// The first field out of range.
+    pub fn fault(p: Policy) ?std.meta.FieldEnum(Policy) {
+        if (p.max_attempts == 0 or p.max_attempts > most_attempts) return .max_attempts;
+        if (p.max_delay_ms > longest_delay_ms) return .max_delay_ms;
+        if (!std.math.isFinite(p.backoff_factor) or p.backoff_factor < 1) return .backoff_factor;
+        return null;
+    }
+
     pub fn validate(p: Policy) !void {
-        if (p.max_attempts == 0 or p.max_attempts > 64 or p.max_delay_ms > 300000 or !std.math.isFinite(p.backoff_factor) or p.backoff_factor < 1) return error.InvalidRetry;
+        if (p.fault() != null) return error.InvalidRetry;
     }
 };
 

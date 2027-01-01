@@ -14,7 +14,10 @@ pub const Issue = runtime.inventory.Issue;
 const withheld = "HANU_AGENT_WORKER_KEY_WITHHELD";
 
 pub fn missingCredential(a: std.mem.Allocator, cfg: config.Config, env: *const std.process.Environ.Map) ![]const u8 {
-    if (config.auth.nested(env) and env.contains(withheld)) return a.print("{s}: no gateway request sent; {f} is unset or empty; worker keys are for the flat gateway only", .{ launch_model.providerName(cfg), output.safe(cfg.settings.api_key_env) });
+    if (config.auth.nested(env)) {
+        if (env.contains(withheld) or cfg.settings.providerName() != null) return a.print("{s}: no gateway request sent; {f} is unset or empty; worker keys are for the flat gateway only", .{ launch_model.providerName(cfg), output.safe(cfg.settings.api_key_env) });
+        return a.print("{s}: no gateway request sent; set worker_api_key_env to the variable that holds the worker key and restart Hanu", .{launch_model.providerName(cfg)});
+    }
     return a.print("{s}: no gateway request sent; run hanu setup, or export {f} with your API key and restart Hanu", .{ launch_model.providerName(cfg), output.safe(cfg.settings.api_key_env) });
 }
 

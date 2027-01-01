@@ -75,8 +75,9 @@ pub const Symbols = @import("hanu_model").Symbols;
 pub const Notify = @import("hanu_model").Notify;
 
 // Configuration validates names only. The interactive frontend resolves them.
+pub const name_limit = 32;
 pub fn validNamePart(name: []const u8) bool {
-    if (name.len == 0 or name.len > 32 or !std.ascii.isLower(name[0])) return false;
+    if (name.len == 0 or name.len > name_limit or !std.ascii.isLower(name[0])) return false;
     for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-' and c != '_') return false;
     return true;
 }
@@ -136,7 +137,7 @@ const Patch = struct {
 
         // Parse the numeric lexeme, not a coerced string, exponent or null.
         pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
-            const token = source.next() catch return error.InvalidEnumTag;
+            const token = try source.next();
             if (token != .number) return error.InvalidEnumTag;
             return .{ .value = SoftBudget.parse(token.number) catch return error.InvalidEnumTag };
         }
@@ -208,6 +209,12 @@ pub const Settings = struct {
     flat_keys: [3]Text = @splat("HANU_API_KEY"),
 
     sources: [keys.len]Source = @splat(.default),
+    /// While the layers resolve: receives why a value or file was refused.
+    diagnostic: ?*?local.CatalogDiagnostic = null,
+    /// The directory of the user file being read; null for the project file.
+    file: ?files.Path = null,
+    /// The key `hanu config set` is writing.
+    editing: Text = "",
     theme: []const u8 = "auto",
     tui: Display = .default,
     symbols: Symbols = .auto,
@@ -290,8 +297,64 @@ pub const Settings = struct {
         s.sources[comptime keyIndex(name)] = source;
     }
 
-    fn subset(comptime names: anytype, arena: Allocator, bytes: []const u8) !Patch {
-        const obj = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    /// Name a refused setting, as its source spells it, and what it accepts. Never print the value.
+    pub fn refuse(s: *const Settings, a: Allocator, name: Text) void {
+        const out = s.diagnostic orelse return;
+        for (keys) |k| for ([_]?Text{ k.name, k.env, k.flag }) |spelling| if (mem.eql(u8, spelling orelse continue, name)) {
+            const choices = mem.join(a, ", ", k.choices) catch return;
+            out.* = local.CatalogDiagnostic.init(a, "{s} must be {s}{s}", .{ name, if (choices.len != 0) "one of " else k.accepts orelse switch (k.kind) {
+                .integer => "a whole number",
+                .count => count_range,
+                .size => "a size above 0, as in 65536 or 64 KiB",
+                .budget => "0, a number of tokens or a ratio, as in 0.8",
+                .boolean => "true or false",
+                .list => "a JSON array of paths",
+                else => "a JSON object in the documented form",
+            }, choices }) catch null;
+        };
+    }
+
+    /// Refuse a parsed value. In a config file, name only the key being set.
+    pub fn invalid(s: *const Settings, a: Allocator, name: Text, err: anytype) @TypeOf(err) {
+        for (keys, s.sources) |k, source| if (mem.eql(u8, k.name, name)) switch (source) {
+            .env => s.refuse(a, k.env.?),
+            .flag => s.refuse(a, k.flag.?),
+            else => if (mem.eql(u8, s.editing, name)) s.refuse(a, name),
+        };
+        return err;
+    }
+
+    /// Parse a config file and report the line of a syntax error.
+    pub fn document(s: *const Settings, comptime T: type, a: Allocator, bytes: []const u8, options: std.json.ParseOptions) !T {
+        var scanner = std.json.Scanner.initCompleteInput(a, bytes);
+        var at: std.json.Diagnostics = .{};
+        scanner.enableDiagnostics(&at);
+        return std.json.parseFromTokenSourceLeaky(T, a, &scanner, options) catch |err| {
+            if (err == error.SyntaxError or err == error.UnexpectedEndOfInput) if (s.diagnostic) |out| {
+                const file = if (s.file) |path| try Io.Dir.path.join(a, &.{ path.root, path.relative, "config.json" }) else ".hanu/config.json";
+                out.* = try local.CatalogDiagnostic.init(a, "{s} does not work: not valid JSON at line {d}; correct it{s}", .{ file, at.getLine(), if (s.file != null) " or run hanu setup" else "" });
+            };
+            return err;
+        };
+    }
+
+    /// Decode one value as `apply` decodes it in a file.
+    pub fn decode(a: Allocator, name: Text, json: []const u8) !void {
+        inline for (keys) |k| if (mem.eql(u8, k.name, name)) {
+            const T = if (comptime mem.cutScalar(u8, k.name, '.')) |parts| @FieldType(@FieldType(Patch, parts[0]), parts[1]) else @FieldType(Patch, k.name);
+            const value = try std.json.parseFromSliceLeaky(T, a, json, .{});
+            // The JSON decoder also takes the number of an enum tag as a string.
+            const named = comptime switch (@typeInfo(T)) {
+                .optional => |o| @typeInfo(o.child) == .@"enum",
+                else => false,
+            };
+            if (named) if (value) |tag|
+                if (!mem.eql(u8, mem.trim(u8, json, "\""), @tagName(tag))) return error.InvalidEnumTag;
+        };
+    }
+
+    fn subset(s: *const Settings, comptime names: anytype, arena: Allocator, bytes: []const u8) !Patch {
+        const obj = try s.document(std.json.Value, arena, bytes, .{});
         if (obj != .object) return error.InvalidConfig;
         var patch: Patch = .{};
         inline for (names) |name| if (obj.object.get(name)) |v| {
@@ -310,6 +373,7 @@ pub const Settings = struct {
             try files.readProject(arena, io, project, ".hanu/config.json", max_file)) orelse return;
         if (bytes.len > max_file) return error.InvalidConfig;
         if (preview) |p| p.raw = bytes;
+        s.file = user;
         try s.apply(arena, bytes, layer, target == .user, options.purpose);
     }
 
@@ -336,12 +400,12 @@ pub const Settings = struct {
         // Diagnostics parse only what they consume; a broken run budget or AA
         // configuration must not disable the local index or transport probe.
         var patch = switch (purpose) {
-            .run => std.json.parseFromSliceLeaky(Patch, arena, bytes, .{}),
-            .models => subset(.{ "providers", "base_url", "api_key_env", "aa_api_key_env", "extra_headers", "model" }, arena, bytes),
-            .rsi => subset(.{"rsi"}, arena, bytes),
-            .mcp => subset(.{"mcp_servers"}, arena, bytes),
-            .skills => subset(.{"skills_dirs"}, arena, bytes),
-            .probe => subset(.{ "providers", "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
+            .run => s.document(Patch, arena, bytes, .{}),
+            .models => s.subset(.{ "providers", "base_url", "api_key_env", "aa_api_key_env", "extra_headers", "model" }, arena, bytes),
+            .rsi => s.subset(.{"rsi"}, arena, bytes),
+            .mcp => s.subset(.{"mcp_servers"}, arena, bytes),
+            .skills => s.subset(.{"skills_dirs"}, arena, bytes),
+            .probe => s.subset(.{ "providers", "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
         } catch |err| switch (err) {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
@@ -360,7 +424,7 @@ pub const Settings = struct {
             patch.model = try s.projectModel(arena, id);
         };
         const source: Source = if (user) .user else .project;
-        if (patch.providers) |v| s.assign("providers", source, parseProviders(arena, v, patch.api_key_env orelse s.api_key_env) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig);
+        if (patch.providers) |v| s.assign("providers", source, parseProviders(arena, v, patch.api_key_env orelse s.api_key_env) catch |err| return s.invalid(arena, "providers", if (err == error.OutOfMemory) err else error.InvalidConfig));
         if (patch.mcp_servers) |v| s.assign("mcp_servers", source, try mcp.parse(arena, v));
         if (patch.rsi.mode) |v| s.assign("rsi.mode", source, v);
         if (patch.theme.value) |name| s.assign("theme", source, name);
@@ -373,7 +437,7 @@ pub const Settings = struct {
         };
         inline for (.{ "base_url", "api_key_env", "worker_api_key_env", "aa_api_key_env", "model", "transport", "language", "tui", "symbols", "notify", "skills_dirs", "store", "handoff_note", "ws_soft_ttl_s", "ws_idle_ttl_s" }) |k|
             if (@field(patch, k)) |v| s.assign(k, source, v);
-        if (patch.extra_headers) |obj| try s.headers(arena, obj, source);
+        if (patch.extra_headers) |obj| s.headers(arena, obj, source) catch |err| return s.invalid(arena, "extra_headers", err);
         inline for (@typeInfo(BackgroundPatch).@"struct".field_names) |k|
             if (@field(patch.background, k).value) |v| s.assign("background." ++ k, source, @as(@FieldType(task.Policy, k), @intCast(v)));
         inline for (@typeInfo(RetryPatch).@"struct".field_names) |k|
@@ -455,7 +519,7 @@ pub const ResolveOptions = struct {
     preview: ?*Preview = null,
     purpose: Purpose,
     catalog_id: ?[]const u8 = null,
-    /// On InvalidModelsCatalog or a refused user file, receives raw and escaped text owned by the resolve arena.
+    /// On InvalidModelsCatalog, a refused user file or a refused setting, receives raw and escaped text owned by the resolve arena.
     diagnostic: ?*?local.CatalogDiagnostic = null,
     hint: files.Hint = null,
     /// Without it, the launch is one outside any project.
@@ -477,20 +541,24 @@ pub fn location(env: *const Env, key: []const u8, home: []const u8, fallback: []
 
 /// The checks every resolved configuration passes, ending with the endpoints.
 pub fn validate(arena: Allocator, s: Settings, purpose: Purpose, api: provider.transport.Api) !provider.transport.Endpoints {
-    try s.retry.validate();
-    if (s.background.max_tasks > task.capacity or s.background.archive_max == 0 or s.background.archive_total == 0) return error.InvalidConfig;
-    if (s.ws_soft_ttl_s == 0 or s.ws_idle_ttl_s == 0) return error.InvalidConfig;
-    if (!local.validId(s.model) or s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null) return error.InvalidConfig;
+    if (s.retry.fault()) |field| switch (field) {
+        inline else => |f| return s.invalid(arena, "retry." ++ @tagName(f), error.InvalidRetry),
+    };
+    for ([_]bool{
+        s.background.max_tasks > task.capacity,                                    s.background.archive_max == 0, s.background.archive_total == 0,
+        s.ws_soft_ttl_s == 0,                                                      s.ws_idle_ttl_s == 0,          !local.validId(s.model),
+        s.api_key_env.len == 0 or mem.findAny(u8, s.api_key_env, "=\x00") != null,
+    }, [_]Text{ "background.max_tasks", "background.archive_max", "background.archive_total", "ws_soft_ttl_s", "ws_idle_ttl_s", "model", "api_key_env" }) |bad, name| if (bad) return s.invalid(arena, name, error.InvalidConfig);
     if (mem.eql(u8, s.api_key_env, s.aa_api_key_env) or mem.eql(u8, s.api_key_env, default_aa_env)) return error.InvalidConfig;
     if (s.worker_api_key_env) |name| {
-        if (name.len == 0 or mem.findAny(u8, name, "=\x00") != null or s.providerForVariable(name) != null or @import("hanu_model").reservedEnv(name, &s.keyNames())) return error.InvalidConfig;
+        if (name.len == 0 or mem.findAny(u8, name, "=\x00") != null or s.providerForVariable(name) != null or @import("hanu_model").reservedEnv(name, &s.keyNames())) return s.invalid(arena, "worker_api_key_env", error.InvalidConfig);
     }
     if (s.providerForVariable(s.aa_api_key_env) != null) return error.InvalidConfig;
     if (purpose != .probe) {
-        if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return error.InvalidConfig;
-        for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidConfig;
+        if (s.aa_api_key_env.len == 0 or s.aa_api_key_env.len > 128 or std.ascii.isDigit(s.aa_api_key_env[0])) return s.invalid(arena, "aa_api_key_env", error.InvalidConfig);
+        for (s.aa_api_key_env) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return s.invalid(arena, "aa_api_key_env", error.InvalidConfig);
     }
-    return provider.transport.endpoints(arena, s.base_url, api);
+    return provider.transport.endpoints(arena, s.base_url, api) catch |err| return s.invalid(arena, "base_url", err);
 }
 
 pub const Kind = enum { providers, string, integer, count, size, budget, float, boolean, list, headers, servers };
@@ -499,44 +567,50 @@ pub const Kind = enum { providers, string, integer, count, size, budget, float, 
 pub const Key = struct {
     name: []const u8,
     env: ?[]const u8 = null,
+    flag: ?[]const u8 = null,
     kind: Kind,
+    /// What the value must be, where the kind says too little.
+    accepts: ?[]const u8 = null,
+    choices: []const []const u8 = &.{},
     /// Only user config, the environment and flags may set it (the trust boundary).
     user_only: bool = false,
 };
 
+const count_range = std.fmt.comptimePrint("a whole number up to {d}", .{std.math.maxInt(u32)});
+
 pub const keys = [_]Key{
     .{ .name = "providers", .kind = .providers, .user_only = true },
-    .{ .name = "base_url", .env = "HANU_BASE_URL", .kind = .string, .user_only = true },
-    .{ .name = "api_key_env", .env = "HANU_API_KEY_ENV", .kind = .string, .user_only = true },
-    .{ .name = "worker_api_key_env", .env = "HANU_WORKER_API_KEY_ENV", .kind = .string, .user_only = true },
-    .{ .name = "aa_api_key_env", .env = "HANU_AA_API_KEY_ENV", .kind = .string, .user_only = true },
-    .{ .name = "rsi.mode", .env = "HANU_RSI_MODE", .kind = .string, .user_only = true },
+    .{ .name = "base_url", .env = "HANU_BASE_URL", .flag = "--base-url", .kind = .string, .user_only = true, .accepts = "an http or https URL without credentials, query or fragment" },
+    .{ .name = "api_key_env", .env = "HANU_API_KEY_ENV", .flag = "--api-key-env", .kind = .string, .user_only = true, .accepts = "the name of an environment variable" },
+    .{ .name = "worker_api_key_env", .env = "HANU_WORKER_API_KEY_ENV", .kind = .string, .user_only = true, .accepts = "the name of an environment variable that no other key uses" },
+    .{ .name = "aa_api_key_env", .env = "HANU_AA_API_KEY_ENV", .kind = .string, .user_only = true, .accepts = "the name of an environment variable" },
+    .{ .name = "rsi.mode", .env = "HANU_RSI_MODE", .flag = "--rsi-mode", .kind = .string, .user_only = true, .choices = std.meta.fieldNames(m.RsiMode) },
     .{ .name = "mcp_servers", .kind = .servers, .user_only = true },
-    .{ .name = "extra_headers", .env = "HANU_EXTRA_HEADERS", .kind = .headers, .user_only = true },
-    .{ .name = "model", .env = "HANU_MODEL", .kind = .string },
-    .{ .name = "reasoning_effort", .env = "HANU_REASONING_EFFORT", .kind = .string },
-    .{ .name = "context_window", .env = "HANU_CONTEXT_WINDOW", .kind = .integer },
-    .{ .name = "context_budget", .env = "HANU_CONTEXT_BUDGET", .kind = .budget },
-    .{ .name = "theme", .env = "HANU_THEME", .kind = .string },
-    .{ .name = "language", .env = "HANU_LANGUAGE", .kind = .string },
-    .{ .name = "tui", .env = "HANU_TUI", .kind = .string, .user_only = true },
-    .{ .name = "symbols", .env = "HANU_SYMBOLS", .kind = .string, .user_only = true },
-    .{ .name = "notify", .kind = .string, .user_only = true },
-    .{ .name = "transport", .env = "HANU_TRANSPORT", .kind = .string },
+    .{ .name = "extra_headers", .env = "HANU_EXTRA_HEADERS", .flag = "--extra-headers", .kind = .headers, .user_only = true, .accepts = "a JSON object of text headers that Hanu does not set itself" },
+    .{ .name = "model", .env = "HANU_MODEL", .flag = "--model", .kind = .string, .accepts = "a valid model ID" },
+    .{ .name = "reasoning_effort", .env = "HANU_REASONING_EFFORT", .flag = "--effort", .kind = .string, .choices = std.meta.fieldNames(local.Effort) },
+    .{ .name = "context_window", .env = "HANU_CONTEXT_WINDOW", .flag = "--context-window", .kind = .integer },
+    .{ .name = "context_budget", .env = "HANU_CONTEXT_BUDGET", .flag = "--context-budget", .kind = .budget },
+    .{ .name = "theme", .env = "HANU_THEME", .flag = "--theme", .kind = .string, .accepts = std.fmt.comptimePrint("a name of up to {d} lowercase letters, digits, - or _, starting with a letter", .{name_limit}) },
+    .{ .name = "language", .env = "HANU_LANGUAGE", .kind = .string, .choices = std.meta.fieldNames(Language) },
+    .{ .name = "tui", .env = "HANU_TUI", .kind = .string, .user_only = true, .choices = std.meta.fieldNames(Display) },
+    .{ .name = "symbols", .env = "HANU_SYMBOLS", .kind = .string, .user_only = true, .choices = std.meta.fieldNames(Symbols) },
+    .{ .name = "notify", .kind = .string, .user_only = true, .choices = std.meta.fieldNames(Notify) },
+    .{ .name = "transport", .env = "HANU_TRANSPORT", .flag = "--transport", .kind = .string, .choices = std.meta.fieldNames(Transport) },
     .{ .name = "store", .env = "HANU_STORE", .kind = .boolean, .user_only = true },
     .{ .name = "handoff_note", .env = "HANU_HANDOFF_NOTE", .kind = .boolean },
-    .{ .name = "ws_soft_ttl_s", .env = "HANU_WS_SOFT_TTL_S", .kind = .integer },
-    .{ .name = "ws_idle_ttl_s", .env = "HANU_WS_IDLE_TTL_S", .kind = .integer },
+    .{ .name = "ws_soft_ttl_s", .env = "HANU_WS_SOFT_TTL_S", .flag = "--ws-soft-ttl-s", .kind = .integer, .accepts = std.fmt.comptimePrint("a whole number of seconds from 1 to {d}", .{std.math.maxInt(u32)}) },
+    .{ .name = "ws_idle_ttl_s", .env = "HANU_WS_IDLE_TTL_S", .flag = "--ws-idle-ttl-s", .kind = .integer, .accepts = std.fmt.comptimePrint("a whole number of seconds from 1 to {d}", .{std.math.maxInt(u32)}) },
     .{ .name = "skills_dirs", .kind = .list },
-    .{ .name = "background.max_tasks", .kind = .count },
+    .{ .name = "background.max_tasks", .kind = .count, .accepts = std.fmt.comptimePrint("a whole number up to {d}", .{task.capacity}) },
     .{ .name = "background.auto_limit", .kind = .count },
     .{ .name = "background.archive_max", .kind = .size },
     .{ .name = "background.archive_total", .kind = .size },
     .{ .name = "retry.enabled", .env = "HANU_AUTO_RETRY", .kind = .boolean },
-    .{ .name = "retry.max_attempts", .env = "HANU_RETRY_MAX", .kind = .integer },
-    .{ .name = "retry.initial_delay_ms", .kind = .integer },
-    .{ .name = "retry.max_delay_ms", .env = "HANU_RETRY_MAX_DELAY_MS", .kind = .integer },
-    .{ .name = "retry.backoff_factor", .kind = .float },
+    .{ .name = "retry.max_attempts", .env = "HANU_RETRY_MAX", .flag = "--retry-max", .kind = .integer, .accepts = std.fmt.comptimePrint("a whole number from 1 to {d}", .{Retry.most_attempts}) },
+    .{ .name = "retry.initial_delay_ms", .kind = .integer, .accepts = count_range },
+    .{ .name = "retry.max_delay_ms", .env = "HANU_RETRY_MAX_DELAY_MS", .flag = "--retry-max-delay-ms", .kind = .integer, .accepts = std.fmt.comptimePrint("a whole number up to {d}", .{Retry.longest_delay_ms}) },
+    .{ .name = "retry.backoff_factor", .kind = .float, .accepts = "a number of at least 1" },
     .{ .name = "retry.jitter", .kind = .boolean },
     .{ .name = "retry.respect_retry_after", .kind = .boolean },
     .{ .name = "retry.retry_on_midstream_drop", .kind = .boolean },
