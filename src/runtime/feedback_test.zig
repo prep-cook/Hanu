@@ -742,6 +742,77 @@ test "mid-run feedback during streaming and during Bash call records pending the
     try t.expectEqualStrings("gpt-live-srv", call_show.entry.provenance.served_model.?);
 }
 
+test "a feedback error during a turn is a refusal; cancellation and out of memory still end the turn" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const Fault = struct {
+        r: *Runtime,
+        gate: *Io.Event,
+        fail: anyerror,
+        refusals: usize = 0,
+        posted: bool = false,
+
+        fn receive(ptr: *anyopaque, e: Runtime.Report) !void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            switch (e) {
+                .text => if (!f.posted) {
+                    f.posted = true;
+                    try f.r.post(.feedback_targets);
+                    // The note is invalid, so its refusal comes from the owner during the turn.
+                    try f.r.post(.{ .feedback = .{ .id = "fb-fault", .rating = .down, .note = "a\x00b" } });
+                },
+                .feedback_ack => |ack| {
+                    try std.testing.expect(!ack.saved);
+                    return f.fail;
+                },
+                .diagnostic => |text| {
+                    try std.testing.expectEqualStrings(@errorName(f.fail), text);
+                    f.refusals += 1;
+                    // The answer ends only after both errors had their chance to stop the turn.
+                    if (f.refusals == 2) f.gate.set(std.testing.io);
+                    return error.WriteFailed;
+                },
+                else => {},
+            }
+        }
+
+        fn targets(ptr: *anyopaque, _: []const Runtime.FeedbackTargetChoice) !void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            return f.fail;
+        }
+    };
+
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    // TaskUnavailable is also an ordinary command's refusal, whose report may fail the turn.
+    for ([_]anyerror{ error.WriteFailed, error.TaskUnavailable, error.Canceled, error.OutOfMemory }, 0..) |fail, i| {
+        var rig: TestRig = undefined;
+        try rig.init(try a.print("sess-fault-{d}", .{i}), lb.url, .{});
+        defer rig.deinit();
+        var gate: Io.Event = .unset;
+        var fault: Fault = .{ .r = &rig.r, .gate = &gate, .fail = fail };
+        rig.r.observer = .{ .ptr = &fault, .receive = Fault.receive, .feedback_targets = Fault.targets };
+        const body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n";
+        const tail = try completedResponsesSse(a, "gpt-test", null, try assistantItem(a, "still done"));
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = body, .gate = &gate, .tail = tail } });
+        defer {
+            gate.set(t.io);
+            _ = peer.cancel(t.io) catch {};
+        }
+        if (fail != error.Canceled and fail != error.OutOfMemory) {
+            try rig.r.run(.human, "keep going");
+            try t.expectEqual(2, fault.refusals);
+            try t.expect(rig.r.session.hasTurnEnd(rig.r.session.meta.head));
+        } else {
+            try t.expectError(fail, rig.r.run(.human, "keep going"));
+            try t.expectEqual(0, fault.refusals);
+        }
+    }
+}
+
 test "mid-run feedback binds to the turn a cancel publishes; failure or rewind leaves it unbound" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

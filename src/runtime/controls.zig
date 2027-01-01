@@ -287,9 +287,15 @@ pub fn Controls(comptime Runtime: type) type {
         }
 
         pub fn liveCommand(r: *Runtime, cmd: Command) !void {
-            command(r, cmd) catch |err| switch (err) {
-                error.NotCommittedBoundary, error.TaskUnavailable => try r.report(.{ .diagnostic = @errorName(err) }),
-                else => return err,
+            command(r, cmd) catch |err| {
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                // Feedback is a side channel: refuse it, never the turn it arrived in.
+                if (cmd == .feedback or cmd == .feedback_targets) return r.report(.{ .diagnostic = @errorName(err) }) catch |failed| switch (failed) {
+                    error.Canceled, error.OutOfMemory => failed,
+                    else => {},
+                };
+                if (err != error.NotCommittedBoundary and err != error.TaskUnavailable) return err;
+                try r.report(.{ .diagnostic = @errorName(err) });
             };
         }
 
