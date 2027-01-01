@@ -91,11 +91,7 @@ pub fn Turn(comptime Runtime: type) type {
             return u;
         }
 
-        pub fn charge(r: *Runtime, job: *ModelJob) void {
-            chargeWith(r, job, null);
-        }
-
-        fn chargeWith(r: *Runtime, job: *ModelJob, frozen: ?*const Runtime.FrozenProvenance) void {
+        pub fn charge(r: *Runtime, job: *ModelJob, frozen: *const Runtime.FrozenProvenance) void {
             const usage = attemptUsage(job.out, job.sent.load(.acquire), r.opts.price);
             const completion: ?Runtime.ServedModel = if (job.out) |*out| blk: {
                 const turn = switch (out.*) {
@@ -106,10 +102,10 @@ pub fn Turn(comptime Runtime: type) type {
                 turn.provider = r.opts.provider_name;
                 turn.effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?;
                 if (r.opts.rsiEnabled()) {
-                    turn.route_key = if (frozen) |p| &p.route_key else &r.route_key;
-                    turn.effective_prompt_hash = if (frozen) |p| &p.effective_prompt_hash else &r.effective_prompt_hash;
-                    turn.run_purpose = if (frozen) |p| p.run_purpose else r.opts.run_purpose;
-                    turn.profile_hash = if (frozen) |p| (if (p.profile_hash) |*h| h else null) else if (r.profile_hash) |*h| h else null;
+                    turn.route_key = &frozen.route_key;
+                    turn.effective_prompt_hash = &frozen.effective_prompt_hash;
+                    turn.run_purpose = frozen.run_purpose;
+                    turn.profile_hash = if (frozen.profile_hash) |*h| h else null;
                     switch (out.*) {
                         inline else => |*v| {
                             turn.served_model = v.served_model.name();
@@ -642,7 +638,7 @@ pub fn Turn(comptime Runtime: type) type {
                     var job: ModelJob = .{ .pub_ = .{ .rt = r, .key = key }, .request = request, .t = ticket };
                     {
                         var f = try r.io.concurrent(ModelJob.run, .{&job});
-                        defer chargeWith(r, &job, &frozen);
+                        defer charge(r, &job, &frozen);
                         _ = try wait(r, key, .model, &f);
                     }
                     try r.observeLimits(false);

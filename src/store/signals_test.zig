@@ -26,7 +26,7 @@ fn makeRoute(a: A, io: Io, data_root: Io.Dir, base_url: []const u8, wire_model: 
         .profile = null,
         .wire_model = wire_model,
     };
-    const rk = try id.key(a);
+    const rk = try uf.routeKey(a, id);
     try fb.ensureRoute(t.allocator, io, data_root, id.descriptor(&rk));
     return rk;
 }

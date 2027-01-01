@@ -691,10 +691,6 @@ pub const RouteIdentity = struct {
     profile: ?[]const u8 = null,
     wire_model: []const u8,
 
-    pub fn key(id: RouteIdentity, a: A) ![64]u8 {
-        return routeKey(a, id);
-    }
-
     pub fn descriptor(id: RouteIdentity, route_key: []const u8) RouteDescriptor {
         return .{
             .version = id.version,

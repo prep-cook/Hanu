@@ -153,7 +153,7 @@ test "charge a drop and its retry once each but leave partial journal usage empt
     stream.recordUsage(usage);
     stream.recordUsage(usage);
     job.out = .{ .failed = .{ .why = .{ .kind = .drop }, .partial = stream.partial(), .usage = stream.latest_usage } };
-    Turn.charge(&r, &job);
+    Turn.charge(&r, &job, &r.freezeProvenance());
     const failure = (try job.out).failed;
     try t.expectEqual(4, r.spend.cost_microusd.?);
     try t.expectEqualStrings(opts.model, failure.partial.model);
@@ -162,7 +162,7 @@ test "charge a drop and its retry once each but leave partial journal usage empt
     try t.expect(r.link.afterFailure(&budget, failure.why, false) == .retry);
     try budget.issue(r.link.opts.policy);
     job.out = .{ .complete = .{ .model = .{}, .blobs = &.{}, .usage = usage } };
-    Turn.charge(&r, &job);
+    Turn.charge(&r, &job, &r.freezeProvenance());
     try t.expectEqual(8, r.spend.cost_microusd.?);
     try t.expectEqual(1, r.spend.turns);
 }
@@ -189,7 +189,7 @@ test "each charge replaces one private run file; resume preserves the previous e
         job.sent = .init(true);
         job.out = .{ .failed = .{ .why = .{ .kind = .remote }, .partial = .{}, .usage = .{ .input_tokens = 3, .output_tokens = 1 } } };
         for ([_]u64{ 4, 8 }) |cost| {
-            Turn.charge(&r, &job);
+            Turn.charge(&r, &job, &r.freezeProvenance());
             const stat = try dir.statFile(t.io, name, .{});
             try t.expect(stat.size <= 4096 and stat.permissions.toMode() & 0o777 == 0o600);
             const item = try std.json.parseFromSliceLeaky(ledger.Entry, a, try dir.readFileAlloc(t.io, name, a, .limited(4096)), .{});
