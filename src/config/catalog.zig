@@ -438,6 +438,8 @@ pub fn report(gpa: A, io: Io, gateway: auth.Gateway, q: Query, user_agent: Text)
         null
     else if (q.offline)
         "OfflineMiss"
+    else if (sources.gateway.reason == .detail_unavailable)
+        "ModelNotFound"
     else if (sources.gateway.reason != .missing_key)
         "CatalogUnavailable"
     else if (cache.fresh(res.now, res.gateway.listTime(), cache.gateway_ttl))

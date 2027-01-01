@@ -566,7 +566,7 @@ test "detail 404 is local: A then list then B; a 5xx is not a negative observati
             try t.expect(reply.@"error" == null and reply.models.len == 1);
             try t.expectEqualStrings(id, reply.models[0].id);
         } else {
-            try t.expectEqualStrings("CatalogUnavailable", reply.@"error".?);
+            try t.expectEqualStrings(if (case.status == .not_found) "ModelNotFound" else "CatalogUnavailable", reply.@"error".?);
             try t.expectEqual(0, reply.models.len);
         }
     }

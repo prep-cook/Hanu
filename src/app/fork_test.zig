@@ -527,7 +527,7 @@ test "missing credential identifies the provider, variable and gateway setup" {
     try t.expect(std.mem.endsWith(u8, named.stderr, "GW_KEY is unset or empty; worker keys are for the flat gateway only\n"));
 }
 
-test "model show names the model the gateway answered 404 for; JSON keeps its error" {
+test "model show names the model the gateway answered 404 for; JSON reports ModelNotFound" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
@@ -544,7 +544,7 @@ test "model show names the model the gateway answered 404 for; JSON keeps its er
         const r = try p.run(&.{ "model", "show", "nope", "--refresh", "-f", format }, 1);
         try peer.await(t.io);
         try t.expect(std.mem.endsWith(u8, r.stderr, want));
-        if (want.len == 0) try t.expect(std.mem.find(u8, r.stdout, "\"error\":\"CatalogUnavailable\"") != null);
+        if (want.len == 0) try t.expect(std.mem.find(u8, r.stdout, "\"error\":\"ModelNotFound\"") != null);
     }
 }
 
