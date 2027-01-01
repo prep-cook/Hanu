@@ -39,6 +39,8 @@ Rewinding is not `git reset`: file edits, Git refs and other side effects stay.
 
 `EffectsUnknown` means commands may or may not have run, and blocks sending until you act. Check processes and the workspace, then run `/ack-effects`. It never reruns or undoes anything.
 
+Damage to the journal can prevent a session from being resumed. If the damage comes after the last saved record, `hanu --resume SID --fork` can make a copy that continues. If it fails, `hanu session export SID` prints what is still readable.
+
 ## Manage sessions
 
 | Command | Effect |

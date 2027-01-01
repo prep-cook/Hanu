@@ -487,6 +487,29 @@ test "a damaged session names the command that prints the rest" {
     _ = try p.run(&.{ "session", "export", "source" }, 0);
 }
 
+test "fork recovers a session damaged after its last saved record, not before" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    const path = try p.a.print("{s}/source/session.jsonl", .{p.sessions});
+    const log = try tmp.dir.readFileAlloc(t.io, path, p.a, .unlimited);
+    const resume_source = [_]Text{ "--resume", "source", "--json-events" };
+    // A stray line, then the last record twice.
+    for ([_]Text{ "stray\n", log }) |extra| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try std.mem.concat(p.a, u8, &.{ log, extra }) });
+        try p.failure(&resume_source, 1, if (extra.ptr == log.ptr) "InvalidNode" else "SyntaxError", "session source cannot be resumed: damaged");
+        _ = try p.run(&fork, 0);
+        _ = try p.run(&.{ "--resume", "copy", "--json-events" }, 0);
+        try t.expectEqualStrings(log, try tmp.dir.readFileAlloc(t.io, try p.a.print("{s}/copy/session.jsonl", .{p.sessions}), p.a, .unlimited));
+        _ = try p.run(&.{ "session", "rm", "copy" }, 0);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try std.mem.concat(p.a, u8, &.{ "stray\n", log }) });
+    try p.failure(&fork, 1, "SyntaxError", "source");
+    try p.absent();
+}
+
 test "continue and explicit resume explain permission errors" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
