@@ -500,7 +500,12 @@ test "project cannot enable storage or disable a hard cost limit with a zero pri
     try t.expectEqual(1, std.mem.count(u8, r.stderr, "ignoring project prices"));
     try t.expect(std.mem.find(u8, r.stdout, "CostUnenforceable") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\"store\":true}" });
-    try p.failure(&.{ "--json-events", "--no-store" }, 1, "InvalidConfig", "InvalidConfig");
+    const key = try p.run(&.{ "--json-events", "--no-store" }, 1);
+    // Parsing all of stdout also rejects a second record.
+    const only = (try std.json.parseFromSliceLeaky(struct { start_error: struct { schema: u8, code: Text, message: Text } }, p.a, key.stdout, .{})).start_error;
+    try t.expectEqualStrings("InvalidConfig", only.code);
+    try t.expectEqualStrings(".hanu/config.json does not work: store is a user-only key; correct it", only.message);
+    try t.expectEqualStrings(try p.a.print("hanu: {s}\n", .{only.message}), key.stderr);
 }
 
 test "missing credential identifies the provider, variable and gateway setup" {
@@ -639,11 +644,36 @@ test "a refused setting is named with what it accepts, never its value" {
         try t.expectEqualStrings(try a.print("hanu: {s} must be {s}\n", .{ case[0], case[2] }), r.stderr);
     }
 
-    // Another bad key in the file is not blamed on the key being set.
+    // Another bad key is blamed on its file, not on the key being set.
     try tmp.dir.createDirPath(t.io, ".config/hanu");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"retry\":{\"max_attempts\":0}}" });
-    try t.expectEqualStrings("error: InvalidConfig\n", (try p.run(&.{ "config", "set", "tui", "default" }, 1)).stderr);
-    try t.expect(std.mem.endsWith(u8, (try p.run(&.{"status"}, 1)).stderr, "config.json does not work: InvalidRetry; correct it or run hanu setup\n"));
+    const set_tui = [_]Text{ "config", "set", "tui", "default" };
+    for ([_][]const Text{ &set_tui, &.{"status"} }) |argv|
+        try t.expect(std.mem.endsWith(u8, (try p.run(argv, 1)).stderr, "/.config/hanu/config.json does not work: retry.max_attempts must be a whole number from 1 to 64; correct it or run hanu setup\n"));
+    // Each command decodes the keys it uses. `config set` decodes re-encoded bytes, so it gives no line.
+    for ([_][4]Text{
+        .{ "{\n  \"store\": true,\n  \"private\": 1\n}", "unknown key at line 3", "unknown key", "" },
+        .{ "{\n  \"retry\": {\n    \"max_attempts\": \"private\"\n  }\n}", "invalid value at line 3", "invalid value", "" },
+        .{ "{\n  \"store\": 7,\n  \"tui\": \"default\"\n}", "invalid value at line 2", "invalid value", "" },
+        .{ "{\n  \"model\": 7\n}", "invalid value at line 2", "invalid value", "model: invalid value" },
+        .{ "{\n  \"extra_headers\": {\"Authorization\": \"private\"}\n}", "extra_headers must be a JSON object of text headers that Hanu does not set itself", "extra_headers must be a JSON object of text headers that Hanu does not set itself", "extra_headers must be a JSON object of text headers that Hanu does not set itself" },
+        .{ "{\"reasoning_effort\": \"private\"}", "reasoning_effort must be " ++ efforts, "reasoning_effort must be " ++ efforts, "" },
+        .{ "{\n  \"tui\": \"private\"\n}", "invalid value at line 2", "", "" },
+        .{ "{\n  \"store\": true,\n  \"store\": true\n}", "duplicate key at line 3", "duplicate key at line 3", "duplicate key at line 3" },
+        .{ "\n[\"private\",\n1]", "invalid value at line 2", "invalid value at line 2", "invalid value at line 2" },
+        .{ "{\n  \"mcp_servers\": {\"private\": {}}\n}", "mcp_servers must be a JSON object in the documented form", "mcp_servers must be a JSON object in the documented form", "" },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = case[0] });
+        for ([_][]const Text{ &.{"status"}, &set_tui, &.{ "model", "list" } }, case[1..]) |argv, want| if (want.len != 0) {
+            const r = try p.run(argv, 1);
+            try t.expect(std.mem.endsWith(u8, r.stderr, try a.print("/.config/hanu/config.json does not work: {s}; correct it or run hanu setup\n", .{want})));
+            try t.expect(std.mem.find(u8, r.stderr, "private") == null);
+        };
+    }
+    const event = try p.run(&.{ "-p", "x", "--json-events" }, 1);
+    for ([_]Text{ "\"code\":\"InvalidConfig\"", "config.json does not work: mcp_servers must be" }) |part| try t.expect(std.mem.find(u8, event.stdout, part) != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = "{\"retry\":false}" });
+    try t.expect(std.mem.endsWith(u8, (try p.run(&.{ "config", "set", "retry.max_attempts", "2" }, 1)).stderr, "/.config/hanu/config.json does not work: retry: invalid value; correct it or run hanu setup\n"));
     for ([_]Text{ "{\n  \"store\": true,\n  \"tui\" private\n}", "{\n  \"store\": true,\n  \"context_budget\": 1.}" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data = bad });
         for ([_][]const Text{ &.{ "config", "set", "store", "true" }, &.{"status"} }) |argv|
@@ -654,4 +684,11 @@ test "a refused setting is named with what it accepts, never its value" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = "{\n,}" });
     for ([_][]const Text{ &.{ "config", "set", "--project", "model", "m" }, &.{ "mcp", "ls" } }) |argv|
         try t.expectEqualStrings("hanu: .hanu/config.json does not work: not valid JSON at line 2; correct it\n", (try p.run(argv, 1)).stderr);
+    for ([_][2]Text{
+        .{ "{\"retry\":{\"max_attempts\":0}}", "retry.max_attempts must be a whole number from 1 to 64" },
+        .{ "{\"api_key_env\":\"PRIVATE\"}", "api_key_env is a user-only key" },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = ".hanu/config.json", .data = case[0] });
+        try t.expectEqualStrings(try a.print("hanu: .hanu/config.json does not work: {s}; correct it\n", .{case[1]}), (try p.run(&.{"status"}, 1)).stderr);
+    }
 }

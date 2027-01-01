@@ -211,8 +211,8 @@ pub const Settings = struct {
     sources: [keys.len]Source = @splat(.default),
     /// While the layers resolve: receives why a value or file was refused.
     diagnostic: ?*?local.CatalogDiagnostic = null,
-    /// The directory of the user file being read; null for the project file.
-    file: ?files.Path = null,
+    /// The directory of the user file, to name that file in a report.
+    user_dir: ?files.Path = null,
     /// The key `hanu config set` is writing.
     editing: Text = "",
     theme: []const u8 = "auto",
@@ -300,9 +300,14 @@ pub const Settings = struct {
     /// Name a refused setting, as its source spells it, and what it accepts. Never print the value.
     pub fn refuse(s: *const Settings, a: Allocator, name: Text) void {
         const out = s.diagnostic orelse return;
+        const text = rule(a, name) orelse return;
+        out.* = .{ .raw = text, .escaped = text };
+    }
+
+    fn rule(a: Allocator, name: Text) ?Text {
         for (keys) |k| for ([_]?Text{ k.name, k.env, k.flag }) |spelling| if (mem.eql(u8, spelling orelse continue, name)) {
-            const choices = mem.join(a, ", ", k.choices) catch return;
-            out.* = local.CatalogDiagnostic.init(a, "{s} must be {s}{s}", .{ name, if (choices.len != 0) "one of " else k.accepts orelse switch (k.kind) {
+            const choices = mem.join(a, ", ", k.choices) catch return null;
+            return a.print("{s} must be {s}{s}", .{ name, if (choices.len != 0) "one of " else k.accepts orelse switch (k.kind) {
                 .integer => "a whole number",
                 .count => count_range,
                 .size => "a size above 0, as in 65536 or 64 KiB",
@@ -312,28 +317,49 @@ pub const Settings = struct {
                 else => "a JSON object in the documented form",
             }, choices }) catch null;
         };
+        return null;
     }
 
-    /// Refuse a parsed value. In a config file, name only the key being set.
+    /// Report a config file that does not work and what is wrong in it. Never print a value.
+    pub fn blame(s: *const Settings, a: Allocator, user: bool, comptime what: Text, args: anytype) void {
+        const out = s.diagnostic orelse return;
+        const file = if (user) Io.Dir.path.join(a, &.{ s.user_dir.?.root, s.user_dir.?.relative, "config.json" }) catch return else ".hanu/config.json";
+        out.* = local.CatalogDiagnostic.init(a, "{s} does not work: " ++ what ++ "; correct it{s}", .{file} ++ args ++ .{if (user) " or run hanu setup" else ""}) catch null;
+    }
+
+    fn fault(err: anyerror) Text {
+        return switch (err) {
+            error.SyntaxError, error.UnexpectedEndOfInput => "not valid JSON",
+            error.UnknownField => "unknown key",
+            error.DuplicateField => "duplicate key",
+            else => "invalid value",
+        };
+    }
+
+    /// Refuse a parsed value. Name its config file, unless it is the key being set.
     pub fn invalid(s: *const Settings, a: Allocator, name: Text, err: anytype) @TypeOf(err) {
         for (keys, s.sources) |k, source| if (mem.eql(u8, k.name, name)) switch (source) {
             .env => s.refuse(a, k.env.?),
             .flag => s.refuse(a, k.flag.?),
-            else => if (mem.eql(u8, s.editing, name)) s.refuse(a, name),
+            else => if (mem.eql(u8, s.editing, name)) {
+                s.refuse(a, name);
+            } else if (source == .user or source == .project) {
+                if (rule(a, name)) |text| s.blame(a, source == .user, "{s}", .{text});
+            },
         };
         return err;
     }
 
-    /// Parse a config file and report the line of a syntax error.
-    pub fn document(s: *const Settings, comptime T: type, a: Allocator, bytes: []const u8, options: std.json.ParseOptions) !T {
+    /// Parse a config file and report the line of an error.
+    pub fn document(s: *const Settings, comptime T: type, a: Allocator, user: bool, bytes: []const u8, options: std.json.ParseOptions) !T {
         var scanner = std.json.Scanner.initCompleteInput(a, bytes);
         var at: std.json.Diagnostics = .{};
         scanner.enableDiagnostics(&at);
-        return std.json.parseFromTokenSourceLeaky(T, a, &scanner, options) catch |err| {
-            if (err == error.SyntaxError or err == error.UnexpectedEndOfInput) if (s.diagnostic) |out| {
-                const file = if (s.file) |path| try Io.Dir.path.join(a, &.{ path.root, path.relative, "config.json" }) else ".hanu/config.json";
-                out.* = try local.CatalogDiagnostic.init(a, "{s} does not work: not valid JSON at line {d}; correct it{s}", .{ file, at.getLine(), if (s.file != null) " or run hanu setup" else "" });
-            };
+        const misfit = T == std.json.Value and (scanner.peekNextTokenType() catch .object_begin) != .object_begin;
+        const parsed = if (misfit) error.InvalidConfig else std.json.parseFromTokenSourceLeaky(T, a, &scanner, options);
+        return parsed catch |err| {
+            // `config set` decodes re-encoded bytes, whose lines are not those of the file.
+            if (T == Patch and s.editing.len != 0) s.blame(a, user, "{s}", .{fault(err)}) else s.blame(a, user, "{s} at line {d}", .{ fault(err), at.getLine() });
             return err;
         };
     }
@@ -353,12 +379,14 @@ pub const Settings = struct {
         };
     }
 
-    fn subset(s: *const Settings, comptime names: anytype, arena: Allocator, bytes: []const u8) !Patch {
-        const obj = try s.document(std.json.Value, arena, bytes, .{});
-        if (obj != .object) return error.InvalidConfig;
+    fn subset(s: *const Settings, comptime names: anytype, arena: Allocator, user: bool, bytes: []const u8) !Patch {
+        const obj = try s.document(std.json.Value, arena, user, bytes, .{});
         var patch: Patch = .{};
         inline for (names) |name| if (obj.object.get(name)) |v| {
-            @field(patch, name) = try std.json.parseFromValueLeaky(@FieldType(Patch, name), arena, v, .{});
+            @field(patch, name) = std.json.parseFromValueLeaky(@FieldType(Patch, name), arena, v, .{}) catch |err| {
+                s.blame(arena, user, "{s}: {s}", .{ name, fault(err) });
+                return err;
+            };
         };
         return patch;
     }
@@ -373,7 +401,6 @@ pub const Settings = struct {
             try files.readProject(arena, io, project, ".hanu/config.json", max_file)) orelse return;
         if (bytes.len > max_file) return error.InvalidConfig;
         if (preview) |p| p.raw = bytes;
-        s.file = user;
         try s.apply(arena, bytes, layer, target == .user, options.purpose);
     }
 
@@ -400,12 +427,12 @@ pub const Settings = struct {
         // Diagnostics parse only what they consume; a broken run budget or AA
         // configuration must not disable the local index or transport probe.
         var patch = switch (purpose) {
-            .run => s.document(Patch, arena, bytes, .{}),
-            .models => s.subset(.{ "providers", "base_url", "api_key_env", "aa_api_key_env", "extra_headers", "model" }, arena, bytes),
-            .rsi => s.subset(.{"rsi"}, arena, bytes),
-            .mcp => s.subset(.{"mcp_servers"}, arena, bytes),
-            .skills => s.subset(.{"skills_dirs"}, arena, bytes),
-            .probe => s.subset(.{ "providers", "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, bytes),
+            .run => s.document(Patch, arena, user, bytes, .{}),
+            .models => s.subset(.{ "providers", "base_url", "api_key_env", "aa_api_key_env", "extra_headers", "model" }, arena, user, bytes),
+            .rsi => s.subset(.{"rsi"}, arena, user, bytes),
+            .mcp => s.subset(.{"mcp_servers"}, arena, user, bytes),
+            .skills => s.subset(.{"skills_dirs"}, arena, user, bytes),
+            .probe => s.subset(.{ "providers", "base_url", "api_key_env", "extra_headers", "model", "transport", "reasoning_effort", "store" }, arena, user, bytes),
         } catch |err| switch (err) {
             error.InvalidEnumTag => return error.InvalidConfig,
             else => return err,
@@ -417,15 +444,22 @@ pub const Settings = struct {
                     @field(@field(patch, parts[0]), parts[1])
                 else
                     @field(patch, k.name);
-                if (value != null) return error.InvalidConfig;
+                if (value != null) {
+                    s.blame(arena, false, "{s} is a user-only key", .{k.name});
+                    return error.InvalidConfig;
+                }
             }
         };
         if (!user) if (patch.model) |id| {
             patch.model = try s.projectModel(arena, id);
         };
         const source: Source = if (user) .user else .project;
+        // A value refused below is blamed on this file.
+        inline for (.{ "providers", "mcp_servers", "extra_headers" }) |k| if (@field(patch, k) != null) {
+            s.sources[comptime keyIndex(k)] = source;
+        };
         if (patch.providers) |v| s.assign("providers", source, parseProviders(arena, v, patch.api_key_env orelse s.api_key_env) catch |err| return s.invalid(arena, "providers", if (err == error.OutOfMemory) err else error.InvalidConfig));
-        if (patch.mcp_servers) |v| s.assign("mcp_servers", source, try mcp.parse(arena, v));
+        if (patch.mcp_servers) |v| s.assign("mcp_servers", source, mcp.parse(arena, v) catch |err| return s.invalid(arena, "mcp_servers", err));
         if (patch.rsi.mode) |v| s.assign("rsi.mode", source, v);
         if (patch.theme.value) |name| s.assign("theme", source, name);
         layer.* = .{
