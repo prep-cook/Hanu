@@ -427,7 +427,7 @@ test "Messages stop reasons gate success and distinguish refusal even without co
     }
 }
 
-test "Messages reject malformed transitions, mismatched names, unsupported blocks and invalid tool input" {
+test "Messages reject malformed transitions, mismatched names and unsupported blocks" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -452,12 +452,11 @@ test "Messages reject malformed transitions, mismatched names, unsupported block
         &.{ start, text_start, block_stop, block_stop },
         &.{ start, thinking, block_stop },
         &.{ start, thinking, text_delta },
-        &.{ start, tool, block_stop },
         &.{ start, "{\"type\":\"message_delta\",\"delta\":{}}", stop },
         &.{ start, "{\"type\":\"message_delta\",\"delta\":{}}", text_start },
         &.{ start, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" },
         &.{ start, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\"}}" },
-        &.{ start, tool, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{bad\"}}", block_stop },
+        &.{ start, tool, text_delta },
     }) |events| {
         var bad = try request(a);
         for (events) |event| {
@@ -474,6 +473,60 @@ test "Messages reject malformed transitions, mismatched names, unsupported block
     );
     try t.expect(delta == .content and hidden.seen);
     try t.expectEqualStrings("", hidden.partial().reasoning_summary);
+}
+
+test "Messages answer a call with bad input and replay a block the API accepts" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Case = struct { block: Text, delta: Text = "", why: Text, replay: Text = "{}" };
+    for ([_]Case{
+        .{ .block = "\"name\":\"bash\",\"input\":{}", .why = "\"command\" is missing" },
+        .{ .block = "\"name\":\"bash\",\"input\":{}", .delta = "{bad", .why = "the arguments are not valid JSON (SyntaxError)" },
+        .{ .block = "\"name\":\"bash\",\"input\":{}", .delta = "{\"command\":5.0}", .why = "\"command\" must be a string", .replay = "{\"command\":5.0}" },
+        .{ .block = "\"name\":\"bash\",\"input\":\"pwd\"", .why = "the arguments must be a JSON object" },
+        // The header is wrong, so the text after it does not count.
+        .{ .block = "\"name\":\"bash\",\"input\":\"pwd\"", .delta = "{\"command\":\"ls\"}", .why = "the arguments must be a JSON object" },
+        .{ .block = "\"name\":\"bash\"", .why = "the arguments must be a JSON object" },
+        .{ .block = "\"name\":\"bash\",\"input\":{}", .delta = "{\"cmd\":" ++ @as([130]u8, @splat('[')) ++ @as([130]u8, @splat(']')) ++ "}", .why = "\"command\" is missing" },
+        .{ .block = "\"input\":{\"command\":\"ls\"}", .why = "there is no tool \"\", only \"bash\"", .replay = "{\"command\":\"ls\"}" },
+        .{ .block = "\"name\":null,\"input\":{}", .why = "there is no tool \"\", only \"bash\"" },
+        .{ .block = "\"name\":\"\",\"input\":{}", .why = "there is no tool \"\", only \"bash\"" },
+        .{ .block = "\"name\":\"ls\",\"input\":{\"path\":\"/\"}", .why = "there is no tool \"ls\", only \"bash\"", .replay = "{\"path\":\"/\"}" },
+    }) |case| {
+        for ([_]bool{ false, true }) |truncated| {
+            var s = try request(a);
+            _ = try feed(&s, start);
+            _ = try feed(&s, try a.print("{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"x\",{s}}}}}", .{case.block}));
+            if (case.delta.len != 0) _ = try feed(&s, try a.print("{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}", .{std.json.fmt(case.delta, .{})}));
+            const ready = (try feed(&s, block_stop)).notice.ready;
+            try t.expect(std.mem.startsWith(u8, ready.invalid.?, try a.print("InvalidToolCall: {s}. No command ran.", .{case.why})));
+            // An output limit that cut the input is still an incomplete response.
+            if (truncated) {
+                try t.expect((try finish(&s, "max_tokens")).failed.incomplete);
+                continue;
+            }
+            const done = (try finish(&s, "tool_use")).completed;
+            const ref = done.blobs[0].hash.hex();
+            const body = (try msg.encode(a, endpoint, .{ .model = model, .instructions = "sys", .blobs = done.blobs, .history = &.{
+                .{ .kind = .user, .text = "go" },
+                .{ .kind = .assistant, .text = "", .tool_calls = done.model.tool_calls, .opaque_ref = &ref },
+                .{ .kind = .tool_output, .call_id = "x", .output = ready.invalid.? },
+            } })).body;
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false });
+            const block = parsed.object.get("messages").?.array.items[1].object.get("content").?.array.items[0].object;
+            try t.expectEqualStrings("bash", block.get("name").?.string);
+            try expectJson(a, case.replay, block.get("input").?);
+        }
+    }
+    // A field of the wrong type breaks the protocol. No result can repair that.
+    for ([_][2]Text{ .{ "5", "\"\"" }, .{ "\"bash\"", "5" } }) |pair| {
+        var s = try request(a);
+        _ = try feed(&s, start);
+        _ = try feed(&s, try a.print("{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"x\",\"name\":{s},\"input\":{{}}}}}}", .{pair[0]}));
+        const delta = feed(&s, try a.print("{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}", .{pair[1]}));
+        try t.expectError(error.UnexpectedToken, if (delta) |_| feed(&s, block_stop) else |err| err);
+    }
 }
 
 test "Messages M3: API and endpoint switches keep calls but never transmit foreign private blocks" {

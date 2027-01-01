@@ -831,6 +831,7 @@ test {
     _ = @import("feedback_test.zig");
     _ = @import("handover_test.zig");
     _ = @import("image_test.zig");
+    _ = @import("invalid_call_test.zig");
     _ = @import("profile_lifecycle_test.zig");
     _ = bg;
     _ = @import("recovery_test.zig");

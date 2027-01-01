@@ -1327,11 +1327,16 @@ test "final answer after tool rounds: retry, opt-out and exhaustion" {
     const answer = TestPeer.complete(
         \\{"type":"message","content":[{"type":"output_text","text":"full answer"}]}
     );
-    const Case = struct { replies: []const TestPeer.Reply, opt_out: bool = false, reason: m.StopReason };
+    const invalid = TestPeer.complete(
+        \\{"type":"function_call","name":"bash","call_id":"a","arguments":"[]"}
+    );
+    const Case = struct { replies: []const TestPeer.Reply, opt_out: bool = false, reason: m.StopReason, started: usize = 2 };
     for ([_]Case{
         .{ .replies = &.{ first, second, drop }, .opt_out = true, .reason = .stream_dropped_after_tool },
         .{ .replies = &.{ first, second, drop, answer }, .reason = .done },
         .{ .replies = &.{ first, second, drop, drop }, .reason = .stream_dropped_after_tool },
+        // A refused call ran nothing, so it is no tool work.
+        .{ .replies = &.{ invalid, drop }, .opt_out = true, .reason = .@"error", .started = 0 },
     }) |case| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -1351,10 +1356,13 @@ test "final answer after tool rounds: retry, opt-out and exhaustion" {
         defer peer.cancel(t.io) catch {};
         try t.expectEqual(@as(u8, @intFromBool(case.reason != .done)), try ctl.driveJson("go"));
         try peer.await(t.io);
-        try t.expectEqual(2, std.mem.count(u8, out.written(), "\"tool_started\":"));
+        try t.expectEqual(case.started, std.mem.count(u8, out.written(), "\"tool_started\":"));
         try t.expectEqual(@intFromBool(!case.opt_out), std.mem.count(u8, out.written(), "\"retrying\":"));
         if (case.reason == .done) try t.expectEqual(1, std.mem.count(u8, out.written(), "\"answer\":\"full answer\""));
-        try expectHandoff(a, out.written(), @tagName(case.reason), 1);
+        if (case.reason == .@"error") {
+            try t.expect(std.mem.find(u8, out.written(), "\"stop_reason\":\"error\"") != null);
+            try t.expect(std.mem.find(u8, out.written(), "stream_dropped_after_tool") == null);
+        } else try expectHandoff(a, out.written(), @tagName(case.reason), 1);
     }
 }
 

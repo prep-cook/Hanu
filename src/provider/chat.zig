@@ -261,6 +261,8 @@ const Slot = struct {
     id: ?[]const u8 = null,
     name: ?[]const u8 = null,
     args: std.ArrayList(u8) = .empty,
+    /// The provider sent arguments that are not a string.
+    not_text: bool = false,
     /// False for a slot that only fills a gap in the numbering.
     sent: bool = false,
 };
@@ -360,7 +362,11 @@ pub const Stream = struct {
         try stable(s.arena, &slot.id, try toolIdentity(d, "id"), shielded);
         const f = try object(d, "function");
         try stable(s.arena, &slot.name, try toolIdentity(f, "name"), shielded);
-        if (try string(f, "arguments")) |args| try append(s.arena, &slot.args, args, shielded);
+        switch (f.get("arguments") orelse .null) {
+            .null => {},
+            .string => |args| try append(s.arena, &slot.args, args, shielded),
+            else => slot.not_text = true,
+        }
     }
 
     fn seal(s: *Stream) !void {
@@ -370,7 +376,10 @@ pub const Stream = struct {
         for (s.slots.items, calls) |slot, *call| {
             if (!slot.sent) return error.ToolCallIndexGap;
             if (slot.id == null and slot.name == null and slot.args.items.len == 0) return error.EmptyToolCall;
-            call.* = try common.asCall(s.arena, slot.id, slot.name, slot.args.items);
+            call.* = if (slot.not_text)
+                try common.callFromValue(s.arena, slot.id, slot.name, error.ArgumentsNotString, "")
+            else
+                try common.asCall(s.arena, slot.id, slot.name, slot.args.items);
             if ((try ids.getOrPut(call.call_id)).found_existing) return error.DuplicateCall;
         }
         s.ready = calls;
@@ -390,7 +399,8 @@ pub const Stream = struct {
         if (s.visible != s.text.items.len or !std.unicode.utf8ValidateSlice(s.reasoning.items)) return error.InvalidUtf8;
         const a = s.arena;
         const args = try a.alloc([]const u8, s.slots.items.len);
-        for (args, s.slots.items) |*arg, slot| arg.* = slot.args.items;
+        // A provider can refuse a request that replays broken arguments.
+        for (args, s.slots.items, s.ready) |*arg, slot, call| arg.* = if (call.invalid == null) slot.args.items else try stringify(a, call.args, .{ .emit_null_optional_fields = false });
         return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.ready }, u, s.served_model, s.system_fingerprint, Replay{
             .profile = s.profile,
             .previous = s.previous,

@@ -177,7 +177,7 @@ Responses 读取 `input_tokens_details.cached_tokens` 和 `input_tokens_details.
 
 编解码器合并相邻的同角色消息。下一条用户消息先按调用顺序列出所有 `tool_result` 块，再追加引导消息。每个结果块带对应的调用 ID 和回执，不含 `is_error`。任何一行都可以没有 blob。没有引用或引用来自其他来源时，重放公开文本和调用。遇到后台结果则在本地报错。
 
-每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和原始工具参数。工具参数不补默认值，也不改写 JSON 数字。blob 还保存两个摘要：一个对应本条 assistant 消息投影中的文本和调用，另一个对应此前发送的全部内容，即系统提示、工具，以及每个内容块及其角色，包括思考、工具结果和图片。每次请求前，编解码器核对这两个摘要。本条消息被编辑过或带有多个引用时，重放公开文本和调用。只有此前的内容改变，或旧 blob 没有这个摘要时，发送原始内容块，但去掉 `thinking` 和 `redacted_thinking`，因为[签名绑定此前的全部内容](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)。服务端拒绝历史前缀时不重试。
+每条已完成的 assistant 消息对应一个 blob，保留[原始内容块及其顺序](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)，包括空思考文本、签名、脱敏数据和原始工具参数。工具参数不补默认值，也不改写 JSON 数字。无效调用以 `bash` 为名重放，输入不是 JSON 对象，或流式参数的嵌套达到 128 层时，改为 `{}`。内容块开头直接给出的输入达到这一深度时，整个响应报错。blob 还保存两个摘要：一个对应本条 assistant 消息投影中的文本和调用，另一个对应此前发送的全部内容，即系统提示、工具，以及每个内容块及其角色，包括思考、工具结果和图片。每次请求前，编解码器核对这两个摘要。本条消息被编辑过或带有多个引用时，重放公开文本和调用。只有此前的内容改变，或旧 blob 没有这个摘要时，发送原始内容块，但去掉 `thinking` 和 `redacted_thinking`，因为[签名绑定此前的全部内容](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)。服务端拒绝历史前缀时不重试。
 
 SSE 事件名若存在，须与 JSON 类型一致。`message_start` 和首个 `message_delta` 之间的块须按连续索引依次开始和结束。只预览文本和参数已确认的 Bash 调用，思考和工具数据也算作已收到部分内容。忽略未知通知。收到至少一个增量事件和 `message_stop` 后，无调用时仅 `end_turn` 和 `stop_sequence` 表示成功，有调用时仅 `tool_use` 表示成功。截断和 `pause_turn` 视为未完成。`refusal` 单独标明拒答，丢弃已收到的文本和调用，按未完成处理。结束原因缺失、未知或矛盾均为协议错误。流内限流、API 错误、超时和过载分别按 429、500、504 和 529 判断是否重试。
 
@@ -217,7 +217,7 @@ WS 续传只发送新消息中的图片。base64 直接写入请求正文。
 |---|---|---|
 | 用户消息边界 | 段龄 ≥ `ws_soft_ttl_s`（默认 `2700 s`）或空闲 ≥ `ws_idle_ttl_s`（默认 `480 s`） | 新 WS，全量重放 |
 | 工具边界 | 段龄 ≥ `min(ws_soft_ttl_s + 480, 3300)`（默认 `3180 s`） | 等当前 Bash 返回，再在发送前切段；绝不打断运行中的工具 |
-| 前缀改变 | 已接受的上下文编辑、换 head，或显式 `/segment` | 清空旧前缀；从选中的 head 重放 |
+| 前缀改变 | 已接受的上下文编辑、换 head、显式 `/segment`，或响应中有[无效调用](2-model.md#from-preview-to-commit) | 清空旧前缀；从选中的 head 重放 |
 | 对端丢失状态 | `websocket_connection_limit_reached` / `previous_response_not_found` | 在共享预算内重连并全量重放；即使 HTTP 400 也按状态丢失处理，而非 WS 不支持 |
 
 <a id="retries-and-io"></a>
@@ -226,7 +226,7 @@ WS 续传只发送新消息中的图片。base64 直接写入请求正文。
 - 在 `auto` 的 WS 升级握手期间，若收到普通 `400/404/426/501` 或连续 3 次瞬态握手失败，则在同一请求预算内回退到 SSE。这些失败包括响应头之前 EOF 和被截断的响应头。显式 `ws` 从不静默切换。
 - WS 升级失败时，只要收到 HTTP 响应头，Hanu 就显示 `http N`，即使读取错误响应体超时。若两次 WS 连接都在收到首个数据帧前断开，且允许重试，`auto` 会改用 SSE 完成本次请求的剩余尝试。Ping 和 Pong 不算数据帧。
 - 对 HTTP POST，普通 `400` 和 `401/403/404/422` 直接失败，不重试也不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
-- 报告 HTTP 和流式请求错误时，附上[限制长度的错误消息](6-invariants.md#61-resource-limits)。HTTP 错误响应体最多读取 `64 KiB`。对于 `401/403/404/422`（包括被拒绝的 WS 升级），最多等待响应体 1 秒。响应体未收完时，只有已收到的内容是一个完整的 JSON 值才使用。等待错误响应体期间取消时，保留已收到的状态码，因此本次尝试不计费。错误消息不影响重试判断。流式错误帧容忍数值型 `code`/`status` 和字符串形式的 `error`。Responses 的 `error` 事件也可以把 `message` 放在最上层。协议错误在摘要中附带经脱敏与限长的阶段名和错误名。Chat 工具调用的编号有空缺时，报告协议错误 `ToolCallIndexGap`；某个调用没有 ID、名称和参数时，报告 `EmptyToolCall`。两种情况都不执行其中任何调用。
+- 报告 HTTP 和流式请求错误时，附上[限制长度的错误消息](6-invariants.md#61-resource-limits)。HTTP 错误响应体最多读取 `64 KiB`。对于 `401/403/404/422`（包括被拒绝的 WS 升级），最多等待响应体 1 秒。响应体未收完时，只有已收到的内容是一个完整的 JSON 值才使用。等待错误响应体期间取消时，保留已收到的状态码，因此本次尝试不计费。错误消息不影响重试判断。流式错误帧容忍数值型 `code`/`status` 和字符串形式的 `error`。Responses 的 `error` 事件也可以把 `message` 放在最上层。协议错误在摘要中附带经脱敏与限长的阶段名和错误名。Chat 工具调用的编号有空缺时，报告协议错误 `ToolCallIndexGap`；某个调用没有 ID、名称和参数时，报告 `EmptyToolCall`。调用 ID 缺失、为空、过长或重复时，结果无法对应到调用，也是协议错误。以上情况都不执行其中任何调用。
 - 连接被拒绝、打开连接超时、DNS 解析失败或 TLS 出错时，显示失败阶段和脱敏后的网关 URL。上下文超限时，提示用 `/rewind` 回到较早的轮次或用 `/branch` 从该轮创建分支，因为 `/compact` 也要发送完整历史。Messages 因 `max_tokens` 停止时，提示调高该模型的 `max_tokens`。
 - SSE 和 WS 共用[超时与计费规则](../guide/headless.md#provider-deadlines-and-billing)。取消立即生效。请求间的 `ws_idle_ttl_s` 不影响正在进行的请求。段龄和空闲时间都计入系统睡眠时间。
 - [Anthropic Messages 的 `ping`](https://platform.claude.com/docs/en/build-with-claude/streaming#ping-events)、[SSE 注释（如 DeepSeek 的 `: keep-alive`）](https://api-docs.deepseek.com/quick_start/rate_limit)和收到的 [WS Ping 帧](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2)都会重置空闲计时，空行和 WS Pong 不会。

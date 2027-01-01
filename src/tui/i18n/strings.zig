@@ -48,6 +48,7 @@ pub const Chat = struct {
     timed_out: []const u8,
     outcome: []const u8,
     no_exit: []const u8,
+    invalid_call: []const u8,
     incomplete_output: []const u8,
     cancelled: []const u8,
     partial: []const u8,
@@ -214,6 +215,7 @@ pub const Chat = struct {
     connect_timeout: []const u8,
     response_timeout: []const u8,
     call_gap: []const u8,
+    invalid_calls: []const u8,
     no_data: []const u8,
     /// From the second timeout of one request on.
     timeouts: []const u8,

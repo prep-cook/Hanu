@@ -18,6 +18,9 @@ pub fn Turn(comptime Runtime: type) type {
         const Files = @import("files.zig").Files(Runtime);
         const Accounting = @import("accounting.zig").Accounting(Runtime);
         const Feedback = @import("feedback.zig").Feedback(Runtime);
+        /// A model that cannot correct its calls would otherwise run up cost forever.
+        const max_refusals = 3;
+
         pub const Batch = struct {
             plan: bg.Plan = .{},
             starts: []const m.task.Start = &.{},
@@ -247,6 +250,11 @@ pub fn Turn(comptime Runtime: type) type {
             for (b.planned, 1..) |call, index| {
                 try r.pollControls();
                 if (r.target != null) break; // never claim an unlaunched call as a joined result
+                if (call.invalid) |text| {
+                    b.launched = index;
+                    try refuse(r, b, call, text);
+                    continue;
+                }
                 const log = try Artifact.create(r, a, b.guard.epoch, call.call_id);
                 var transferred = false;
                 defer if (!transferred) log.file.close(r.io);
@@ -358,7 +366,7 @@ pub fn Turn(comptime Runtime: type) type {
                 .description = call.args.description,
                 .effective_cwd = exec.effectiveCwd(a, b.shell, call.args) catch b.shell.cwd,
                 .cancelled = true,
-                .head_tail_output = m.ToolExec.never_started,
+                .head_tail_output = if (call.invalid) |text| try a.print(m.ToolExec.never_started ++ "\n{s}", .{text}) else m.ToolExec.never_started,
             });
         }
 
@@ -370,6 +378,16 @@ pub fn Turn(comptime Runtime: type) type {
                 if (i >= b.launched) try r.report(.{ .tool_call = call });
                 try r.report(Runtime.Report.tool(tool, tool.head_tail_output));
             }
+        }
+
+        /// Answer a call that cannot run. Its intent only closes the batch.
+        fn refuse(r: *Runtime, b: *Batch, call: m.Call, text: []const u8) !void {
+            try r.report(.{ .tool_call = call });
+            try r.session.markIntent(b.guard, .{ .call_id = call.call_id, .cwd = b.shell.cwd });
+            b.results.appendAssumeCapacity(.{ .call_id = call.call_id, .effective_cwd = b.shell.cwd, .head_tail_output = text });
+            b.shown = b.results.items.len;
+            try r.report(Runtime.Report.tool(b.results.items[b.results.items.len - 1], text));
+            try r.report(.{ .tool_finished = call.call_id });
         }
 
         pub fn prepare(
@@ -519,6 +537,8 @@ pub fn Turn(comptime Runtime: type) type {
             var summary: m.TurnSummary = .{};
             var original = if (m.isBlank(prompt orelse "")) null else prompt;
             var new_outputs: usize = 0;
+            var worked = false; // whether any call was not refused
+            var refusals: u8 = 0; // consecutive responses that have only invalid calls
             var start_mem = std.heap.ArenaAllocator.init(r.gpa);
             defer start_mem.deinit();
             var starts: []const m.task.Start = &.{};
@@ -682,7 +702,7 @@ pub fn Turn(comptime Runtime: type) type {
                                         try nodes.append(a, .{ .model_turn = failure.partial });
                                         // The projection drops these messages. The next one carries the results.
                                         try reportCommit(r, try r.session.commit(g, nodes.items[carried..], Io.Clock.real.now(r.io).toMilliseconds()));
-                                        const dropped_after_tool = summary.total != 0 and failure.why.partial and
+                                        const dropped_after_tool = worked and failure.why.partial and
                                             (failure.why.kind == .drop or failure.why.kind == .closed);
                                         const incomplete_stop: m.StopReason = if (r.retry_expired) .timeout else if (dropped_after_tool) .stream_dropped_after_tool else .@"error";
                                         if (r.active_turn) |*at| at.incomplete_reason = incomplete_stop;
@@ -777,6 +797,16 @@ pub fn Turn(comptime Runtime: type) type {
                                 return Controls.reconcileTo(r, Controls.takeTarget(r).?, &batch);
                             }
                             new_outputs = v.model.tool_calls.len;
+                            var invalid: usize = 0;
+                            for (v.model.tool_calls) |call| invalid += @intFromBool(call.invalid != null);
+                            // The provider's own copy still has the broken call. Replay ours.
+                            if (invalid != 0) r.link.reset();
+                            worked = worked or invalid != new_outputs;
+                            refusals = if (invalid != 0 and invalid == new_outputs) refusals + 1 else 0;
+                            if (refusals == max_refusals) {
+                                r.provider_error = std.fmt.comptimePrint("InvalidToolCalls: {d} consecutive responses had only invalid tool calls", .{max_refusals});
+                                return error.ProviderFailed;
+                            }
                             finishing = new_outputs == 0;
                             if (finishing and r.steered == 0) return finish(r, a, summary, &ended);
                             break;
