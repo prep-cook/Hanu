@@ -625,6 +625,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
                 for (std.meta.tags(Verb)) |v| near = closer(d.arg, @tagName(v), near);
                 for (std.meta.tags(Object)) |o| near = closer(d.arg, @tagName(o), near);
             }
+            if (near == null) try w.writeAll("To send a prompt without a terminal, use -p PROMPT.\n");
         },
         error.UnknownAction => {
             const o = d.topic.object;
@@ -679,7 +680,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         error.UnexpectedArgument => try w.print("error: unexpected argument '{f}'\n", .{output.safe(d.arg)}),
         error.ImageNeedsPrompt => try w.writeAll("error: --image requires -p PROMPT\n"),
         error.MissingPrompt => try w.writeAll("error: no prompt: use -p PROMPT, --json-events or --resume SESSION\n"),
-        error.InvalidSession => try w.print("error: invalid session id '{f}'\n", .{output.safe(d.arg)}),
+        error.InvalidSession => try w.print("error: invalid session id '{f}'; 'hanu session list' shows IDs and names\n", .{output.safe(d.arg)}),
         error.InvalidMcpArguments => try w.writeAll("error: expected one JSON object of at most 64 KiB\n"),
         error.InvalidConfig => if (eq(u8, d.arg, "--max-turns") or eq(u8, d.arg, "--max-cost"))
             try w.print("error: invalid value for '{s}'\n", .{d.arg})

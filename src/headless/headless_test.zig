@@ -1217,13 +1217,16 @@ test "a soft time limit ends retries, not an attempt in progress" {
         timeout_ms: u64 = 300,
         hard: bool = false,
         delay_ms: u32 = 0,
-        idle_ms: u32 = 5000,
+        factor: f64 = 2,
+        idle_ms: u32 = 30_000,
         attempts: u8 = 3,
         retry: bool = true,
         huge: bool = false,
         /// How long the reader blocks the retry report.
         block_ms: u32 = 0,
-        max_ms: i64 = 4000,
+        /// Generous for slow machines, but below the 30 s of a silent request
+        /// and the 60 s of a retry wait that ignores the limit.
+        max_ms: i64 = 15_000,
         requests: usize,
         retries: usize = 0,
         code: u8 = 1,
@@ -1240,10 +1243,11 @@ test "a soft time limit ends retries, not an attempt in progress" {
         }
     };
     for ([_]Case{
-        .{ .name = "retry wait crosses the limit", .steps = &.{ busy, busy }, .delay_ms = 10_000, .requests = 1, .retries = 1, .max_ms = 700, .detail = "http 429: rate limited" },
-        .{ .name = "second wait crosses the limit", .steps = &.{ busy, busy, busy }, .timeout_ms = 1000, .delay_ms = 600, .requests = 2, .retries = 2, .detail = "http 429: rate limited" },
-        .{ .name = "wait after a partial drop crosses the limit", .steps = &.{ .{ .first = text }, busy }, .delay_ms = 10_000, .requests = 1, .retries = 1, .detail = "drop" },
-        .{ .name = "retry report blocks", .steps = &.{ busy, busy }, .timeout_ms = 1000, .delay_ms = 10_000, .block_ms = 600, .requests = 1, .retries = 1, .max_ms = 1400, .detail = "http 429: rate limited" },
+        .{ .name = "retry wait crosses the limit", .steps = &.{ busy, busy }, .timeout_ms = 2000, .delay_ms = 60_000, .requests = 1, .retries = 1, .detail = "http 429: rate limited" },
+        .{ .name = "second wait crosses the limit", .steps = &.{ busy, busy, busy }, .timeout_ms = 3000, .delay_ms = 100, .factor = 600, .requests = 2, .retries = 2, .detail = "http 429: rate limited" },
+        .{ .name = "wait after a partial drop crosses the limit", .steps = &.{ .{ .first = text }, busy }, .timeout_ms = 2000, .delay_ms = 60_000, .requests = 1, .retries = 1, .detail = "drop" },
+        // A wait that ignores the blocked time takes at least timeout_ms + block_ms.
+        .{ .name = "retry report blocks", .steps = &.{ busy, busy }, .timeout_ms = 4000, .delay_ms = 60_000, .block_ms = 3500, .requests = 1, .retries = 1, .max_ms = 7400, .detail = "http 429: rate limited" },
         .{ .name = "commit fails after the limit", .steps = &.{.{ .first = text }}, .timeout_ms = 0, .huge = true, .requests = 1, .reason = "error", .failure = "ContextTooLarge" },
         .{ .name = "not retryable", .steps = &.{.{ .status = "401 Unauthorized", .rest = "bad key" }}, .timeout_ms = 0, .requests = 1, .reason = "error", .detail = "http 401" },
         .{ .name = "retry disabled", .steps = &.{busy}, .timeout_ms = 0, .retry = false, .requests = 1, .reason = "error", .detail = "http 429: rate limited" },
@@ -1256,7 +1260,7 @@ test "a soft time limit ends retries, not an attempt in progress" {
         .{ .name = "slow headers", .steps = &.{.{ .wait_ms = 600, .rest = end }}, .requests = 1, .code = 0, .reason = "done" },
         .{ .name = "streaming", .steps = &.{.{ .first = text, .pause_ms = 600, .rest = end }}, .requests = 1, .code = 0, .reason = "done" },
         .{ .name = "request starts after the limit", .steps = &.{ work, .{ .rest = end } }, .requests = 2, .code = 0 },
-        .{ .name = "hard limit", .steps = &.{busy}, .hard = true, .delay_ms = 600, .requests = 1, .retries = 1, .code = 124 },
+        .{ .name = "hard limit", .steps = &.{busy}, .hard = true, .timeout_ms = 2000, .delay_ms = 2500, .requests = 1, .retries = 1, .code = 124 },
     }) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
         var tmp = t.tmpDir(.{});
@@ -1272,7 +1276,7 @@ test "a soft time limit ends retries, not an attempt in progress" {
         defer rig.deinit();
         const r = &rig.r;
         r.opts.limits = .{ .timeout_ms = case.timeout_ms, .hard = case.hard };
-        r.link.opts.policy = .{ .enabled = case.retry, .max_attempts = case.attempts, .initial_delay_ms = case.delay_ms, .jitter = false };
+        r.link.opts.policy = .{ .enabled = case.retry, .max_attempts = case.attempts, .initial_delay_ms = case.delay_ms, .backoff_factor = case.factor, .jitter = false };
         r.link.opts.idle_timeout_ms = case.idle_ms;
         var handoff = try rt.HandoffRun.init(a, r, "/", null);
         var ctl: Controller = .{ .r = r, .v = &view, .active = true, .eof = true, .handoff = &handoff };

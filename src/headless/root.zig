@@ -107,7 +107,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.
         if (!started.* and launch.forked_from != null) return err;
         if (err == error.WriteFailed or
             (!started.* and launch.resumed and (err == error.SessionRunning or rt.inventory.Issue.from(err) != null))) return err;
-        std.log.warn("{t}", .{err});
+        std.log.warn("session {s}: {t}", .{ opts.session_id, err });
         if (!started.* and launch.json) {
             try writeStartError(launch.out, err);
             return startCode(err);

@@ -518,7 +518,7 @@ test "object usage errors name the problem and the command" {
         .{ .argv = &.{ "hanu", "session", "list", "-c", "nme" }, .err = "error: unknown column 'nme' for 'hanu session list'\nDid you mean 'name'?\nColumns: id name last_activity role model first_message status launch_path head branch git_branch turns complete\nRun 'hanu session list --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "list", "-f", "yaml" }, .err = "error: invalid format 'yaml' for 'hanu session list': use table or json\nRun 'hanu session list --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "export", "sid", "-f", "table" }, .err = "error: invalid format 'table' for 'hanu session export': use json or md\nRun 'hanu session export --help' for usage.\n" },
-        .{ .argv = &.{ "hanu", "session", "rm", "../x" }, .err = "error: invalid session id '../x'\nRun 'hanu session rm --help' for usage.\n" },
+        .{ .argv = &.{ "hanu", "session", "rm", "../x" }, .err = "error: invalid session id '../x'; 'hanu session list' shows IDs and names\nRun 'hanu session rm --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "rm", "a", "b" }, .err = "error: unexpected argument 'b'\nRun 'hanu session rm --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "config", "set", "base_url", "http://x", "--project" }, .err = "error: 'base_url' is a user-only key; .hanu/config.json cannot set it\nRun 'hanu config set --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "config", "set", "--project", "extra_headers", "{}" }, .err = "error: 'extra_headers' is a user-only key; .hanu/config.json cannot set it\nRun 'hanu config set --help' for usage.\n" },
@@ -726,14 +726,14 @@ test "chat usage errors name the argument, suggest a near match and exit 2 on st
     const cases = [_]struct { argv: []const Text, tty: bool = false, err: Text }{
         .{ .argv = &.{ "hanu", "--modle", "x" }, .err = "error: unknown option '--modle'\nDid you mean '--model'?\n" ++ hint },
         .{ .argv = &.{ "hanu", "-p", "x", "--model" }, .err = "error: option '--model' needs a value\n" ++ hint },
-        .{ .argv = &.{ "hanu", "foo" }, .err = "error: unknown command 'foo'\n" ++ hint },
+        .{ .argv = &.{ "hanu", "foo" }, .err = "error: unknown command 'foo'\nTo send a prompt without a terminal, use -p PROMPT.\n" ++ hint },
         .{ .argv = &.{ "hanu", "--xyzzy" }, .err = "error: unknown option '--xyzzy'\n" ++ hint },
         .{ .argv = &.{ "hanu", "-v" }, .err = "error: unknown option '-v'\nDid you mean '-V'?\n" ++ hint },
         .{ .argv = &.{ "hanu", "--theme" }, .tty = true, .err = "error: option '--theme' needs a value\n" ++ hint },
         .{ .argv = &.{ "hanu", "agent" }, .err = "error: no prompt: use -p PROMPT, --json-events or --resume SESSION\nRun 'hanu agent --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "look", "--image", "x" }, .tty = true, .err = "error: --image requires -p PROMPT\n" ++ hint },
         .{ .argv = &.{ "hanu", "-p", "x", "extra" }, .err = "error: unexpected argument 'extra'\n" ++ hint },
-        .{ .argv = &.{ "hanu", "--resume", "a/b" }, .err = "error: invalid session id 'a/b'\n" ++ hint },
+        .{ .argv = &.{ "hanu", "--resume", "a/b" }, .err = "error: invalid session id 'a/b'; 'hanu session list' shows IDs and names\n" ++ hint },
     };
     for (cases) |c| {
         const r = try testStart(a, c.argv, c.tty);
@@ -803,10 +803,10 @@ test "diagnostics escape control bytes in quoted arguments" {
     const a = ar.allocator();
     const hint = "Run 'hanu --help' (or 'hanu <command> --help') for usage.\n";
     try t.expectEqualStrings("error: unknown option '--bad\\x0aforged'\n" ++ hint, (try testStart(a, &.{ "hanu", "--bad\nforged" }, false)).err);
-    try t.expectEqualStrings("error: unknown command '\\x1b[2J\\x7f\\\\'\n" ++ hint, (try testStart(a, &.{ "hanu", "\x1b[2J\x7f\\" }, false)).err);
-    try t.expectEqualStrings("error: unknown command '\\xc2\\x9b修复'\n" ++ hint, (try testStart(a, &.{ "hanu", "\u{9b}修复" }, false)).err);
+    try t.expectEqualStrings("error: unknown command '\\x1b[2J\\x7f\\\\'\nTo send a prompt without a terminal, use -p PROMPT.\n" ++ hint, (try testStart(a, &.{ "hanu", "\x1b[2J\x7f\\" }, false)).err);
+    try t.expectEqualStrings("error: unknown command '\\xc2\\x9b修复'\nTo send a prompt without a terminal, use -p PROMPT.\n" ++ hint, (try testStart(a, &.{ "hanu", "\u{9b}修复" }, false)).err);
     // Bidi and other format characters could reorder or hide the line.
-    try t.expectEqualStrings("error: unknown command '\\u{202e}ab\\u{2066}\\u{200b}'\n" ++ hint, (try testStart(a, &.{ "hanu", "\u{202e}ab\u{2066}\u{200b}" }, false)).err);
+    try t.expectEqualStrings("error: unknown command '\\u{202e}ab\\u{2066}\\u{200b}'\nTo send a prompt without a terminal, use -p PROMPT.\n" ++ hint, (try testStart(a, &.{ "hanu", "\u{202e}ab\u{2066}\u{200b}" }, false)).err);
 }
 
 test "help lists every HANU_* setting and the user-only keys" {

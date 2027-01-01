@@ -435,6 +435,33 @@ test "continue reports the newest session even without a readable journal or met
     for ([_]Text{ "lost-log", "lost-meta" }) |id| try t.expect(std.mem.find(u8, r.stderr, try p.a.print("skipped {s}: damaged", .{id})) != null);
 }
 
+test "a session that cannot be stored names the directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var p = try Project.init(ar.allocator(), tmp.dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "" });
+    try p.env.put("XDG_DATA_HOME", try p.a.print("{s}/file", .{p.env.get("HOME").?}));
+    const root = (try config.sessionRoot(p.a, t.io, tmp.dir, &p.env)).?;
+    try p.failure(&.{ "--session-id", "new", "--json-events" }, 1, "NotDir", try p.a.print("cannot start a session in {s}: NotDir", .{root}));
+}
+
+test "a damaged session names the command that prints the rest" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    const path = try p.a.print("{s}/source/session.jsonl", .{p.sessions});
+    const log = try tmp.dir.readFileAlloc(t.io, path, p.a, .unlimited);
+    log[std.mem.findScalar(u8, log, ':').? + 1] ^= 1;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = log });
+    const r = try p.run(&.{ "--resume", "source", "--json-events" }, 1);
+    try t.expect(std.mem.find(u8, r.stderr, "; 'hanu session export source' prints what is still readable") != null);
+    _ = try p.run(&.{ "session", "export", "source" }, 0);
+}
+
 test "continue and explicit resume explain permission errors" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

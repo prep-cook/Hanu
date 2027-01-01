@@ -56,7 +56,8 @@ class SessionGit(unittest.TestCase):
 
     def test_resume_wrong_project(self):
         self.launch(self.repo, 'one')
-        hint = (f'no session one in this project ({self.root}); sessions are stored per project, '
+        hint = (f'no session one in this project ({self.root}); --resume takes an ID, '
+                "and 'hanu session list' shows IDs and names; sessions are stored per project, "
                 'so resume from the directory the session ran in')
         for flags in [[], ['--json-events']]:
             with self.subTest(flags=flags):
@@ -69,6 +70,14 @@ class SessionGit(unittest.TestCase):
                     self.assertEqual(error['message'], hint)
                 else:
                     self.assertEqual(result.stderr, f'hanu: {hint}\n')
+
+    def test_run_error_names_session(self):
+        stdin = os.open(self.root, os.O_RDONLY)
+        self.addCleanup(os.close, stdin)
+        result = subprocess.run([exe, '--session-id', 'one', '--json-events'], env=self.env, cwd=self.repo,
+                                stdin=stdin, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('warning: session one: IsDir\n', result.stderr)
 
     def test_unborn(self):
         self.repo = self.root / 'fresh'
