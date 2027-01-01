@@ -3738,6 +3738,20 @@ test "Chinese host notices translate facts without touching identifiers or shell
     };
 }
 
+test "a finished task names its exit code in the words Bash cells use" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var result = cancelledResult("bg-1-2-3");
+    result.status = .exited;
+    result.exit_code = 1;
+    for ([_]m.Language{ .@"zh-TW", .@"zh-CN" }) |lang| {
+        const want = try a.print("bg-1-2-3 · {s} 1 · ", .{@import("i18n.zig").of(lang).viewer.exit});
+        try t.expect(mem.startsWith(u8, try @import("notices.zig").resultLabel(a, lang, result), want));
+    }
+}
+
 test "keyed notices and status actions are never clipped or advertised late" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
