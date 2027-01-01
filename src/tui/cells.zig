@@ -201,6 +201,11 @@ pub const Block = struct {
         };
     }
 
+    /// The host refused this call, so no command ran.
+    pub fn invalid(b: *const Block) bool {
+        return b.state == .failed and b.code == null and b.cmd.len == 0 and mem.startsWith(u8, b.doc.text.items, m.ToolExec.invalid_call);
+    }
+
     pub fn finished(b: *const Block) bool {
         return switch (b.state) {
             .queued, .not_started, .running => false,

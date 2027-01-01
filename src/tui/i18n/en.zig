@@ -18,6 +18,7 @@ pub const strings: Strings = .{
         .timed_out = "timed out after N",
         .outcome = "outcome unknown",
         .no_exit = "no exit code",
+        .invalid_call = "invalid tool call; not run",
         .incomplete_output = "output incomplete",
         .cancelled = "cancelled after N",
         .partial = "partial output",

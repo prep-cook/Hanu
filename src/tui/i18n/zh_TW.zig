@@ -18,6 +18,7 @@ pub const strings: Strings = .{
         .timed_out = "N 後逾時",
         .outcome = "結果不明",
         .no_exit = "無結束碼",
+        .invalid_call = "無效的工具呼叫，未執行",
         .incomplete_output = "輸出不完整",
         .cancelled = "N 後取消",
         .partial = "部分輸出",

@@ -48,6 +48,7 @@ pub const Chat = struct {
     timed_out: []const u8,
     outcome: []const u8,
     no_exit: []const u8,
+    invalid_call: []const u8,
     incomplete_output: []const u8,
     cancelled: []const u8,
     partial: []const u8,

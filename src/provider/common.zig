@@ -402,7 +402,7 @@ pub fn callFromValue(a: A, call_id: ?[]const u8, name: ?[]const u8, parsed: anye
         else => try a.print("the arguments are not valid JSON ({t})", .{err}),
     };
     const received = if (sent.len == 0) "" else try a.print(" Received {d} bytes: {s}", .{ sent.len, try quote(a, sent) });
-    call.invalid = try a.print("InvalidToolCall: {s}. No command ran.{s}", .{ reason, received });
+    call.invalid = try a.print(m.ToolExec.invalid_call ++ "{s}. No command ran.{s}", .{ reason, received });
     return call;
 }
 

@@ -151,7 +151,7 @@ pub fn Bash(comptime C: type) type {
             }
             run[0].group = .{ .role = .head, .start = start, .len = run.len, .calls = calls, .failed = failed, .dot = dot, .open = open or running };
             run[run.len - 1].group.last = true;
-            if (open or running) run[0].group.hint = start + run.len - 1;
+            if ((open or running) and !run[run.len - 1].invalid()) run[0].group.hint = start + run.len - 1;
         }
 
         /// Show the calls of each group the reader opened, for fullscreen chat only.
@@ -214,7 +214,7 @@ pub fn Bash(comptime C: type) type {
             const issue: ?[]const u8 = switch (b.state) {
                 .timed_out => try substitute(c.a, words.timed_out, try c.a.print("{d}s", .{b.timeout})),
                 .unknown => words.outcome,
-                .failed => if (b.code) |code| try c.a.print("{s} {d}", .{ i18n.of(c.lang).viewer.exit, code }) else words.no_exit,
+                .failed => if (b.code) |code| try c.a.print("{s} {d}", .{ i18n.of(c.lang).viewer.exit, code }) else if (b.invalid()) words.invalid_call else words.no_exit,
                 else => null,
             };
             const label: ?[]const u8 = if (b.log_incomplete)
@@ -261,6 +261,7 @@ pub fn Bash(comptime C: type) type {
             if (p.fold) |*fold| fold.hint = .{ .group = groupHead(b, c) };
             const label = p.label orelse return p;
             if (b.failure()) p.label.?.hint = .logs;
+            if (b.invalid()) return p;
             const room = b.width -| C.body_x -| theme.width(kit.glyph.sep) -| theme.width(label.text);
             if (room < 8) return p;
             p.step = .{ .text = try stepName(b, c, room), .style = .{ .fg = c.pal.subtle } };

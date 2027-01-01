@@ -694,6 +694,41 @@ test "sealed cards and both partial captions survive live rollback and replay" {
     }
 }
 
+test "an invalid call shows its label instead of an empty command, live, open and restored" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const text = m.ToolExec.invalid_call ++ "\"command\" is missing. No command ran.";
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][]const u8{ "invalid tool call; not run", "無效的工具呼叫，未執行", "无效的工具调用，未执行" }) |lang, label| {
+        for ([_]bool{ false, true }) |restored| {
+            var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+            for ([_][]const u8{ "true", "" }, [_][]const u8{ "x", "y" }) |cmd, id| {
+                var tool: m.ToolExec = .{ .call_id = id, .command = cmd, .effective_cwd = "/", .head_tail_output = text };
+                if (cmd.len != 0) tool.exit_code = 0;
+                try projection.update(&view, .{ .tool_call = .{ .call_id = id, .args = .{ .command = cmd } } });
+                if (restored) {
+                    tool.head_tail_output = try m.feedback.formatForModel(a, .{}, tool, null, .{});
+                    try projection.restoreNode(&view, a, .{ .tool_exec = tool });
+                } else try projection.update(&view, rt.Report.tool(tool, text));
+            }
+            const line = try a.print("  ⎿  {s} (Ctrl+P", .{label});
+            for ([_]bool{ true, false }) |working| {
+                if (working) view.status = .working else view.status = .idle;
+                const w = try testWindow(a, 80, 6);
+                try transcript.paint(&view, &view.ui.chat, a, w, 0);
+                try t.expect(mem.startsWith(u8, try rowText(a, w, 1), line));
+                try t.expectEqualStrings("     " ++ text, try rowText(a, w, 2));
+            }
+            const w = try testWindow(a, 80, 8);
+            try transcript.previewInto(&view, &view.ui.transcript, a, w);
+            var row: u16 = 0;
+            while (!mem.eql(u8, "● Bash()", try rowText(a, w, row))) row += 1;
+            try t.expectEqualStrings(try a.print("  ⎿  {s}", .{label}), try rowText(a, w, row + 1));
+        }
+    }
+}
+
 test "a call cancelled before it started reads the same live and restored" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

@@ -694,6 +694,9 @@ pub const ToolExec = struct {
     /// The host appends this line to the output of a call it cancelled while running.
     pub const stopped = "[cancelled; it may have had side effects]";
 
+    /// The output of an invalid call starts with this. Its command is empty.
+    pub const invalid_call = "InvalidToolCall: ";
+
     /// A command that printed the same text has observed bytes.
     pub fn neverStarted(tool: ToolExec) bool {
         return tool.cancelled and tool.total_bytes == 0 and std.mem.startsWith(u8, tool.head_tail_output, never_started);
