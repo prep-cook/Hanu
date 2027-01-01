@@ -2,6 +2,8 @@
 
 `hanu -p 'PROMPT'` runs one turn: the final answer goes to stdout, diagnostics to stderr, and stdin is not read. Add `-c` or `--resume SID` to continue a session.
 
+Hanu exits `2` without a request when the prompt is blank, starts with a command of the terminal interface such as `/usage` or `/model gpt-6`, or is a single unknown word such as `/claer`. To send such text, put a word before it. Text such as `/etc/hosts is wrong` is sent as it is.
+
 ## Images
 
 `hanu -p 'What is wrong here?' --image shot.png` sends a PNG or JPEG file with the prompt. Repeat `--image` to send more. Hanu reads the type from the first bytes, not the file name, and sends the file unchanged.

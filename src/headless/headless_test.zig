@@ -112,19 +112,16 @@ test "Git probe is not scheduled until start has flushed" {
     try t.expectEqual(1, Trap.scheduled); // only the driver, not the probe
 }
 
-test "headless slash grammar leaves unknown text literal and refuses TUI controls" {
+test "headless slash grammar leaves unknown text and terminal commands literal" {
     try std.testing.expect((try rt.control("/retry off")).?.retry.? == false);
     try std.testing.expect((try rt.control("/cancel")).? == .cancel);
+    try std.testing.expect((try rt.control("/clear\x0c")).? == .clear);
     try std.testing.expect((try rt.control("next")) == null);
-    for ([_][]const u8{ "/context", "/theme moon", "/copy bash", "/pager id", "/logs", "/help", "/image file", "/rewind" }) |s|
-        try std.testing.expectError(error.TuiOnly, rt.control(s));
-    try std.testing.expect((try rt.control("/contextual")) == null);
+    try std.testing.expectError(error.TuiOnly, rt.control("/rewind"));
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     inline for (.{ "/model", "/effort", "/fb", "/feedback" }) |verb| {
-        try std.testing.expectError(error.TuiOnly, rt.control(verb));
-        try std.testing.expectError(error.TuiOnly, rt.control(verb ++ " high"));
-        try std.testing.expect((try rt.control(verb ++ "s")) == null);
+        try std.testing.expect((try rt.control(verb)) == null);
         try std.testing.expectError(error.InvalidControl, input.command(ar.allocator(), "{\"control\":\"" ++ verb ++ "\"}"));
         const literal = try input.command(ar.allocator(), "{\"user\":\"" ++ verb ++ "\"}");
         try std.testing.expectEqualStrings(verb, literal.steer);

@@ -51,14 +51,14 @@ def headless_refusals(lab, sd):
         p = subprocess.run([exe, '--resume', sd.name, '-p', command], cwd=project,
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert len(lab.wires) == count, f'{command} reached the model'
-        assert p.returncode == 1 and b'TuiOnly' in p.stderr and not p.stdout, p
+        assert p.returncode == 2 and b'works only in the terminal interface' in p.stderr and not p.stdout, p
         assert (sd / 'meta.json').read_bytes() == before
     sessions = pathlib.Path('/tmp/data/hanu/sessions')
     dirs = set(sessions.glob('*/*'))
     env = {k: v for k, v in os.environ.items() if k != 'HANU_API_KEY'}
     p = subprocess.run([exe, 'advisor', '-p', '/context'], cwd=project, env=env,
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-    assert p.returncode == 1 and b'TuiOnly' in p.stderr and not p.stdout, p
+    assert p.returncode == 2 and b'works only in the terminal interface' in p.stderr and not p.stdout, p
     assert set(sessions.glob('*/*')) == dirs and len(lab.wires) == count
 
 

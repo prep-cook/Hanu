@@ -11,6 +11,7 @@ pub const theme = @import("theme.zig");
 pub const ModelChoice = @import("model_choice.zig");
 pub const Config = @import("panel/config.zig");
 pub const Setup = @import("setup.zig");
+pub const slash = @import("slash.zig");
 const View = @import("view.zig");
 const overlays = @import("panel/overlays.zig");
 const Hit = @import("hit.zig");
@@ -700,7 +701,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                     } else if (!try Commands.mistyped(s, text)) {
                         var arena = std.heap.ArenaAllocator.init(s.a);
                         defer arena.deinit();
-                        try Commands.submit(s, try @import("slash.zig").canonical(arena.allocator(), text));
+                        try Commands.submit(s, try slash.canonical(arena.allocator(), text));
                     }
                 },
                 .recall => try Worker.recall(s),

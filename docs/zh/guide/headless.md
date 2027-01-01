@@ -2,6 +2,8 @@
 
 `hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。加 `-c` 或 `--resume SID` 可接续会话。
 
+提示为空白、以 `/usage` 或 `/model gpt-6` 这类终端界面命令开头，或只有一个 `/claer` 这样的未知命令时，Hanu 不发送请求，以退出码 `2` 退出。要发送这类文本，请在前面加一个词。`/etc/hosts is wrong` 这类文本照常发送。
+
 ## 图片
 
 `hanu -p '这里有什么问题？' --image shot.png` 随提示发送一个 PNG 或 JPEG 文件。重复 `--image` 可发送多个。Hanu 根据文件开头的字节判断类型，不看文件名，并原样发送文件。
