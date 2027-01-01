@@ -50,6 +50,8 @@
 | `hanu session rm SID`、`hanu session prune --older 30d` | 删除；运行中的会话保留 |
 | `hanu usage --agents [SID]` | worker 用量，单位为微美元 |
 
+列表也包含 worker 在本目录启动的会话。`hanu usage --agents SID` 会列出会话 `SID` 启动的非交互 worker 的会话 ID。
+
 会话存放在 `${XDG_DATA_HOME:-~/.local/share}/hanu/sessions/`。
 
 JSON 导出还按轮次列出 `changed_files`：命令运行期间工作树净变更的路径和行数（[格式](../design/5.1-config.md#sessions)）。判断依据是文件时间，因此并不精确（[限制](../design/4-runtime.md)）。其他程序在命令运行期间所做的变更也会列出。命令结束后又被其他程序修改的文件不会列出。

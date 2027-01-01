@@ -414,7 +414,7 @@ def unavailable():
             assert 'TaskUnavailable' in outputs(lab.wires[-1][1])[0]['output']
             lab.cli(role, '-p', '/bg', '--json-events', code=1)
         with Terminal('invalid', ['advisor', '/branch']) as term:
-            term.until(0, [b'Invalid control'])
+            term.until(0, [b'Usage: /branch NAME'])
             assert len(lab.wires) == 4
         with Terminal('agent', ['agent', '/bg invalid']) as term:
             assert len(lab.wires) == 4
