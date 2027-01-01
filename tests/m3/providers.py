@@ -222,12 +222,8 @@ else
     [[ ! -v HANU_WORKER_KEY && ! -v HANU_API_KEY_ENV ]]
     hanu agent -p child > $1.out 2>&1 || status=$?
     [[ $status == 77 ]]
-    if [[ $1 == absent || $1 == unset ]]; then
-        grep -q 'no gateway request sent' $1.out
-        if grep -q 'worker keys are for the flat gateway only' $1.out; then exit 1; fi
-    else
-        grep -q 'worker keys are for the flat gateway only' $1.out
-    fi
+    grep -q 'no gateway request sent' $1.out
+    grep -q 'worker keys are for the flat gateway only' $1.out
 fi
 touch $1.ok
 ''')

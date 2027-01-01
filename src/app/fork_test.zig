@@ -487,6 +487,17 @@ test "missing credential identifies the provider, variable and gateway setup" {
     for ([_]Text{ "Responses", "HANU_API_KEY", "run hanu setup" }) |part| try t.expect(std.mem.find(u8, first.stderr, part) != null);
     try p.env.put("HANU_API_KEY_ENV", "TEST_KEY");
     try p.failure(&fork, 77, "MissingCredential", "export TEST_KEY");
+
+    // A worker never receives the main key, so exporting its variable cannot help.
+    try p.env.put("HANU_AGENT_RUN", "run");
+    const worker = try p.run(&.{ "-p", "hello" }, 77);
+    try t.expectEqualStrings("SKIP: Responses: no gateway request sent; set worker_api_key_env to the variable that holds the worker key and restart Hanu\n", worker.stderr);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"model":"gw/m","providers":{"gw":{"base_url":"http://127.0.0.1:9/v1","api_key_env":"GW_KEY"}}}
+    });
+    const named = try p.run(&.{ "-p", "hello" }, 77);
+    try t.expect(std.mem.endsWith(u8, named.stderr, "GW_KEY is unset or empty; worker keys are for the flat gateway only\n"));
 }
 
 test "model show names the model the gateway answered 404 for; JSON keeps its error" {
