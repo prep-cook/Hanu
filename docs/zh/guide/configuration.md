@@ -2,6 +2,8 @@
 
 优先级为 **命令行参数 > `HANU_*` 环境变量 > `.hanu/config.json` > 用户配置 > 默认值**。用户配置是 `~/.config/hanu/config.json`（`XDG_CONFIG_HOME` 设为绝对路径时为 `$XDG_CONFIG_HOME/hanu/config.json`）。常用变量包括 `HANU_REASONING_EFFORT`、`HANU_CONTEXT_WINDOW` 和 `HANU_CONTEXT_BUDGET`。`hanu config show` 列出每项的生效值和来源。如果[其他用户可以修改你的用户配置](../design/5.1-config.md)，Hanu 不会启动，并提示修复方法。
 
+`reasoning_effort` 只对设置它时生效的模型有效。写在用户配置中时，对应用户配置的 `model`。如果项目、环境变量或 `--model` 选择了其他模型，Hanu 使用该模型在 `models.json` 中的 `default_effort`；未设置时为 `medium`（Chat Completions 为 `high`）。如果模型列出的强度不含该级别，也没有默认值，必须明确指定，否则 Hanu 报告 `EffortRequired` 并退出。要在单次运行中同时指定两者，请一起传入 `--model` 和 `--effort`。
+
 ## 设置向导与 /config
 
 `hanu setup` 依次询问外观、服务商、密钥和模型，然后写入用户文件。没有用户配置和已保存密钥时，首次直接运行 `hanu` 也进入向导；URL 及其密钥已由变量或参数提供时除外。

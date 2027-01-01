@@ -2,6 +2,8 @@
 
 Precedence is **command-line flags > `HANU_*` variables > `.hanu/config.json` > user config > defaults**. The user config is `~/.config/hanu/config.json` (`$XDG_CONFIG_HOME/hanu/config.json` if that is set to an absolute path). `HANU_REASONING_EFFORT`, `HANU_CONTEXT_WINDOW` and `HANU_CONTEXT_BUDGET` are among the variables; `hanu config show` prints each effective value and where it comes from. Hanu does not start if [another user could change your user config](../design/5.1-config.md); the message gives the repair.
 
+`reasoning_effort` applies only to the model that was in effect where you set it. In the user config, that is the user config's `model`. If a project, a variable or `--model` then selects another model, Hanu uses that model's `default_effort` from `models.json`, or else `medium` (`high` for Chat Completions). If the model lists its efforts without that level and has no default, set one explicitly; otherwise Hanu stops with `EffortRequired`. To set both for one run, pass `--model` and `--effort` together.
+
 ## Setup and /config
 
 `hanu setup` asks for the look, provider, key and model, then saves them to your user files. The first plain `hanu` with no user config and no saved key starts the same way, unless the URL and its key already come from variables or flags.

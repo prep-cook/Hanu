@@ -14,14 +14,15 @@
 
 ## JSON 事件
 
-`--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}` 或 `{"control":"/retry off"}`。
+`--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}`、`{"control":"/retry off"}` 或 `{"feedback":{"rating":"up"}}`。
 
 - 可用的控制命令是 `/retry`、`/bg`、`/branch`、`/rewind ID`、`/clear`、`/segment`、`/cancel` 和 `/ack-effects`，它们不产生 `result`。
+- `feedback` 评价会话或最近一个任务：`rating` 为 `up`、`down` 或 `note`，`note` 字段填写说明。它不启动轮次，结果以 `feedback_ack` 返回。见[全部字段](../design/5.3-herdr.md#json-input)。
 - 事件流以一条 schema 2 的 `start` 记录开头（启动失败时为 `start_error`），每轮输出一条带 `stop_reason` 的 `result`。
 - 读到 EOF 后，完成当前轮和队列中的输入再退出。
 - 终端 stdin 被忽略，因此 `-p PROMPT --json-events` 运行一轮后退出。
 
-事件格式见[终端协议与 headless 事件](../design/5.3-herdr.md)。
+全部事件及其字段见[事件表](../design/5.3-herdr.md#events)。
 
 ## 上限
 

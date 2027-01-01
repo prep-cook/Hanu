@@ -1256,7 +1256,7 @@ test "a soft time limit ends retries, not an attempt in progress" {
         .{ .name = "slow headers", .steps = &.{.{ .wait_ms = 600, .rest = end }}, .requests = 1, .code = 0, .reason = "done" },
         .{ .name = "streaming", .steps = &.{.{ .first = text, .pause_ms = 600, .rest = end }}, .requests = 1, .code = 0, .reason = "done" },
         .{ .name = "request starts after the limit", .steps = &.{ work, .{ .rest = end } }, .requests = 2, .code = 0 },
-        .{ .name = "hard limit", .steps = &.{busy}, .hard = true, .delay_ms = 600, .requests = 1, .retries = 1, .code = 124 },
+        .{ .name = "hard limit", .steps = &.{busy}, .hard = true, .timeout_ms = 2000, .delay_ms = 2500, .max_ms = 7000, .requests = 1, .retries = 1, .code = 124 },
     }) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
         var tmp = t.tmpDir(.{});
