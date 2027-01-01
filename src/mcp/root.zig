@@ -30,6 +30,8 @@ pub const Diagnostic = struct {
     method: Text = "server/discover",
     code: ?i64 = null,
     effects_unknown: bool = false,
+    /// How the server ended, if it did so before the handshake.
+    term: ?std.process.Child.Term = null,
 };
 
 /// Share one command across sequential server contacts to share the time and
@@ -50,7 +52,7 @@ pub const Command = struct {
     /// All returned data lives in arena.
     pub fn list(cmd: *Command, arena: std.mem.Allocator, opts: Options) !List {
         var client = try rpc.Client.connect(cmd, arena, opts, 30_000);
-        defer client.conn.close();
+        defer _ = client.conn.close();
         return client.list();
     }
 
@@ -61,7 +63,7 @@ pub const Command = struct {
         if (!rpc.validName(name)) return error.InvalidToolName;
         const args = try rpc.arguments(arena, arguments);
         var client = try rpc.Client.connect(cmd, arena, opts, 60_000);
-        defer client.conn.close();
+        defer _ = client.conn.close();
         return client.call(name, args);
     }
 };

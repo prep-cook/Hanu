@@ -443,6 +443,7 @@ fn options(cx: Context, server: config.mcp.Server) !?mcp.Options {
 fn failure(w: *Writer, name: Text, diag: mcp.Diagnostic, err: anyerror) !void {
     try w.print("error: {s}: {s}: {t}", .{ name, diag.method, err });
     if (diag.code) |code| try w.print(" ({d})", .{code});
+    if (diag.term) |term| try w.print("; the server {f}", .{term});
     if (diag.effects_unknown) try w.writeAll("; effects unknown, check before retrying");
     try w.writeByte('\n');
 }

@@ -522,3 +522,20 @@ fn refuseModel(listener: *std.Io.net.Server, status: std.http.Status) !void {
     try t.expectEqualStrings("/v1/models/nope", request.head.target);
     try request.respond("{}", .{ .status = status, .keep_alive = false });
 }
+
+test "mcp ls reports how a server ended before the handshake, never what it printed" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    try tmp.dir.createDirPath(t.io, ".config/hanu");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/config.json", .data =
+        \\{"mcp_servers":{"db":{"transport":"stdio","command":"/bin/sh","args":["-c","echo private >&2; exit 7"]}}}
+    });
+    const r = try p.run(&.{ "mcp", "ls" }, 1);
+    // The write of the first request can also fail, so the error name varies.
+    try t.expect(std.mem.startsWith(u8, r.stderr, "error: db: server/discover: "));
+    try t.expect(std.mem.endsWith(u8, r.stderr, "; the server exited with code 7\n"));
+    try t.expect(std.mem.find(u8, r.stderr, "private") == null);
+}

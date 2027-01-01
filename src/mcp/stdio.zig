@@ -142,7 +142,7 @@ pub const Connection = struct {
             .buffers = buffers,
             .child = try spawn(opts, &exec_status),
         };
-        errdefer conn.shutdown();
+        errdefer _ = conn.shutdown();
         if (exec_status) |fd| {
             defer closeFd(fd);
             if (!try conn.ready(fd, posix.POLL.IN, deadline)) return error.Timeout;
@@ -152,12 +152,13 @@ pub const Connection = struct {
         return conn;
     }
 
-    pub fn close(self: *Connection) void {
+    /// How the server ended, or null if Hanu had to stop it.
+    pub fn close(self: *Connection) ?std.process.Child.Term {
         std.heap.page_allocator.destroy(self.buffers);
-        self.shutdown();
+        return self.shutdown();
     }
 
-    fn shutdown(self: *Connection) void {
+    fn shutdown(self: *Connection) ?std.process.Child.Term {
         const io = self.cmd.io;
         const prev = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prev);
@@ -165,16 +166,18 @@ pub const Connection = struct {
         self.child.stdin = null;
         const pid = self.child.id.?;
         // Test servers log their exit. Give them time on a busy host.
-        var exited = self.exitedWithin(if (@import("builtin").is_test) 1000 else 250) catch return;
+        var exited = self.exitedWithin(if (@import("builtin").is_test) 1000 else 250) catch return null;
+        const own = exited;
         if (!exited) {
             posix.kill(-pid, .TERM) catch {};
-            exited = self.exitedWithin(500) catch return;
+            exited = self.exitedWithin(500) catch return null;
         }
         // The unreaped leader pins the PGID even if only descendants are running.
         posix.kill(-pid, .KILL) catch {};
         // Shutdown can race setsid before exec on Linux.
         if (!exited) posix.kill(pid, .KILL) catch {};
-        _ = self.child.wait(io) catch {};
+        const term = self.child.wait(io) catch return null;
+        return if (own) term else null;
     }
 
     fn exitedWithin(self: *Connection, grace_ms: i64) error{NotChild}!bool {

@@ -139,8 +139,12 @@ pub const Client = struct {
             .info = .{ .version = opts.version },
             .conn = try Connection.open(cmd, opts, duration_ms),
         };
-        errdefer client.conn.close();
-        client.revision = try client.negotiate();
+        client.revision = client.negotiate() catch |err| {
+            const term = client.conn.close();
+            // After any other failure the server may end only because Hanu closed stdin.
+            if (err == error.EndOfStream or err == error.BrokenPipe) cmd.diagnostic.term = term;
+            return err;
+        };
         return client;
     }
 
