@@ -77,8 +77,8 @@ def idle():
             assert lines[-4].strip() == 'Switching models re-reads the context once.', lines
             lines = press(t, b'\x1b[5~', '❯ fixture')
             assert not lines[-4], lines
-            press(t, END, 'Restart Hanu to use this model')
-            press(t, b'\rs', '❯ z-chat')
+            lines = press(t, END, 'Conversation preserved; restart required')
+            assert any('❯ z-chat' in line for line in lines) and 'Enter save default' in lines[-1], lines
             press(t, HOME + DOWN, 'Choose an effort')
             press(t, b']', '[high]')
             press(t, DOWN, '❯ second')
@@ -274,6 +274,10 @@ def invalid_launch():
             assert json.loads(USER.read_bytes()) == dict(user, model='only-high', reasoning_effort='high')
         failed = subprocess.run([exe, 'status', '--effort', 'low'], cwd=project, capture_output=True, timeout=10)
         assert failed.returncode != 0 and b'UnsupportedEffort' in failed.stderr, failed
+        with Terminal('launch-levels') as t:
+            line = next(line for line in press(t, b'/effort\r', EFFORT) if '[high]' in line)
+            assert 'low' not in line and 'max' not in line, line
+            press(t, b'q', 'Message Hanu')
     print('PASS saved and applied despite invalid launch override')
 
 
@@ -282,7 +286,7 @@ def relaunch():
         user = prepare()
         target = lab.cli('-n', 'destination', '-p', 'original', '--json-events')[0]['start']['session_id']
         with Terminal('relaunch', ['--model', 'fixture', '--effort', 'high']) as t:
-            lines = pick(t, DOWN * 2 + b'\r', 'Saved; applied; CLI flag takes precedence on next launch')
+            lines = pick(t, DOWN * 2 + b'[\r', 'Saved; applied; CLI flag takes precedence on next launch')
             assert 'second · low' in lines[-1] and json.loads(USER.read_bytes()) == dict(user, model='second')
             press(t, b'/resume\r', 'Resume session')
             press(t, b'dest', '❯ destination')

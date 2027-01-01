@@ -91,7 +91,7 @@ In the reader, press `/` to search and `n` or `N` for the next or previous match
 | `/model [PROVIDER/]ID` | Use a model that is not listed |
 | `/effort` | Change reasoning effort only. `Enter` saves only while you use your default model; `s` this session only |
 
-A choice applies from the next turn. Choosing a model on another provider restarts Hanu into the same session. If project config overrides your new default, the running session does not change. To add a provider, see [Providers](configuration.md#providers).
+A choice applies from the next turn. Choosing a model on another provider or with another `api` or connection setting restarts Hanu into the same session. A conversation with background results cannot move to Chat Completions or Messages. If project config overrides your new default, the running session does not change. To add a provider, see [Providers](configuration.md#providers).
 
 ## Sessions
 

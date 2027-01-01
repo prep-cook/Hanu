@@ -91,7 +91,7 @@ set -g allow-passthrough on
 | `/model [PROVIDER/]ID` | 使用列表中没有的模型 |
 | `/effort` | 只调整推理强度。仅当正在使用默认模型时，`Enter` 才会保存；`s` 仅用于当前会话 |
 
-选择从下一轮起生效。选用另一个服务商的模型时，Hanu 重启并回到同一会话。如果项目配置覆盖了新默认值，当前会话不变。添加服务商见[服务商](configuration.md#服务商)。
+选择从下一轮起生效。选用另一个服务商的模型，或 `api`、连接设置不同的模型时，Hanu 重启并回到同一会话。含有后台结果的对话不能切换到 Chat Completions 或 Messages。如果项目配置覆盖了新默认值，当前会话不变。添加服务商见[服务商](configuration.md#服务商)。
 
 ## 会话
 

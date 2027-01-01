@@ -264,7 +264,7 @@ pub const Settings = struct {
     }
 
     /// Replace the whole flat connection. Never overlay its headers onto a named gateway.
-    fn selectProvider(s: *Settings) !void {
+    pub fn selectProvider(s: *Settings) !void {
         const name = s.providerName() orelse return;
         if (!local.validId(s.wireModel())) return error.InvalidConfig;
         if (s.sources[comptime keyIndex("base_url")] == .flag) return error.ProviderBaseConflict;

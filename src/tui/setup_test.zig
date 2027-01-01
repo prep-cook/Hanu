@@ -265,6 +265,30 @@ test "typing a filter selects its first match" {
     try t.expectEqualStrings("atlas-2", f.model);
 }
 
+test "a filter without a match saves the typed ID from one selected row" {
+    var f: Fake = undefined;
+    try f.init(.anthropic);
+    defer f.deinit();
+    for (0..3) |_| try f.send("\r");
+    try f.send("\x1b[B");
+    try f.send("my-model");
+    try f.see("❯ Use my-model");
+    try f.see("my-model · No matching model");
+    try f.see("before my-model");
+    for ([_]u16{ 3, 5, 9 }) |rows| try t.expect(std.mem.find(u8, try f.screenAt(20, rows), "❯ Use my-model") != null);
+    // One row: the arrows stay on it.
+    try f.send("\x1b[B");
+    // The checks of the save apply. Its refusal leaves the row.
+    f.saving = .{ .why = .bad_model };
+    try f.send("\r");
+    try t.expect(f.s.outcome == null and f.saves == 1);
+    try f.see("❯ Use my-model");
+    f.saving = null;
+    try f.send("\r");
+    try t.expect(f.saves == 2);
+    try t.expectEqualStrings("my-model", f.model);
+}
+
 test "the selected row and the field with the cursor stay in the smallest windows" {
     var f: Fake = undefined;
     try f.init(.compatible);

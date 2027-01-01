@@ -93,6 +93,7 @@ pub const Options = struct {
     context_budget: u64 = 0,
     session_id: []const u8,
     reasoning_effort: []const u8 = "medium",
+    levels: std.EnumSet(m.Effort) = .full,
     store: bool = false,
     skills: []const []const u8 = &.{},
     data_root: ?[]const u8 = null,
@@ -293,7 +294,6 @@ gpa: A,
 base: *const std.process.Environ.Map,
 opts: Options,
 selected_id: [m.model_id_limit]u8 = undefined,
-levels: std.EnumSet(m.Effort) = .full,
 root_cwd: []const u8,
 project: ?m.prompt.ProjectInstructions,
 prompt: []const u8,
@@ -667,12 +667,19 @@ pub fn checkSelection(r: *Runtime) !void {
         r.target != null or r.steered != 0 or r.mail().commands or r.canAutoWake()) return error.Busy;
 }
 
+/// Whether the next request would replay a background result. Only Responses can.
+pub fn replaysBackground(r: *Runtime, gpa: A) !bool {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    return (try r.session.snapshot(ar.allocator())).background.len != 0;
+}
+
 /// The returned ID borrows runtime storage until the next install.
 pub fn selection(r: *const Runtime) Selection {
     return .{
         .model = r.opts.model,
         .effort = std.meta.stringToEnum(m.Effort, r.opts.reasoning_effort).?,
-        .levels = r.levels,
+        .levels = r.opts.levels,
         .price = r.opts.price,
         .context_window = r.opts.context_window,
         .context_budget = r.opts.context_budget,
@@ -690,7 +697,10 @@ pub const PreparedSelection = struct {
 /// view lock. Follow a successful prepare with installPrepared and finishSelection.
 pub fn prepareSelection(r: *const Runtime, choice: Selection) !PreparedSelection {
     var prepared: PreparedSelection = .{ .choice = choice, .arena = .init(r.gpa) };
-    if (std.mem.eql(u8, r.opts.model, choice.model)) return prepared;
+    var same = choice;
+    same.model = r.opts.model;
+    same.effort = r.selection().effort;
+    if (std.mem.eql(u8, r.opts.model, choice.model) and std.meta.eql(same, r.selection())) return prepared;
     if (choice.model.len == 0 or choice.model.len > r.selected_id.len) return error.InvalidModel;
     if (r.opts.provider_name) |name| {
         if (choice.model.len <= name.len + 1 or !std.mem.startsWith(u8, choice.model, name) or choice.model[name.len] != '/') return error.InvalidModel;
@@ -712,7 +722,7 @@ pub fn installPrepared(r: *Runtime, prepared: *const PreparedSelection) void {
     const id = r.selected_id[0..choice.model.len];
     @memcpy(id, choice.model);
     r.opts.model = id;
-    r.levels = choice.levels;
+    r.opts.levels = choice.levels;
     r.opts.price = choice.price;
     r.opts.context_window = choice.context_window;
     r.opts.context_budget = choice.context_budget;

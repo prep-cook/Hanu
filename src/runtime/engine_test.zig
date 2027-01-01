@@ -1619,6 +1619,7 @@ test "failed settlement retains joined receipt; spawn_failed publishes and slot 
     try t.expectEqualDeep(sampled, (try r.session.tree().get(r.session.meta.head)).kind.background_result.finish);
     try t.expect(r.slots.get(0) == null and r.session.meta.pending_bg.len == 0);
     try env.put("PATH", t.environ.getPosix("PATH").?);
+    try t.expect(try r.replaysBackground(t.allocator));
     try testWatches(&r, &.{"exit 0"});
     slot = r.slots.get(0).?;
     try t.expect(slot.token.generation > token.generation);
@@ -3884,7 +3885,9 @@ test "idle install keeps Agent prompt, charges and healthy WS prefix through A B
     const seq = r.link.segment_seq;
     try t.expectEqualStrings("old", r.link.previous.?);
     try r.checkSelection();
-    try r.install(.{ .model = opts.model, .effort = .high });
+    var high = r.selection();
+    high.effort = .high;
+    try r.install(high);
     try t.expectEqualDeep(budget, r.budget);
     try t.expectEqualDeep(opts.price, r.opts.price);
     try t.expectEqualStrings("old", r.link.previous.?);
@@ -3897,6 +3900,10 @@ test "idle install keeps Agent prompt, charges and healthy WS prefix through A B
         try t.expect(r.opts.price == null and r.opts.max_tokens == 73);
         try r.install(.{ .model = opts.model, .effort = .high, .price = opts.price, .context_window = 1000, .context_budget = 300 });
     }
+    // The same model with other limits takes them.
+    try r.install(.{ .model = opts.model, .effort = .high, .levels = .initOne(.high), .price = opts.price, .context_window = 900 });
+    try t.expect(r.opts.context_window == 900 and r.selection().levels.count() == 1);
+    try r.install(high);
     try t.expectEqualStrings(prompt, r.prompt);
     try t.expectEqualStrings(projection, (try r.committed(a)).bytes);
     try t.expectEqualStrings("sid", r.opts.session_id);
