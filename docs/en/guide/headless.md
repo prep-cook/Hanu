@@ -63,7 +63,7 @@ On a signal, Hanu cancels the turn, stops the foreground Bash process group, spe
 These apply to SSE and WebSocket:
 
 1. Connecting, including TLS and the WebSocket upgrade, has 20 s. After that, 300 s without upload progress, response headers or stream activity disconnects.
-2. Once the whole request is handed to the connection, a disconnect before the final event may still be billed, and Hanu reports unknown cost. Hanu retries by default; `retry.retry_on_midstream_drop: false` stops these retries.
+2. Once the whole request is handed to the connection, a disconnect before the final event may still be billed, and Hanu reports unknown cost. Hanu retries by default; `retry.retry_on_midstream_drop: false` stops these retries. After two attempts of one request end at the 300 s limit, Hanu stops retrying it.
 3. After 30 minutes without text, reasoning, refusal or tool data, Hanu stops without retrying. The generation is billed.
 
 Retries never repeat earlier tool calls. If tools ran in the turn and a partial response stays incomplete after a dropped or closed connection, the turn ends as `stream_dropped_after_tool`, or as `timeout` if a soft `--timeout` stopped the retry. With `retry.respect_retry_after`, `Retry-After` (seconds or an HTTP date) is honoured up to `retry.max_delay_ms`.

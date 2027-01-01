@@ -186,16 +186,18 @@ pub const Session = struct {
             var why: seg.Failure = .{ .kind = .http, .status = @backingInt(o.head.status), .handshake = is_ws };
             var it = o.head.iterateHeaders();
             while (http.nextRetryAfter(&it, io, s.opts.policy.max_delay_ms)) |hint| why.retry_after = hint.ms;
-            // Never wait for a body or reinterpret a code on a definitive rejection.
-            const definitive = why.status == 401 or why.status == 403 or why.status == 404 or why.status == 422;
-            if (definitive) {
-                const len = o.head.content_length orelse return .{ .failed = why };
-                if (o.head.transfer_encoding != .none or len > o.req.reader.in.bufferedLen()) return .{ .failed = why };
-            }
-            if (!is_ws) x.deadline.beat();
+            // Wait briefly for the reason, and never reinterpret a code on a definitive rejection.
+            const definitive = seg.definitive(why.status);
+            if (definitive) x.deadline.after(1000) else if (!is_ws) x.deadline.beat();
             var buf: [2048]u8 = undefined;
-            const error_body = resp.reader(&buf).allocRemaining(tmp, .limited(65536)) catch "";
-            why.excerpt = .fromBody(tmp, error_body, s.opts.secrets());
+            var received: std.ArrayList(u8) = .empty;
+            // The byte over the limit only tells that the body was longer.
+            const limit = 65536;
+            const ended = if (resp.reader(&buf).appendRemaining(tmp, &received, .limited(limit + 1))) true else |_| false;
+            const error_body = received.items[0..@min(received.items.len, limit)];
+            // std reports a peer that closes before Content-Length as a normal end.
+            const complete = ended and (o.head.transfer_encoding != .none or received.items.len >= o.head.content_length orelse 0);
+            why.excerpt = .fromBody(tmp, error_body, complete, s.opts.secrets());
             if (!definitive) why.code = switch (s.opts.api) {
                 .responses => codec.httpError(tmp, error_body),
                 .chat_completions => chat.httpError(tmp, error_body),
@@ -208,14 +210,14 @@ pub const Session = struct {
         return .{ .ok = o };
     }
 
-    fn open(s: *Session, wire: seg.Wire, body: []const u8, t: Ticket, x: *Exchange) !OpenResult {
+    fn open(s: *Session, wire: seg.Wire, body: []const u8, t: Ticket, x: *Exchange, timeouts: u8) !OpenResult {
         const io = s.client.io;
         x.deadline.after(s.opts.open_timeout_ms);
         var task = try io.concurrent(openOne, .{ s, wire, body, t, x });
         x.deadline.wait() catch |err| {
-            // A definitive rejection still wins if its optional error body stalls.
+            // A received status wins over a stalled body or a cancellation: its cost is known.
             if (task.cancel(io)) |res| switch (res) {
-                .failed => if (err == error.Timeout) return res,
+                .failed => |f| return .{ .failed = x.idled(err, f, timeouts) },
                 .ok => |o| o.close(s.client.allocator),
             } else |_| {}
             return err;
@@ -223,7 +225,8 @@ pub const Session = struct {
         return task.await(io);
     }
 
-    pub const Request = struct { wire: seg.Wire, body: []const u8, stream: Exchange.Stream };
+    /// `timeouts` counts the earlier attempts of this request that ended at the idle timeout.
+    pub const Request = struct { wire: seg.Wire, body: []const u8, stream: Exchange.Stream, timeouts: u8 };
 
     /// Build the entire request before the caller spends an attempt or reports a connection.
     pub fn prepare(s: *const Session, arena: A, b: seg.Budget, supplied: common.Input) !Request {
@@ -236,17 +239,18 @@ pub const Session = struct {
                     .wire = b.wire,
                     .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
                     .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer, .secrets = s.opts.secrets() } },
+                    .timeouts = b.timeouts,
                 };
             },
             .messages => {
                 var req = try messages.encode(arena, s.opts.url, supplied);
                 req.stream.secrets = s.opts.secrets();
-                return .{ .wire = .sse, .body = req.body, .stream = .{ .messages = req.stream } };
+                return .{ .wire = .sse, .body = req.body, .stream = .{ .messages = req.stream }, .timeouts = b.timeouts };
             },
             .chat_completions => |profile| {
                 var req = try chat.encode(arena, profile, s.opts.url, supplied);
                 req.stream.secrets = s.opts.secrets();
-                return .{ .wire = .sse, .body = req.body, .stream = .{ .chat_completions = req.stream } };
+                return .{ .wire = .sse, .body = req.body, .stream = .{ .chat_completions = req.stream }, .timeouts = b.timeouts };
             },
         }
     }
@@ -261,7 +265,7 @@ pub const Session = struct {
             .deadline = .{ .io = io, .idle_ms = s.opts.idle_timeout_ms, .silence_ms = s.opts.silence_timeout_ms },
         };
         if (wire == .sse or s.link == null) {
-            const res: OpenResult = s.open(wire, request.body, t, &x) catch |err| .{ .failed = seg.openFailure(err, wire == .ws, x.phase, s.opts.url, s.opts.secrets()) };
+            const res: OpenResult = s.open(wire, request.body, t, &x, request.timeouts) catch |err| .{ .failed = x.idled(err, seg.openFailure(err, wire == .ws, x.phase, s.opts.url, s.opts.secrets()), request.timeouts) };
             switch (res) {
                 .failed => |f| {
                     x.fail(f);
@@ -280,7 +284,7 @@ pub const Session = struct {
                     var receiver = try io.concurrent(Exchange.receiveSse, .{ &x, s.client.allocator, opened });
                     if (x.deadline.wait()) receiver.await(io) else |err| {
                         receiver.cancel(io);
-                        x.fail(seg.classify(err, false));
+                        x.fail(x.idled(err, seg.classify(err, false), request.timeouts));
                     }
                 },
             }
@@ -288,7 +292,7 @@ pub const Session = struct {
         if (wire == .ws) {
             s.link.?.exchange(&x, t, request.body) catch |err| {
                 s.reset();
-                x.fail(seg.classify(err, false));
+                x.fail(x.idled(err, seg.classify(err, false), request.timeouts));
             };
         }
         const result = x.result orelse return error.MissingTerminal;

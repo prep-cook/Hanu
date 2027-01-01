@@ -157,10 +157,11 @@ pub const Excerpt = struct {
     bytes: [limit]u8 = @splat(0),
     len: u8 = 0,
 
-    pub fn fromBody(a: A, body: []const u8, secrets: Secrets) Excerpt {
+    /// A cut body counts only as whole JSON: raw text could end inside a secret.
+    pub fn fromBody(a: A, body: []const u8, complete: bool, secrets: Secrets) Excerpt {
         // Keep diagnostics independent of the API-specific retry code parser.
         const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false, .duplicate_field_behavior = .use_first }) catch {
-            return fromText(htmlTitle(body) orelse body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], secrets);
+            return if (!complete) .{} else fromText(htmlTitle(body) orelse body[0 .. std.mem.findAny(u8, body, "\r\n") orelse body.len], secrets);
         };
         const fault = field(root, "error");
         // A bare error string comes last: some servers put only the status name there.

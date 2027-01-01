@@ -480,6 +480,31 @@ test "connection diagnostics name the redacted gateway and preserve retry classi
     }
 }
 
+test "only an idle timeout after a full send counts, and the second one ends the retries" {
+    const t = std.testing;
+    var x: Exchange = .{ .stream = .{ .responses = .{ .arena = t.allocator } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 300_000 }, .phase = .sent };
+    var buf: [seg.Failure.description_limit]u8 = undefined;
+    for ([_][]const u8{ "drop: no data for 300 s", "drop: 2 attempts timed out: no data for 300 s" }, 0..) |want, earlier| {
+        const f = x.idled(error.Timeout, seg.classify(error.Timeout, false), @intCast(earlier));
+        try t.expectEqual(earlier + 1, f.timeouts);
+        try t.expectEqualStrings(want, try f.describe(&buf, false));
+    }
+    for ([_]anyerror{ error.Silence, error.EndOfStream, error.Canceled }) |err| try t.expectEqual(0, x.idled(err, seg.classify(err, false), 0).timeouts);
+    try t.expectEqual(0, x.idled(error.Timeout, .{ .kind = .http, .status = 401 }, 0).timeouts);
+    for ([_]seg.Phase{ .opening, .upgrade, .upload }) |phase| {
+        x.phase = phase;
+        try t.expectEqual(0, x.idled(error.Timeout, seg.openFailure(error.Timeout, phase == .upgrade, phase, "", .{}), 0).timeouts);
+    }
+    var b = seg.Budget.init(.sse);
+    for ([_]seg.Failure{ .{ .kind = .drop }, .{ .kind = .drop, .timeouts = 1, .partial = true }, .{ .kind = .http, .status = 503 }, .{ .kind = .drop, .partial = true } }) |f| {
+        try b.issue(.{});
+        try t.expect(b.failed(.{}, f, false, 0) == .retry);
+    }
+    try b.issue(.{});
+    try t.expectEqual(1, b.timeouts);
+    try t.expectEqual(seg.Decision.stop, b.failed(.{}, .{ .kind = .drop, .timeouts = b.timeouts + 1, .partial = true }, false, 0));
+}
+
 test "context overflow diagnostics work with a code or a provider message and never authorize retries" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

@@ -390,6 +390,178 @@ test "cancel interrupts an active SSE or WS read without waiting for the idle de
     for ([_]Wire{ .sse, .ws }) |wire| try stalledExchange(wire, .cancel);
 }
 
+const Reason = enum { late, chunked, unterminated, cut_json, cut_text, short, long, state_long, upgrade, upgrade_stall, cancel };
+
+const state_loss = "{\"error\":{\"code\":\"previous_response_not_found\"}";
+
+fn lateReason(case: Reason) !void {
+    errdefer std.debug.print("case={s}\n", .{@tagName(case)});
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const upgrade = case == .upgrade or case == .upgrade_stall;
+    var s = try tr.Session.init(t.allocator, io, .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "test-key",
+        .mode = if (upgrade) .ws else .sse,
+    });
+    defer s.deinit();
+    const prepared = try s.prepare(a, try s.budget(true, "test", null), .{ .model = "test" });
+    var fence: tr.Fence = .{};
+    var job = try io.concurrent(tr.Session.attempt, .{ &s, prepared, fence.issue(), tr.Observer{} });
+    defer _ = job.cancel(io) catch {};
+    const stream = try listener.accept(io);
+    var open = true;
+    defer if (open) stream.close(io);
+    var in: [8192]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var reader = stream.reader(io, &in);
+    var writer = stream.writer(io, &out);
+    const w = &writer.interface;
+    var http = std.http.Server.init(&reader.interface, w);
+    var request = try http.receiveHead();
+    if (!upgrade) _ = try request.readerExpectNone(&.{}).discardRemaining();
+    const text = switch (case) {
+        .cut_json => "{\"message\":\"expired test-k",
+        .cut_text, .short, .upgrade_stall => "expired test-k",
+        // The closing brace is the first byte over the limit.
+        .long => "{\"message\":\"expired\"" ++ @as([65536 - 20]u8, @splat(' ')) ++ "}",
+        .state_long => state_loss ++ @as([65536 - state_loss.len]u8, @splat(' ')) ++ "}",
+        else => "{\"message\":\"expired test-key\"}",
+    };
+    const chunked = case == .chunked or case == .unterminated;
+    try w.writeAll(if (case == .state_long) "HTTP/1.1 400 Bad Request\r\n" else "HTTP/1.1 401 Unauthorized\r\n");
+    if (chunked) try w.writeAll("Transfer-Encoding: chunked\r\n\r\n") else try w.print("Content-Length: {d}\r\n\r\n", .{text.len + @as(usize, switch (case) {
+        .cut_json, .cut_text, .short, .upgrade_stall => 20,
+        else => 0,
+    })});
+    try w.flush();
+    const start = Io.Clock.awake.now(io);
+    try io.sleep(.fromMilliseconds(200), .awake);
+    if (case == .cancel) {
+        // The open socket shows that the client still waits for the body.
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN }};
+        try t.expectEqual(0, try std.posix.poll(&fds, 0));
+    } else {
+        if (chunked) try w.print("{x}\r\n{s}\r\n", .{ text.len, text }) else try w.writeAll(text);
+        if (case == .chunked) try w.writeAll("0\r\n\r\n");
+        try w.flush();
+    }
+    if (case == .short) {
+        stream.close(io);
+        open = false;
+    }
+    const ending = Io.Clock.awake.now(io);
+    const result = (if (case == .cancel) try job.cancel(io) else try job.await(io)).failed;
+    const elapsed = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    if (case == .cancel) try t.expect(ending.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 500);
+    const stalled = case == .unterminated or case == .cut_json or case == .cut_text or case == .upgrade_stall;
+    if (stalled) try t.expect(elapsed >= 900);
+    try t.expect(elapsed < 5000);
+    var buf: [seg.Failure.description_limit]u8 = undefined;
+    try t.expectEqualStrings(switch (case) {
+        .cut_json, .cut_text, .short, .long, .upgrade_stall, .cancel => "http 401",
+        .state_long => "http 400",
+        else => "http 401: expired [redacted]",
+    }, try result.why.describe(&buf, false));
+    // The runtime charges nothing for an HTTP rejection.
+    try t.expect(result.why.kind == .http and !result.why.partial and try result.usage == null);
+    try t.expectEqual(upgrade, result.why.handshake);
+    var budget = seg.Budget.init(.sse);
+    try budget.issue(.{});
+    try t.expectEqual(seg.Decision.stop, budget.failed(.{}, result.why, false, 0));
+}
+
+test "a state-loss code past 64 KiB starts no recovery" {
+    try lateReason(.state_long);
+}
+
+test "a 401 waits up to one second for its reason and never shows a cut body" {
+    for ([_]Reason{ .late, .chunked, .unterminated, .cut_json, .cut_text, .short, .long, .upgrade, .upgrade_stall }) |case| try lateReason(case);
+}
+
+test "a cancellation while a 401 body is pending keeps the rejection" {
+    try lateReason(.cancel);
+}
+
+const answer = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}";
+
+/// Each attempt sends `head` and `data`, then stalls. A null text stands for a full answer.
+fn stalledRequest(wire: Wire, head: []const u8, data: []const u8, expected: []const ?[]const u8) !void {
+    errdefer std.debug.print("wire={s} head={s} data={s}\n", .{ @tagName(wire), head, data });
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try tr.Session.init(t.allocator, io, .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "test",
+        .mode = if (wire == .ws) .ws else .sse,
+        .idle_timeout_ms = 1000,
+    });
+    defer s.deinit();
+    var budget = try s.budget(true, "test", null);
+    var fence: tr.Fence = .{};
+    for (expected, 1..) |expect, n| {
+        const reply = if (expect == null) answer else data;
+        try budget.issue(s.opts.policy);
+        var job = try io.concurrent(tr.Session.attempt, .{ &s, try s.prepare(a, budget, .{ .model = "test" }), fence.issue(), tr.Observer{} });
+        defer _ = job.cancel(io) catch {};
+        const stream = try listener.accept(io);
+        defer stream.close(io);
+        var in: [8192]u8 = undefined;
+        var out: [512]u8 = undefined;
+        var reader = stream.reader(io, &in);
+        var writer = stream.writer(io, &out);
+        const w = &writer.interface;
+        var http = std.http.Server.init(&reader.interface, w);
+        var request = try http.receiveHead();
+        if (wire == .ws) {
+            var socket = try request.respondWebSocket(.{ .key = request.upgradeRequested().websocket.? });
+            try w.flush();
+            _ = try socket.readSmallMessage();
+            if (reply.len != 0) try socket.writeMessage(reply, .text);
+        } else {
+            _ = try request.readerExpectNone(&.{}).discardRemaining();
+            try w.writeAll(head);
+            if (reply.len != 0) try w.print("data: {s}\n\n", .{reply});
+        }
+        try w.flush();
+        const text = expect orelse {
+            try t.expect(try job.await(io) == .complete);
+            return;
+        };
+        const failed = (try job.await(io)).failed;
+        const why = failed.why;
+        var buf: [seg.Failure.description_limit]u8 = undefined;
+        try t.expectEqualStrings(text, try why.describe(&buf, false));
+        try t.expect(try failed.usage == null and why.partial == (why.kind != .http));
+        try t.expectEqual(n == 1, s.afterFailure(&budget, why, false) == .retry);
+    }
+}
+
+test "two idle timeouts end the retries, with or without output before them" {
+    const ok = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    const billed = "; attempt may have been billed; cost unknown";
+    const stopped = [_]?[]const u8{ "drop: no data for 1 s" ++ billed, "drop: 2 attempts timed out: no data for 1 s" ++ billed };
+    const output = "{\"type\":\"response.output_text.delta\",\"delta\":\"a\"}";
+    for ([_]Wire{ .sse, .ws }) |wire| {
+        try stalledRequest(wire, ok, "", &stopped);
+        try stalledRequest(wire, ok, output, &stopped);
+        try stalledRequest(wire, ok, output, &.{ stopped[0], null });
+    }
+    try stalledRequest(.sse, "", "", &.{ "drop: response headers timed out" ++ billed, "drop: 2 attempts timed out: response headers timed out" ++ billed });
+    // A rejection whose body never arrives costs the same wait, but nothing is billed.
+    try stalledRequest(.sse, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\n\r\n", "", &.{ "http 503: no data for 1 s", "http 503: 2 attempts timed out: no data for 1 s" });
+}
+
 fn unavailable(closes: usize) !void {
     const io = t.io;
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };

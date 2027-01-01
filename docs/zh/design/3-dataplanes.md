@@ -225,12 +225,12 @@ WS 续传只发送新消息中的图片。base64 直接写入请求正文。
 
 - 在 `auto` 的 WS 升级握手期间，若收到普通 `400/404/426/501` 或连续 3 次瞬态握手失败，则在同一请求预算内回退到 SSE。这些失败包括响应头之前 EOF 和被截断的响应头。显式 `ws` 从不静默切换。
 - WS 升级失败时，只要收到 HTTP 响应头，Hanu 就显示 `http N`，即使读取错误响应体超时。若两次 WS 连接都在收到首个数据帧前断开，且允许重试，`auto` 会改用 SSE 完成本次请求的剩余尝试。Ping 和 Pong 不算数据帧。
-- 对 HTTP POST，普通 `400` 和 `401/403/404/422` 立即失败，不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
-- 报告 HTTP 和流式请求错误时，附上[限制长度的错误消息](6-invariants.md#61-resource-limits)。HTTP 错误响应体最多读取 `64 KiB`。对于 `401/403/404/422`，只在响应体已随响应头完整到达时提取错误消息。错误消息不影响重试判断。流式错误帧容忍数值型 `code`/`status` 和字符串形式的 `error`。Responses 的 `error` 事件也可以把 `message` 放在最上层。协议错误在摘要中附带经脱敏与限长的阶段名和错误名。Chat 工具调用的编号有空缺时，报告协议错误 `ToolCallIndexGap`；某个调用没有 ID、名称和参数时，报告 `EmptyToolCall`。两种情况都不执行其中任何调用。
+- 对 HTTP POST，普通 `400` 和 `401/403/404/422` 直接失败，不重试也不回退。状态丢失仍是例外。绝不将无效响应头、TLS 初始化错误或证书失败当作瞬态断连重试。
+- 报告 HTTP 和流式请求错误时，附上[限制长度的错误消息](6-invariants.md#61-resource-limits)。HTTP 错误响应体最多读取 `64 KiB`。对于 `401/403/404/422`（包括被拒绝的 WS 升级），最多等待响应体 1 秒。响应体未收完时，只有已收到的内容是一个完整的 JSON 值才使用。等待错误响应体期间取消时，保留已收到的状态码，因此本次尝试不计费。错误消息不影响重试判断。流式错误帧容忍数值型 `code`/`status` 和字符串形式的 `error`。Responses 的 `error` 事件也可以把 `message` 放在最上层。协议错误在摘要中附带经脱敏与限长的阶段名和错误名。Chat 工具调用的编号有空缺时，报告协议错误 `ToolCallIndexGap`；某个调用没有 ID、名称和参数时，报告 `EmptyToolCall`。两种情况都不执行其中任何调用。
 - 连接被拒绝、打开连接超时、DNS 解析失败或 TLS 出错时，显示失败阶段和脱敏后的网关 URL。上下文超限时，提示用 `/rewind` 回到较早的轮次或用 `/branch` 从该轮创建分支，因为 `/compact` 也要发送完整历史。Messages 因 `max_tokens` 停止时，提示调高该模型的 `max_tokens`。
 - SSE 和 WS 共用[超时与计费规则](../guide/headless.md#provider-deadlines-and-billing)。取消立即生效。请求间的 `ws_idle_ttl_s` 不影响正在进行的请求。段龄和空闲时间都计入系统睡眠时间。
 - [Anthropic Messages 的 `ping`](https://platform.claude.com/docs/en/build-with-claude/streaming#ping-events)、[SSE 注释（如 DeepSeek 的 `: keep-alive`）](https://api-docs.deepseek.com/quick_start/rate_limit)和收到的 [WS Ping 帧](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2)都会重置空闲计时，空行和 WS Pong 不会。
-- 可重试的错误包括断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）和 WS 关闭码 `1001/1006/1011/1012/1013`。已收到部分输出后，遇到 `server_error` 等流错误时，Hanu 将响应标为不完整，不再重试。此时只有启用 `retry_on_midstream_drop`，且连接中断或 WS 返回可重试的关闭码，才可能重试。瞬态错误码不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。
+- 可重试的错误包括断连、超时、HTTP `408/429/500/502/503/504/529`、已知瞬态流错误（如 `server_error`）和 WS 关闭码 `1001/1006/1011/1012/1013`。已收到部分输出后，遇到 `server_error` 等流错误时，Hanu 将响应标为不完整，不再重试。此时只有启用 `retry_on_midstream_drop`，且连接中断或 WS 返回可重试的关闭码，才可能重试。请求完整发出后，若同一请求有两次尝试因空闲超时结束，则不再重试，无论超时前收到过什么，也无论两次之间是否有其他失败。HTTP 错误的响应体停滞到空闲超时也计入次数（`401/403/404/422` 除外），且不计费。瞬态错误码不能使未列出的 HTTP 状态（如 `402` 或 `409`）变得可重试。Chat 和 Messages 都不处理 WS 恢复码。
 - 若当前响应有未结算的副作用，不得重试。重试时只丢弃当前响应，保留此前已提交的调用和结果。发完请求后若断连且不再重试，则提交 `model_turn(status = .incomplete)`。
 - `max_attempts` 包含首次尝试。计算 `ms = min(max_delay_ms, initial_delay_ms × backoff_factor^(attempt−1))`。启用抖动时，在 `[0, ms]` 内使用整数 Full Jitter。启用 `respect_retry_after` 时，将 `Retry-After`（来自 HTTP 响应头或 Responses WS `error` 帧的 `headers`）作为下限，并以上限 `max_delay_ms` 封顶。只接受整数秒或 IMF-fixdate 格式的日期，如 `Sun, 06 Nov 1994 08:49:37 GMT`。保持 `.working`，在编辑器上方显示尝试次数、原因和倒计时。取消或 `/retry off` 立即结束等待。
 - 即使 Bash 正在运行，也有一个专用任务处理 WS 读写。每 `25 s` 发送 Ping，收到 Ping 时回复 Pong，并在报告断连前尝试刷新 Close 回复。空闲套接字上收到未预期的文本帧时，将链路按可重试断连退役，不永久阻塞下一次请求。

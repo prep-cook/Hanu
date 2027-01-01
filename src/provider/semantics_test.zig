@@ -828,9 +828,9 @@ test "HTTP redaction matches full decoded headers before escaping or cutting at 
     } };
     const decoded = common.Excerpt.fromBody(arena.allocator(),
         \\{"error":{"message":"fixture\nfixture\u002dproxy"}}
-    , secrets);
+    , true, secrets);
     try t.expect(std.mem.eql(u8, decoded.bytes[0..decoded.len], "[redacted]\\n[redacted]"));
-    const truncated = common.Excerpt.fromBody(arena.allocator(), &@as([195]u8, @splat('a')) ++ "fixture-proxy", secrets);
+    const truncated = common.Excerpt.fromBody(arena.allocator(), &@as([195]u8, @splat('a')) ++ "fixture-proxy", true, secrets);
     try t.expectEqual(195, truncated.len);
 }
 
@@ -875,7 +875,16 @@ test "stream faults and HTTP bodies yield one redacted message" {
         .{ "<html><title>cut", "<html><title>cut" },
         .{ "see <title>x</title>", "see <title>x</title>" },
     }) |case| {
-        const excerpt = common.Excerpt.fromBody(a, case[0], secrets);
+        const excerpt = common.Excerpt.fromBody(a, case[0], true, secrets);
+        try t.expectEqualStrings(case[1], excerpt.bytes[0..excerpt.len]);
+    }
+    for ([_][2][]const u8{
+        .{ "{\"message\":\"busy fixture\"}", "busy [redacted]" },
+        .{ "{\"message\":\"busy fixtu", "" },
+        .{ "busy fixtu", "" },
+        .{ "<title>busy fixture</title>", "" },
+    }) |case| {
+        const excerpt = common.Excerpt.fromBody(a, case[0], false, secrets);
         try t.expectEqualStrings(case[1], excerpt.bytes[0..excerpt.len]);
     }
 }
@@ -892,7 +901,7 @@ test "a header value with outer spaces stays hidden in titles, fields and first 
         .{ "{\"detail\":\"bad private now\"}", "bad [redacted] now" },
         .{ "bad private\nmore", "bad [redacted]" },
     }) |case| {
-        const excerpt = common.Excerpt.fromBody(a, case[0], secrets);
+        const excerpt = common.Excerpt.fromBody(a, case[0], true, secrets);
         try t.expectEqualStrings(case[1], excerpt.bytes[0..excerpt.len]);
     }
     try t.expect(secrets.reflected("a private b") and !secrets.reflected("a  b"));

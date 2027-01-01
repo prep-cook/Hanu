@@ -113,6 +113,8 @@ pub const Failure = struct {
     retry_after: ?u32 = null,
     close_code: u16 = 1006,
     partial: bool = false,
+    /// Attempts of this request so far that ended at the idle timeout, if this one did.
+    timeouts: u8 = 0,
     excerpt: common.Excerpt = .{},
 
     const recovery = "; use /rewind or /branch from an earlier turn; /compact also needs the full history";
@@ -139,7 +141,8 @@ pub const Failure = struct {
             return std.fmt.bufPrint(buf, "cannot connect to {s}: {s}", .{ base, hint });
         }
         const hint = if (f.contextOverflow(message)) recovery else billing;
-        const sep = if (message.len == 0) "" else ": ";
+        var count: [48]u8 = undefined;
+        const sep = if (f.timeouts > 1) try std.fmt.bufPrint(&count, ": {d} attempts timed out: ", .{f.timeouts}) else if (message.len == 0) "" else ": ";
         if (f.status != 0) {
             const developer = background and !f.handshake and (f.kind == .http or f.kind == .remote) and f.status == 400;
             return std.fmt.bufPrint(buf, "http {d}{s}{s}{s}{s}", .{ f.status, sep, message, if (developer) " · developer replay" else "", hint });
@@ -154,6 +157,13 @@ pub const default_idle_s = 480;
 pub const default_open_timeout_ms = 20_000;
 pub const default_silence_timeout_ms = 30 * 60 * 1000;
 pub const default_idle_timeout_ms = 300_000; // active request, independent of connection rollover
+
+const timeout_limit = 2;
+
+/// A rejection that no retry or fallback code can change.
+pub fn definitive(status: u16) bool {
+    return status == 401 or status == 403 or status == 404 or status == 422;
+}
 
 pub const Link = struct {
     // On the boot clock: a link also ages while the machine sleeps.
@@ -180,6 +190,7 @@ pub const Budget = struct {
     used: u8 = 0,
     handshake_failures: u8 = 0,
     empty_closes: u8 = 0,
+    timeouts: u8 = 0,
 
     pub fn init(mode: Mode) Budget {
         return .{ .mode = mode, .wire = if (mode == .sse) .sse else .ws };
@@ -194,7 +205,9 @@ pub const Budget = struct {
     pub fn failed(b: *Budget, p: Policy, f: Failure, effect: bool, random: u32) Decision {
         if (f.kind == .canceled) return .canceled;
         if (f.kind == .incomplete or (f.partial and (!p.retry_on_midstream_drop or effect or (f.kind != .drop and f.kind != .closed)))) return .incomplete;
-        if (effect or !p.enabled or b.used >= p.max_attempts) return .stop;
+        if (f.timeouts != 0) b.timeouts = f.timeouts;
+        // Each of them costs the full idle timeout and may be billed.
+        if (effect or !p.enabled or b.used >= p.max_attempts or f.timeouts >= timeout_limit) return .stop;
         const reset = f.code == .websocket_connection_limit_reached or f.code == .previous_response_not_found;
         const fallback = !reset and f.kind == .http and f.handshake and b.mode == .auto and b.wire == .ws and switch (f.status) {
             400, 404, 426, 501 => true,

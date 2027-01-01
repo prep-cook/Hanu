@@ -60,7 +60,7 @@
 | L1 `provider` | 错误消息 | 转义控制字符后最多 `200 B` | JSON 响应按 `error.message`、`message`、`detail`、字符串形式的 `error` 的顺序，只取第一个有内容的字段。HTML 响应只取页面标题。其他响应和没有标题的 HTML 只取首行。处理 HTTP、SSE 和 WebSocket 错误时，先将请求使用的密钥（来自环境变量或凭据文件）和去掉首尾空格后非空的额外请求头值替换为 `[redacted]`，再转义、截断。截断时保留完整的 UTF-8 字符、转义序列和脱敏标记。不得附加请求内容或请求头。连接错误中的网关 URL 也遵守相同的脱敏规则和字节上限。 |
 | L1 `provider` | Bash `description` | `160 B` | 将连续控制字符和空白合并为一个空格。去掉首尾空白并在 UTF-8 边界截断。省略空 description。 |
 | L1 `provider` | 提供方流 | 每行 SSE 和每个事件 payload `1 MiB`；每条流的 payload 共 `16 MiB`；`1,024` 个输出项。Kimi 的请求最多允许输出 `16,384` 个 token。Messages 使用模型的 `max_tokens` 设置，未设置时上限为 `16,384`。Messages 每个块最多嵌套 128 层。 | 溢出是协议错误。payload 大小计入 SSE `data` 字段之间的 LF 分隔符。 |
-| L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
+| L1 `provider` | 重试 | `max_attempts <= 64`，`max_delay_ms <= 300000`，每个请求完整发出后最多 2 次空闲超时；`401/403/404/422` 的响应体最多等待 `1 s` | 回退和退避见[§3.2](3-dataplanes.md#retries-and-io)。 |
 | L1 `store/stats` | 序列化后的 JSON 缓存（含元数据） | `16 MiB` | 解码前检查文件大小。按日志修改时间从早到晚淘汰整个会话的缓存记录。按保留记录序列化后的实际大小分配写入缓冲区。下次打开时重新校验这些日志。 |
 | L1 `store` | 草稿和最终闭合投影 | `8 MiB` | 超大草稿在 `.rejected` 中只保留有界读取前缀。回滚见[§2.2](2-model.md#22-closed-history)。 |
 | L1 `store/feedback` | 分段轮转 / `route.json` / `turn_end` 标注 / 显式导出 | 每个 `<stem>.jsonl` `16 MiB` / `16 KiB` / `1 KiB` / 最新 `200` 个分段且 JSONL 共 `1 MiB`（含为 `export_meta` 预留的 `512 B`）| 在 `<stem>.lock` 下将活动日志轮转为 `<stem>.NNNNNN.jsonl`。导出按整段截断并报告 `truncated`、覆盖时间区间、省略计数和 `skipped_corrupt`。 |
