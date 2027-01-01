@@ -819,8 +819,8 @@ def headless_signals():
     def reply(body, i, conn):
         return [complete('busy', tool('live', cmd))], False
 
-    with Lab('headless-signals', reply):
-        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+    with Lab('headless-signals', reply) as lab:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
             ready, stopping = project / 'ready', project / 'stopping'
             ready.unlink(missing_ok=True)
             stopping.unlink(missing_ok=True)
@@ -837,8 +837,14 @@ def headless_signals():
                 p.send_signal(signal.SIGQUIT)
                 out, err = p.communicate(timeout=8)
                 assert p.returncode == 128 + sig, (sig, p.returncode, out, err)
-                result, = [e['result'] for e in map(json.loads, out.splitlines()) if 'result' in e]
-                assert result['stop_reason'] == 'cancelled', result
+                rows = [json.loads(line) for line in out.splitlines()]
+                result, = [e['result'] for e in rows if 'result' in e]
+                assert result['stop_reason'] == 'cancelled' and not result['effects_unknown'], result
+                meta, _, hist = lab.snapshot(locate(rows[0]['start']['session_id']), sig.name)
+                kinds = [node['kind'] for node in hist]
+                assert [k['user_message']['text'] for k in kinds if 'user_message' in k] == ['WAIT'] and not meta['intents']
+                done, = [k['tool_exec'] for k in kinds if 'tool_exec' in k]
+                assert done['cancelled'] and '[cancelled; it may have had side effects]' in done['head_tail_output'], done
                 try:
                     os.killpg(pgid, 0)
                 except ProcessLookupError:

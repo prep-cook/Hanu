@@ -227,7 +227,10 @@ pub fn Bash(comptime C: type) type {
                 const nonzero = !b.hard();
                 const keep: usize = if (cancelled) cancel_lines else if (nonzero) fail_lines else hard_lines;
                 const style: v.Style = if (cancelled) muted else if (nonzero) .{ .fg = pal.@"error" } else quiet;
-                const text = if (!cancelled) label.? else try c.a.print("{s}{s}{s}", .{ try substitute(c.a, words.cancelled, try C.secs(c.a, b.ms)), if (n == 0) "" else kit.glyph.sep, if (n == 0) "" else words.partial });
+                const text = if (!cancelled) label.? else if (b.typed == null)
+                    try c.a.print("{s}{s}{s}", .{ words.cancel_warning, kit.glyph.sep, try C.secs(c.a, b.ms) })
+                else
+                    try c.a.print("{s}{s}{s}", .{ try substitute(c.a, words.cancelled, try C.secs(c.a, b.ms)), if (n == 0) "" else kit.glyph.sep, if (n == 0) "" else words.partial });
                 var body: C.Body = .{ .label = .{ .text = text, .style = if (cancelled) muted else hard_style }, .text = style };
                 if (fold == .expanded) body.head = n else {
                     body.tail = @min(n, keep);

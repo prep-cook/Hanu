@@ -35,7 +35,7 @@
 - 恢复时每个编辑按父投影验证，不用未来节点授权过去。接受编辑或注册前，在 `8 MiB` 的闭合投影中为每个待结算 ID 预留 `82 B`，65,536 个 ID 共占 `5.125 MiB`。规范编码的结果行最长 69 字节，另有至多两个换行符。
 
 <a id="from-preview-to-commit"></a>
-投影时，`incomplete` 响应及本批待提交的用户消息都不进入模型上下文。`interrupted` 响应保留这些消息，用中断前收到的回答闭合本批消息。仅在投影中给回答追加 `\n\n[The user interrupted this response here.]`。更新用户消息数和文件大小，保留上次测量值、过期标记和累计用量。
+投影时，`incomplete` 响应及本批待提交的用户消息都不进入模型上下文。`interrupted` 响应保留这些消息，用中断前收到的回答闭合本批消息，没有回答文本时用 `(no answer yet)`。仅在投影中给回答追加 `\n\n[The user interrupted this response here.]`。更新用户消息数和文件大小，保留上次测量值、过期标记和累计用量。
 
 ### 从预览到提交
 

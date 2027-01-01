@@ -249,7 +249,12 @@ pub fn update(s: *View, e: rt.Report) !void {
                 s.published_upto = s.blocks.items.len;
                 return;
             }
-            const text = try notices.interrupted(s, event);
+            // The cards of a cancelled turn already show its calls.
+            const shown = event.action == .cancel and for (event.calls) |call| {
+                const i = findCall(s, call.call_id) orelse break false;
+                if (s.blocks.items[i].state != call.state) break false;
+            } else true;
+            const text = try notices.interrupted(s, .{ .action = event.action, .calls = if (shown) &.{} else event.calls });
             defer s.a.free(text);
             _ = try s.block(.interruption, text, false);
             const notice = try s.a.print("{s} · {s}", .{ s.words().interrupted, s.words().workspace });
@@ -406,7 +411,11 @@ pub fn update(s: *View, e: rt.Report) !void {
         },
         .tool_summary => |result| {
             const b = try card(s, result.id);
-            b.state = if (result.task_id != null) .handed_to_background else m.CallState.terminal(result.code, result.timed_out, result.cancelled);
+            const receipt: m.ToolExec = .{ .call_id = result.id, .cancelled = result.cancelled, .total_bytes = result.bytes, .head_tail_output = result.output };
+            const skipped = receipt.neverStarted();
+            b.state = if (skipped) .not_started else if (result.task_id != null) .handed_to_background else m.CallState.terminal(result.code, result.timed_out, result.cancelled);
+            // The state line says it in the user's language. A `!` command has no marker of the host.
+            const output = if (!result.cancelled or b.typed != null) result.output else if (mem.cutLast(u8, result.output, "\n" ++ m.ToolExec.stopped)) |cut| cut[0] else result.output;
             b.staged = false;
             b.log_incomplete = result.log_incomplete;
             b.code = result.code;
@@ -418,7 +427,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             s.movable = null;
             // No commit follows a command the user typed, and a later cancel must not drop it.
             if (b.typed != null) s.published_upto = s.blocks.items.len;
-            try replaceOutput(s, b, result.output, result.bytes, result.task_id);
+            try replaceOutput(s, b, if (skipped) "" else output, result.bytes, result.task_id);
         },
         .tool_finished => {},
         .budget => |budget| {

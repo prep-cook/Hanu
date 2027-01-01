@@ -174,15 +174,13 @@ def interruption():
                     if name == 'clear':
                         wait(lambda: json.loads((locate(session) / 'meta.json').read_text())['head'] == 'root', 'clear')
             meta, context, history = lab.snapshot(locate(session), name)
-            # The worker can join before the TTY processes /exit, or observe shutdown first.
-            if name == 'twice' or (name == 'exit' and len(history) != 1):
-                assert len(history) == 3 and history[-1]['kind']['model_turn']['status'] == 'interrupted', history
-                assert [json.loads(line)['text'] for line in context.splitlines()] == [
-                    'ASK', 'FIRST HALF\n\n[The user interrupted this response here.]']
-            elif name == 'clear':
+            if name == 'clear':
                 assert meta['head'] == 'root' and meta['record_tip'] == 2 and not context, meta
-            else:
-                assert len(history) == 1 and not context, history
+                continue
+            assert len(history) == 3 and history[-1]['kind']['model_turn']['status'] == 'interrupted', history
+            assert [json.loads(line)['text'] for line in context.splitlines()] == [
+                'BEFORE' if name == 'before' else 'ASK',
+                ('(no answer yet)' if name == 'before' else 'FIRST HALF') + '\n\n[The user interrupted this response here.]']
     print('PASS typeahead: interrupted answer, continue, resume, double Esc, clear, exit and no text', flush=True)
 
 

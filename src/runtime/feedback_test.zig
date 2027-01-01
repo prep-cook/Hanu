@@ -742,7 +742,7 @@ test "mid-run feedback during streaming and during Bash call records pending the
     try t.expectEqualStrings("gpt-live-srv", call_show.entry.provenance.served_model.?);
 }
 
-test "mid-run feedback on cancel, failure or rewind without publication becomes unbound and never guesses head" {
+test "mid-run feedback binds to the turn a cancel publishes; failure or rewind leaves it unbound" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -761,10 +761,10 @@ test "mid-run feedback on cancel, failure or rewind without publication becomes 
         .{ .model_turn = .{ .assistant_text = "prior answer" } },
     }, 10);
     try Turn.reportCommit(r, prev);
-    const old_head = r.session.meta.head;
+    var old_head = r.session.meta.head;
     try t.expect(old_head != .root);
 
-    // 1. Cancel during non-interactive streaming -> unbound(cancelled), head unchanged, no turn_end on old_head.
+    // 1. Cancel during non-interactive streaming -> bound to the interrupted turn, which gets the turn_end.
     {
         rig.obs.arm(&.{ .{ .feedback = .{ .id = "fb-cancel-stream", .rating = .down, .note = "aborting" } }, .cancel }, &.{}, null);
         var gate: Io.Event = .unset;
@@ -776,19 +776,22 @@ test "mid-run feedback on cancel, failure or rewind without publication becomes 
         try t.expectError(error.Canceled, r.run(.human, "second task"));
         gate.set(t.io);
         peer.await(t.io) catch {};
-        try t.expectEqual(old_head, r.session.meta.head);
         try t.expect(!r.session.hasTurnEnd(old_head));
+        try t.expect(r.session.hasTurnEnd(r.session.meta.head));
     }
+    const stream_head = r.session.meta.head;
 
-    // 2. Cancel during running Bash call -> tool_call feedback becomes unbound(cancelled).
+    // 2. Cancel during running Bash call -> tool_call feedback binds to the cancelled result.
     {
         rig.obs.arm(&.{}, &.{ .{ .feedback = .{ .id = "fb-cancel-tool", .rating = .down, .note = "cancel cmd" } }, .cancel }, null);
         var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = try completedResponsesSse(a, "gpt-test", null, try bashCallItem(a, "call-abort", "sleep 5")) } });
         defer _ = peer.cancel(t.io) catch {};
         try t.expectError(error.Canceled, r.run(.human, "run sleeping bash"));
         try peer.await(t.io);
-        try t.expectEqual(old_head, r.session.meta.head);
+        try t.expect(r.session.hasTurnEnd(r.session.meta.head));
     }
+    old_head = r.session.meta.head;
+    const ends = r.session.turn_ends.count();
 
     // 3. Provider HTTP 500 failure without publication -> unbound(turn_failed), head unchanged.
     {
@@ -813,7 +816,7 @@ test "mid-run feedback on cancel, failure or rewind without publication becomes 
         try t.expectError(error.ProviderFailed, r.run(.human, "will 500"));
         try peer.await(t.io);
         try t.expectEqual(old_head, r.session.meta.head);
-        try t.expectEqual(@as(usize, 0), r.session.turn_ends.count());
+        try t.expectEqual(ends, r.session.turn_ends.count());
     }
 
     // 4. Mid-turn rewind to .root -> unbound(reconciled), head rewound, no turn_end.
@@ -829,15 +832,23 @@ test "mid-run feedback on cancel, failure or rewind without publication becomes 
         gate.set(t.io);
         peer.await(t.io) catch {};
         try t.expectEqual(m.NodeId.root, r.session.meta.head);
-        try t.expectEqual(@as(usize, 0), r.session.turn_ends.count());
+        try t.expectEqual(ends, r.session.turn_ends.count());
     }
 
     try t.expectEqualDeep(Runtime.FlushSummary{}, r.flushFeedback(5000));
     var data_dir = try rig.openRoot();
     defer data_dir.close(t.io);
-    for ([_]struct { id: []const u8, reason: []const u8, call_id: ?[]const u8 = null }{
-        .{ .id = "fb-cancel-stream", .reason = "cancelled" },
-        .{ .id = "fb-cancel-tool", .reason = "cancelled", .call_id = "call-abort" },
+    for ([_]struct { []const u8, m.NodeId, ?[]const u8 }{
+        .{ "fb-cancel-stream", stream_head, null },
+        .{ "fb-cancel-tool", old_head, "call-abort" },
+    }) |c| {
+        const s = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, c[0])).?;
+        try t.expectEqual(uf.BindState.bound, s.entry.binding);
+        const target = s.entry.folded.target;
+        try t.expectEqual(@backingInt(c[1]), target.node_id orelse target.end_node.?);
+        if (c[2]) |cid| try t.expectEqualStrings(cid, target.call_id.?);
+    }
+    for ([_]struct { id: []const u8, reason: []const u8 }{
         .{ .id = "fb-500", .reason = "turn_failed" },
         .{ .id = "fb-rewind", .reason = "reconciled" },
     }) |c| {
@@ -845,7 +856,6 @@ test "mid-run feedback on cancel, failure or rewind without publication becomes 
         try t.expectEqual(uf.BindState.unbound, s.entry.binding);
         try t.expect(s.entry.folded.target.node_id == null and s.entry.folded.target.start_node == null and s.entry.folded.target.end_node == null);
         try t.expectEqualStrings(c.reason, s.entry.folded.latest_bind.?.reason.?);
-        if (c.call_id) |cid| try t.expectEqualStrings(cid, s.entry.folded.target.call_id.?);
     }
 }
 

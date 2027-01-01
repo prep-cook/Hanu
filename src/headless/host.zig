@@ -262,7 +262,7 @@ fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
         .interrupted => |event| try m.feedback.interrupted(a, event),
         .reconciled => |nav| blk: {
             v.call.clearRetainingCapacity();
-            break :blk try a.print("[/{t}] branch={s} head=#{d} · " ++ m.feedback.navigation, .{ nav.action, nav.branch, @backingInt(nav.head) });
+            break :blk try a.print("[/{t}] branch={s} head=#{d} · {s}", .{ nav.action, nav.branch, @backingInt(nav.head), m.feedback.scope(nav.action) });
         },
         .effects_resolved => |ack| try a.print("[effects acknowledged: {d}] branch={s} head=#{d} · " ++ m.feedback.workspace, .{ ack.cleared, ack.branch, @backingInt(ack.head) }),
         .status => |st| switch (st) {

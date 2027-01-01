@@ -150,7 +150,7 @@ def run_cases():
     assert proj['fb-node-1']['binding'] == 'bound' and proj['fb-node-1']['target']['type'] == 'model_turn'
     assert proj['fb-node-1']['target']['node_id'] == results[0]['head']
 
-    # 4. Live feedback during a cancelled turn transitions pending -> unbound.
+    # 4. Live feedback during a cancelled turn binds to the cancelled call, which stays in the history.
     sent_fb = sent_cancel = False
 
     def on_cancel(row, stdin):
@@ -172,9 +172,9 @@ def run_cases():
         {'id': 'fb-cancel-1', 'saved': True, 'binding': 'pending', 'deduplicated': False}
     ]
     proj = fold_by_id(load_envelopes(project_key()))
-    assert proj['fb-cancel-1']['binding'] == 'unbound' and proj['fb-cancel-1']['binds'][-1]['reason'] == 'cancelled'
+    assert proj['fb-cancel-1']['binding'] == 'bound' and proj['fb-cancel-1']['target']['call_id'] == 'slow-c1'
 
-    print('PASS: headless JSONL feedback idle, live pending->bound, cancel->unbound, explicit node_id, dedup, conflict and diagnostics', flush=True)
+    print('PASS: headless JSONL feedback idle, live pending->bound, cancel->bound, explicit node_id, dedup, conflict and diagnostics', flush=True)
 
 
 def main():

@@ -31,7 +31,7 @@ Each line holds one JSON object:
 - A `user` row can hold `images` with the same descriptors as its message. An edit may keep them, move them to another `user` row or delete them, each at most as often as the immediately preceding projection holds it. Reject any other descriptor with `UnauthorizedImage`.
 - During recovery, each edit is validated against its parent projection, never authorizing the past with future nodes. Before accepting an edit or registration, reserve `82 B` per pending ID in the `8 MiB` closed projection (`5.125 MiB` for 65,536 IDs). The longest canonical result row takes 69 bytes plus at most two line feeds.
 
-An `incomplete` response drops its staged user messages and answer from model context. An `interrupted` response closes those messages with the text the user stopped. Append `\n\n[The user interrupted this response here.]` only to the projected answer. Count the users and update file sizes without changing the last measurement, its freshness or cumulative usage.
+An `incomplete` response drops its staged user messages and answer from model context. An `interrupted` response closes those messages with the text the user stopped, or `(no answer yet)`. Append `\n\n[The user interrupted this response here.]` only to the projected answer. Count the users and update file sizes without changing the last measurement, its freshness or cumulative usage.
 
 ### From preview to commit
 

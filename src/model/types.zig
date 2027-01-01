@@ -537,7 +537,7 @@ pub const CallFact = struct {
             .call_id = tool.call_id,
             .command = tool.command,
             .description = tool.description,
-            .state = tool.state(),
+            .state = if (tool.neverStarted()) .not_started else tool.state(),
             .task_id = tool.task_id,
             .code = tool.exit_code,
             .bytes = tool.total_bytes,
@@ -664,6 +664,17 @@ pub const ToolExec = struct {
     task_id: ?[]const u8 = null,
 
     pub const jsonStringify = writeCallFields;
+
+    /// The host writes this output for a call cancelled before its process existed.
+    pub const never_started = "[cancelled before it started; no side effects]";
+
+    /// The host appends this line to the output of a call it cancelled while running.
+    pub const stopped = "[cancelled; it may have had side effects]";
+
+    /// A command that printed the same text has observed bytes.
+    pub fn neverStarted(tool: ToolExec) bool {
+        return tool.cancelled and tool.total_bytes == 0 and std.mem.startsWith(u8, tool.head_tail_output, never_started);
+    }
 
     pub fn state(tool: ToolExec) CallState {
         if (tool.task_id != null) return .handed_to_background;

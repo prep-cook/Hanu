@@ -9,6 +9,11 @@ const Text = std.ArrayList(u8);
 pub const workspace = "Workspace files and Git are not reverted.";
 pub const navigation = "Rewinds the conversation only. " ++ workspace;
 
+/// What an action left alone. A cancelled turn stays in the conversation.
+pub fn scope(action: m.Action) []const u8 {
+    return if (action == .rewind or action == .clear) navigation else workspace;
+}
+
 pub fn incomplete(reason: m.StopReason) []const u8 {
     return if (reason == .stream_dropped_after_tool)
         "incomplete · stream cut off after tool work ran"
@@ -64,7 +69,7 @@ pub fn interrupted(a: A, event: m.Interruption) ![]const u8 {
         });
         try appendCall(&out, a, call);
     }
-    try out.appendSlice(a, "\n" ++ navigation);
+    try out.print(a, "\n{s}", .{scope(event.action)});
     return out.toOwnedSlice(a);
 }
 

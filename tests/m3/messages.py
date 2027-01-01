@@ -341,9 +341,12 @@ def drops():
                 retry, = [row['retrying'] for row in rows if 'retrying' in row]
                 assert 'may have been billed' in retry['reason'] and meta['usage']['cost_microusd'] is not None
             else:
-                assert not marker.exists() and lab.posts == 1 and not ctx and not list((sd/'blobs').iterdir())
+                assert not marker.exists() and lab.posts == 1 and not list((sd/'blobs').iterdir())
+                assert bool(ctx) == (name == 'cancel')
                 if name == 'cancel':
-                    assert not turns
+                    # The response had not ended: its message stays, its calls and private blocks do not.
+                    assert len(turns) == 1 and turns[0]['status'] == 'interrupted' and not turns[0]['tool_calls']
+                    assert [row['text'] for row in events(hist, 'user_message')] == ['go']
                 else:
                     assert len(turns) == 1 and turns[0]['status'] == 'incomplete'
                     if name == 'truncated':

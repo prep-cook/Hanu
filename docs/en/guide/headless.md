@@ -56,7 +56,7 @@ When `stop_reason` is not `done`, Hanu writes JSON and Markdown handoff files to
 | `124` | Hard timeout |
 | `129`, `130`, `131`, `143` | SIGHUP, SIGINT or cancel, SIGQUIT, SIGTERM |
 
-On a signal, Hanu cancels the turn, stops the foreground Bash process group, spends at most 5 s on the handoff and writes the result. Output that accepts no bytes for 500 ms is abandoned. A second signal after cleanup exits at once with its code. Under `nohup`, SIGHUP stays ignored.
+On a signal, Hanu cancels the turn, stops the foreground Bash process group, saves your message and the commands with their results, spends at most 5 s on the handoff and writes the result. Output that accepts no bytes for 500 ms is abandoned. A second signal after cleanup exits at once with its code. Under `nohup`, SIGHUP stays ignored.
 
 ## Provider deadlines and billing
 
