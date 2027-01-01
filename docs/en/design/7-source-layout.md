@@ -14,7 +14,7 @@ Inside `src/provider`:
 
 Inside `src/app/`:
 
-- `settings.zig` adapts Config requests to the launch directory, environment and flags. It keeps saved secrets out of the TUI, validates collection edits offline and uses the same writer as the CLI. `selection.zig` builds model choices and checks them again before saving or applying them. Only TUI builds load `settings_test.zig` and `selection_test.zig`.
+- `settings.zig` adapts Config requests to the launch directory, environment and flags. It keeps saved secrets out of the TUI, validates collection edits offline and uses the same writer as the CLI. `selection.zig` builds model choices and checks them again before saving or applying them. Only TUI builds load `settings_test.zig`, `selection_test.zig` and `setup_test.zig`. They share `sync_fault.zig`, a test-only `Io` that fails directory sync.
 - `connection.zig` borrows the launch directory, environment, flags and I/O through `Context`. It checks the catalog and credential binding for Config, prepares writes and reports the files replaced.
 - `launch_model.zig` supplies the provider label and startup pricing rules to both launch and live model selection without depending on a frontend. `output_test.zig` checks CLI output in both builds.
 - `setup.zig` decides whether a start opens setup, fills in its choices, requests the model list, checks the next launch and saves through `settings.zig`.
