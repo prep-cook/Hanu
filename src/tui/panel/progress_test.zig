@@ -379,6 +379,37 @@ test "progress shows each task's archive facts under its row, briefly on a narro
     }
 }
 
+test "Enter cancels only after a frame showed the prompt with the whole ID" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui = try testView(a);
+    ui.can_task = true;
+    const id = ui.window[1].id;
+    const Size = struct { cols: u16, rows: u16, shown: bool };
+    for ([_]Size{
+        .{ .cols = 60, .rows = 1, .shown = false },
+        .{ .cols = 60, .rows = 2, .shown = false },
+        .{ .cols = 60, .rows = 3, .shown = true },
+        .{ .cols = 15, .rows = 10, .shown = false },
+        .{ .cols = 60, .rows = 10, .shown = true },
+    }) |size| {
+        var p: Progress = .{ .current = id };
+        // The prompt was on screen once; only the frame after the resize counts.
+        try p.render(a, try testWindow(a, 80, 24), &ui);
+        try t.expectEqual(.none, try press(&p, &ui, &.{'x'}));
+        try p.render(a, try testWindow(a, 80, 24), &ui);
+        const w = try testWindow(a, size.cols, size.rows);
+        try p.render(a, w, &ui);
+        try t.expectEqual(size.shown, hasText(try screenRows(a, w), try id.text(a)) and hasText(try screenRows(a, w), "Cancel"));
+        const act = try press(&p, &ui, &.{v.Key.enter});
+        try t.expectEqualDeep(if (size.shown) Progress.Action{ .cancel = id } else .none, act);
+        // A new `x` needs its own frame, even right after an earlier prompt.
+        try t.expectEqual(.none, try press(&p, &ui, &.{ 'x', v.Key.enter }));
+    }
+}
+
 test "tiny heights: list and follow keep row 0 off the footer and leave blank footer cells unclickable" {
     const t = std.testing;
     var ar: std.heap.ArenaAllocator = .init(t.allocator);

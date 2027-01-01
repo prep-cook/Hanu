@@ -656,12 +656,17 @@ pub fn event(s: *App, e: framing.Event) !void {
                 return; // never forward modal keys (including Esc) to the editor/runtime
             }
             if (command) |target| {
-                var buf: [64]u8 = undefined;
-                return Commands.submit(s, switch (@as(Hit.Target.Command, @fromBackingInt(target.arg))) {
-                    .context => "/context",
-                    .bg => "/bg",
-                    .pager => try std.fmt.bufPrint(&buf, "/pager bg-{d}-{d}-{d}", .{ target.id, target.call, target.op }),
-                });
+                switch (@as(Hit.Target.Command, @fromBackingInt(target.arg))) {
+                    .context => return Commands.submit(s, "/context"),
+                    .bg => return Commands.submit(s, "/bg"),
+                    // A card stays clickable beside a draft, which submitting would clear.
+                    .pager => {
+                        try s.view.mutex.lock(s.io);
+                        defer s.view.mutex.unlock(s.io);
+                        if (!try Commands.openTask(s, .{ .epoch = target.id, .call = target.call, .op = target.op }, false)) return;
+                    },
+                }
+                return Worker.askWindow(s, .ask);
             }
             if (move) |token| {
                 _ = try Worker.ctl(s, .{ .move_to_background = token });

@@ -1780,6 +1780,53 @@ test "background settlement opens by Ctrl+O and collapses by click without chang
     try t.expect(c.find("origin #7") == null and c.find("Ctrl+O to expand") != null);
 }
 
+test "a click on a settlement card opens its pager and keeps the draft, its paste and the history" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    var env: TestEngine = undefined;
+    try env.init(&c, .agent);
+    defer env.deinit();
+    const path = try env.archive(c.arena.allocator(), "bg-2-1-1", "done\n");
+    try c.update(.{ .background_result = .{ .id = "bg-2-1-1", .origin_head = @fromBackingInt(7), .branch_ref = "", .status = .exited, .exit_code = 0, .observed_bytes = 5, .saved_bytes = 5, .duration_ms = 9000, .archive = path, .log_incomplete = false } });
+    const e = &c.app.editor;
+    try e.remember(t.allocator, "earlier");
+    const lines = comptime repeated("line\n", 20);
+    for ([_][]const u8{ "draft \x1b[200~", &lines, "\x1b[201~ tail\x1b[D" }) |bytes| try c.send(bytes);
+    const draft = try c.arena.allocator().dupe(u8, e.bytes.items);
+    const cursor = e.cursor;
+    try t.expect(e.pastes.items.len == 1 and cursor == draft.len - 1);
+    try c.click("/pager bg-2-1-1");
+    try t.expect(c.app.overlay != null and c.app.overlay.? == .pager);
+    try t.expectEqualStrings(draft, e.bytes.items);
+    try t.expect(e.cursor == cursor and e.pastes.items.len == 1);
+    try t.expectEqualStrings(&lines, e.pastes.items[0].bytes);
+    try t.expect(e.history.items.len == 1);
+}
+
+test "the dock returns while a bottom panel covers the Progress pane" {
+    var c: Chat = undefined;
+    try c.init();
+    defer c.deinit();
+    const ui = &c.app.view;
+    c.width = 121;
+    // Four tasks: the heading stays above the eight rows of /effort.
+    const task = runningTask("bg-9-1-1", 120, "make");
+    try tasks_view.setTasks(ui, .{ .rows = &.{ task, task, task, task }, .total = 4 });
+    try c.send("\x14");
+    try t.expect(ui.progressPane() and c.find("  Background  4 running") == null);
+    c.app.overlay = .{ .model = .{
+        .arena = .init(t.allocator),
+        .versions = @splat(null),
+        .form = try @import("panel/model.zig").Form.init(&.{.{ .model = "m", .notes = null, .levels = .full, .effort = .low, .price = null, .context_window = 0, .context_budget = 0, .max_tokens = null }}, "m", "m", .low, .effort),
+    } };
+    try c.paint();
+    try t.expect(ui.progressPane() and c.find("  Background  4 running") != null);
+    c.app.closeOverlay();
+    try c.paint();
+    try t.expect(c.find("Tab chat") != null and c.find("  Background  4 running") == null);
+}
+
 test "Progress at 121 suppresses only the dock, preserves the chat layout and selection even following main" {
     var c: Chat = undefined;
     try c.init();
@@ -1943,7 +1990,13 @@ test "Progress routes cancellation only on keyboard confirmation and leaves busy
     try c.send("\r");
     try t.expect(env.engine.queue.len == 0 and c.app.visibleProgress().?.confirm == null);
     ui.window[0].state = .staged;
+    // No frame shows the prompt between these keys: none was painted, or the transcript was.
     try c.send("x\r");
+    try t.expect(env.engine.queue.len == 0);
+    for ([_][]const u8{ "x", "\x0f", "q\r" }) |keys| try c.send(keys);
+    try t.expect(c.app.overlay == null and env.engine.queue.len == 0);
+    try c.send("x");
+    try c.send("\r");
     try t.expectEqualDeep(task.id, (try env.pop()).bg.cancel);
     try t.expect(env.engine.queue.len == 0 and c.find("x cancel") == null);
 }

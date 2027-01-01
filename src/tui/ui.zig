@@ -481,7 +481,8 @@ pub fn taskMark(pal: *const Palette, state: @FieldType(@import("hanu_runtime").T
         .running => .{ .glyph = glyph.call, .color = pal.focus },
         .cancel_requested => .{ .glyph = glyph.call, .color = pal.warning },
         .staged => .{ .glyph = glyph.queued, .color = pal.subtle },
-        .ready => .{ .glyph = glyph.ok, .color = pal.success },
+        // Finished, whatever the exit status.
+        .ready => .{ .glyph = glyph.call, .color = pal.muted },
         .unknown => mark(pal, .unknown),
     };
 }

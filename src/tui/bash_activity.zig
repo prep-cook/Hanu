@@ -126,7 +126,7 @@ fn simpleCommand(a: A, words: *Words, output: Str, ok: bool) !Action {
     if (ok and mem.eql(u8, verb, "hanu") and mem.eql(u8, sub, "task")) {
         const op = words.next() orelse return .other;
         const arg = words.next() orelse return .other;
-        if (oneOf(arg, &.{ "--help", "-h" })) return .other;
+        if (oneOf(arg, &.{ "--help", "-h" }) or mem.find(u8, output, "[host: task operations discarded: ") != null) return .other;
         if (mem.eql(u8, op, "watch")) return .watch;
         if (mem.eql(u8, op, "cancel") and mem.trim(u8, words.rest, Words.separators).len == 0) return .cancel;
         return .other;
@@ -231,7 +231,8 @@ test "completed Bash group classifies simple commands, not chains or description
     const Case = struct { commands: []const []const u8, want: []const u8, output: []const u8 = "", ok: bool = true, edited: usize = 0 };
     for ([_]Case{
         .{ .commands = &.{ "printf '%s\\n' '- [>] build' > \"$HANU_TODO_FILE\"", "echo done >>working/todo.md" }, .want = "Updated plan" },
-        .{ .commands = &.{ "hanu task watch --timeout-s 30 -- 'make test'", "hanu task watch --timeout-s 5 -- 'echo one | cat'", "hanu task cancel bg-1-2-1" }, .want = "Started 2 background tasks, cancelled 1 background task" },
+        .{ .commands = &.{ "hanu task watch --timeout-s 30 -- 'make test'", "hanu task watch --timeout-s 5 -- 'echo one | cat'", "hanu task cancel bg-1-2-1" }, .want = "Started 2 background tasks, requested cancellation of 1 background task" },
+        .{ .commands = &.{ "hanu task cancel bg-1-2-1", "hanu task watch -- make", "hanu task cancel bg-1-2-2" }, .output = "\n[host: task operations discarded: /bg cancel all]", .want = "Ran 3 shell commands" },
         .{ .commands = &.{ "hanu task watch job | cat", "echo a && echo b > working/todo.md", "hanu task cancel bg-2-1-1; ls", "echo x 2>working/todo.md", "cat working/todo.md | tee working/todo.md", "hanu task watch $(cmd)", "echo x > '$HANU_TODO_FILE'" }, .want = "Ran 7 shell commands" },
         .{ .commands = &.{ "echo x > working/todo.md", "hanu task cancel bg-1-2-1" }, .ok = false, .want = "Ran 2 shell commands" },
         .{ .commands = &.{"cat a b"}, .want = "Read 2 files" },

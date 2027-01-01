@@ -1849,8 +1849,8 @@ test "one row per task: output and compact size never move the clock or change h
         const row = try rowText(a, w, 2);
         try t.expect(mem.startsWith(u8, row, "  ● zig") and mem.endsWith(u8, row, "bg-12-3-1 9s/5m"));
         try t.expectEqual(pal.text, w.readCell(4, 2).?.style.fg);
-        try t.expectEqualStrings("✓", w.readCell(2, 3).?.char.grapheme);
-        try t.expectEqual(pal.success, w.readCell(2, 3).?.style.fg);
+        try t.expectEqualStrings("●", w.readCell(2, 3).?.char.grapheme);
+        try t.expectEqual(pal.muted, w.readCell(2, 3).?.style.fg);
         if (cols >= 80) {
             const at = mem.find(u8, row, "Compiling app").?;
             try t.expectEqual(pal.muted, w.readCell(theme.width(row[0..at]), 2).?.style.fg);
@@ -1934,8 +1934,9 @@ test "task dock collapses above the composer without covering a single transcrip
             if (rows >= 5) try expectRule(w, rows - 2);
             if (rows >= 6) try expectRule(w, y - 1);
             if (rows >= 7 and cols >= 16) {
-                const heading = try rowText(a, w, 1);
-                try t.expect(mem.startsWith(u8, heading, if (cols < 24) "Background" else "  Background"));
+                const heading = try rowText(a, w, if (cols < 19) y - 2 else 1);
+                const want = if (cols < 19) "bg 4" else if (cols < 24) "Background  +" else "  Background";
+                try t.expect(mem.startsWith(u8, heading, want));
             }
         }
     }
@@ -1943,6 +1944,23 @@ test "task dock collapses above the composer without covering a single transcrip
     try chrome.render(&view, a, screen, &editor);
     try t.expect(screen.screen.cursor.row == 6);
     try t.expect(mem.find(u8, try rowText(a, screen, 1), "+3 more") != null);
+}
+
+test "a title too wide for the dock leaves the task count on the status row" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
+    view.tasks[0] = fourTasks()[0];
+    for ([_]u16{ 9, 18 }) |cols| {
+        const w = try testWindow(a, cols, 6);
+        try chrome.render(&view, a, w, &.{});
+        try t.expectEqualStrings("bg 1", try rowText(a, w, 1));
+    }
+    const w = try testWindow(a, 19, 6);
+    try chrome.render(&view, a, w, &.{});
+    try t.expectEqualStrings("Background  +1 more", try rowText(a, w, 1));
 }
 
 fn queuedInputs() rt.SteeringView {
@@ -3655,7 +3673,7 @@ test "dock headings fit whole groups, offer Advisor /bg without per-task command
             const d = Dock.layout(14, &view, width, 2);
             const head = try rowText(a, w, d.top + (if (d.split) 0 else d.plan));
             try t.expect(mem.find(u8, head, "…") == null and mem.find(u8, head, "Ctrl+T") != null);
-            try t.expect(mem.find(u8, head, words.viewer.running) != null and mem.find(u8, head, if (d.split) "+2" else "+3") != null);
+            try t.expect(mem.find(u8, head, words.viewer.running) != null and mem.find(u8, head, try @import("turn_status.zig").counted(a, words.chat.more, if (d.split) 2 else 3)) != null);
             if (width == 140) try t.expect(mem.find(u8, head, words.chat.ready) != null);
         }
         const tiny = try testWindow(a, 32, 6);
