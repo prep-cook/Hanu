@@ -303,39 +303,117 @@ test "feedback CLI handlers cover empty root, add errors, _global/--since, profi
     }
 }
 
-test "feedback export redacts active saved credential without leaking credentials file" {
+test "feedback export does not load the saved key and redacts the keys in the environment" {
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
+    var env = try testEnv(a, tmp.dir);
+    const project = try tmp.dir.openDir(t.io, "proj", .{ .iterate = true });
+    defer project.close(t.io);
 
-    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var env = std.process.Environ.Map.init(a);
-    try env.put("HOME", home);
-
-    const saved_secret = "sk-saved-cred-secret-777";
-    const cfg = try config.resolve(a, t.io, tmp.dir, &env, &.{}, .run);
-    var writes = config.files.Writes.initFill(null);
-    writes.set(.credentials, try config.credentials.prepare(a, t.io, cfg.home, cfg.settings.providerName(), cfg.api, cfg.urls.base, saved_secret, null));
-    var done: config.files.Completed = .empty;
-    try config.files.publish(a, t.io, tmp.dir, writes, &done, null);
-
-    const data_root = (try config.dataRoot(a, &env)).?;
-    const dr = try fb.openDataRoot(t.io, data_root, true);
-    defer dr.close(t.io);
-    const pkey = try config.projectKey(a, t.io, tmp.dir);
-    _ = try fb.appendFeedback(t.allocator, t.io, dr, &pkey, .{
-        .id = "fb-saved-secret",
-        .ts_ms = Io.Clock.real.now(t.io).toMilliseconds(),
-        .rating = .down,
-        .note = "oops pasted " ++ saved_secret ++ " here",
-        .target = .{ .type = .host },
-        .binding = .bound,
+    // A word of the note planted as the saved key: an export that loads the file would mask it.
+    const planted = "planted-word";
+    const secrets = [_]Text{ "wk-env-secret-135791", "aa-env-secret-246802", "sk-env-secret-975310" };
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "home/.config/hanu/config.json",
+        .data = "{\"base_url\":\"https://gateway.test/v1\",\"worker_api_key_env\":\"TEAM_WORKER\",\"aa_api_key_env\":\"TEAM_AA\",\"api_key_env\":\"TEAM_KEY\"}",
     });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "home/.config/hanu/credentials",
+        .data = "{\"version\":1,\"providers\":{\"responses\":{\"api\":\"responses\",\"base\":\"https://gateway.test/v1\",\"key\":\"" ++ planted ++ "\"}}}",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    const live = try config.gateway(a, t.io, project, &env, &.{}, .run, true);
+    try t.expectEqualStrings(planted, live.credential.key);
 
-    const exp = try runCli(a, tmp.dir, &env, &.{ "hanu", "feedback", "export" });
-    try t.expectEqual(@as(u8, 0), exp.code);
-    try t.expect(std.mem.find(u8, exp.out, saved_secret) == null);
-    try t.expect(std.mem.find(u8, exp.out, fb.redaction_marker) != null);
+    {
+        const root = try fb.openDataRoot(t.io, try Io.Dir.path.join(a, &.{ env.get("XDG_DATA_HOME").?, "hanu" }), true);
+        defer root.close(t.io);
+        _ = try fb.appendFeedback(t.allocator, t.io, root, fb.global_stem, .{
+            .id = "fb-env-keys",
+            .ts_ms = 1,
+            .source = .human,
+            .rating = .down,
+            .note = try a.print("{s} {s} {s} {s}", .{ planted, secrets[0], secrets[1], secrets[2] }),
+            .target = .{ .type = .host },
+        });
+    }
+    for ([_]Text{ "TEAM_WORKER", "TEAM_AA" }, secrets[0..2]) |name, value| try env.put(name, value);
+    // The gateway key is absent in the first round, when the saved one would be looked up.
+    for ([_]usize{ 2, 3 }) |known| {
+        if (known == 3) try env.put("TEAM_KEY", secrets[2]);
+        for ([_]Text{ "jsonl", "md" }) |format| {
+            const run = try runCli(a, project, &env, &.{ "hanu", "feedback", "export", "--all", "-f", format });
+            try t.expectEqual(0, run.code);
+            try t.expect(std.mem.find(u8, run.out, planted ++ " " ++ fb.redaction_marker) != null);
+            for (secrets[0..known]) |secret| try t.expect(std.mem.find(u8, run.out, secret) == null);
+        }
+    }
+}
+
+test "feedback export redacts every configured header and key name, or refuses without the settings" {
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = try testEnv(a, tmp.dir);
+    const project = try tmp.dir.openDir(t.io, "proj", .{ .iterate = true });
+    defer project.close(t.io);
+
+    // The selected provider replaces the flat header; the variables replace the names in the file.
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "home/.config/hanu/config.json",
+        .data =
+        \\{"base_url":"https://flat.test/v1","model":"team/m1","extra_headers":{"X-Flat":"flat-header-secret"},
+        \\ "worker_api_key_env":"TEAM_WORKER","aa_api_key_env":"TEAM_AA","api_key_env":"FLAT_KEY","providers":{
+        \\ "team":{"base_url":"https://team.test/v1","api_key_env":"TEAM_KEY","extra_headers":{"X-Team":"team-header-secret"}},
+        \\ "other":{"base_url":"https://other.test/v1","api_key_env":"OTHER_KEY","extra_headers":{"X-Other":"other-header-secret"}}}}
+        ,
+    });
+    const keys = [_]Text{ "TEAM_WORKER", "TEAM_AA", "FLAT_KEY", "TEAM_KEY", "OTHER_KEY", "NEW_WORKER", "NEW_AA", "NEW_KEY" };
+    var secrets: std.ArrayList(Text) = .empty;
+    try secrets.appendSlice(a, &.{ "flat-header-secret", "team-header-secret", "other-header-secret", "env-header-secret" });
+    for (keys) |name| {
+        const value = try a.print("value-of-{s}", .{name});
+        try env.put(name, value);
+        try secrets.append(a, value);
+    }
+    {
+        const root = try fb.openDataRoot(t.io, try Io.Dir.path.join(a, &.{ env.get("XDG_DATA_HOME").?, "hanu" }), true);
+        defer root.close(t.io);
+        _ = try fb.appendFeedback(t.allocator, t.io, root, fb.global_stem, .{
+            .id = "fb-configured",
+            .ts_ms = 1,
+            .source = .human,
+            .rating = .down,
+            .note = try std.mem.join(a, " ", secrets.items),
+            .target = .{ .type = .host },
+        });
+    }
+    const exported: []const Text = &.{ "hanu", "feedback", "export", "--all" };
+    for ([_]bool{ false, true }) |replaced| {
+        if (replaced) {
+            try env.put("HANU_EXTRA_HEADERS", "{\"X-Env\":\"env-header-secret\"}");
+            try env.put("HANU_WORKER_API_KEY_ENV", "NEW_WORKER");
+            try env.put("HANU_AA_API_KEY_ENV", "NEW_AA");
+            try env.put("HANU_API_KEY_ENV", "NEW_KEY");
+        }
+        const run = try runCli(a, project, &env, exported);
+        try t.expectEqual(0, run.code);
+        for (secrets.items) |secret| {
+            // Before the variables are set, nothing names these as secret.
+            if (!replaced and (std.mem.find(u8, secret, "NEW_") != null or std.mem.startsWith(u8, secret, "env-"))) continue;
+            try t.expect(std.mem.find(u8, run.out, secret) == null);
+        }
+    }
+    try env.put("HANU_TUI", "invalid");
+    for ([_][]const Text{
+        exported,
+        &.{ "hanu", "feedback", "export", "--all", "--include-implicit" },
+        &.{ "hanu", "feedback", "mine", "--all" },
+        &.{ "hanu", "model", "memory", "rebuild", &@as([64]u8, @splat('a')) },
+    }) |argv| try t.expectError(error.InvalidConfig, runCli(a, project, &env, argv));
 }

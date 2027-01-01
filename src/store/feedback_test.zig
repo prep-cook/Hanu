@@ -676,8 +676,7 @@ test "feedback: export redacts private_env keys/values, active secrets and extra
     const res = try fb.exportExplicit(t.allocator, a, t.io, tmp.dir, .{
         .scope = .{ .stem = &proj_a },
         .secrets = .{
-            .secret_values = &.{ "sk-live-secret-999", "wk-secret-888" },
-            .extra_header_values = &.{"hdr-secret-777"},
+            .extra_header_values = &.{ "hdr-secret-777", "sk-live-secret-999", "wk-secret-888" },
             .env = &env,
         },
     });

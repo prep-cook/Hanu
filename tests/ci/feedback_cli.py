@@ -141,13 +141,30 @@ def main():
         exp_lines = [json.loads(ln) for ln in exp_jsonl.splitlines() if ln.strip()]
         assert exp_lines[0]['type'] == 'export_meta' and exp_lines[0]['truncated'] is False and exp_lines[0]['included_records'] >= 2
 
+        # Reading or even checking a credentials file with these permissions warns on stderr.
+        saved = root / 'HOME/.config/hanu/credentials'
+        saved.parent.mkdir(mode=0o700, parents=True)
+        saved.write_text('{broken')
+        saved.chmod(0o644)
+        for key in ({'HANU_API_KEY': 'fixture-only'}, {}):
+            env = {k: v for k, v in os.environ.items() if k != 'HANU_API_KEY'} | key
+            for args in (['feedback', 'export', '--project'], ['feedback', 'export', '--project', '--include-implicit'],
+                         ['feedback', 'mine', '--project'], ['model', 'memory', 'rebuild', route_key]):
+                quiet = subprocess.run([fx.exe, *args], cwd=fx.project, env=env, stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=20)
+                assert quiet.returncode == 0 and 'credentials' not in quiet.stderr, (args, quiet)
+        saved.unlink()
+
         # Without readable settings the redactor cannot know the secret header, so export stops.
         catalog = user_cfg / 'models.json'
         catalog.write_text('{broken')
-        refused = subprocess.run([fx.exe, 'feedback', 'export', '--project'], cwd=fx.project,
-                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
-        assert refused.returncode != 0 and refused.stdout == '' and hdr_secret not in refused.stderr, refused
-        catalog.unlink()
+        for broken in ({}, {'HANU_TUI': 'invalid'}):
+            for args in (['feedback', 'export', '--project'], ['feedback', 'mine', '--project']):
+                refused = subprocess.run([fx.exe, *args], cwd=fx.project, env=os.environ | broken, stdin=subprocess.DEVNULL,
+                                         capture_output=True, text=True, timeout=20)
+                assert refused.returncode != 0 and refused.stdout == '' and hdr_secret not in refused.stderr, (args, refused)
+            catalog.unlink(missing_ok=True)
+        assert 'HANU_TUI' in refused.stderr, refused
 
         run_cmd(fx.project, 'session', 'rm', sid)
         shown_missing = json.loads(run_cmd(fx.project, 'feedback', 'show', fb_id, '-f', 'json').stdout)

@@ -103,7 +103,7 @@
 - 绝不重试丢失的 `tools/call` 回复。在命令诊断中标记 `effects_unknown`。在 stderr 按服务、方法和数字错误码报告 RPC 错误，绝不报告对端的消息或数据。
 - 预留描述符不能保证启动成功。只结算失败的任务。若进程已经启动但缺少终态证据，则保留 `EffectsUnknown`。
 - 以 `0700` 创建 `feedback/` 与 `models/<route_key>/` 目录，以 `0600` 创建所有反馈日志、锁文件、`route.json` 及导出文件，并通过 `hanu_ownership` 校验已打开描述符（有效用户所有、普通文件、单一硬链接、`O_NOFOLLOW`）。写入方只获取短时的按日志独立锁 `feedback/<stem>.lock`（绝不获取会话日志锁），在锁下修复残缺 EOF 尾部、遇内部损坏拒绝追加，且仅在 `sync()` 后报告 `saved`。读取方无锁扫描并忽略残缺尾部。
-- 反馈导出对 `private_env` 键名与值、活动凭据、worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，取消的轮次提交后也是如此；切换 `head`、失败或退出后没有匹配的提交时写入 `unbound`，绝不猜测 `head`。
+- 反馈导出对 `private_env` 键名与值、环境变量中的网关密钥和 worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`，因此无法对已保存的密钥脱敏。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，取消的轮次提交后也是如此；切换 `head`、失败或退出后没有匹配的提交时写入 `unbound`，绝不猜测 `head`。
 - 任务挖掘（`signals.mine`）与隐式组合导出（`signals.exportBundle`）严格以只读、无锁方式运行，绝不获取 `session.jsonl` 写锁，也绝不打开 `blobs/` 或 `credentials`。两者通过树祖先批次哈希链去重分叉与分支前缀，按准确计数排除损坏与未发布记录，将缺失的 token/费用/耗时及缺失或部分 `turn_files` 计数保持为 `null`（绝不填零），绝不从 `incomplete` 轮次推断 `verification` `pass`/`fail` 或 `EffectsUnknown`，并将 `eval`/`rsi` 流量排除在日常汇总与漂移提示之外。
 - `store/private.zig` 仅在读取时重试原子替换引起的 `nlink == 0`，绝不接受多重硬链接文件。无锁扫描 `history.jsonl` 遇轮转时重试，不返回不完整的修订列表。两者各最多尝试四次（耗尽时分别返回 `FileReplaced` / `HistoryChanged`）。
 - [绑定文件的原子重命名](3-dataplanes.md#model-profiles-and-bindings)是唯一生效点。`resolveActive` 加载全局绑定后复查项目。固定基线或项目绑定损坏均阻断继承。恢复时不能激活待发布的候选或重复写入已提交事件。`memory.intent.json` 只能为匹配的已提交快照补写历史，绝不能替换快照。记忆与观测数据不影响提示词或 WS 前缀。
