@@ -70,6 +70,7 @@ pub fn Job(comptime Runtime: type) type {
                     .host_env = try entries(a, env),
                     .private_env = r.opts.private_env,
                     .worker_env = r.opts.worker_env,
+                    .self_exe = r.opts.self_exe,
                     .archive_max = r.opts.background.archive_max,
                     .spill = &j.writer.interface,
                     .spill_path = try a.dupe(u8, dest),

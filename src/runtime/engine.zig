@@ -77,6 +77,7 @@ pub const Options = struct {
     expected_head: ?m.NodeId = null,
     private_env: []const []const u8 = &.{},
     worker_env: []const m.EnvEntry = &.{},
+    self_exe: ?[]const u8 = null,
     parent_ledger: ?[]const u8 = null,
     parent_run: ?[]const u8 = null,
     advisor_text: []const u8 = "",
