@@ -5,6 +5,7 @@ const common = @import("common.zig");
 const Frame = @import("wire_sse.zig").Frame;
 const A = std.mem.Allocator;
 const Text = []const u8;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 const eq = std.mem.eql;
@@ -14,6 +15,8 @@ pub const Request = struct { body: Text, stream: Stream };
 
 const Replay = struct {
     projection: Text,
+    /// Digest of everything sent before this answer. Older blobs have none.
+    prefix: ?Text = null,
     content: []const Value,
 };
 
@@ -68,8 +71,24 @@ const History = struct {
     producer: common.Producer,
     messages: std.ArrayList(Message) = .empty,
     pending: []const m.Call = &.{},
+    sent: Sha256 = .init(.{}),
+
+    // One JSON value per line. JSON escapes line feeds, so values cannot run together.
+    fn hash(h: *History, value: anytype) !void {
+        var buf: [4096]u8 = undefined;
+        var out: std.Io.Writer.Hashing(Sha256) = .initHasher(h.sent, &buf);
+        try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer);
+        try out.writer.writeByte('\n');
+        try out.writer.flush();
+        h.sent = out.hasher;
+    }
+
+    fn prefix(h: *const History) !Text {
+        return h.arena.dupe(u8, &std.fmt.bytesToHex(h.sent.peek(), .lower));
+    }
 
     fn append(h: *History, role: Role, block: Block) !void {
+        try h.hash(.{ @tagName(role), block });
         if (h.messages.items.len == 0 or h.messages.getLast().role != role)
             try h.messages.append(h.arena, .{ .role = role });
         try h.messages.items[h.messages.items.len - 1].content.append(h.arena, block);
@@ -79,22 +98,23 @@ const History = struct {
         const a = h.arena;
         const calls = row.tool_calls orelse &.{};
         const text = row.text orelse "";
-        const refs = row.refs();
-        var restored = false;
-        for (refs) |ref| {
+        const projection = try common.assistantDigest(a, text, calls);
+        var original: ?Replay = null;
+        // Validate every reference. Only a row with exactly one can use it.
+        for (row.refs()) |ref| {
             const replay = try h.producer.replay(Replay, a, ref, blobs) orelse continue;
-            if (refs.len != 1 or !eq(u8, replay.projection, try common.assistantDigest(a, text, calls))) return error.PrivateHistoryMismatch;
             for (replay.content) |block| {
                 if (block != .object) return error.PrivateHistoryMismatch;
                 checkDepth(block, 0) catch return error.PrivateHistoryMismatch;
-                try h.append(.assistant, .{ .replay = block });
             }
-            restored = true;
+            if (row.refs().len == 1 and eq(u8, replay.projection, projection)) original = replay;
         }
-        if (!restored) {
-            // Foreign refs are intentional switches. A removed call ref loses
-            // the original inputs and block order and cannot be reconstructed.
-            if (calls.len != 0 and refs.len == 0) return error.PrivateHistoryMismatch;
+        if (original) |replay| {
+            // A signature covers everything before its block, including earlier thinking.
+            const keep = eq(u8, replay.prefix orelse "", try h.prefix());
+            for (replay.content) |block| if (keep or !isThinking(block)) try h.append(.assistant, .{ .replay = block });
+        } else {
+            if (calls.len != 0 and row.refs().len == 0) return error.PrivateHistoryMismatch;
             if (text.len != 0) try h.append(.assistant, .{ .text = try m.sanitizeUtf8(a, text) });
             for (calls) |call| try h.append(.assistant, .{ .call = call });
         }
@@ -126,6 +146,11 @@ const History = struct {
     }
 };
 
+fn isThinking(block: Value) bool {
+    const kind = common.field(block, "type");
+    return kind == .string and (eq(u8, kind.string, "thinking") or eq(u8, kind.string, "redacted_thinking"));
+}
+
 pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
     try in.rejectBackground();
     if (in.effort) |effort| {
@@ -133,14 +158,16 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
         if (eq(u8, effort, "minimal")) return error.MessagesUnsupportedEffortMinimal;
     }
     const producer = try common.Producer.init(a, "messages", endpoint, in.model);
+    const instructions = try m.sanitizeUtf8(a, in.instructions);
+    const tool = .{ .name = "bash", .description = common.bash_description, .input_schema = common.ArgSchema };
     var history: History = .{ .arena = a, .producer = producer };
+    try history.hash(.{ instructions, tool });
     for (in.history) |row| try history.add(row, in.blobs);
     if (history.pending.len != 0) return error.UnclosedCalls;
     if (in.environment_notice) try history.append(.user, .{ .text = "Host: " ++ m.feedback.environment_notice });
     for (in.messages) |msg| try history.add(.{ .kind = .user, .text = msg.text, .images = msg.images }, in.blobs);
     const cache = .{ .type = "ephemeral" };
-    const system = .{ .type = "text", .text = try m.sanitizeUtf8(a, in.instructions), .cache_control = cache };
-    const tool = .{ .name = "bash", .description = common.bash_description, .input_schema = common.ArgSchema };
+    const system = .{ .type = "text", .text = instructions, .cache_control = cache };
     const body = try stringify(a, .{
         .model = in.model,
         .stream = true,
@@ -153,7 +180,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
         .messages = history.messages.items,
         .cache_control = cache,
     }, .{ .emit_null_optional_fields = false });
-    return .{ .body = body, .stream = .{ .arena = a, .scratch = .init(a), .producer = producer, .probe = in.probe } };
+    return .{ .body = body, .stream = .{ .arena = a, .scratch = .init(a), .producer = producer, .prefix = try history.prefix(), .probe = in.probe } };
 }
 
 fn object(obj: Object, key: Text) !Object {
@@ -256,6 +283,7 @@ pub const Stream = struct {
     arena: A,
     scratch: std.heap.ArenaAllocator,
     producer: common.Producer,
+    prefix: Text,
     probe: bool = false,
     secrets: common.Secrets = .{},
     served_model: common.ServedModel = .{},
@@ -405,6 +433,7 @@ pub const Stream = struct {
         const a = s.arena;
         return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.calls.items }, report, s.served_model, s.system_fingerprint, Replay{
             .projection = try common.assistantDigest(a, s.text.items, s.calls.items),
+            .prefix = s.prefix,
             .content = s.content.items,
         });
     }

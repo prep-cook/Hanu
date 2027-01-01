@@ -270,17 +270,6 @@ test "Messages M3: signed resume preserves ordered blocks, original inputs, resu
     input.model = model;
     input.blobs = &.{};
     try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
-    input.blobs = v.blobs;
-    const edited = try a.dupe(m.Call, v.model.tool_calls);
-    edited[0].args.command = "date";
-    rows[1].tool_calls = edited;
-    try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
-    rows[1].tool_calls = v.model.tool_calls;
-    rows[1].text = "edited";
-    try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
-    rows[1].text = null;
-    rows[1].opaque_ref = null;
-    try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
 }
 
 test "Messages M3: usage is provisional before message_stop, block stops only preview" {
@@ -502,7 +491,7 @@ test "Messages M3: API and endpoint switches keep calls but never transmit forei
     }
     input.instructions = "updated system prompt";
     const resumed = try msg.encode(a, endpoint, input);
-    try t.expect(std.mem.find(u8, resumed.body, "signature") != null);
+    try t.expect(std.mem.find(u8, resumed.body, "signature") == null);
     input.instructions = "sys";
     rows[2].call_id = rows[3].call_id;
     try t.expectError(error.UnmatchedOutput, msg.encode(a, endpoint, input));
@@ -567,11 +556,9 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    // A context edit drops this earlier note before replay.
     var s = (try msg.encode(a, endpoint, .{
         .model = model,
         .instructions = "sys",
-        .history = &.{.{ .kind = .note, .text = "old note" }},
         .messages = &.{.{ .text = "go" }},
     })).stream;
     var f = try Fixture.init(a, "thinking");
@@ -597,6 +584,171 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
     try t.expectEqualStrings("thinking", block.get("type").?.string);
     try t.expectEqualStrings("5e5e1b781d495f9e8e99d09c89ac6cef10603e50e5f8cffc55bac7985c037f0f", &m.BlobHash.of(block.get("thinking").?.string).hex());
     try t.expectEqualStrings("dbf11c3eea54a1d58de342e14d5e1c4ea85b3388566d0862e9ce001453922ca5", &m.BlobHash.of(block.get("signature").?.string).hex());
+}
+
+/// Answer a request with one signed block, then the text or a call with an unusual number.
+fn signed(s: *msg.Stream, signature: Text, call: ?Text) !c.Complete {
+    const a = s.arena;
+    _ = try feed(s, start);
+    _ = try feed(s, try a.print("{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"{s}\"}}}}", .{signature}));
+    _ = try feed(s, block_stop);
+    _ = try feed(s, if (call) |id|
+        try a.print("{{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"bash\",\"input\":{{\"command\":\"pwd\",\"timeout_s\":1.0}}}}}}", .{id})
+    else
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"ok"}}
+    );
+    _ = try feed(s, "{\"type\":\"content_block_stop\",\"index\":1}");
+    return (try finish(s, if (call != null) "tool_use" else "end_turn")).completed;
+}
+
+test "Messages send a signed block only while everything before it is unchanged" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const png = "\x89PNG\r\n\x1a\none";
+    const other = "\x89PNG\r\n\x1a\ntwo";
+    const original = "\"input\":{\"command\":\"pwd\",\"timeout_s\":1.0}";
+    for (
+        [_]enum { nothing, system, text, image, result, call }{ .nothing, .system, .text, .image, .result, .call },
+        [_]bool{ true, false, false, false, true, false }, // the first signature survives
+        [_]bool{ true, true, true, true, true, false }, // the call keeps its spelling
+    ) |change, first, spelling| {
+        errdefer std.debug.print("change: {t}\n", .{change});
+        var rows: std.ArrayList(m.context.Row) = .empty;
+        var blobs: std.ArrayList(m.context.ResolvedBlob) = .empty;
+        for ([_]Text{ png, other }) |bytes| try blobs.append(a, .{ .hash = .of(bytes), .bytes = bytes });
+        var input: c.Input = .{ .model = model, .instructions = "sys" };
+
+        try rows.append(a, .{ .kind = .user, .text = "look", .images = &.{try .init(a, png)} });
+        input.history = rows.items;
+        input.blobs = blobs.items;
+        var req = try msg.encode(a, endpoint, input);
+        const one = try signed(&req.stream, "sig-one", "x");
+        try blobs.append(a, one.blobs[0]);
+        try rows.append(a, .{ .kind = .assistant, .tool_calls = one.model.tool_calls, .opaque_ref = try a.dupe(u8, &one.blobs[0].hash.hex()) });
+        try rows.append(a, .{ .kind = .tool_output, .call_id = "x", .output = "/a" });
+        input.history = rows.items;
+        input.blobs = blobs.items;
+        req = try msg.encode(a, endpoint, input);
+        const two = try signed(&req.stream, "sig-two", null);
+        try blobs.append(a, two.blobs[0]);
+        try rows.append(a, .{ .kind = .assistant, .text = "ok", .opaque_ref = try a.dupe(u8, &two.blobs[0].hash.hex()) });
+
+        switch (change) {
+            .nothing => {},
+            .system => input.instructions = "new sys",
+            .text => rows.items[0].text = "looked",
+            .image => rows.items[0].images = &.{try .init(a, other)},
+            .result => rows.items[2].output = "/b",
+            .call => {
+                const edited = try a.dupe(m.Call, one.model.tool_calls);
+                edited[0].args.command = "date";
+                rows.items[1].tool_calls = edited;
+            },
+        }
+        try rows.append(a, .{ .kind = .user, .text = "more" });
+        input.history = rows.items;
+        input.blobs = blobs.items;
+        req = try msg.encode(a, endpoint, input);
+        const three = try signed(&req.stream, "sig-new", null);
+        try blobs.append(a, three.blobs[0]);
+        try rows.append(a, .{ .kind = .assistant, .text = "ok", .opaque_ref = try a.dupe(u8, &three.blobs[0].hash.hex()) });
+        input.history = rows.items;
+        input.blobs = blobs.items;
+        input.messages = &.{.{ .text = "again" }};
+        const body = (try msg.encode(a, endpoint, input)).body;
+        try t.expectEqual(first, std.mem.find(u8, body, "sig-one") != null);
+        try t.expectEqual(change == .nothing, std.mem.find(u8, body, "sig-two") != null);
+        try t.expect(std.mem.find(u8, body, "sig-new") != null);
+        try t.expectEqual(spelling, std.mem.find(u8, body, original) != null);
+        try t.expectEqual(1, std.mem.count(u8, body, "\"tool_use\""));
+        try t.expectEqual(2, std.mem.count(u8, body, "\"text\":\"ok\""));
+    }
+}
+
+test "Messages omit a signed block when an earlier one is gone but the text is the same" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try request(a);
+    const one = try signed(&s, "sig-one", null);
+    const first = one.blobs[0].hash.hex();
+    var rows = [_]m.context.Row{
+        .{ .kind = .user, .text = "go" },
+        .{ .kind = .assistant, .text = "ok", .opaque_ref = &first },
+        .{ .kind = .user, .text = "more" },
+        .{ .kind = .assistant, .text = "ok" },
+    };
+    var input: c.Input = .{ .model = model, .instructions = "sys", .history = rows[0..3], .blobs = one.blobs };
+    var req = try msg.encode(a, endpoint, input);
+    const two = try signed(&req.stream, "sig-two", null);
+    const second = two.blobs[0].hash.hex();
+    rows[3].opaque_ref = &second;
+    input.history = &rows;
+    input.blobs = &.{ one.blobs[0], two.blobs[0] };
+    for ([_]?Text{ &first, null }) |ref| {
+        rows[1].opaque_ref = ref;
+        const body = (try msg.encode(a, endpoint, input)).body;
+        try t.expectEqual(ref != null, std.mem.find(u8, body, "sig-two") != null);
+    }
+}
+
+test "Messages replay an alpha.7 blob without its unverifiable signatures" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "tests/m3/messages/alpha7-blob.json", a, .limited(65536));
+    const hash: m.BlobHash = .of(bytes);
+    const ref = hash.hex();
+    const made = (try calls(a)).model.tool_calls;
+    const req = try msg.encode(a, endpoint, .{
+        .model = model,
+        .instructions = "sys",
+        .blobs = &.{.{ .hash = hash, .bytes = bytes }},
+        .history = &.{
+            .{ .kind = .user, .text = "go" },
+            .{ .kind = .assistant, .tool_calls = made, .opaque_ref = &ref },
+            .{ .kind = .tool_output, .call_id = made[0].call_id, .output = "one" },
+            .{ .kind = .tool_output, .call_id = made[1].call_id, .output = "two" },
+        },
+    });
+    const content = (try json(a, bytes)).get("item").?.object.get("content").?.array.items;
+    try t.expectEqual(4, content.len);
+    const kept = try std.json.Stringify.valueAlloc(a, [_]std.json.Value{ content[0], content[3] }, .{});
+    try expectJson(a, kept, (try json(a, req.body)).get("messages").?.array.items[1].object.get("content").?);
+}
+
+test "Messages check every reference of a row, then replay several publicly" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try request(a);
+    const one = (try signed(&s, "sig-one", null)).blobs[0];
+    s = try request(a);
+    const two = (try signed(&s, "sig-two", null)).blobs[0];
+    const refs = [_]Text{ &one.hash.hex(), &two.hash.hex() };
+    for ([_]Text{ "ok", "edited" }) |text| {
+        var input: c.Input = .{
+            .model = model,
+            .instructions = "sys",
+            .blobs = &.{ one, two },
+            .history = &.{ .{ .kind = .user, .text = "go" }, .{ .kind = .assistant, .text = text, .opaque_refs = &refs } },
+        };
+        const root = try json(a, (try msg.encode(a, endpoint, input)).body);
+        try expectJson(a, try a.print("[{{\"type\":\"text\",\"text\":\"{s}\"}}]", .{text}), root.get("messages").?.array.items[1].object.get("content").?);
+        input.blobs = &.{one};
+        try t.expectError(error.PrivateHistoryMismatch, msg.encode(a, endpoint, input));
+    }
+    // One reference to an edited answer sends the new text, not the stored one.
+    const edited = try msg.encode(a, endpoint, .{
+        .model = model,
+        .instructions = "sys",
+        .blobs = &.{one},
+        .history = &.{ .{ .kind = .user, .text = "go" }, .{ .kind = .assistant, .text = "edited", .opaque_ref = refs[0] } },
+    });
+    try expectJson(a,
+        \\[{"type":"text","text":"edited"}]
+    , (try json(a, edited.body)).get("messages").?.array.items[1].object.get("content").?);
 }
 
 test "Messages reject message_delta inside an open block" {

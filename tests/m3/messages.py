@@ -196,7 +196,9 @@ def resume():
         assert PRIVATE not in str(body) and 'responses-secret' not in str(body)
         if i == 1:
             return paused(lab), False
-        assert messages[1] == dict(role='assistant', content=calls)
+        # Later runs take no live input. That changes the system prompt, which the signatures cover.
+        kept = calls if i == 2 else [calls[0], calls[3]]
+        assert messages[1] == dict(role='assistant', content=kept)
         results = messages[2]['content']
         assert [r['tool_use_id'] for r in results[:2]] == [calls[0]['id'], calls[3]['id']]
         assert results[0]['content'].startswith('/tmp/project\n')
