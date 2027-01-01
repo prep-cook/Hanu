@@ -50,7 +50,14 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
         .model_prompt_promote,
         .model_prompt_pin_base,
         .model_prompt_revert,
-        => @import("model_rsi_cmd.zig").run(cx, args, c),
+        => @import("model_rsi_cmd.zig").run(cx, args, c) catch |err| {
+            switch (err) {
+                error.RevisionNotFound => try cx.err.writeAll("error: no such prompt revision for this model, role and scope\n"),
+                error.MemoryEntryNotFound => try cx.err.print("error: no memory entry '{f}' for this model\n", .{output.safe(args.memory_id.?)}),
+                else => return err,
+            }
+            return 1;
+        },
         .mcp_ls, .mcp_show, .mcp_call => mcpCommand(cx, args, c),
         .skill_list, .skill_show => skill(cx, args, c),
         .config_show, .config_get, .config_set => settings(cx, args, c),

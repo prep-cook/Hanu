@@ -75,7 +75,7 @@ fn drive(c: *Controller, launch: Launch, control: ?rt.Command, mask: *const posi
         try r.post(cmd);
         r.drainCommands() catch |err| {
             try HeadlessHost.emit(c.v, .{ .diagnostic = @errorName(err) });
-            std.log.warn("{t}", .{err});
+            if (launch.json) std.log.warn("{t}", .{err}); // the plain diagnostic is on stderr already
             initial_code = HeadlessHost.Outcome.of(err, null).code;
         };
     }

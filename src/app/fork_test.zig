@@ -583,6 +583,38 @@ test "mcp ls reports how a server ended before the handshake, never what it prin
     try t.expect(std.mem.find(u8, r.stderr, "private") == null);
 }
 
+test "a refused headless command says what is wrong" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    const branch = "InvalidCommand: usage: /branch NAME [ID]; NAME is 1 to 96 ASCII letters, digits or - . _ /";
+    for ([_][2]Text{
+        .{ "/bg cancel", "InvalidCommand: invalid arguments for '/bg'" },
+        .{ "/rewind x", "InvalidCommand: invalid arguments for '/rewind'" },
+        .{ "/branch", branch },
+        .{ "/branch a x", branch },
+    }) |case| {
+        const r = try p.run(&.{ "-p", case[0] }, 2);
+        try t.expectEqualStrings(try p.a.print("error: {s}\n", .{case[1]}), r.stderr);
+        try p.failure(&.{ "-p", case[0], "--json-events" }, 2, "InvalidCommand", case[1]);
+    }
+    const plain = try p.run(&.{ "--resume", "source", "-p", "/rewind 999" }, 1);
+    try t.expect(std.mem.endsWith(u8, plain.stderr, "warning: NotCommittedBoundary: no committed point has this ID\n"));
+    try t.expectEqual(1, std.mem.count(u8, plain.stderr, "NotCommittedBoundary"));
+    const json = try p.run(&.{ "--resume", "source", "-p", "/rewind 999", "--json-events" }, 1);
+    try t.expect(std.mem.find(u8, json.stdout, "{\"diagnostic\":\"NotCommittedBoundary\"}\n") != null);
+
+    const revision = "error: no such prompt revision for this model, role and scope\n";
+    for ([_][]const Text{
+        &.{ "model", "prompt", "diff", "m", "0", "9" },
+        &.{ "model", "prompt", "revert", "m", "9" },
+        &.{ "model", "memory", "obsolete", "m", "--id", "nosuch" },
+    }, [_]Text{ revision, revision, "error: no memory entry 'nosuch' for this model\n" }) |argv, want|
+        try t.expectEqualStrings(want, (try p.run(argv, 1)).stderr);
+}
+
 test "a refused setting is named with what it accepts, never its value" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
