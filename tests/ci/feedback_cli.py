@@ -141,6 +141,14 @@ def main():
         exp_lines = [json.loads(ln) for ln in exp_jsonl.splitlines() if ln.strip()]
         assert exp_lines[0]['type'] == 'export_meta' and exp_lines[0]['truncated'] is False and exp_lines[0]['included_records'] >= 2
 
+        # Without readable settings the redactor cannot know the secret header, so export stops.
+        catalog = user_cfg / 'models.json'
+        catalog.write_text('{broken')
+        refused = subprocess.run([fx.exe, 'feedback', 'export', '--project'], cwd=fx.project,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert refused.returncode != 0 and refused.stdout == '' and hdr_secret not in refused.stderr, refused
+        catalog.unlink()
+
         run_cmd(fx.project, 'session', 'rm', sid)
         shown_missing = json.loads(run_cmd(fx.project, 'feedback', 'show', fb_id, '-f', 'json').stdout)
         assert shown_missing['binding'] == 'missing_evidence', shown_missing
