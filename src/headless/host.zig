@@ -22,10 +22,14 @@ pub const Outcome = struct {
     note_file: ?[]const u8 = null,
     handoff_error: ?[]const u8 = null,
 
-    fn detail(o: Outcome, r: *const rt) ?[]const u8 {
-        const err = o.failure orelse return null;
-        if (err == error.EmptyAnswer) return "the last response has no answer text";
-        return if (err == error.ProviderFailed) r.provider_error else null;
+    fn detail(o: Outcome, a: std.mem.Allocator, r: *const rt) ?[]const u8 {
+        return switch (o.failure orelse return null) {
+            error.EmptyAnswer => "the last response has no answer text",
+            error.ProviderFailed => r.provider_error,
+            // Every write that can fail a turn goes to the session directory.
+            error.NoSpaceLeft => r.sessionDir().realPathFileAlloc(r.io, ".", a) catch null,
+            else => null,
+        };
     }
 
     pub fn unknown(o: Outcome) bool {
@@ -392,6 +396,10 @@ pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r
     v.stream_lock.lockUncancelable(v.io);
     defer v.stream_lock.unlock(v.io);
     v.models.pending = false;
+    var ar = std.heap.ArenaAllocator.init(v.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const detail = outcome.detail(a, r);
     if (costs) |cost| return writeJson(v.out, .{ .result = .{
         .schema = schema,
         .turn = turn,
@@ -399,7 +407,7 @@ pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r
         .stop_reason = outcome.reason,
         .effects_unknown = outcome.unknown(),
         .@"error" = if (outcome.failure) |err| @errorName(err) else null,
-        .error_detail = outcome.detail(r),
+        .error_detail = detail,
         .limits_crossed = crossed,
         .cost_own = cost.own,
         .cost_children = cost.children,
@@ -419,14 +427,11 @@ pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r
         .model = v.models.served.name(),
     } });
     try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
-    var ar = std.heap.ArenaAllocator.init(v.a);
-    defer ar.deinit();
-    const a = ar.allocator();
     try v.line(a, try a.print("[result] status={s} {s}", .{ outcome.status, try v.models.plain(a) }));
     try v.err.flush();
     if (outcome.failure) |err| {
         try v.err.print("error: {t}", .{err});
-        if (outcome.detail(r)) |detail| try v.err.print(": {s}", .{detail});
+        if (detail) |text| try v.err.print(": {s}", .{try proto.printable(a, text)});
         try v.err.writeByte('\n');
         try v.err.flush();
         v.heartbeat.wrote(v.io);

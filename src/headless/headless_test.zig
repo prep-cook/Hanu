@@ -1030,6 +1030,38 @@ test "truncated worker ledger is marked in the limit event and handoff JSON" {
     try t.expect(handoff.ledger_truncated);
 }
 
+test "a full disk during a turn names the session directory" {
+    const t = std.testing;
+    const Full = struct {
+        fn write(_: ?*anyopaque, _: Io.File, _: []const u8, _: []const []const u8, _: usize, _: u64) Io.File.WritePositionalError!usize {
+            return error.NoSpaceLeft;
+        }
+    };
+    for ([_]bool{ false, true }) |json| {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = json };
+        var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+        defer ctl.deinit();
+        var ops = t.io.vtable.*;
+        ops.fileWritePositional = Full.write;
+        rig.r.session.io.vtable = &ops;
+        defer rig.r.session.io = t.io;
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &.{TestPeer.answered} });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(1, try ctl.turn("go"));
+        const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const line = if (json) try a.print("\"error\":\"NoSpaceLeft\",\"error_detail\":\"{s}\"", .{dir}) else try a.print("error: NoSpaceLeft: {s}\n", .{dir});
+        try t.expect(std.mem.find(u8, out.written(), line) != null);
+    }
+}
+
 test "soft zero announces before input" {
     const t = std.testing;
     const env = std.process.Environ.Map.init(t.allocator);
