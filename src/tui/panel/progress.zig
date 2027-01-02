@@ -411,7 +411,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     const here = p.locate(all.list);
     const selected = all.list[p.selected];
     if (p.confirm != null and (!here or !p.validTarget(ui, selected))) p.confirm = null;
-    if (p.follow) return renderFollow(a, win, ui, if (here) selected else blk: {
+    if (p.follow) return renderFollow(a, win, ui, all.list.len > 1 or !here, if (here) selected else blk: {
         const id = p.current.?;
         break :blk if (task_view.settled(ui, id)) |b| try settledLine(a, ui, id, b) else .{
             .id = try id.text(a),
@@ -509,12 +509,16 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     if (selected.todo != null) f.key(v.Key.enter, words.todos);
     if (selected.cancellable(ui)) f.add(null, words.cancel_task);
     if (selected.task != null) f.key('p', words.open_task);
-    f.key('o', words.follow);
+    if (selected.task != null or ui.blocks.items.len != 0) f.key('o', words.follow);
     if (all.done != 0 and !toggle_visible) f.key('d', toggle);
-    if (ui.window_next == null and p.depth == 0) f.pages() else {
-        f.key(v.Key.page_down, if (ui.window_next != null) words.next_page else "PgDn");
-        f.key(v.Key.page_up, if (p.depth != 0) words.previous_page else "PgUp");
+    const long = total > p.list.page;
+    if (ui.window_next == null and p.depth == 0) {
+        if (long) f.pages();
+    } else {
+        if (ui.window_next != null or long) f.key(v.Key.page_down, if (ui.window_next != null) words.next_page else "PgDn");
+        if (p.depth != 0 or long) f.key(v.Key.page_up, if (p.depth != 0) words.previous_page else "PgUp");
     }
+    if (all.list.len == 1) return;
     f.arrows();
     var targets: [9]Hit.Target = undefined;
     const digits = targets[0..@min(targets.len, all.list.len)];
@@ -557,7 +561,7 @@ fn mainOutput(a: A, w: v.Window, ui: *const View, line: Line) !void {
 
 /// Read only and live: main's recent cells, or a task's command and the end
 /// of its output.
-fn renderFollow(a: A, win: v.Window, ui: *View, line: Line) !void {
+fn renderFollow(a: A, win: v.Window, ui: *View, others: bool, line: Line) !void {
     const pal = ui.palette();
     var facts: std.ArrayList(u8) = .empty;
     if (line.todo) |todo| try facts.print(a, "{d}/{d}", .{ todo.done(), todo.items.items.len });
@@ -575,8 +579,10 @@ fn renderFollow(a: A, win: v.Window, ui: *View, line: Line) !void {
     var f = (try startFooter(a, ui, win, rows.footer, words.quit)) orelse return;
     f.target = line.target();
     f.key(v.Key.escape, words.back);
-    f.key('[', words.previous_line);
-    f.key(']', words.next_line);
+    if (others) {
+        f.key('[', words.previous_line);
+        f.key(']', words.next_line);
+    }
     f.add(null, words.live);
 }
 

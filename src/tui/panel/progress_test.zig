@@ -398,6 +398,28 @@ test "progress follow: o follows the selected line, [ ] move between lines, shif
     try t.expect(try press(&p, &ui, &.{v.Key.escape}) == .close);
 }
 
+test "the Progress footer lists only keys that do something now" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 80, 8);
+    var p: Progress = .{};
+    try t.expectEqualStrings("Esc/q close", mem.trim(u8, (try paintAt(&p, a, w, &ui, 0))[7], " "));
+    _ = try ui.block(.assistant, "hello", true);
+    try ui.todo.update(a, "- [>] one\n- [ ] two\n", 0);
+    try t.expect(mem.startsWith(u8, (try paintAt(&p, a, w, &ui, 0))[7], "  Enter todos · o follow  "));
+    try ui.todo.update(a, "- [>] one\n- [ ] two\n- [ ] three\n- [ ] four\n- [ ] five\n", 0);
+    try t.expect(mem.startsWith(u8, (try paintAt(&p, a, w, &ui, 0))[7], "  Enter todos · o follow · PgUp/PgDn  "));
+    _ = try press(&p, &ui, &.{'o'});
+    try t.expect(mem.startsWith(u8, (try paintAt(&p, a, w, &ui, 0))[7], "  Esc back · read-only · live  "));
+    p = .{};
+    try ui.todo.update(a, "", 0);
+    try task_view.setTasks(&ui, .{ .rows = testTasks()[1..2], .total = 1 });
+    try t.expect(mem.startsWith(u8, (try paintAt(&p, a, w, &ui, 0))[7], "  o follow · ↑/↓ · Jump to 1 2  "));
+}
+
 fn manyTasks(rows: []rt.TaskView) void {
     for (rows, 0..) |*task, i| {
         task.* = .{ .slot = @intCast(i), .id = .{ .epoch = 5, .call = @intCast(i / 16 + 1), .op = @intCast(i % 16 + 1) }, .state = .running, .timeout_s = 60, .start_ms = 0, .progress = .{ .observed_bytes = i, .saved_bytes = i } };
@@ -413,6 +435,7 @@ test "progress pages past 100 tasks and keeps its selection by full ID while out
     var rows: [150]rt.TaskView = undefined;
     manyTasks(&rows);
     var ui: View = .{ .a = a, .io = t.io, .host = "h", .model = "m", .effort = "low" };
+    _ = try ui.block(.assistant, "hello", true);
     try task_view.setTasks(&ui, .{ .rows = rows[0..100], .total = 150, .next = 100, .version = 1 });
     const w = try testWindow(a, 80, 24);
     var p: Progress = .{};
