@@ -260,7 +260,6 @@ pub fn key(p: *Progress, ui: *View, k: v.Key) !Action {
     }
     if (k.matches('d', .{})) {
         p.show_done = !p.show_done;
-        p.list.reveal = true;
     } else if (k.matches('o', .{})) {
         p.follow = true;
     } else if (k.matches('x', .{})) {
@@ -412,7 +411,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     const here = p.locate(all.list);
     const selected = all.list[p.selected];
     if (p.confirm != null and (!here or !p.validTarget(ui, selected))) p.confirm = null;
-    if (p.follow) return renderFollow(a, win, ui, if (here) selected else blk: {
+    if (p.follow) return renderFollow(a, win, ui, all.list.len > 1 or !here, if (here) selected else blk: {
         const id = p.current.?;
         break :blk if (task_view.settled(ui, id)) |b| try settledLine(a, ui, id, b) else .{
             .id = try id.text(a),
@@ -426,7 +425,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     const words = &i18n.of(ui.lang).viewer;
     if (win.height > 1) kit.panelHeader(pal, win, 0, words.progress_title, &.{try report.dollars(a, ui.budget.usage.cost_microusd, ui.budget.usage.cost_estimated)});
     const rows = layoutRows(pal, win);
-    const preview: u16 = if (win.height >= 14) @min(8, win.height / 3) else 0;
+    const preview: u16 = if (selected.task != null and win.height >= 14) @min(8, win.height / 3) else 0;
     p.list.page = @max(1, rows.footer - rows.top - preview);
     const body = kit.panel(win);
     const c = Cols.of(body.width, all.list);
@@ -443,6 +442,12 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         if (i == p.selected) last = total;
         if (i == 0 and section) total += 1;
     }
+    // Main reveals its current step, the row before it and as much after it as fits.
+    if (p.selected == 0) if (ui.todo.focus()) |at| for (plan, 0..) |part, before| if (part.item == at) {
+        first = if (p.list.page == 1) before + 1 else before;
+        last = total;
+        break;
+    };
     p.list.fit(total, first, last);
     p.at_end = p.list.top + p.list.page >= total;
     const toggle = if (p.show_done) words.hide_done else words.show_done;
@@ -468,7 +473,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
             if (!part.first) continue;
             if (it.mark == .current) {
                 _ = pal.write(body, y, c.task_cell, words.now, .{ .fg = pal.focus });
-                c.clock(pal, body, y, try cells.duration(a, elapsed(now, it.started.?)), .{ .fg = pal.focus });
+                if (ui.status == .working) c.clock(pal, body, y, try cells.duration(a, elapsed(now, it.started.?)), .{ .fg = pal.focus });
             } else if (ui.todo.took(part.item)) |ms| c.clock(pal, body, y, try cells.duration(a, ms), .{ .fg = pal.muted });
         }
         if (section) {
@@ -485,9 +490,9 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     }
     if (preview != 0) {
         const y = rows.footer - preview;
-        kit.headerFacts(pal, win, y, words.output, selected.name(), if (selected.task == null) "" else selected.word, &.{});
+        kit.headerFacts(pal, win, y, words.output, selected.name(), selected.word, &.{});
         const out = body.child(.{ .y_off = y + 1, .height = preview - 1 });
-        if (selected.task) |id| try taskTail(pal, a, out, ui, selected, id) else try mainOutput(a, out, ui, selected);
+        try taskTail(pal, a, out, ui, selected, selected.task.?);
     }
     if (rows.footer == win.height) return;
     if (p.confirm) |id| {
@@ -504,12 +509,16 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     if (selected.todo != null) f.key(v.Key.enter, words.todos);
     if (selected.cancellable(ui)) f.add(null, words.cancel_task);
     if (selected.task != null) f.key('p', words.open_task);
-    f.key('o', words.follow);
+    if (selected.task != null or ui.blocks.items.len != 0) f.key('o', words.follow);
     if (all.done != 0 and !toggle_visible) f.key('d', toggle);
-    if (ui.window_next == null and p.depth == 0) f.pages() else {
-        f.key(v.Key.page_down, if (ui.window_next != null) words.next_page else "PgDn");
-        f.key(v.Key.page_up, if (p.depth != 0) words.previous_page else "PgUp");
+    const long = total > p.list.page;
+    if (ui.window_next == null and p.depth == 0) {
+        if (long) f.pages();
+    } else {
+        if (ui.window_next != null or long) f.key(v.Key.page_down, if (ui.window_next != null) words.next_page else "PgDn");
+        if (p.depth != 0 or long) f.key(v.Key.page_up, if (p.depth != 0) words.previous_page else "PgUp");
     }
+    if (all.list.len == 1) return;
     f.arrows();
     var targets: [9]Hit.Target = undefined;
     const digits = targets[0..@min(targets.len, all.list.len)];
@@ -517,8 +526,8 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     f.jump(words.jump, digits);
 }
 
-/// Read immutable snippets only. In a pane the chat owns the shared layout,
-/// including while following main, so it must never be reflowed here.
+/// Main followed in a pane. Read immutable snippets only: the chat owns the
+/// shared layout, so it must never be reflowed here.
 fn mainOutput(a: A, w: v.Window, ui: *const View, line: Line) !void {
     if (w.height == 0) return;
     const pal = ui.palette();
@@ -552,7 +561,7 @@ fn mainOutput(a: A, w: v.Window, ui: *const View, line: Line) !void {
 
 /// Read only and live: main's recent cells, or a task's command and the end
 /// of its output.
-fn renderFollow(a: A, win: v.Window, ui: *View, line: Line) !void {
+fn renderFollow(a: A, win: v.Window, ui: *View, others: bool, line: Line) !void {
     const pal = ui.palette();
     var facts: std.ArrayList(u8) = .empty;
     if (line.todo) |todo| try facts.print(a, "{d}/{d}", .{ todo.done(), todo.items.items.len });
@@ -570,8 +579,10 @@ fn renderFollow(a: A, win: v.Window, ui: *View, line: Line) !void {
     var f = (try startFooter(a, ui, win, rows.footer, words.quit)) orelse return;
     f.target = line.target();
     f.key(v.Key.escape, words.back);
-    f.key('[', words.previous_line);
-    f.key(']', words.next_line);
+    if (others) {
+        f.key('[', words.previous_line);
+        f.key(']', words.next_line);
+    }
     f.add(null, words.live);
 }
 

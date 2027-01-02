@@ -77,7 +77,7 @@ def main():
         main = next(line for line in lines if ' main ' in line)
         assert main.startswith('❯ 1  ●  main') and 'make a plan' in main and 'idle' not in main, lines
         assert '━' * 12 in main and '2/3' in main, lines
-        assert any('Output' in line for line in lines), lines
+        assert not any('Output' in line for line in lines), lines
         assert any('▸ implement' in line for line in lines), lines  # expanded without Enter
         os.write(term.fd, b'\r')
         wait(lambda: term.pump(.02) or not any('▸ implement' in line for line in term.screen.lines()), 'collapse plan')
@@ -86,12 +86,12 @@ def main():
         assert len(rows) == 3, lines
         assert re.search(r'✓ read the old exporter +[1-9]\d*s$', rows[0]), rows
         assert re.search(r'✓ write exporter tests +[1-9]\d*s$', rows[1]), rows
-        assert re.search(r'▸ implement +now +[1-9]\d*s$', rows[2]), rows
+        assert re.search(r'▸ implement +now$', rows[2]), rows
         assert lines[-1].startswith('  Enter todos · o follow') and lines[-1].endswith(' Esc/q close'), lines[-1]
         print('Progress expanded:\n' + '\n'.join(lines[:8]), flush=True)
         lines = key(b'o', 'read-only · live')
         assert lines[0].startswith('  main  make a plan  2/3') and 'esc' not in lines[0], lines[0]
-        assert lines[-1].startswith('  Esc back · [ prev · ] next · read-only · live') and lines[-1].endswith(' q close'), lines[-1]
+        assert lines[-1].startswith('  Esc back · read-only · live') and lines[-1].endswith(' q close'), lines[-1]
         assert any('PLAN DONE' in line for line in lines), lines
         key(b'\x1b', 'Progress')
         at = len(term.raw)
@@ -122,8 +122,7 @@ def pane_smoke():
             wait(lambda: term.pump(.03) or pred(term.screen.lines()), label or check)
             return term.screen.lines()
 
-        lines = key(b'\x14', 'Output')
-        assert lines[0].startswith('  Progress'), lines
+        key(b'\x14', lambda ls: ls[0].startswith('  Progress'), 'Progress')
         _, lines = term.repaint(24, 121, lambda ls: 'Tab chat' in ls[-1])
         assert '│' in lines[0] and 'Progress' in lines[0] and not term.screen.cursor_visible, lines
         lines = key(b'\tdraft', '❯ draft')
