@@ -56,7 +56,7 @@ class SessionGit(unittest.TestCase):
 
     def test_resume_wrong_project(self):
         self.launch(self.repo, 'one')
-        hint = (f'no session one in this project ({self.root}); --resume takes an ID, '
+        hint = (f'no session one in this project ({self.root}); --resume takes an ID or a unique name, '
                 "and 'hanu session list' shows IDs and names; sessions are stored per project, "
                 'so resume from the directory the session ran in')
         for flags in [[], ['--json-events']]:

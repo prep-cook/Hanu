@@ -92,6 +92,8 @@ pub const Options = struct {
     max_tokens: ?u32 = null,
     context_budget: u64 = 0,
     session_id: []const u8,
+    /// True while `init` writes the files of a new session, and after that fails.
+    storing: ?*bool = null,
     reasoning_effort: []const u8 = "medium",
     levels: std.EnumSet(m.Effort) = .full,
     store: bool = false,
@@ -329,6 +331,8 @@ wall_start_ms: i64,
 started_ms: i64,
 note_file: ?[]const u8 = null,
 limit_hit: ?m.LimitKind = null,
+/// A command was allowed to start since the frontend last cleared this.
+commanded: bool = false,
 /// A soft time limit stopped this turn's retries.
 retry_expired: bool = false,
 limit_state: std.EnumArray(m.LimitKind, Accounting.LimitState) = .initFill(.{}),
@@ -499,6 +503,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     errdefer if (project) |v| a.free(v.text);
     const ins = try resolveInstructions(a, ar.allocator(), io, opts, root_cwd, project);
     errdefer a.free(ins.prompt);
+    if (opts.storing) |at| at.* = !resuming;
     if (!resuming) opened = try Store.create(a, io, dir, git, .{
         .initial_shell = .{ .cwd = root_cwd },
         .base_env_hash = hash,
@@ -518,6 +523,7 @@ pub fn init(a: A, io: Io, dir: Io.Dir, base: *const std.process.Environ.Map, cwd
     try agents.createDir(io, &run_id, .fromMode(0o700));
     const run_dir = try agents.openDir(io, &run_id, .{ .follow_symlinks = false });
     defer run_dir.close(io);
+    if (opts.storing) |at| at.* = false;
     const ledger_path = try run_dir.realPathFileAlloc(io, ".", a);
     errdefer a.free(ledger_path);
     var slots = try bg.Set.restore(a, session.meta.pending_bg);

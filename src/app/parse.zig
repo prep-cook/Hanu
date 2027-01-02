@@ -339,7 +339,7 @@ const State = struct {
                 args.prompt = v;
                 args.print_once = opt == .once;
             },
-            .resume_id => args.session = try sessionId(v),
+            .resume_id => args.session = if (runtime.inventory.validId(v)) v else try sessionName(v),
             .session_id => args.new_id = try sessionId(v),
             .name => args.name = try sessionName(v),
             .offline, .refresh => {
@@ -650,7 +650,7 @@ fn report(w: *Writer, e: Usage, d: Diag) Writer.Error!void {
         error.InvalidName => try w.print("error: invalid session name '{f}': use " ++ runtime.inventory.name_rule ++ "\n", .{output.safe(d.arg)}),
         error.MisplacedOption => try w.print("error: '{s}' must come first, as in 'hanu -C DIR session list'\n", .{d.arg}),
         error.ForkNeedsSource => try w.writeAll("error: '--fork' requires --resume SID or -c\n"),
-        error.ResumeNeedsId => try w.writeAll("error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n"),
+        error.ResumeNeedsId => try w.writeAll("error: '--resume' needs a session ID or name; 'hanu session list' shows the sessions here\n"),
         error.MissingOptionValue => try w.print("error: option '{f}' needs a value\n", .{output.safe(d.arg)}),
         error.DuplicateOption => if (eq(u8, d.arg, "-p") or eq(u8, d.arg, "--") or !std.mem.startsWith(u8, d.arg, "-"))
             try w.writeAll("error: only one prompt is allowed\n")

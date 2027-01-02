@@ -11,7 +11,7 @@ Sessions belong to the directory Hanu was started in. Run these there, or put `-
 
 Rewinding is not `git reset`: file edits, Git refs and other side effects stay.
 
-`-n NAME` names a new session and `--session-id ID` picks its ID. `-c` skips sessions with no messages, name or extra branch. A role given on the command line must match the session's.
+`-n NAME` names a new session and `--session-id ID` picks its ID. `--resume` takes either; if several sessions have the name, it needs the ID. `-c` skips sessions with no messages, name or extra branch. A role given on the command line must match the session's.
 
 ## What carries over
 
@@ -38,6 +38,8 @@ Rewinding is not `git reset`: file edits, Git refs and other side effects stay.
 ## After a crash
 
 `EffectsUnknown` means commands may or may not have run, and blocks sending until you act. Check processes and the workspace, then run `/ack-effects`. It never reruns or undoes anything.
+
+Damage to the journal can prevent a session from being resumed. If the damage comes after the last saved record, `hanu --resume SID --fork` can make a copy that continues. If it fails, `hanu session export SID` prints what is still readable.
 
 ## Manage sessions
 

@@ -256,7 +256,7 @@ const top_help = "hanu " ++ version ++ " - a terminal coding agent whose one too
     \\  worker_api_key_env, providers, mcp_servers, store, tui, symbols, notify,
     \\  rsi.mode (not in .hanu/config.json)
     \\Exit codes: 0 ok, 1 failure, 2 usage error, 3 hard limit, 4 unknown effects,
-    \\  77 no API key, 124 hard timeout, 130 cancelled
+    \\  5 failure after a command ran, 77 no API key, 124 hard timeout, 130 cancelled
     \\
 ;
 
@@ -273,7 +273,7 @@ const chat_options =
     \\  --handoff DIR          export stopped turns here (default: session's handoff/)
     \\  --no-handoff           disable automatic headless exports
     \\  --handoff-note | --no-handoff-note  ask for a note at a soft limit (off)
-    \\  --resume [SESSION]     resume a session; without one, pick it from a list
+    \\  --resume [SESSION]     resume by ID or name; without one, pick from a list
     \\  -c, --continue         resume the newest session of this directory
     \\  --fork                 with --resume SID or -c, copy history to a new session
     \\                         Both sessions edit the same files.

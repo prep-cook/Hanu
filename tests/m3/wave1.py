@@ -44,7 +44,7 @@ def skip():
                 assert json.loads(row) == {'start_error': dict(schema=2, code='MissingCredential', message='Responses: no gateway request sent; run hanu setup, or export HANU_API_KEY with your API key and restart Hanu')}
             assert not (P('/tmp/data') / 'hanu').exists()
     print('PASS start_error/77 before data root', flush=True)
-    usage = invoke({}, '--json-events', '--resume', 'a/b', code=2, error='invalid session id')
+    usage = invoke({}, '--json-events', '--session-id', 'a/b', code=2, error='invalid session id')
     assert json.loads(usage.stdout)['start_error']['code'] == 'InvalidSession'
     missing = invoke({'XDG_DATA_HOME': '/tmp/data'}, '--resume', 'missing', '--json-events', code=1)
     assert json.loads(missing.stdout)['start_error']['code'] == 'SessionNotFound'

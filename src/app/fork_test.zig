@@ -332,6 +332,46 @@ test "-C --fork rejects another worktree and gives the original project's handof
     const hint = "hanu session export source -f md";
     try p.failure(&(.{ "-C", "other" } ++ fork), 2, "CrossWorktree", hint);
     try p.failure(&.{ "-C", "other", "-c", "--fork", "--json-events" }, 2, "CrossWorktree", hint);
+    // The command needs the ID, whatever --resume was given.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = try p.a.print("{s}/source/name", .{p.sessions}), .data = "the source" });
+    try p.failure(&.{ "-C", "other", "--resume", "the source", "--fork", "--json-events" }, 2, "CrossWorktree", hint);
+}
+
+test "--resume takes an ID, then a name only one session has" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    for ([_][2]Text{
+        .{ "one", "flaky test" },
+        .{ "two", "twice" },
+        .{ "three", "twice" },
+        .{ "four", "source" }, // the ID of another session
+        .{ "five", "../decoy" },
+        .{ "six", "work" }, // also a valid ID
+    }) |s| _ = try p.run(&.{ "--session-id", s[0], "-n", s[1], "--json-events" }, 0);
+    // A session where the name would lead if it were a path.
+    const decoy = try p.a.print("{s}/../decoy", .{p.sessions});
+    try tmp.dir.createDir(t.io, decoy, .default_dir);
+    // A name that cannot be read is not a match and stops nothing.
+    try tmp.dir.createDirPath(t.io, try p.a.print("{s}/broken/name", .{p.sessions}));
+    for ([_][2]Text{ .{ "flaky test", "one" }, .{ "source", "source" }, .{ "../decoy", "five" }, .{ "work", "six" }, .{ "two", "two" } }) |c| {
+        const r = try p.run(&.{ "--resume", c[0], "--json-events" }, 0);
+        const Start = struct { start: struct { session_id: Text, resumed: bool } };
+        const s = (try std.json.parseFromSliceLeaky(Start, p.a, std.mem.sliceTo(r.stdout, '\n'), .{ .ignore_unknown_fields = true })).start;
+        try t.expectEqualStrings(c[1], s.session_id);
+        try t.expect(s.resumed);
+    }
+    try p.failure(&.{ "--resume", "twice", "--json-events" }, 1, "AmbiguousSession", "2 sessions are named 'twice'; --resume needs an ID");
+    // Exact: no prefix, no other case.
+    for ([_]Text{ "flaky", "Flaky test", "decoy", "../five" }) |name| {
+        const r = try p.run(&.{ "--resume", name, "--json-events" }, 1);
+        try t.expect(std.mem.find(u8, r.stdout, "\"code\":\"SessionNotFound\"") != null);
+        try t.expect(std.mem.find(u8, r.stderr, try p.a.print("no session {s} in this project", .{name})) != null);
+        try t.expect(std.mem.find(u8, r.stderr, "--resume takes an ID or a unique name") != null);
+    }
+    _ = try p.run(&.{ "--resume", "flaky test", "--fork", "--session-id", "copy", "--json-events" }, 0);
 }
 
 test "-c --fork skips an unpublished copy and launches with the new session key" {
@@ -487,6 +527,31 @@ test "a session that cannot be stored names the directory" {
     try p.failure(&.{ "--session-id", "new", "--json-events" }, 1, "NotDir", try p.a.print("cannot start a session in {s}: NotDir", .{root}));
 }
 
+test "a new session that cannot be written names the directory and leaves no session" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(t.io, @import("bin").hanu, p.a);
+    // No file can grow, as on a full disk; the pipes still work.
+    const script = "trap '' XFSZ; ulimit -f 0; exec \"$0\" --session-id copy \"$@\"";
+    const want = try p.a.print("cannot start a session in {s}: FileTooBig", .{p.sessions});
+    for ([_][]const Text{ &.{"--json-events"}, &.{ "-p", "/branch side" } }) |args| {
+        const r = try std.process.run(p.a, t.io, .{
+            .argv = try std.mem.concat(p.a, Text, &.{ &.{ "/bin/sh", "-c", script, exe }, args }),
+            .environ_map = &p.env,
+            .cwd = .{ .dir = p.dir },
+        });
+        errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout, r.stderr });
+        try t.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+        try t.expect(std.mem.endsWith(u8, r.stderr, try p.a.print("error: {s}\n", .{want})));
+        try t.expectEqual(1, std.mem.count(u8, r.stderr, "FileTooBig"));
+        if (args.len == 1) try t.expect(std.mem.find(u8, r.stdout, want) != null);
+        try p.absent();
+    }
+}
+
 test "a damaged session names the command that prints the rest" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -500,6 +565,29 @@ test "a damaged session names the command that prints the rest" {
     const r = try p.run(&.{ "--resume", "source", "--json-events" }, 1);
     try t.expect(std.mem.find(u8, r.stderr, "; 'hanu session export source' prints what is still readable") != null);
     _ = try p.run(&.{ "session", "export", "source" }, 0);
+}
+
+test "fork recovers a session damaged after its last saved record, not before" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    const path = try p.a.print("{s}/source/session.jsonl", .{p.sessions});
+    const log = try tmp.dir.readFileAlloc(t.io, path, p.a, .unlimited);
+    const resume_source = [_]Text{ "--resume", "source", "--json-events" };
+    // A stray line, then the last record twice.
+    for ([_]Text{ "stray\n", log }) |extra| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try std.mem.concat(p.a, u8, &.{ log, extra }) });
+        try p.failure(&resume_source, 1, if (extra.ptr == log.ptr) "InvalidNode" else "SyntaxError", "session source cannot be resumed: damaged");
+        _ = try p.run(&fork, 0);
+        _ = try p.run(&.{ "--resume", "copy", "--json-events" }, 0);
+        try t.expectEqualStrings(log, try tmp.dir.readFileAlloc(t.io, try p.a.print("{s}/copy/session.jsonl", .{p.sessions}), p.a, .unlimited));
+        _ = try p.run(&.{ "session", "rm", "copy" }, 0);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = try std.mem.concat(p.a, u8, &.{ "stray\n", log }) });
+    try p.failure(&fork, 1, "SyntaxError", "source");
+    try p.absent();
 }
 
 test "continue and explicit resume explain permission errors" {

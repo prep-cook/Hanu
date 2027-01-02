@@ -164,6 +164,13 @@ pub fn putBlob(s: *Session, bytes: []const u8) !m.BlobHash {
 pub fn create(a: A, io: Io, dir: Io.Dir, git: m.GitLaunch, init: m.SessionInit, role: m.Role) !Session {
     var s = try replay.handles(a, io, dir, .create);
     errdefer s.close();
+    // Under the journal lock, and the journal last: until then no other process can take the session.
+    errdefer {
+        s.working.deleteFile(io, "context.jsonl") catch {};
+        s.dir.deleteFile(io, "meta.json") catch {};
+        for ([_][]const u8{ "working", "blobs" }) |path| s.dir.deleteDir(io, path) catch {};
+        s.dir.deleteFile(io, "session.jsonl") catch {};
+    }
     var ar = std.heap.ArenaAllocator.init(a);
     defer ar.deinit();
     s.meta.setGit(git);

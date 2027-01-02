@@ -56,6 +56,11 @@ pub const Outcome = struct {
     }
 };
 
+/// Running a turn again repeats its commands, so a failure after one has its own code.
+pub fn failureCode(code: u8, commanded: bool) u8 {
+    return if (code == 1 and commanded) 5 else code;
+}
+
 pub const Limits = struct {
     max_turns: ?u32,
     max_cost_microusd: ?u64,
@@ -205,10 +210,15 @@ fn line(v: *HeadlessHost, a: std.mem.Allocator, text: []const u8) !void {
 
 // Best effort: an unwritten line never fails the turn.
 fn retryLine(v: *HeadlessHost, a: std.mem.Allocator, r: @FieldType(rt.Report, "retrying")) void {
-    const fd = v.heartbeat.fd orelse return;
     var buf: [512]u8 = undefined;
     const text = proto.printable(a, r.reason) catch return;
     const row = std.fmt.bufPrint(&buf, "[retry {d}/{d}] in {d}ms · {s}\n", .{ r.attempt, r.max_attempts, r.wait_ms, text[0..m.utf8PrefixEnd(text, 400)] }) catch return;
+    v.tryLine(row);
+}
+
+/// Write to stderr only if it takes the line now. The caller holds the stream lock.
+pub fn tryLine(v: *HeadlessHost, row: []const u8) void {
+    const fd = v.heartbeat.fd orelse return;
     if (Heartbeat.writeNow(fd, v.err, row)) v.heartbeat.wrote(v.io);
 }
 

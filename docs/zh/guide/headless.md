@@ -1,6 +1,6 @@
 # Headless 模式
 
-`hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。加 `-c` 或 `--resume SID` 可接续会话。
+`hanu -p 'PROMPT'` 只运行一轮：最终回答写入 stdout，诊断写入 stderr，不读取 stdin。本轮结束后，若 stdin 管道中仍有数据，Hanu 会在 stderr 发出警告。加 `-c` 或 `--resume SID` 可接续会话。
 
 提示为空白、以 `/usage` 或 `/model gpt-6` 这类终端界面命令开头，或只有一个 `/claer` 这样的未知命令时，Hanu 不发送请求，以退出码 `2` 退出。要发送这类文本，请在前面加一个词。`/etc/hosts is wrong` 这类文本照常发送。
 
@@ -38,7 +38,7 @@
 
 上限默认是软性的：模型在下一次工具结果中收到提醒，可以继续，所以 `*_limit` 停止原因也可能出现在本轮已完成时。硬限制也无法中止已发出的请求；需要严格限额时，请在网关设置预算。设了硬性费用上限，但缺少 `--max-cost` 必需的单价时，Hanu 不发送请求就退出（`CostUnenforceable`，退出码 `2`）。之后费用变为未知时，Hanu 拒绝发送下一次请求。
 
-软性的 `--timeout` 也会停止重试：到时间后，重试等待立即结束，失败的请求不再重试。原本会重试的轮次以最后一次服务商错误告终，`stop_reason` 为 `timeout`；若这是最后一轮，退出码为 `1`。本来就不重试的失败保留原有原因。已发出的请求仍可在[服务商超时](#provider-deadlines-and-billing)内完成。
+软性的 `--timeout` 也会停止重试：到时间后，重试等待立即结束，失败的请求不再重试。原本会重试的轮次以最后一次服务商错误告终，`stop_reason` 为 `timeout`；若这是最后一轮，退出码为 `1`，本轮启动过命令时为 `5`。本来就不重试的失败保留原有原因。已发出的请求仍可在[服务商超时](#provider-deadlines-and-billing)内完成。
 
 `stop_reason` 取值为 `done`、`cancelled`、`error`、`stream_dropped_after_tool`、`turn_limit`、`cost_limit` 或 `timeout`。
 
@@ -55,6 +55,7 @@
 | `2` | 用法错误 |
 | `3` | 触发硬限制 |
 | `4` | 执行结果未知（[崩溃之后](sessions.md#崩溃之后)） |
+| `5` | 与 `1` 相同，但本轮已启动过命令，重新运行同一提示词可能重复其副作用 |
 | `77` | 没有 API 密钥 |
 | `124` | 硬超时 |
 | `129`、`130`、`131`、`143` | SIGHUP、SIGINT 或取消、SIGQUIT、SIGTERM |

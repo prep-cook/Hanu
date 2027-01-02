@@ -185,7 +185,7 @@ def no_effect_replay():
 
         mark = project / f'ran-off-{mode}'
         with Lab(f'after-tool-off-{mode}', interrupt, mode=mode, retry={'retry_on_midstream_drop': False}) as lab:
-            rows = lab.cli('-p', 'run', '--json-events', code=1)
+            rows = lab.cli('-p', 'run', '--json-events', code=5)
             assert len(lab.wires) == 2 and mark.read_text() == 'x'
             assert not any('retrying' in row for row in rows)
             result = rows[-1]['result']
@@ -205,7 +205,7 @@ def no_effect_replay():
         assert i==3 and users(b)==['crash']
         return one('crash',tool('unknown','printf u >> starts; echo $$ > pid; exec sleep 60'))
     with Lab('preflight',reply) as lab:
-        log = lab.cli('-p','preflight','--json-events',code=1)
+        log = lab.cli('-p','preflight','--json-events',code=5)
         assert mark.read_text() == 'x', ('no_effect_replay: preflight',mark.read_text())
         assert len(lab.wires)==2 and 'CallAlreadyExecuted' in str(log)
         with subprocess.Popen([exe,'-p','crash','--json-events'],cwd=project,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE) as child:
