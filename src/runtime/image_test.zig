@@ -280,6 +280,69 @@ test "a refusal of a request that sent no image keeps its own text" {
     }
 }
 
+const Refusal = enum { once, known_code, always, after_text };
+
+/// Answer a text turn, then refuse to continue it. A second connection gets the repeated request.
+fn refuseContinuation(listener: *Io.net.Server, a: std.mem.Allocator, case: Refusal) ![]const []const u8 {
+    const done =
+        \\{"type":"response.completed","response":{"id":"a","status":"completed","usage":{"input_tokens":1,"output_tokens":1},"output":[
+    ++ ok ++ "]}}";
+    const refused = if (case == .known_code)
+        \\{"type":"error","status":400,"error":{"code":"server_error","param":"previous_response_id"}}
+    else
+        \\{"type":"error","status":400,"error":{"message":"send the full input","type":"invalid_request_error","param":"previous_response_id"}}
+    ;
+    const again =
+        \\{"type":"error","status":400,"error":{"message":"still refused","type":"invalid_request_error","param":"previous_response_id"}}
+    ;
+    var bodies: std.ArrayList([]const u8) = .empty;
+    for (0..if (case == .after_text) 1 else 2) |connection| {
+        const stream = try listener.accept(t.io);
+        defer stream.close(t.io);
+        var in: [65536]u8 = undefined;
+        var out: [1024]u8 = undefined;
+        var reader = stream.reader(t.io, &in);
+        var writer = stream.writer(t.io, &out);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
+        var req = try server.receiveHead();
+        var socket = try req.respondWebSocket(.{ .key = req.upgradeRequested().websocket.? });
+        try writer.interface.flush();
+        if (connection == 0) {
+            try bodies.append(a, try a.dupe(u8, (try socket.readSmallMessage()).data));
+            try socket.writeMessage(done, .text);
+        }
+        try bodies.append(a, try a.dupe(u8, (try socket.readSmallMessage()).data));
+        if (case == .after_text) try socket.writeMessage(
+            \\{"type":"response.output_text.delta","delta":"seen"}
+        , .text);
+        try socket.writeMessage(if (connection == 0) refused else if (case == .always) again else done, .text);
+    }
+    return bodies.items;
+}
+
+test "a refused continuation is sent again once in full, and never after output" {
+    for (std.enums.values(Refusal)) |case| {
+        errdefer std.debug.print("case={s}\n", .{@tagName(case)});
+        var rig: Rig = undefined;
+        try rig.init(options(.{ .url = "", .key = "", .mode = .ws, .policy = .{ .initial_delay_ms = 0, .max_attempts = 4 } }));
+        defer rig.deinit();
+        var peer = try t.io.concurrent(refuseContinuation, .{ &rig.listener, rig.arena.allocator(), case });
+        defer _ = peer.cancel(t.io) catch {};
+        try rig.r.run(.human, "first");
+        const turn = rig.r.runWithImages(.human, "look", &.{png});
+        if (case == .once or case == .known_code) try turn else {
+            try t.expectError(error.ProviderFailed, turn);
+            try t.expect(std.mem.startsWith(u8, rig.r.provider_error.?, if (case == .always) "http 400: still refused" else "http 400: send the full input"));
+        }
+        const bodies = try peer.await(t.io);
+        try t.expect(std.mem.find(u8, bodies[1], "\"previous_response_id\":\"a\"") != null);
+        try t.expectEqualStrings(sent, input(bodies[1]));
+        if (case == .after_text) continue;
+        try t.expect(std.mem.find(u8, bodies[2], "previous_response_id") == null);
+        try t.expectEqualStrings("{\"role\":\"user\",\"content\":\"first\"},{\"role\":\"assistant\",\"content\":\"ok\"}," ++ sent, input(bodies[2]));
+    }
+}
+
 test "a held queue refuses an image with an error and leaves the session usable" {
     var rig: Rig = undefined;
     try rig.init(options(.{ .url = "", .key = "", .mode = .sse }));

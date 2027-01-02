@@ -206,6 +206,7 @@ Publishing background results resets the link immediately, before notifying obse
 | Tool boundary | Segment age ≥ `min(ws_soft_ttl_s + 480, 3300)` (default `3180 s`) | Wait for active Bash to return, then roll before sending; never interrupts a running tool |
 | Prefix change | Accepted context edit, head change, explicit `/segment`, or a response with an [invalid call](2-model.md#from-preview-to-commit) | Clear old prefix; replay from selected head |
 | Peer lost state | `websocket_connection_limit_reached` / `previous_response_not_found` | Reconnect and full replay under shared budget; even with HTTP 400, handle as state loss rather than WS unsupported |
+| Peer refused the continuation | Status `400` with `param` set to `previous_response_id`, whatever the error code, for a request that carried it | Same as `previous_response_not_found`; for a request without it, the error keeps its own code |
 
 ### Retries and I/O
 
