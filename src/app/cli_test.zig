@@ -329,7 +329,7 @@ test "-p refuses commands it cannot run and sends other text that starts with a 
 test "the refused commands match the terminal registry" {
     if (comptime @import("features").tui) {
         const t = std.testing;
-        const names = parsing.terminal_commands;
+        const names = @import("headless").input.terminal_commands;
         const control = @import("hanu_runtime").control;
         var n: usize = 0;
         for (@import("tui").slash.registry) |c| {

@@ -56,7 +56,7 @@ Inside `src/runtime/`:
 Inside `src/headless/`:
 
 - `root.zig` owns launch and shutdown. It creates the host before the runtime and releases it after runtime shutdown. Only test builds load `headless_test.zig`.
-- `input.zig` reads bounded JSONL commands. `controller.zig` reserves turns, queues input and handles cancellation, deadlines and handoffs.
+- `input.zig` reads bounded JSONL commands and holds the slash check that `-p` shares. `controller.zig` reserves turns, queues input and handles cancellation, deadlines and handoffs.
 - `host.zig` renders plain text, JSONL and terminal status. `heartbeat.zig` tracks quiet periods and checks the active turn before trying the output stream. The turn and stream locks never nest.
 - `signals.zig` handles termination signals and worker completion with `signalfd` on Linux and `kqueue` on macOS.
 

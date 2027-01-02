@@ -8,7 +8,7 @@ const proto = @import("term_proto");
 const Controller = @import("controller.zig");
 const HeadlessHost = @import("host.zig");
 const Signals = @import("signals.zig");
-const input = @import("input.zig");
+pub const input = @import("input.zig");
 
 pub const Launch = struct {
     version: []const u8,

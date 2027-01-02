@@ -138,6 +138,29 @@ fn parseFeedback(a: std.mem.Allocator, scan: *std.json.Scanner) !rt.FeedbackInpu
     };
 }
 
+/// Names and aliases in src/tui/slash.zig that `rt.control` does not run.
+pub const terminal_commands = [_][]const u8{
+    "/new",       "/reset",  "/undo",      "/checkpoint", "/resume", "/sessions", "/continue",  "/rename",     "/stop",    "/model",    "/models",
+    "/provider",  "/effort", "/reasoning", "/thinking",   "/theme",  "/colors",   "/tui",       "/fullscreen", "/context", "/ctx",      "/compact",
+    "/summarize", "/usage",  "/stats",     "/cost",       "/logs",   "/copy",     "/clipboard", "/status",     "/config",  "/settings", "/preferences",
+    "/pager",     "/open",   "/image",     "/tasks",      "/jobs",   "/help",     "/commands",  "/keys",       "/skill",   "/skills",   "/exit",
+    "/quit",      "/fb",     "/feedback",  "/export",
+};
+
+/// Refuse a prompt whose first word is a terminal command, or whose only word
+/// is an unknown command.
+pub fn checkSlash(prompt: []const u8) error{ TuiOnly, UnknownSlashCommand }!void {
+    var words = std.mem.tokenizeAny(u8, prompt, &std.ascii.whitespace);
+    const word = words.next() orelse return;
+    const name = std.mem.cutPrefix(u8, word, "/") orelse return;
+    for (terminal_commands) |c| if (std.mem.eql(u8, c, word)) return error.TuiOnly;
+    if (words.next() != null or name.len == 0) return;
+    const control = rt.control(word) catch |err| return if (err == error.TuiOnly) error.TuiOnly;
+    if (control != null) return;
+    for (name) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return;
+    return error.UnknownSlashCommand;
+}
+
 pub fn command(a: std.mem.Allocator, line: []const u8) !rt.Command {
     var scan = std.json.Scanner.initCompleteInput(a, line);
     defer scan.deinit();
@@ -148,6 +171,7 @@ pub fn command(a: std.mem.Allocator, line: []const u8) !rt.Command {
         const text = jsonString(value) orelse return error.ExpectedString;
         if (text.len > user_max) return error.UserTooLong;
         if (m.isBlank(text)) return error.EmptyUser;
+        try checkSlash(text);
         break :blk .{ .steer = text };
     } else if (std.mem.eql(u8, key, "cancel")) blk: {
         if (value != .true) return error.ExpectedTrue;
@@ -177,6 +201,8 @@ pub fn submitLine(c: *Controller, bytes: []const u8, number: usize, overflow: bo
             error.ExpectedObject => "expected object",
             error.UserTooLong => "user text too long",
             error.EmptyUser => "empty user text",
+            error.TuiOnly => "terminal interface command",
+            error.UnknownSlashCommand => "unknown command",
             error.InvalidControl => "invalid control",
             error.UnknownFeedbackField => "unknown feedback field",
             error.DuplicateFeedbackField => "duplicate feedback field",

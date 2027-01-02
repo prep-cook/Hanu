@@ -112,7 +112,7 @@ test "Git probe is not scheduled until start has flushed" {
     try t.expectEqual(1, Trap.scheduled); // only the driver, not the probe
 }
 
-test "headless slash grammar leaves unknown text and terminal commands literal" {
+test "headless slash grammar; a user entry refuses what -p refuses" {
     try std.testing.expect((try rt.control("/retry off")).?.retry.? == false);
     try std.testing.expect((try rt.control("/cancel")).? == .cancel);
     try std.testing.expect((try rt.control("/clear\x0c")).? == .clear);
@@ -123,8 +123,12 @@ test "headless slash grammar leaves unknown text and terminal commands literal" 
     inline for (.{ "/model", "/effort", "/fb", "/feedback" }) |verb| {
         try std.testing.expect((try rt.control(verb)) == null);
         try std.testing.expectError(error.InvalidControl, input.command(ar.allocator(), "{\"control\":\"" ++ verb ++ "\"}"));
-        const literal = try input.command(ar.allocator(), "{\"user\":\"" ++ verb ++ "\"}");
-        try std.testing.expectEqualStrings(verb, literal.steer);
+        try std.testing.expectError(error.TuiOnly, input.command(ar.allocator(), "{\"user\":\"" ++ verb ++ " x\"}"));
+    }
+    try std.testing.expectError(error.UnknownSlashCommand, input.command(ar.allocator(), "{\"user\":\"/claer\"}"));
+    inline for (.{ "/etc/hosts is wrong", "/modle gpt-6", "/retry off", "/bg", "/bg cancel", "/clear", "use /model" }) |text| {
+        const sent = try input.command(ar.allocator(), "{\"user\":\"" ++ text ++ "\"}");
+        try std.testing.expectEqualStrings(text, sent.steer);
     }
 }
 
@@ -410,7 +414,7 @@ test "JSONL stdin stays literal and reports only input codes" {
     defer tmp.cleanup();
     const path = "input";
     const line_prefix = "{\"cancel\":true}\n{\"control\":\"/rewind root\"}\n{\"SECRET\":\"SECRET\"}\n{\"user\":\"one\",\"user\":\"two\"}\n\x03\x1b\n";
-    const line_suffix = "\n{\"user\":\"\"}\n{\"user\":\" \\t\\u3000\"}\n{\"user\":\"/rewind 1\"}";
+    const line_suffix = "\n{\"user\":\"\"}\n{\"user\":\" \\t\\u3000\"}\n{\"user\":\"/usage SECRET\"}\n{\"user\":\"/claer\"}\n{\"user\":\"/rewind 1\"}";
     const data = try t.allocator.alloc(u8, line_prefix.len + input.json_line_max + 1 + line_suffix.len);
     defer t.allocator.free(data);
     @memcpy(data[0..line_prefix.len], line_prefix);
@@ -425,10 +429,12 @@ test "JSONL stdin stays literal and reports only input codes" {
     const text = out.written();
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"NoActiveTurn\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 3: unknown key\"") != null);
-    try t.expectEqual(6, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
+    try t.expectEqual(8, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 6: line too long\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 7: empty user text\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 8: empty user text\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 9: terminal interface command\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 10: unknown command\"") != null);
     try t.expect(std.mem.find(u8, text, "SECRET") == null);
     try t.expect(std.mem.find(u8, text, "\"user\":\"/rewind 1\"") != null);
     try t.expectEqual(1, std.mem.count(u8, text, "\"reconciled\":"));
@@ -590,6 +596,43 @@ test "steering queued before a rewind extends the same turn" {
     try t.expect(result_at < rewind_at and rewind_at < branch_at);
     try t.expectEqualStrings("chosen", rig.r.session.meta.branch);
     try t.expectEqual(m.NodeId.root, rig.r.position().head);
+}
+
+test "a user entry refused during a turn leaves that turn running" {
+    const t = std.testing;
+    const Hook = struct {
+        ctl: *Controller,
+        requests: usize = 0,
+
+        fn report(ctx: *anyopaque, e: rt.Report) !void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            try HeadlessHost.emit(h.ctl.v, e);
+            if (e != .connecting) return;
+            h.requests += 1;
+            if (h.requests == 1) try input.submitLine(h.ctl, "{\"user\":\"/usage\"}", 1, false);
+        }
+    };
+    const replies = [_]TestPeer.Reply{ TestPeer.answered, TestPeer.answered };
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(a);
+    var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+    var ctl: Controller = undefined;
+    var hook: Hook = .{ .ctl = &ctl };
+    var rig = try ControllerFixture.init(a, tmp.dir, ControllerFixture.hooked(&hook));
+    defer rig.deinit();
+    ctl = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+    var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &replies }); // The second reply serves a turn that wrongly continues.
+    defer peer.cancel(t.io) catch {};
+    try t.expectEqual(0, try ctl.driveJson("first"));
+    try t.expectEqual(1, hook.requests);
+    const text = out.written();
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 1: terminal interface command\"") != null);
+    try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
+    try t.expect(std.mem.find(u8, text, "\"status\":\"done\"") != null);
 }
 
 test "a full pending FIFO still admits the next cancel" {
