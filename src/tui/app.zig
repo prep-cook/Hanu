@@ -660,7 +660,7 @@ pub fn event(s: *App, e: framing.Event) !void {
                 if (action == .cancel_task and click == null and !k.pasted and k.k.matchExact(v.Key.enter, .{}) and s.engine.opts.canTask()) {
                     _ = Worker.ctl(s, .{ .bg = .{ .cancel = action.cancel_task } }) catch |err| return Worker.refusal(s, err);
                 }
-                if (action == .rewind) _ = try Worker.ctl(s, .{ .rewind = action.rewind });
+                if (action == .rewind) try Commands.rewind(s, action.rewind);
                 if (picked) |act| try PanelIO.sessionAction(s, act);
                 if (feedback_request) |req| try PanelIO.feedbackAction(s, opening, req);
                 try Worker.askWindow(s, .ask);

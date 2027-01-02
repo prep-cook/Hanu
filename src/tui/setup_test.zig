@@ -283,18 +283,23 @@ test "a background read together with the last Enter still reaches the first ses
     try t.expectEqual(.light, (try f.s.loop()).saved.?);
 }
 
-test "Ctrl+A, Ctrl+E and Ctrl+K edit the URL, the key and the filter; a cut key leaves no bytes" {
+test "Ctrl+A, Ctrl+E, Ctrl+K and Ctrl+W edit the URL, the key and the filter; a cut key leaves no bytes" {
     var f: Fake = undefined;
     try f.init(.compatible);
     defer f.deinit();
-    const cut = "\x05zz\x1b[D\x1b[D\x0b";
+    // Ctrl+W takes the word and leaves the space before it.
+    const cuts = [_]Text{ "\x05zz\x1b[D\x1b[D\x0b", "\x05 zz\x17\x7f" };
+    const cut = cuts[0] ++ cuts[1];
     for (0..2) |_| try f.send("\r");
     try f.send("relay.example/v1\x01https://" ++ cut);
     try t.expectEqualStrings("https://relay.example/v1", f.s.url.text());
-    try f.send("\t" ++ Fake.secret[3..] ++ "\x01" ++ Fake.secret[0..3] ++ cut);
+    try f.send("\t" ++ Fake.secret[3..] ++ "\x01" ++ Fake.secret[0..3]);
     const key = &f.s.key.line;
-    try t.expectEqualStrings(Fake.secret, key.text());
-    try t.expect(std.mem.allEqual(u8, key.buf[key.len..], 0));
+    for (cuts) |keys| {
+        try f.send(keys);
+        try t.expectEqualStrings(Fake.secret, key.text());
+        try t.expect(std.mem.allEqual(u8, key.buf[key.len..], 0));
+    }
     try f.send("\r");
     try t.expectEqual(.typed, f.key);
     // The cursor is drawn where the next key acts.
@@ -328,6 +333,51 @@ test "typing a filter selects its first match" {
     try f.send("\x1b[B");
     try f.send("atlas\r");
     try t.expectEqualStrings("atlas-2", f.model);
+}
+
+test "the first row offers the typed ID unless it is listed; a listed ID selects itself" {
+    const many = @as([20]Setup.Model, @splat(.{ .id = "other" })) ++ [_]Setup.Model{ .{ .id = "chat-atlas-1" }, .{ .id = "atlas-1", .context_window = 9000 }, .{ .id = "Atlas" } };
+    for ([_]struct { keys: Text, row: Text, count: Text, offered: bool, saved: Text }{
+        .{ .keys = "atlas", .row = "❯ chat-atlas-1", .count = " · 3 models", .offered = true, .saved = "chat-atlas-1" },
+        .{ .keys = "atlas\x1b[A", .row = "❯ Use atlas", .count = " · 3 models", .offered = true, .saved = "atlas" },
+        .{ .keys = "atlas-1", .row = "❯ atlas-1", .count = " · 2 models", .offered = false, .saved = "atlas-1" },
+        .{ .keys = "Atlas", .row = "❯ Atlas", .count = " · 3 models", .offered = false, .saved = "Atlas" },
+    }) |case| {
+        var f: Fake = undefined;
+        try f.init(.anthropic);
+        defer f.deinit();
+        f.reply.found.models = &many;
+        for (0..3) |_| try f.send("\r");
+        // A scrolled list shows the first row again.
+        try f.send("\x1b[6~\x1b[6~");
+        _ = try f.screenAt(66, 24);
+        try f.send(case.keys);
+        for ([_]Text{ case.row, case.count }) |text| try f.see(text);
+        try t.expectEqual(case.offered, std.mem.find(u8, try f.screenAt(66, 24), " Use ") != null);
+        try f.send("\r");
+        try t.expectEqualStrings(case.saved, f.model);
+    }
+}
+
+test "the arrows stop at the ends, read one at a time or together" {
+    for ([_]bool{ false, true }) |together| {
+        for ([_]struct { []const Text, Text }{
+            .{ &.{ "bor", "\x1b[B", "\x1b[A" }, "bor" },
+            .{ &.{ "\x1b[6~", "\x1b[6~", "\x1b[A" }, "atlas-1" },
+        }) |case| {
+            var f: Fake = undefined;
+            try f.init(.anthropic);
+            defer f.deinit();
+            for (0..3) |_| try f.send("\r");
+            _ = try f.screenAt(66, 24);
+            if (together) try f.send(try std.mem.concat(f.ar.allocator(), u8, case[0])) else for (case[0]) |keys| {
+                try f.send(keys);
+                _ = try f.screenAt(66, 24);
+            }
+            try f.send("\r");
+            try t.expectEqualStrings(case[1], f.model);
+        }
+    }
 }
 
 test "without a usual model no row is selected and Enter only asks for a choice" {

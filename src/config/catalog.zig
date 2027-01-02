@@ -330,7 +330,7 @@ pub fn collect(gpa: A, a: A, io: Io, in: Input) !Result {
         auth.warnHttp(in.base, in.gateway_key, in.headers);
         var failure: catalog.Failure = .{};
         const wire = if (q.id != null and in.settings != null and in.settings.?.providerName() != null) in.settings.?.wireModel() else q.id;
-        if (catalog.gateway(gpa, a, io, in.base, wire, .{ .api = in.api, .key = in.gateway_key, .headers = in.headers }, in.user_agent, &failure)) |rows| {
+        if (catalog.gateway(gpa, a, io, in.base, wire, .all, .{ .api = in.api, .key = in.gateway_key, .headers = in.headers }, in.user_agent, &failure)) |rows| {
             const at = seconds(io);
             if (q.id != null) try g.upsert(a, rows[0], at) else g = .{ .base_key = key, .list = .{ .fetched_at = at, .rows = rows } };
             g.reason = null;

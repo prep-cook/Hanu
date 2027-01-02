@@ -106,7 +106,7 @@ A choice applies from the next turn. Choosing a model on another provider or wit
 | `/ack-effects` | After a crash, unlock once you have checked what ran |
 | `/segment` | Start a fresh provider connection segment |
 
-The `ID`s for `/rewind` and `/branch` are those in the `/rewind` list. To change an earlier message, rewind to the turn before it (`/rewind root` for the first message), then press `↑` until the message appears, edit it and send it. This works while the message is still in the input history.
+The `ID`s for `/rewind` and `/branch` are those in the `/rewind` list. To change an earlier message, choose the turn before it in that list (`#0 root` for the first message). The message appears in the composer; edit it and send it. If the composer stays empty, as after `/rewind ID`, press `↑` until the message appears. This works while the message is still in the input history.
 
 ### Save the conversation
 

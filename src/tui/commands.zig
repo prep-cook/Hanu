@@ -366,6 +366,26 @@ pub fn Commands(comptime App: type) type {
             s.editor.clear(s.a);
         }
 
+        /// Rewind to the turn chosen in the picker. When idle, the first message this
+        /// drops goes to an empty composer, to be edited. Nothing is sent.
+        pub fn rewind(s: *App, to: m.NodeId) !void {
+            var text: []const u8 = "";
+            _ = try Worker.joinFinished(s);
+            if (s.worker == null and s.editor.bytes.items.len == 0 and s.editor.draft == null) {
+                var walk = s.engine.published();
+                while (try walk.next()) |node| {
+                    if (node.id == to) break;
+                    if (node.kind != .user_message or node.kind.user_message.shell != null) continue;
+                    const msg = node.kind.user_message;
+                    // Sent again, these would lose the image or run as a command.
+                    const unfit = msg.images.len != 0 or std.mem.startsWith(u8, msg.text, "/") or std.mem.startsWith(u8, msg.text, "!");
+                    text = if (unfit) "" else msg.text;
+                } else text = ""; // the turn is on another branch
+            }
+            if (!try Worker.ctl(s, .{ .rewind = to }) or text.len == 0) return;
+            _ = try s.editor.replace(s.a, 0, 0, text); // a text over the limit changes nothing
+        }
+
         /// `/fb [+|-|bug|model] [NOTE]` submits feedback non-blocking; bare `/fb` opens
         /// the target picker. Refusals keep the draft and cursor intact.
         fn feedback(s: *App, arg: []const u8) !bool {

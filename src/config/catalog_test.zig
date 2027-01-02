@@ -419,7 +419,7 @@ test "catalog rejects empty credentials before either GET" {
     defer ar.deinit();
     var failure: catalog.Failure = .{};
     const auth: catalog.GatewayAuth = .{ .api = .messages, .key = "", .headers = &.{} };
-    try t.expectError(error.InvalidCredential, catalog.gateway(t.allocator, ar.allocator(), io, "invalid", null, auth, "hanu/test", &failure));
+    try t.expectError(error.InvalidCredential, catalog.gateway(t.allocator, ar.allocator(), io, "invalid", null, .all, auth, "hanu/test", &failure));
     try t.expectError(error.InvalidCredential, catalog.artificialAnalysis(t.allocator, ar.allocator(), io, "invalid", "", "hanu/test", &failure));
 }
 
@@ -496,7 +496,7 @@ test "bounded GET interrupts a slow gateway head and an incomplete AA body" {
     var second = try io.concurrent(Peer.serve, .{ &aa, 1, .ok });
     defer _ = second.cancel(io) catch {};
     var failure: catalog.Failure = .{};
-    try t.expectError(error.Timeout, catalog.gateway(t.allocator, a, io, try g.url(a), null, .{ .api = .responses, .key = gateway_secret, .headers = &.{.{ .name = "x-proxy", .value = "local" }} }, "hanu/test", &failure));
+    try t.expectError(error.Timeout, catalog.gateway(t.allocator, a, io, try g.url(a), null, .all, .{ .api = .responses, .key = gateway_secret, .headers = &.{.{ .name = "x-proxy", .value = "local" }} }, "hanu/test", &failure));
     try first.cancel(io);
     try t.expectError(error.Timeout, catalog.artificialAnalysis(t.allocator, a, io, try aa.url(a), aa_secret, "hanu/test", &failure));
     try second.cancel(io);

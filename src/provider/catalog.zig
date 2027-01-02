@@ -201,7 +201,16 @@ fn model(a: A, v: V, auth: GatewayAuth) !Model {
     };
 }
 
-pub fn gateway(gpa: A, arena: A, io: Io, base: Text, id: ?Text, auth: GatewayAuth, user_agent: Text, failure: *Failure) ![]const Model {
+/// Whether the model can answer with text. Without the field it can.
+fn answersText(v: V) bool {
+    const kinds = field(v, "supportedOutputModalities");
+    if (kinds != .array or kinds.array.items.len == 0) return true;
+    for (kinds.array.items) |kind| if (kind == .string and std.ascii.eqlIgnoreCase(kind.string, "text")) return true;
+    return false;
+}
+
+/// One model by ID, or the list: every model, or those that answer with text.
+pub fn gateway(gpa: A, arena: A, io: Io, base: Text, id: ?Text, list: enum { all, text }, auth: GatewayAuth, user_agent: Text, failure: *Failure) ![]const Model {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const tmp = ar.allocator();
@@ -224,11 +233,13 @@ pub fn gateway(gpa: A, arena: A, io: Io, base: Text, id: ?Text, auth: GatewayAut
     if (root.object.get("has_more")) |more| if (more != .bool or more.bool) return error.InvalidList;
     const rows = try arena.alloc(Model, data.array.items.len);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (data.array.items, rows) |v, *row| {
-        row.* = try model(arena, v, auth);
-        if ((try seen.getOrPut(tmp, row.id)).found_existing) return error.DuplicateModel;
+    var kept: usize = 0;
+    for (data.array.items) |v| {
+        rows[kept] = try model(arena, v, auth);
+        if ((try seen.getOrPut(tmp, rows[kept].id)).found_existing) return error.DuplicateModel;
+        if (list == .all or answersText(v)) kept += 1;
     }
-    return rows;
+    return rows[0..kept];
 }
 
 fn object(v: V, name: Text) !V {

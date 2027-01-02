@@ -9,6 +9,22 @@ const mem = std.mem;
 
 pub const Action = enum { none, submit, recall, cancel, exit, hint, complete, edit, page_up, page_down, home, end, thinking, card, too_long };
 
+/// The end of the first word in `text`, or the start of the last one.
+/// Scan forward even for a backward jump: grapheme boundaries need left context.
+pub fn word(text: []const u8, forward: bool) usize {
+    var it = v.unicode.graphemeIterator(text);
+    var start: usize = 0;
+    var inside = false;
+    while (it.next()) |g| {
+        var cp = std.unicode.Utf8View.initUnchecked(g.bytes(text)).iterator();
+        const space = m.isBlank(cp.nextCodepointSlice().?);
+        if (inside and space and forward) return g.start;
+        if (!inside and !space) start = g.start;
+        inside = !space;
+    }
+    return if (forward) text.len else start;
+}
+
 pub const Editor = struct {
     pub const exit_ms = 1500;
     pub const limit = 64 * 1024;
@@ -521,22 +537,6 @@ pub const Editor = struct {
         }
     }
 
-    // Scan forward even for a backward jump: grapheme boundaries need left context.
-    fn word(e: *const Editor, forward: bool) usize {
-        const text = if (forward) e.bytes.items[e.cursor..] else e.bytes.items[0..e.cursor];
-        var it = v.unicode.graphemeIterator(text);
-        var start: usize = 0;
-        var inside = false;
-        while (it.next()) |g| {
-            var cp = std.unicode.Utf8View.initUnchecked(g.bytes(text)).iterator();
-            const space = m.isBlank(cp.nextCodepointSlice().?);
-            if (inside and space and forward) return e.cursor + g.start;
-            if (!inside and !space) start = g.start;
-            inside = !space;
-        }
-        return if (forward) e.bytes.items.len else start;
-    }
-
     // Grapheme boundaries depend on the preceding text, but not on earlier lines.
     pub fn before(e: *const Editor) v.unicode.Grapheme {
         const start = lineStart(e.bytes.items[0 .. e.cursor - 1]);
@@ -800,9 +800,9 @@ pub const Editor = struct {
             .card => return .card,
             .kill_start => return e.kill(a, lineStart(text[0..e.cursor]), e.cursor, prev),
             .kill_end => return e.kill(a, e.cursor, lineEnd(text, e.cursor), prev),
-            .kill_word => return e.kill(a, e.word(false), e.cursor, prev),
+            .kill_word => return e.kill(a, word(text[0..e.cursor], false), e.cursor, prev),
             .word_back, .word_forward => {
-                e.cursor = e.word(c == .word_forward);
+                e.cursor = if (c == .word_forward) e.cursor + word(text[e.cursor..], true) else word(text[0..e.cursor], false);
                 return .none;
             },
             .home, .end => {

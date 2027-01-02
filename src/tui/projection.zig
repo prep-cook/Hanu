@@ -257,9 +257,7 @@ pub fn update(s: *View, e: rt.Report) !void {
             const text = try notices.interrupted(s, .{ .action = event.action, .calls = if (shown) &.{} else event.calls });
             defer s.a.free(text);
             _ = try s.block(.interruption, text, false);
-            const notice = try s.a.print("{s} · {s}", .{ s.words().interrupted, s.words().workspace });
-            defer s.a.free(notice);
-            try s.note(notice);
+            try s.note(s.words().interrupted);
         },
         .diagnostic => |text| {
             // A command the worker refuses reports its error name; only `/bg` raises this one.
