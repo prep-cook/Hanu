@@ -346,6 +346,7 @@ pub fn collect(gpa: A, a: A, io: Io, in: Input) !Result {
     }
     if (tx.invalid) try warnings.append(a, .cache_invalid);
     var dirty = false;
+    var good = tx.disk;
     const gateway = work.gateway;
     var gr = gateway.reason();
     if (gateway == .get) {
@@ -357,6 +358,7 @@ pub fn collect(gpa: A, a: A, io: Io, in: Input) !Result {
             if (q.id != null) try g.upsert(a, rows[0], at) else g = .{ .base_key = key, .list = .{ .fetched_at = at, .rows = rows } };
             g.reason = null;
             g.retry_at = 0;
+            good.gateways = try cache.put(a, good.gateways, g);
             work = try plan(a, in, g, tx.disk.aa, at, blocked);
             dirty = true;
         } else |err| {
@@ -366,10 +368,10 @@ pub fn collect(gpa: A, a: A, io: Io, in: Input) !Result {
             } else {
                 cache.failed(&g, seconds(io), failure);
                 gr = g.reason;
-                dirty = tx.disk.gateway == null or eq(u8, tx.disk.gateway.?.base_key, key);
+                dirty = true;
             }
         }
-        if (dirty) tx.disk.gateway = g;
+        if (dirty) tx.disk.gateways = try cache.put(a, tx.disk.gateways, g);
     }
     const aa = &tx.disk.aa;
     var ar = work.aa.reason();
@@ -377,6 +379,7 @@ pub fn collect(gpa: A, a: A, io: Io, in: Input) !Result {
         var failure: catalog.Failure = .{};
         if (catalog.artificialAnalysis(gpa, a, io, in.aa_url, in.aa_key, in.user_agent, &failure)) |data| {
             aa.* = .{ .fetched_at = seconds(io), .variants = data.variants, .pages = data.pages };
+            good.aa = aa.*;
         } else |err| {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
             cache.failed(aa, seconds(io), failure);
@@ -384,7 +387,7 @@ pub fn collect(gpa: A, a: A, io: Io, in: Input) !Result {
         }
         dirty = true;
     }
-    if (dirty) tx.publish(a, io) catch try warnings.append(a, .cache_write_failed);
+    if (dirty) tx.publish(a, io, good) catch try warnings.append(a, .cache_write_failed);
     const now = seconds(io);
     return .{
         .gateway = g,

@@ -28,6 +28,7 @@
 | L3 TUI | Clipboard picture | One read at a time / `5 s` for all programs / output `20 MiB`, as `osascript` prints hex | Stop the program and say why in one line. The draft stays. |
 | L3 TUI | Model picker | Up to 6 visible models and 1 effort line | Scroll by model. Clip text at grapheme boundaries. Refuse confirmation when the selection, rates or action keys cannot fit. |
 | L3 config | Local model choices | `1,024` IDs per catalog plus launch and live IDs. At most `2,050` rows, `256 B` per ID | Merge exact IDs, sort by bytes and copy public rows. Config reuses one array for the full and provider-specific pickers. The runtime reserves one ID buffer before any save. |
+| L3 `config/cache` | Models cache | `8 MiB`; `16` gateways by base URL, each with `4,096` listed models and `256` single lookups | Replace only the queried gateway’s entry. Drop the gateways stored longest ago. A failed query drops none. |
 | L3 config | Extra headers | `64` names, `8192 B` per name and value combined | Compare names without regard to ASCII case. Reject reserved names before staging. |
 | L3 `config` | Credentials file / key | `128 KiB` / `1`–`8192` visible ASCII bytes | Reject oversized reads and writes. Never include key bytes in diagnostics. |
 | L3 startup | Held log lines | `16` lines of `4224 B` | Allow a full `4096 B` HTTP destination. Count dropped lines. |
