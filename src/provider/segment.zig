@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const common = @import("common.zig");
+const m = @import("hanu_model");
 
 pub const Wire = enum { ws, sse };
 pub const Mode = enum { auto, ws, sse };
@@ -127,6 +128,8 @@ pub const Failure = struct {
     status: u16 = 0,
     code: common.FailureCode = .unknown,
     retry_after: ?u32 = null,
+    /// The request ended because of `retry_after`, so the description names it.
+    too_long: bool = false,
     close_code: u16 = 1006,
     partial: bool = false,
     /// Attempts of this request so far that ended at the idle timeout, if this one did.
@@ -158,7 +161,8 @@ pub const Failure = struct {
         }
         const hint = if (f.contextOverflow(message)) recovery else billing;
         var count: [48]u8 = undefined;
-        const sep = if (f.timeouts > 1) try std.fmt.bufPrint(&count, ": {d} attempts timed out: ", .{f.timeouts}) else if (message.len == 0) "" else ": ";
+        var wait: [24]u8 = undefined;
+        const sep = if (f.timeouts > 1) try std.fmt.bufPrint(&count, ": {d} attempts timed out: ", .{f.timeouts}) else if (f.too_long) try std.fmt.bufPrint(&count, ", retry after {s}{s}", .{ m.feedback.duration(&wait, f.retry_after.?), if (message.len == 0) "" else ": " }) else if (message.len == 0) "" else ": ";
         if (f.status != 0) {
             const developer = background and !f.handshake and (f.kind == .http or f.kind == .remote) and f.status == 400;
             return std.fmt.bufPrint(buf, "http {d}{s}{s}{s}{s}", .{ f.status, sep, message, if (developer) " · developer replay" else "", hint });
@@ -167,7 +171,7 @@ pub const Failure = struct {
     }
 };
 
-pub const Decision = union(enum) { stop, incomplete, canceled, retry: u32 };
+pub const Decision = union(enum) { stop, incomplete, canceled, too_long, retry: u32 };
 pub const default_soft_s = 2700;
 pub const default_idle_s = 480;
 pub const default_open_timeout_ms = 20_000;
@@ -247,17 +251,19 @@ pub const Budget = struct {
             else => false,
         };
         if (!transient and !fallback) return .stop;
+        const wire = b.wire;
         if (f.handshake) b.handshake_failures += 1 else b.handshake_failures = 0;
         if (f.empty_ws) b.empty_closes += 1;
         if (fallback or (b.mode == .auto and (b.handshake_failures >= 3 or b.empty_closes >= 2))) b.wire = .sse;
+        const asked = if (p.respect_retry_after) f.retry_after else null;
+        // Another wire or a full resend does not repeat the refused request.
+        if (asked) |v| if (!reset and b.wire == wire and v > @as(u32, p.max_attempts - b.used) *| p.max_delay_ms) return .too_long;
         var delay: f64 = @floatFromInt(@min(p.initial_delay_ms, p.max_delay_ms));
         const limit: f64 = @floatFromInt(p.max_delay_ms);
         for (1..@max(b.used, 1)) |_| delay = @min(limit, delay * p.backoff_factor);
         var ms: u32 = @intFromFloat(delay);
         if (p.jitter) ms = @intCast((@as(u64, random) * (@as(u64, ms) + 1)) >> 32);
-        if (p.respect_retry_after) if (f.retry_after) |v| {
-            ms = @max(ms, @min(v, p.max_delay_ms));
-        };
+        if (asked) |v| ms = @max(ms, @min(v, p.max_delay_ms));
         return .{ .retry = ms };
     }
 };

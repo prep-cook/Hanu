@@ -74,8 +74,9 @@ pub fn problem(a: A, lang: m.Language, msg: Text) !Text {
     const known: []const struct { Text, Text } = &.{ .{ "http 401", trouble.rejected }, .{ "http 403", trouble.refused }, .{ "http 429", words.limited } };
     for (known) |k| {
         const tail = std.mem.cutPrefix(u8, rest, k[0]) orelse continue;
-        if (std.mem.cutPrefix(u8, tail, ": ")) |said| return a.print("{s}{s}{s}{s}", .{ k[1], sep, said, billed });
-        return a.print("{s}{s}{s}", .{ k[1], tail, billed });
+        const head, const said = std.mem.cut(u8, tail, ": ") orelse .{ tail, "" };
+        const wait = if (std.mem.cutPrefix(u8, head, ", retry after ")) |n| try substitute(a, words.retry_after, n) else head;
+        return a.print("{s}{s}{s}{s}{s}", .{ k[1], wait, if (said.len == 0) "" else sep, said, billed });
     }
     return a.print("{s}{s}", .{ rest, billed });
 }
@@ -299,6 +300,9 @@ test "a status error translates its fixed words and keeps the provider's message
         .{ "Responses: no gateway request sent; run hanu setup, or export HANU_API_KEY with your API key and restart Hanu", "未傳送請求 · 執行 hanu setup 或設定 HANU_API_KEY" },
         .{ "http 401: bad key", "金鑰不正確（401）：bad key" },
         .{ "http 429: slow down", "請求過多（429）：slow down" },
+        .{ "http 429, retry after 46m18s: slow down: later", "請求過多（429），46m18s 後可重試：slow down: later" },
+        .{ "http 429, retry after 46m18s", "請求過多（429），46m18s 後可重試" },
+        .{ "http 503, retry after 46m18s: busy", "http 503, retry after 46m18s: busy" },
         .{ "cannot connect to http://127.0.0.1:1: connection refused; set base_url or run a gateway there", "連不上 http://127.0.0.1:1：連線被拒 · 檢查 base_url" },
         .{ "drop: response headers timed out; attempt may have been billed; cost unknown", "回應逾時 · 本次嘗試可能已計費，費用未知" },
         .{ "protocol: sse ToolCallIndexGap (type=function); attempt may have been billed; cost unknown", "工具呼叫編號有空缺，未執行 · 本次嘗試可能已計費，費用未知" },
@@ -316,6 +320,9 @@ test "a status error translates its fixed words and keeps the provider's message
         .{ "http 504: response headers timed out", "http 504: response headers timed out" },
     }) |case| try std.testing.expectEqualStrings(case[1], try problem(a, .@"zh-TW", case[0]));
     try std.testing.expectEqualStrings("2 次超时：300 秒内无数据", try problem(a, .@"zh-CN", "drop: 2 attempts timed out: no data for 300 s"));
+    const long = "http 429, retry after 46m18s: usage limit reached";
+    try std.testing.expectEqualStrings("Too many requests (429), retry after 46m18s: usage limit reached", try problem(a, .en, long));
+    try std.testing.expectEqualStrings("请求过多（429），46m18s 后可重试：usage limit reached", try problem(a, .@"zh-CN", long));
     const no_key = "Responses: no gateway request sent; set worker_api_key_env to the variable that holds the worker key and restart Hanu";
     const flat_only = "gw: no gateway request sent; GW_KEY is unset or empty; worker keys are for the flat gateway only";
     for ([_]i18n.Language{ .@"zh-TW", .@"zh-CN" }, [_][2]Text{

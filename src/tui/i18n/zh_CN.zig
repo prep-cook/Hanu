@@ -180,6 +180,7 @@ pub const strings: Strings = .{
         .export_read = "无法读取此会话",
         .export_failed = "无法写入文件",
         .limited = "请求过多（429）",
+        .retry_after = "，N 后可重试",
         .connect_refused = "连接被拒绝 · 检查 base_url",
         .connect_timeout = "连接超时 · 检查 base_url",
         .response_timeout = "响应超时",

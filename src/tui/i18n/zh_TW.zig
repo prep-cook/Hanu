@@ -180,6 +180,7 @@ pub const strings: Strings = .{
         .export_read = "無法讀取此工作階段",
         .export_failed = "無法寫入檔案",
         .limited = "請求過多（429）",
+        .retry_after = "，N 後可重試",
         .connect_refused = "連線被拒 · 檢查 base_url",
         .connect_timeout = "連線逾時 · 檢查 base_url",
         .response_timeout = "回應逾時",

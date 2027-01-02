@@ -288,6 +288,18 @@ test "Responses error frames tolerate numeric codes, string errors, gRPC status,
         try t.expectEqual(seg.Decision{ .retry = 12_000 }, budget.failed(.{}, why, false, 0));
     }
 
+    // The frame keeps a wait that is longer than the remaining attempts.
+    for ([_][]const u8{ "2778", "172800" }, [_]u32{ 2_778_000, 172_800_000 }) |header, ms| {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        try x.feedResponses(try std.fmt.allocPrint(a,
+            \\{{"type":"error","status":429,"headers":{{"Retry-After":"{s}"}},"error":{{"code":429,"message":"Rate limit exceeded"}}}}
+        , .{header}));
+        try t.expectEqual(ms, x.result.?.failed.why.retry_after);
+        var budget = seg.Budget.init(.auto);
+        try budget.issue(.{});
+        try t.expectEqual(seg.Decision.too_long, budget.failed(.{}, x.result.?.failed.why, false, 0));
+    }
+
     // Bare string error and missing top-level numeric status still decode cleanly.
     {
         var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };

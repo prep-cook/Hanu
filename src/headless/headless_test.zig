@@ -1343,6 +1343,10 @@ test "a soft time limit ends retries, not an attempt in progress" {
         pause_ms: u32 = 0,
         rest: []const u8 = "",
 
+        fn asks(comptime wait: []const u8) @This() {
+            return .{ .status = "429 Too Many Requests\r\nRetry-After: " ++ wait, .rest = "rate limited" };
+        }
+
         fn serve(listener: *Io.net.Server, steps: []const @This()) !void {
             for (steps) |step| {
                 const stream = try listener.accept(t.io);
@@ -1381,6 +1385,7 @@ test "a soft time limit ends retries, not an attempt in progress" {
         attempts: u8 = 3,
         retry: bool = true,
         huge: bool = false,
+        crossed: bool = true,
         /// How long the reader blocks the retry report.
         block_ms: u32 = 0,
         /// Generous for slow machines, but below the 30 s of a silent request
@@ -1411,6 +1416,9 @@ test "a soft time limit ends retries, not an attempt in progress" {
         .{ .name = "not retryable", .steps = &.{.{ .status = "401 Unauthorized", .rest = "bad key" }}, .timeout_ms = 0, .requests = 1, .reason = "error", .detail = "http 401" },
         .{ .name = "retry disabled", .steps = &.{busy}, .timeout_ms = 0, .retry = false, .requests = 1, .reason = "error", .detail = "http 429: rate limited" },
         .{ .name = "attempts exhausted", .steps = &.{busy}, .timeout_ms = 0, .attempts = 1, .requests = 1, .reason = "error", .detail = "http 429: rate limited" },
+        .{ .name = "long Retry-After", .steps = &.{Step.asks("2778")}, .timeout_ms = 10_000, .crossed = false, .attempts = 11, .requests = 1, .reason = "error", .detail = "http 429, retry after 46m18s: rate limited" },
+        .{ .name = "two days of Retry-After", .steps = &.{Step.asks("172800")}, .timeout_ms = 10_000, .crossed = false, .attempts = 11, .requests = 1, .reason = "error", .detail = "http 429, retry after 2880m: rate limited" },
+        .{ .name = "long Retry-After after the limit", .steps = &.{Step.asks("2778")}, .timeout_ms = 0, .attempts = 11, .requests = 1, .detail = "http 429, retry after 46m18s: rate limited" },
         .{ .name = "limit passed before the first failure", .steps = &.{ busy, busy }, .timeout_ms = 0, .requests = 1, .detail = "http 429: rate limited" },
         .{ .name = "limit passed before a later request fails", .steps = &.{ work, busy, busy }, .requests = 2, .code = 5, .detail = "http 429: rate limited" },
         .{ .name = "no response", .steps = &.{.{ .wait_ms = 30_000 }}, .idle_ms = 700, .requests = 1, .detail = "response headers timed out" },
@@ -1457,7 +1465,7 @@ test "a soft time limit ends retries, not an attempt in progress" {
         var waited: u64 = 0;
         while (waits.next()) |rest| waited += try std.fmt.parseInt(u64, std.mem.sliceTo(rest, ','), 10);
         if (!case.hard) try t.expect(waited <= case.timeout_ms);
-        try t.expectEqual(1, std.mem.count(u8, out.written(), "\"limit\":{"));
+        try t.expectEqual(@intFromBool(case.crossed), std.mem.count(u8, out.written(), "\"limit\":{"));
         const failed = std.mem.eql(u8, case.reason, "error");
         if (!failed) try expectHandoff(a, out.written(), case.reason, 1);
         if (case.code != 1 and case.code != 5) continue;
@@ -1474,7 +1482,7 @@ test "a soft time limit ends retries, not an attempt in progress" {
             try t.expectEqualStrings("draft", head.kind.model_turn.assistant_text);
         }
         if (case.detail) |detail| try t.expect(std.mem.find(u8, result.error_detail.?, detail) != null) else try t.expect(result.error_detail == null);
-        try t.expectEqualSlices(m.LimitKind, &.{.time}, result.limits_crossed);
+        try t.expectEqualSlices(m.LimitKind, if (case.crossed) &.{.time} else &.{}, result.limits_crossed);
     }
 }
 

@@ -217,6 +217,69 @@ test "Retry-After accepts seconds and IMF-fixdate only" {
     }
 }
 
+test "a Retry-After longer than the remaining waits stops the request" {
+    const instant = 784111777;
+    const cap = std.math.maxInt(u32);
+    const date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    const Case = struct { raw: []const u8, used: u8 = 1, policy: seg.Policy = .{ .jitter = false }, want: seg.Decision };
+    for ([_]Case{
+        .{ .raw = "2778", .want = .too_long },
+        // Ten waits of 60 s are left, then one.
+        .{ .raw = "600", .want = .{ .retry = 60_000 } },
+        .{ .raw = "601", .want = .too_long },
+        .{ .raw = "60", .used = 10, .want = .{ .retry = 60_000 } },
+        .{ .raw = "61", .used = 10, .want = .too_long },
+        .{ .raw = "2778", .used = 11, .want = .stop },
+        .{ .raw = "2778", .policy = .{ .jitter = false, .respect_retry_after = false }, .want = .{ .retry = 1000 } },
+        .{ .raw = "2778", .policy = .{ .enabled = false }, .want = .stop },
+        .{ .raw = "172800", .want = .too_long },
+        .{ .raw = date, .want = .too_long },
+        .{ .raw = "9999999999999999999999999", .want = .too_long },
+        .{ .raw = "9999999999999999999999999", .policy = .{ .max_attempts = 64, .max_delay_ms = 300_000 }, .want = .too_long },
+        .{ .raw = "2778s", .want = .{ .retry = 1000 } },
+        .{ .raw = "-2778", .want = .{ .retry = 1000 } },
+    }) |case| {
+        errdefer std.debug.print("case: {s} after {d}\n", .{ case.raw, case.used });
+        var b: seg.Budget = .{ .mode = .sse, .wire = .sse, .used = case.used };
+        const f: seg.Failure = .{ .kind = .http, .status = 429, .retry_after = http.retryAfter(case.raw, instant - 2778, cap) };
+        try t.expectEqual(case.want, b.failed(case.policy, f, false, 0));
+    }
+}
+
+test "the error names a long wait before the reason" {
+    var buf: [seg.Failure.description_limit]u8 = undefined;
+    const reason: common.Excerpt = .fromText("busy", .{});
+    for ([_]struct { seg.Failure, []const u8 }{
+        .{ .{ .kind = .http, .status = 429, .retry_after = 2_778_000, .excerpt = reason }, "http 429: busy" },
+        .{ .{ .kind = .http, .status = 429, .retry_after = 2_778_000, .too_long = true, .excerpt = reason }, "http 429, retry after 46m18s: busy" },
+        .{ .{ .kind = .http, .status = 429, .retry_after = http.retryAfter("172800", 0, std.math.maxInt(u32)), .too_long = true }, "http 429, retry after 2880m" },
+        .{ .{ .kind = .remote, .code = .rate_limit_exceeded, .retry_after = http.retryAfter("9999999999999999999999999", 0, std.math.maxInt(u32)), .too_long = true, .excerpt = reason }, "rate_limit_exceeded, retry after 71582m47s: busy" },
+    }) |case| try t.expectEqualStrings(case[1], try case[0].describe(&buf, false));
+}
+
+test "a long Retry-After stops neither the fallback to SSE nor a full resend" {
+    const long: seg.Failure = .{ .kind = .http, .handshake = true, .status = 429, .retry_after = 2_778_000 };
+    const p: seg.Policy = .{};
+    var refused = long;
+    refused.status = 426;
+    var b: seg.Budget = .{ .mode = .auto, .wire = .ws, .used = 1 };
+    try t.expectEqual(seg.Decision{ .retry = 60_000 }, b.failed(p, refused, false, 0));
+    try t.expectEqual(.sse, b.wire);
+
+    b = .{ .mode = .auto, .wire = .ws, .used = 3, .handshake_failures = 2 };
+    try t.expectEqual(seg.Decision{ .retry = 60_000 }, b.failed(p, long, false, 0));
+    try t.expectEqual(.sse, b.wire);
+
+    for ([_]common.FailureCode{ .websocket_connection_limit_reached, .previous_response_not_found }) |code| {
+        b = .{ .mode = .auto, .wire = .ws, .used = 1 };
+        try t.expectEqual(seg.Decision{ .retry = 60_000 }, b.failed(p, .{ .kind = .remote, .status = 400, .code = code, .retry_after = 2_778_000 }, false, 0));
+    }
+
+    b = .{ .mode = .auto, .wire = .ws, .used = 1 };
+    try t.expectEqual(seg.Decision.too_long, b.failed(p, long, false, 0));
+    try t.expectEqual(.ws, b.wire);
+}
+
 test "virtual clock: 128 schedules cover segmentation, classifications, full jitter and one budget" {
     const l: seg.Link = .{ .opened_ms = 0, .last_ms = 2699999 };
     try t.expect(!l.roll(2699999, .user) and l.roll(2700000, .user));

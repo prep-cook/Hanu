@@ -185,7 +185,7 @@ pub const Session = struct {
         if (o.head.status != expected) {
             var why: seg.Failure = .{ .kind = .http, .status = @backingInt(o.head.status), .handshake = is_ws };
             var it = o.head.iterateHeaders();
-            while (http.nextRetryAfter(&it, io, s.opts.policy.max_delay_ms)) |hint| why.retry_after = hint.ms;
+            while (http.nextRetryAfter(&it, io, std.math.maxInt(u32))) |hint| why.retry_after = hint.ms;
             // Wait briefly for the reason, and never reinterpret a code on a definitive rejection.
             const definitive = seg.definitive(why.status);
             if (definitive) x.deadline.after(1000) else if (!is_ws) x.deadline.beat();

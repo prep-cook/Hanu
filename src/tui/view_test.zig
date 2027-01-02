@@ -1599,6 +1599,21 @@ test "tail edge drag copies identical cells across intermediate frames, hard and
     };
 }
 
+test "a long reason keeps the wait on an 80-column status row" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 80, 1);
+    try projection.update(&view, .{ .status = .{ .@"error" = .{ .msg = "http 429, retry after 46m18s: " ++ @as([80]u8, @splat('x')) } } });
+    for ([_]m.Language{ .en, .@"zh-TW" }, [_][]const u8{ "error Too many requests (429), retry after 46m18s: xx", "請求過多（429），46m18s 後可重試：xx" }) |lang, want| {
+        view.lang = lang;
+        try chrome.statusLine(&view, a, w, 0, view.began, .{}, .{});
+        try t.expect(mem.find(u8, try rowText(a, w, 0), want) != null);
+    }
+}
+
 test "durable status survives feedback, narrow states, raw TAB cursor and core digits" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);

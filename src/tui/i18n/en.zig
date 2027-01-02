@@ -180,6 +180,7 @@ pub const strings: Strings = .{
         .export_read = "Cannot read this session",
         .export_failed = "Cannot write the file",
         .limited = "Too many requests (429)",
+        .retry_after = ", retry after N",
         .connect_refused = "connection refused; check base_url",
         .connect_timeout = "connection timed out; check base_url",
         .response_timeout = "response timed out",
