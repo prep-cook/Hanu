@@ -66,6 +66,13 @@ chmod 600 "$HOME/.config/hanu/credentials"
 
 已保存的密钥绑定 URL 和 API，任一改变后须重新保存。远程网关请使用 HTTPS。Hanu 执行的命令不继承密钥变量。在 `/config` 中切换服务商后，请在 shell 中 `unset` 旧变量，否则从未用过它的会话里，命令可以读到它。
 
+这些命令仍以你的身份运行。在 Linux 上，Hanu 启动时请求内核保护。保护生效期间，你的其他进程须有 `CAP_SYS_PTRACE` 才能读取它的环境和内存，它也不产生核心转储。重新启动时，保护会短暂失效。命令仍可读取：
+
+- 已保存的密钥
+- 导出密钥的 shell 启动文件
+- 启动 Hanu 的 shell 或脚本的环境
+- 在 macOS 上，Hanu 自身的环境
+
 顶层网关上的 Advisor 后台任务可使用单独的密钥：把 `worker_api_key_env`（或 `HANU_WORKER_API_KEY_ENV`）设为对应变量名。Bash 能读到这个密钥，但 Hanu 不把主密钥传给它。
 
 ## 外观

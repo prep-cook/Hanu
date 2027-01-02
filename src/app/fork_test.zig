@@ -80,6 +80,46 @@ test "status reports the key source without printing the credential" {
     try t.expect(std.mem.find(u8, r.stderr, key) == null);
 }
 
+fn environOf(a: std.mem.Allocator, child: std.process.Child, buf: []u8) ![]const u8 {
+    const file = try std.Io.Dir.cwd().openFile(t.io, try a.print("/proc/{d}/environ", .{child.id.?}), .{});
+    defer file.close(t.io);
+    // procfs reports size zero, which readFileAlloc takes for an empty file.
+    return buf[0..try file.readPositionalAll(t.io, buf, 0)];
+}
+
+test "on Linux another process of the same user cannot read the environment of a running Hanu" {
+    // Root can hold CAP_SYS_PTRACE, which still reads it.
+    if (@import("builtin").os.tag != .linux or std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const p = try Project.init(a, tmp.dir);
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(t.io, @import("bin").hanu, a);
+    var opts: std.process.SpawnOptions = .{ .argv = &.{"cat"}, .environ_map = &p.env, .cwd = .{ .dir = p.dir }, .stdin = .pipe, .stdout = .pipe };
+
+    // Where policy already hides an unprotected process, a refusal below proves nothing.
+    var plain = try std.process.spawn(t.io, opts);
+    defer plain.kill(t.io);
+    // spawn can return before the kernel has set the new environment. An echo proves cat runs.
+    try plain.stdin.?.writeStreamingAll(t.io, "\n");
+    var echo: [1]u8 = undefined;
+    try t.expectEqual(1, try plain.stdout.?.readStreaming(t.io, &.{&echo}));
+    var environ: [65536]u8 = undefined;
+    const seen = environOf(a, plain, &environ) catch return error.SkipZigTest;
+    if (std.mem.find(u8, seen, "HANU_API_KEY=fixture") == null) return error.SkipZigTest;
+
+    opts.argv = &.{ exe, "--json-events" };
+    var hanu = try std.process.spawn(t.io, opts);
+    defer hanu.kill(t.io);
+    var buf: [65536]u8 = undefined;
+    var reader = hanu.stdout.?.readerStreaming(t.io, &buf);
+    const line = try reader.interface.takeDelimiterExclusive('\n');
+    try t.expect(std.mem.startsWith(u8, line, "{\"start\":"));
+    try t.expectError(error.AccessDenied, environOf(a, hanu, &environ));
+}
+
 test "a hard cost cap reports the missing model price or Kimi write rate at startup" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
