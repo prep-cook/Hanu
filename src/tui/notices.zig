@@ -16,7 +16,8 @@ pub fn interrupted(s: *const View, event: m.Interruption) !Text {
     const viewer = &i18n.of(s.lang).viewer;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(s.a);
-    try out.print(s.a, "{s} (/{t})", .{ w.interrupted, event.action });
+    try out.appendSlice(s.a, w.interrupted);
+    if (event.action != .cancel) try out.print(s.a, " (/{t})", .{event.action});
     for (event.calls) |call| {
         const label: Text, const state: Text = switch (call.state) {
             .cancelled => .{ w.cancel_warning, w.stopped },

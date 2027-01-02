@@ -788,8 +788,8 @@ test "a cancelled turn names its calls once: on their cards, or in the notice wi
     const stopped: m.ToolExec = .{ .call_id = "one", .command = "sleep 30", .effective_cwd = "/", .cancelled = true, .duration_ms = 1200, .total_bytes = 5, .head_tail_output = "busy\n\n" ++ m.ToolExec.stopped };
     const Case = struct { lang: m.Language, label: []const u8, cancel: []const u8, rewind: []const u8, fact: []const u8 };
     for ([_]Case{
-        .{ .lang = .en, .label = "  ⎿  Cancelled while running; partial side effects possible · 1.2s", .cancel = "Interrupted (/cancel)\nWorkspace files and Git are not reverted.", .rewind = "\nRewinds the conversation only. Workspace files and Git are not reverted.", .fact = "Cancelled while running; partial side effects possible: Bash \"one\"" },
-        .{ .lang = .@"zh-TW", .label = "  ⎿  執行中取消，可能已造成變更 · 1.2s", .cancel = "回合已中斷 (/cancel)\n工作區檔案和 Git 未還原", .rewind = "\n只回溯對話 · 工作區檔案和 Git 不會還原", .fact = "執行中取消，可能已造成變更：Bash \"one\"" },
+        .{ .lang = .en, .label = "  ⎿  Cancelled while running; partial side effects possible · 1.2s", .cancel = "Interrupted\nWorkspace files and Git are not reverted.", .rewind = "\nRewinds the conversation only. Workspace files and Git are not reverted.", .fact = "Cancelled while running; partial side effects possible: Bash \"one\"" },
+        .{ .lang = .@"zh-TW", .label = "  ⎿  執行中取消，可能已造成變更 · 1.2s", .cancel = "回合已中斷\n工作區檔案和 Git 未還原", .rewind = "\n只回溯對話 · 工作區檔案和 Git 不會還原", .fact = "執行中取消，可能已造成變更：Bash \"one\"" },
     }) |case| {
         for ([_]bool{ false, true }) |restored| {
             var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = case.lang };
@@ -878,7 +878,7 @@ test "warning rails wrap the entire narrow body and idle preserves the interrupt
     try t.expectEqual(.interruption, view.blocks.items[0].kind);
     // The card has the reminder; the status line does not repeat it.
     try t.expect(mem.endsWith(u8, view.blocks.items[0].doc.text.items, m.feedback.workspace));
-    try t.expectEqualStrings("Turn interrupted", view.hint.items);
+    try t.expectEqualStrings("", view.hint.items);
 }
 
 test "done projects exit counts into the turn summary without rewriting the wire status" {
@@ -1190,7 +1190,7 @@ test "plan retires only at turn end; identical reads never resurrect it and Prog
         try t.expect(mem.find(u8, idle, "1/2 ·   ○ next") != null and mem.count(u8, idle, "Ctrl+T") == 1);
         try projection.update(&view, .{ .status = .{ .working = .{} } });
         try projection.update(&view, .{ .status = .{ .done = .{} } });
-        try t.expect(mem.endsWith(u8, view.blocks.items[0].doc.text.items, try a.print(" · {s} 1/2", .{label})));
+        try t.expectEqual(null, mem.find(u8, view.blocks.items[0].doc.text.items, label)); // the dock keeps an open plan
         try t.expectEqual(1, Dock.layout(12, &view, 100, 1).plan);
         try projection.update(&view, .{ .status = .{ .working = .{} } });
         const finished = "- [x] read\n  - [x] next\n";
@@ -1360,10 +1360,27 @@ test "live estimates yield to each measured response, without carrying usage int
     try projection.update(&view, .{ .status = .{ .done = .{} } });
     const summary = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
     try t.expectEqual(verb, view.turn.verb);
-    try t.expect(mem.endsWith(u8, summary, " · 1.2k tokens · 2 tasks still running"));
+    try t.expect(mem.endsWith(u8, summary, " · 1.2k tokens"));
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try chrome.statusLine(&view, a, w, 2, view.began, .{}, .{});
     try t.expect(mem.endsWith(u8, try rowText(a, w, 2), "… (↓ 0 tokens) · Esc to interrupt"));
+}
+
+test "a cancelled turn says so once, in the chat and without the command" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][]const u8{ "nterrupted", "已中斷", "已中断" }) |lang, word| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        var editor: Editor = .{};
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .calls = &.{} } });
+        try projection.update(&view, .{ .status = .idle });
+        const shown = try mem.concat(a, u8, &.{ try mem.join(a, "\n", try committedRows(a, &view, 80)), try chatText(a, &view, &editor, 80) });
+        try t.expectEqual(1, mem.count(u8, shown, word));
+        try t.expectEqual(null, mem.find(u8, shown, "/cancel"));
+    }
 }
 
 test "unmeasured Chat output stays estimated across commits, even with measured siblings" {
@@ -1887,13 +1904,12 @@ test "lost live background receipt replaces working OSC and survives transient f
     defer r.deinit();
     try rt.testWatches(&r, &.{"true"});
     try projection.restore(&view, &r);
-    try t.expectEqual(1, view.bg_count);
     try t.expect(view.tasks[0].?.start_ms != null);
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     r.slots.get(0).?.awaitWorker();
     r.slots.get(0).?.result = null;
     try t.expectError(error.EffectsUnknown, r.drainBackground());
-    try t.expect(view.unknown_bg == 1 and view.bg_count == 0 and view.status == .@"error");
+    try t.expect(view.unknown_bg == 1 and view.status == .@"error");
     try t.expect(mem.find(u8, view.state_record.items, "state=error") != null and mem.endsWith(u8, view.pending.items, view.state_record.items));
     const receipt = view.blocks.items[view.blocks.items.len - 1];
     try t.expect(receipt.kind == .effects and mem.find(u8, receipt.doc.text.items, r.session.meta.pending_bg[0].id) != null);
@@ -2046,7 +2062,7 @@ test "task dock deduplicates visible counts and restores the status fallback wit
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .bg_count = 4, .queued = 2 };
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .queued = 2 };
     const w = try testWindow(a, 108, 26);
     view.steering = queuedInputs();
     view.steering.len = 2;

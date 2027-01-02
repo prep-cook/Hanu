@@ -64,7 +64,7 @@ def main():
         # The unfinished plan is a single reminder while idle.
         row = status(term, '2/3 · ▸ implement')
         assert row.startswith('  Plan  ') and row.endswith('Ctrl+T'), row
-        assert any(' · plan 2/3' in line for line in term.screen.history()), term.screen.lines()
+        assert not any(' · plan 2/3' in line for line in term.screen.history()), term.screen.lines()
         assert not any('todo 2/3' in line for line in term.screen.lines()), term.screen.lines()
 
         def key(data, needle):

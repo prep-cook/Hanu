@@ -360,8 +360,6 @@ pub const Turn = struct {
     todo: []const u8,
     plan: []const u8,
     done: []const u8,
-    task: []const u8,
-    tasks: []const u8,
     am: []const u8,
     pm: []const u8,
     paused: []const u8,

@@ -2715,7 +2715,7 @@ test "shutdown hands the terminal back before it joins the worker, then prints w
     const out = tty.writer().buffered();
     const back = std.mem.find(u8, out, proto.clear) orelse return error.TestExpectedEqual;
     const late = out[back..];
-    try t.expect(std.mem.find(u8, late, "Interrupted (/cancel)\n") != null);
+    try t.expect(std.mem.find(u8, late, "Interrupted\n") != null);
     try t.expect(std.mem.find(u8, late, "\x1b[") == null);
 }
 
