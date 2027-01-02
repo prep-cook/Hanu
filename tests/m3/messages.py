@@ -111,7 +111,7 @@ def check(body, model=OPUS, effort='medium'):
     assert set(body) == {'model', 'stream', 'max_tokens', 'thinking', 'output_config', 'tool_choice', 'tools',
                          'system', 'messages', 'cache_control'}
     assert body['model'] == model and body['max_tokens'] == 16384 and body['stream'] is True
-    assert body['thinking'] == dict(type='adaptive') and body['output_config'] == dict(effort=effort)
+    assert body['thinking'] == dict(type='adaptive', display='summarized') and body['output_config'] == dict(effort=effort)
     assert body['cache_control'] == body['system'][-1]['cache_control'] == dict(type='ephemeral')
     assert 'hanu task watch' not in str(body['system'])
     assert body['tool_choice'] == dict(type='auto') and 'input_schema' in body['tools'][0]
@@ -184,12 +184,13 @@ def paused(lab):
 
 def resume():
     calls, signed = blocks('calls'), blocks('signed')
-    secrets = [calls[1]['signature'], calls[2]['data'], signed[0]['signature'], signed[0]['thinking'][:35]]
-    assert calls[1]['thinking'] == '' and all(secrets)
+    secrets = [calls[1]['signature'], calls[2]['data'], signed[0]['signature']]
+    summary = signed[0]['thinking']
+    assert calls[1]['thinking'] == '' and all(secrets) and summary
 
     def reply(body, i, conn):
         if body['model'] in (GLM, 'fixture', SONNET):
-            assert all(secret not in str(body) for secret in secrets)
+            assert all(secret not in str(body) for secret in [*secrets, summary[:35]])
             assert calls[0]['id'] in str(body)
             if body['model'] == GLM:
                 return final('glm')
@@ -231,6 +232,7 @@ def resume():
             assert hashlib.sha256(blob.read_bytes()).hexdigest() == blob.name and blob.name in ctx
             contents.append(json.loads(blob.read_bytes())['item'].get('content'))
         assert signed in contents and calls in contents
+        assert [t['reasoning_summary'] for t in events(hist, 'model_turn') if t.get('reasoning_summary')] == [summary]
         for report in [ctx, (sd/'session.jsonl').read_text(), run('session', 'show', sd.name),
                        run('session', 'export', sd.name, '-f', 'json'), run('session', 'export', sd.name, '-f', 'md'),
                        *(p.read_text() for p in (sd/'handoff').glob('*')),
@@ -238,7 +240,7 @@ def resume():
             assert all(secret not in report for secret in secrets)
     with Lab('endpoint', lambda *_: (stream('answer'), False), mode='auto') as lab:
         lab.cli('--resume', sd.name, *ARGS)
-        assert all(secret not in str(lab.wires) for secret in secrets)
+        assert all(secret not in str(lab.wires) for secret in [*secrets, summary[:35]])
 
 
 def call(command):
