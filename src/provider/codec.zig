@@ -516,21 +516,26 @@ pub const Stream = struct {
             };
             if (s.picture and (s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
             const fault = if (p.@"error" != .null) p.@"error" else if (p.response) |r| r.@"error" else .null;
-            const excerpt: common.Excerpt = .fromFault(fault, s.secrets);
+            const reason: std.json.Value = if (incomplete and p.response != null) common.field(p.response.?.incomplete_details, "reason") else .null;
             const status = faultStatus(p.status, fault);
             const nested = common.field(fault, "param");
             const param = if (nested == .null) p.param else nested;
+            const code: common.FailureCode = if (valueCode(reason) == .context_length_exceeded)
+                .context_length_exceeded
+            else if (s.continued and status == 400 and param == .string and eq(u8, param.string, "previous_response_id"))
+                .previous_response_not_found
+            else
+                faultCode(fault, p.code);
+            var excerpt: common.Excerpt = .fromFault(fault, s.secrets);
+            if (excerpt.len == 0) excerpt = .fromFault(p.message, s.secrets);
+            if (excerpt.len == 0 and code != .context_length_exceeded and reason == .string)
+                excerpt = if (eq(u8, reason.string, "max_output_tokens")) .fromText("output limit reached", .{}) else .fromText(reason.string, s.secrets);
             return .{ .failed = .{
-                .code = if (incomplete and p.response != null and valueCode(common.field(p.response.?.incomplete_details, "reason")) == .context_length_exceeded)
-                    .context_length_exceeded
-                else if (s.continued and status == 400 and param == .string and eq(u8, param.string, "previous_response_id"))
-                    .previous_response_not_found
-                else
-                    faultCode(fault, p.code),
+                .code = code,
                 .status = status,
                 .incomplete = incomplete,
                 .retry_after = retryAfterHeader(p.headers),
-                .excerpt = if (excerpt.len != 0) excerpt else .fromFault(p.message, s.secrets),
+                .excerpt = excerpt,
             } };
         }
         const reasoning = eq(u8, p.type, "response.reasoning_summary_text.delta");
