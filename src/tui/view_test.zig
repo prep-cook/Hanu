@@ -686,7 +686,7 @@ test "sealed cards and both partial captions survive live rollback and replay" {
         try @import("panel/picker.zig").logRow(&view, a, w, 10, 0, .{}, .{});
         const row = try rowText(a, w, 10);
         try t.expect(mem.find(u8, row, "NOT STARTED") != null);
-        try t.expect(mem.find(u8, row, "0ms") == null and mem.find(u8, row, "0 B") == null);
+        try t.expect(mem.find(u8, row, "0.0s") == null and mem.find(u8, row, "0 B") == null);
         // Neither a second partial nor a later real execution owns the original card.
         try projection.update(&view, .{ .tool_call = calls[0] });
         try t.expectEqual(3, view.calls.items.len);

@@ -542,17 +542,17 @@ def check_hierarchy():
         send(b'\x10', b'Bash calls')
         send(b'\x1b[A\x1b[A')
         logs, _ = full()
-        assert '62/64' in logs[0] and any('#62 OK $g(){ git --no-optional-locks' in row for row in logs)
+        assert '62/64' in logs[0] and any('#62 OK $ g(){ git --no-optional-locks' in row for row in logs)
         send(b'f')
         issues = full()[0]
-        assert '1/1' in issues[0] and '#41 exit=1' in issues[2] and 'retained' in issues[-1]
+        assert '1/1' in issues[0] and '#41 exit 1' in issues[2] and 'retained' in issues[-1]
         send(b'/missing41')
         assert '1/1' in full()[0][0]
         send(b'\rc')
         copied(b'y', commands[41])
         send(b'\x1b', '❯'.encode())  # wait for the picker, not a pending diff or the Esc deadline
         restored = full()[0]
-        assert '1/1' in restored[0] and '#41 exit=1' in restored[2] and 'f all' in restored[-1] and '/missing41' in restored[-1]
+        assert '1/1' in restored[0] and '#41 exit 1' in restored[2] and 'f all' in restored[-1] and '/missing41' in restored[-1]
         send(b'f/\x1b[200~cbfqynN/\x1b[201~')
         empty = full()[0]
         assert '0/0' in empty[0] and 'cbfqynN/' in empty[-1] and not any(' $' in row for row in empty)
@@ -642,7 +642,7 @@ def check_hierarchy():
             assert 'theme: sky' in custom[composer(custom)-2], custom
             send(b'\x10f')
             errors = full()[0]
-            assert '/2' in errors[0] and '#41 exit=1' in errors[2] and '#71 NO EXIT' in errors[3]
+            assert '/2' in errors[0] and '#41 exit 1' in errors[2] and '#71 NO EXIT' in errors[3]
             close()
         finally:
             (project/'finish-queue').touch()

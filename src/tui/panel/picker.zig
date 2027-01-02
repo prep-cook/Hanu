@@ -299,13 +299,13 @@ pub fn fitLog(s: *View, a: A, cols: *LogColumns, i: usize) !void {
 pub fn logRow(s: *View, a: A, w: v.Window, y: u16, i: usize, style: v.Style, cols: LogColumns) !void {
     const b = s.callAt(i);
     const pal = s.palette();
-    const badge = try b.badge(a, s.words());
+    const badge = try b.badge(a, s.lang);
     const number = try a.print("#{d} ", .{i + 1});
     const marker: []const u8 = if (b.log_incomplete) "!" else "";
     var x: u16 = if (w.width >= number.len + badge.len + marker.len) pal.write(w, y, 0, number, style) else 0;
     x = pal.write(w, y, x, marker, .{ .fg = pal.@"error", .bg = style.bg, .bold = true });
     x = pal.write(w, y, x, badge, .{ .fg = b.accent(pal), .bg = style.bg, .bold = true });
-    x = pal.write(w, y, x, " $", style);
+    x = pal.write(w, y, x, " $ ", style);
     const st: v.Style = .{ .fg = if (b.log_incomplete) pal.@"error" else pal.subtle, .bg = style.bg };
     const available = w.width -| x -| 8;
     var right = w.width;

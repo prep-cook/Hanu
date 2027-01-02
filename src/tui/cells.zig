@@ -135,7 +135,8 @@ pub const Block = struct {
         return if (b.state == .running) @intCast(@max(0, tick - b.since)) else b.ms;
     }
 
-    pub fn badge(b: *const Block, a: A, words: *const i18n.Strings.Chat) ![]const u8 {
+    pub fn badge(b: *const Block, a: A, lang: m.Language) ![]const u8 {
+        const words = &i18n.of(lang).chat;
         return switch (b.state) {
             .queued => words.badges[0],
             .not_started => words.badges[1],
@@ -144,7 +145,7 @@ pub const Block = struct {
             .handed_to_background => words.badges[4],
             .cancelled => words.badges[5],
             .timed_out => words.badges[6],
-            .failed => if (b.code) |code| try a.print("exit={d}", .{code}) else words.badges[8],
+            .failed => if (b.code) |code| try a.print("{s} {d}", .{ i18n.of(lang).viewer.exit, code }) else words.badges[8],
             .ok => words.badges[7],
         };
     }
@@ -183,7 +184,7 @@ pub const Block = struct {
         const note: []const u8 = if (b.archive == null)
             if (b.log_incomplete) words.incomplete_output else ""
         else if (b.log_incomplete) try a.print("[log] · {s}", .{words.incomplete_output}) else "[log]";
-        return .{ try a.print("{d}ms", .{b.elapsed(tick)}), try bytes(a, b.total), try a.print("{d}L", .{b.logical_lines}), note };
+        return .{ try secs(a, b.elapsed(tick)), try bytes(a, b.total), try a.print("{d}L", .{b.logical_lines}), note };
     }
 
     /// What a /logs row too narrow for its facts keeps in `available` columns.

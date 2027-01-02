@@ -158,7 +158,7 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             replay=lab.wires[-2][1];assert users(replay)==['BASECARD','OTHER','CHECK'] and 'previous_response_id' not in replay
             assert replay['input'][0]=={'role':'assistant','content':'[context note]\nsummary before card'}
             # An earlier, restored exit=0 call must still open its full archive, not its preview or the latest inline result.
-            keys('ctrl+p');find('Bash calls · logs','2/2','#1 OK $cd known','#2 OK $printf','[log]')
+            keys('ctrl+p');find('Bash calls · logs','2/2','#1 OK $ cd known','#2 OK $ printf','[log]')
             # hc can sample a partial repaint. Wait for the new footer, then check the archive in the same frame.
             keys('up','enter');find('b calls','artifacts/','PAGER-BEGIN')
             keys(*(['pagedown']*12));mid=screen();assert 'row-' in mid and 'PAGER-BEGIN' not in mid and 'bytes omitted' not in mid
