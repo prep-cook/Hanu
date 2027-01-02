@@ -443,7 +443,8 @@ fn press(s: *Setup, k: Key, pasted: bool) !void {
         .model => {
             if (accept) return s.save();
             if (!s.typing) if (by) |n| {
-                s.selected = if (s.selected) |i| ListCursor.move(i, n) else 0;
+                const rows = s.filter();
+                s.selected = if (s.selected) |i| @min(ListCursor.move(i, n), rows.typed + rows.hits - 1) else 0;
                 s.list.reveal = true;
                 s.trouble = null;
                 return;
@@ -508,7 +509,10 @@ fn edit(s: *Setup, k: Key, pasted: bool) !void {
         },
         .model => if (type_(&s.input, k, pasted)) {
             s.trouble = null;
-            if (!s.typing) s.selected = if (s.input.len == 0) s.found.?.first else 0;
+            if (!s.typing) {
+                s.selected = if (s.input.len == 0) s.found.?.first else s.filter().nearest;
+                s.list.top = 0; // the typed ID is the first row
+            }
         },
     }
 }
@@ -641,14 +645,13 @@ pub fn finish(s: *Setup) void {
     }
 }
 
-/// What Enter saves, apart from the key. A filter without a match is the model ID itself.
+/// What Enter saves, apart from the key.
 fn chosen(s: *const Setup, a: A) !Draft {
     var draft = s.choices();
-    const rows: []const Model = if (s.typing) &.{} else try s.matches(a);
-    if (rows.len == 0) {
+    if (s.typing) {
         draft.model = s.input.text();
     } else if (s.selected) |i| {
-        const row = rows[@min(i, rows.len - 1)];
+        const row = (try s.matches(a))[i];
         draft.model = row.id;
         draft.context_window = row.context_window;
         draft.max_tokens = row.max_tokens;
@@ -667,12 +670,28 @@ fn save(s: *Setup) !void {
     if (s.hooks.save(s.hooks.ctx, s.memory.allocator(), &draft)) |t| s.trouble = t else s.outcome = .{ .saved = s.background };
 }
 
+/// The rows of the list: the typed text, unless it is a listed ID, then the models it matches.
 fn matches(s: *const Setup, a: A) ![]const Model {
-    const all = s.found.?.models;
-    if (s.input.len == 0) return all;
     var rows: std.ArrayList(Model) = .empty;
-    for (all) |row| if (std.ascii.findIgnoreCase(row.id, s.input.text()) != null) try rows.append(a, row);
+    if (s.filter().typed != 0) try rows.append(a, .{ .id = s.input.text() });
+    for (s.found.?.models) |row| if (s.hit(row)) try rows.append(a, row);
     return rows.items;
+}
+
+fn hit(s: *const Setup, row: Model) bool {
+    return std.ascii.findIgnoreCase(row.id, s.input.text()) != null;
+}
+
+/// How many rows offer the typed text (0 or 1) and how many match it, and the row to
+/// select: the typed ID if it is listed, else the first match, else the typed text.
+fn filter(s: *const Setup) struct { typed: usize, hits: usize, nearest: usize } {
+    var hits: usize = 0;
+    var listed: ?usize = null;
+    for (s.found.?.models) |row| if (s.hit(row)) {
+        if (eql(u8, row.id, s.input.text())) listed = hits;
+        hits += 1;
+    };
+    return .{ .typed = @intFromBool(s.input.len != 0 and listed == null), .hits = hits, .nearest = listed orelse @intFromBool(hits != 0) };
 }
 
 fn paint(s: *Setup, a: A) !void {
@@ -783,8 +802,6 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
         while (it.next()) |line| try below.append(a, .{ .text = line, .fg = note.fg });
     }
     const rows: []const Model = if (s.step == .model and !s.typing) try s.matches(a) else &.{};
-    // Without a match one row offers the typed ID.
-    const listed = if (s.step == .model and !s.typing) @max(rows.len, 1) else 0;
     const fixed: usize = 2 + below.items.len + switch (s.step) { // the steps and the hints
         .look => 5,
         .service => 1 + std.enums.values(Service).len,
@@ -793,14 +810,13 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
     };
     if (s.step == .model and !s.typing) {
         s.list.page = std.math.clamp(window.height -| fixed, 1, 10);
-        if (s.selected) |*i| i.* = @min(i.*, listed - 1);
         const at = s.selected orelse 0;
-        s.list.fit(listed, at, at + 1);
+        s.list.fit(rows.len, at, at + 1);
     }
     // The row under a list: the filter, or how much is left out.
     const more = rows.len > s.list.page;
     const tail = s.input.len != 0 or more;
-    var need = fixed + @min(listed, s.list.page);
+    var need = fixed + @min(rows.len, s.list.page);
     if (s.step == .model and !s.typing and !tail) need -= 1;
     const preview = s.step == .look and window.height >= need + preview_rows;
     if (preview) need += preview_rows;
@@ -872,15 +888,16 @@ pub fn draw(s: *Setup, a: A, window: v.Window) !void {
             p.y += 1;
             p.gap();
             const last = @min(rows.len, s.list.top + s.list.page);
-            for (rows[s.list.top..last], s.list.top..) |row, i| p.row(i == s.selected, row.id, w.width, "");
-            if (rows.len == 0) p.row(true, try substitute(a, words.use, s.input.text()), w.width, "");
+            const typed = s.filter().typed;
+            for (rows[s.list.top..last], s.list.top..) |row, i| p.row(i == s.selected, if (i < typed) try substitute(a, words.use, row.id) else row.id, w.width, "");
             var at: u16 = 4;
             if (s.input.len != 0) {
                 at = p.write(at, kit.glyph.search ++ " ", pal.muted);
                 w.showCursor(@min(at + theme.width(s.input.text()[0..s.input.cursor]), w.width -| 1), p.y);
                 at = p.write(at, s.input.text(), pal.text);
                 at = p.write(at, kit.glyph.sep, pal.muted);
-                _ = p.write(at, if (rows.len == 0) words.no_match else try substitute(a, words.models[@intFromBool(rows.len != 1)], try a.print("{d}", .{rows.len})), pal.muted);
+                const found_rows = rows.len - typed;
+                _ = p.write(at, if (found_rows == 0) words.no_match else try substitute(a, words.models[@intFromBool(found_rows != 1)], try a.print("{d}", .{found_rows})), pal.muted);
             } else if (more) _ = p.write(at, try substitute(a, words.more, try a.print("{d}", .{rows.len - s.list.page})), pal.muted);
             if (tail) p.y += 1;
         },

@@ -335,6 +335,51 @@ test "typing a filter selects its first match" {
     try t.expectEqualStrings("atlas-2", f.model);
 }
 
+test "the first row offers the typed ID unless it is listed; a listed ID selects itself" {
+    const many = @as([20]Setup.Model, @splat(.{ .id = "other" })) ++ [_]Setup.Model{ .{ .id = "chat-atlas-1" }, .{ .id = "atlas-1", .context_window = 9000 }, .{ .id = "Atlas" } };
+    for ([_]struct { keys: Text, row: Text, count: Text, offered: bool, saved: Text }{
+        .{ .keys = "atlas", .row = "❯ chat-atlas-1", .count = " · 3 models", .offered = true, .saved = "chat-atlas-1" },
+        .{ .keys = "atlas\x1b[A", .row = "❯ Use atlas", .count = " · 3 models", .offered = true, .saved = "atlas" },
+        .{ .keys = "atlas-1", .row = "❯ atlas-1", .count = " · 2 models", .offered = false, .saved = "atlas-1" },
+        .{ .keys = "Atlas", .row = "❯ Atlas", .count = " · 3 models", .offered = false, .saved = "Atlas" },
+    }) |case| {
+        var f: Fake = undefined;
+        try f.init(.anthropic);
+        defer f.deinit();
+        f.reply.found.models = &many;
+        for (0..3) |_| try f.send("\r");
+        // A scrolled list shows the first row again.
+        try f.send("\x1b[6~\x1b[6~");
+        _ = try f.screenAt(66, 24);
+        try f.send(case.keys);
+        for ([_]Text{ case.row, case.count }) |text| try f.see(text);
+        try t.expectEqual(case.offered, std.mem.find(u8, try f.screenAt(66, 24), " Use ") != null);
+        try f.send("\r");
+        try t.expectEqualStrings(case.saved, f.model);
+    }
+}
+
+test "the arrows stop at the ends, read one at a time or together" {
+    for ([_]bool{ false, true }) |together| {
+        for ([_]struct { []const Text, Text }{
+            .{ &.{ "bor", "\x1b[B", "\x1b[A" }, "bor" },
+            .{ &.{ "\x1b[6~", "\x1b[6~", "\x1b[A" }, "atlas-1" },
+        }) |case| {
+            var f: Fake = undefined;
+            try f.init(.anthropic);
+            defer f.deinit();
+            for (0..3) |_| try f.send("\r");
+            _ = try f.screenAt(66, 24);
+            if (together) try f.send(try std.mem.concat(f.ar.allocator(), u8, case[0])) else for (case[0]) |keys| {
+                try f.send(keys);
+                _ = try f.screenAt(66, 24);
+            }
+            try f.send("\r");
+            try t.expectEqualStrings(case[1], f.model);
+        }
+    }
+}
+
 test "without a usual model no row is selected and Enter only asks for a choice" {
     for ([_]struct { Text, Text }{ .{ "\x1b[B", "atlas-2" }, .{ "\x1b[A", "atlas-2" }, .{ "\x1b[6~", "atlas-2" }, .{ "bor", "borealis" } }) |case| {
         var f: Fake = undefined;
