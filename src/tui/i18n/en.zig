@@ -128,6 +128,7 @@ pub const strings: Strings = .{
         .bg_not_found = "Task not found",
         .bg_unavailable = "/bg requires hanu advisor with Responses API",
         .no_rewind_point = "Not a rewind point; use /rewind",
+        .picture_omitted = "The answer included a picture, which was not saved",
         .bg_discarded = "Unpublished task changes discarded on interruption",
         .bg_count = "bg N tasks",
         .slot = "slot",

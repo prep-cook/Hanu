@@ -24,6 +24,11 @@ const Item = struct {
     content: []const Part = &.{},
     summary: []const Part = &.{},
     encrypted_content: ?[]const u8 = null,
+
+    /// Drawn by a hosted tool. Its base64 is an unknown field, so parsing skips it.
+    fn isPicture(item: Item) bool {
+        return eq(u8, item.type, "image_generation_call");
+    }
 };
 
 const tool = .{
@@ -352,6 +357,7 @@ pub const Stream = struct {
     id: ?[]const u8 = null,
     seen: bool = false,
     finished: bool = false,
+    picture: bool = false,
     latest_usage: common.FailedUsage = null,
     bytes: usize = 0,
     slots: std.ArrayList(Slot) = .empty,
@@ -420,24 +426,35 @@ pub const Stream = struct {
         return eq(u8, x.type, y.type) and (x.id == null or y.id == null or eq(u8, x.id.?, y.id.?)) and (x.call_id == null or y.call_id == null or eq(u8, x.call_id.?, y.call_id.?)) and (x.name == null or y.name == null or eq(u8, x.name.?, y.name.?));
     }
 
+    /// A picture can be billed apart from the tokens, so a response with one has no known cost.
+    fn unpriced(s: *const Stream, u: common.Usage) common.Usage {
+        var usage = u;
+        if (s.picture) usage.writes = null;
+        return usage;
+    }
+
     fn finish(s: *Stream, r: Response) !common.Complete {
         if (!eq(u8, r.status orelse "", "completed") or (!s.store and r.store == true)) return error.UnexpectedResponse;
-        const u: ?common.Usage = responseUsage(r.usage) catch null;
+        const u: ?common.Usage = if (responseUsage(r.usage)) |usage| s.unpriced(usage) else |_| null;
         var calls: std.ArrayList(m.Call) = .empty;
         var blobs: std.ArrayList(m.context.ResolvedBlob) = .empty;
         var txt: std.ArrayList(u8) = .empty;
         var summary: std.ArrayList(u8) = .empty;
         const n = if (r.output) |out| out.len else s.slots.items.len;
-        for (s.slots.items) |v| if (v.index >= n) return error.InvalidItemIndex;
         if (n > common.item_limit) return error.StreamLimit;
+        var at: usize = 0;
         for (0..n) |i| {
-            const staged = s.slot(i);
-            const item = if (r.output) |out| out[i] else if (staged) |v| if (v.done) v.item else return error.UnfinishedItem else return error.MissingItem;
+            const item = if (r.output) |out| out[i] else if (s.slot(i)) |v| if (v.done) v.item else return error.UnfinishedItem else return error.MissingItem;
+            // A gateway can leave a streamed picture out of the final list.
+            if (!item.isPicture()) while (s.slot(at)) |v| : (at += 1) if (!v.item.isPicture()) break;
+            const staged = s.slot(at);
+            at += 1;
             if (staged) |v| {
                 if (!sameItem(v.item, item)) return error.ItemMismatch;
                 if (v.refused == null) if (v.sealed_args) |args| if (!eq(u8, args, argText(item.arguments))) return error.ArgumentMismatch;
                 if (v.refused == null and v.done and v.item.arguments == .string and !eq(u8, v.item.arguments.string, argText(item.arguments))) return error.ArgumentMismatch;
             }
+            if (item.isPicture()) continue;
             if (item.status) |status| if (!eq(u8, status, "completed")) return error.UnfinishedItem;
             if (eq(u8, item.type, "function_call")) {
                 const call = (if (staged) |v| v.refused else null) orelse try asCall(s.arena, item, item.arguments);
@@ -460,16 +477,19 @@ pub const Stream = struct {
                 }
             } else return error.UnknownOutputItem;
         }
-        return common.Complete.init(s.arena, .{
+        for (s.slots.items) |v| if (v.index >= at and !v.item.isPicture()) return error.InvalidItemIndex;
+        var complete: common.Complete = try .init(s.arena, .{
             .assistant_text = if (txt.items.len != 0) txt.items else s.text.items,
             .reasoning_summary = if (summary.items.len != 0) summary.items else s.reasoning.items,
             .tool_calls = calls.items,
         }, blobs.items, u, s.served_model, s.system_fingerprint);
+        complete.picture = s.picture;
+        return complete;
     }
 
     pub fn feed(s: *Stream, raw: []const u8) !common.Update {
         if (s.finished) return error.InvalidFinish;
-        try common.countPayload(&s.bytes, raw.len);
+        try common.countPayload(&s.bytes, raw.len, common.responses_event_limit);
         const p = try std.json.parseFromSliceLeaky(Packet, s.arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         if (!std.mem.startsWith(u8, p.type, "response.") and !eq(u8, p.type, "error")) return .ignored;
         if (p.response) |r| {
@@ -479,6 +499,7 @@ pub const Stream = struct {
                 if (s.id) |old| if (!eq(u8, old, id)) return error.ResponseMismatch;
                 s.id = id;
             }
+            for (r.output orelse &.{}) |item| s.picture = s.picture or item.isPicture();
         }
         if (eq(u8, p.type, "response.completed")) {
             s.finished = true;
@@ -491,8 +512,9 @@ pub const Stream = struct {
             s.finished = true;
             if (p.response) |r| if (r.usage != .null) {
                 const u: ?common.Usage = responseUsage(r.usage) catch null;
-                if (u != null and u.?.writes != null) s.recordUsage(u.?) else s.latest_usage = error.InvalidUsage;
+                if (u != null and u.?.writes != null) s.recordUsage(s.unpriced(u.?)) else s.latest_usage = error.InvalidUsage;
             };
+            if (s.picture and (s.latest_usage catch null) == null) s.latest_usage = error.InvalidUsage;
             const fault = if (p.@"error" != .null) p.@"error" else if (p.response) |r| r.@"error" else .null;
             const excerpt: common.Excerpt = .fromFault(fault, s.secrets);
             const status = faultStatus(p.status, fault);
@@ -525,6 +547,12 @@ pub const Stream = struct {
             const i = p.output_index orelse return error.MissingIndex;
             if (i >= common.item_limit) return error.StreamLimit;
             const item = p.item orelse return error.MissingItem;
+            if (item.isPicture()) {
+                s.picture = true;
+                if (s.slot(i)) |v| return if (v.item.isPicture()) .content else error.ItemMismatch;
+                try s.slots.append(s.arena, .{ .index = i, .item = .{ .type = item.type }, .done = true });
+                return .content;
+            }
             if (added and s.slot(i) != null) return error.DuplicateItem;
             const v = s.slot(i) orelse v: {
                 try s.slots.append(s.arena, .{ .index = i, .item = item });

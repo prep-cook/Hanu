@@ -352,3 +352,177 @@ test "a held queue refuses an image with an error and leaves the session usable"
     rig.r.held = false;
     _ = try rig.send("look", &.{png});
 }
+
+/// Draw, then say so, then run a command: three responses over one wire.
+const Drawing = struct {
+    const size = 3 * 1024 * 1024;
+    const answer = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"here\"}]}";
+    const think = "{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[],\"encrypted_content\":\"cipher\"}";
+    const call = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{\\\"command\\\":\\\"echo drawn\\\"}\"}";
+    const usage = "\"usage\":{\"input_tokens\":7,\"output_tokens\":5}";
+
+    reports: Io.Writer.Allocating,
+    notices: usize = 0,
+    answers: usize = 0,
+
+    fn observe(ptr: *anyopaque, e: R.Report) !void {
+        const d: *Drawing = @ptrCast(@alignCast(ptr));
+        try std.json.Stringify.value(e, .{}, &d.reports.writer);
+        if (e == .answer) d.answers += 1;
+        if (e == .diagnostic) {
+            try t.expectEqualStrings("The answer included a picture, which was not saved", e.diagnostic);
+            d.notices += 1;
+            return error.Unwritable; // must not stop the turn
+        }
+    }
+
+    fn completed(a: std.mem.Allocator, id: []const u8, items: []const u8) ![]const u8 {
+        return a.print("{{\"type\":\"response.completed\",\"response\":{{\"id\":\"{s}\",\"status\":\"completed\",\"output\":[{s}],{s}}}}}", .{ id, items, usage });
+    }
+
+    /// The events of each response.
+    fn script(a: std.mem.Allocator) ![]const []const []const u8 {
+        const pixels = try a.alloc(u8, size);
+        @memset(pixels, 'A');
+        const picture = try a.print("{{\"type\":\"image_generation_call\",\"id\":\"ig\",\"status\":\"completed\",\"result\":\"{s}\"}}", .{pixels});
+        const small = "{\"type\":\"image_generation_call\",\"id\":\"ig2\",\"status\":\"generating\",\"result\":\"AAAAAAAA\"}";
+        return a.dupe([]const []const u8, &.{
+            try a.dupe([]const u8, &.{
+                "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"image_generation_call\",\"id\":\"ig\",\"status\":\"in_progress\"}}",
+                "{\"type\":\"response.image_generation_call.partial_image\",\"output_index\":1,\"partial_image_b64\":\"AAAAAAAA\"}",
+                try a.print("{{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{s}}}", .{picture}),
+                try completed(a, "r1", try a.print("{s},{s},{s}", .{ think, picture, answer })),
+            }),
+            try a.dupe([]const u8, &.{try completed(a, "r2", small ++ "," ++ call)}),
+            try a.dupe([]const u8, &.{try completed(a, "r3", answer)}),
+        });
+    }
+
+    /// Split a message into three frames with a Ping after the first.
+    fn fragments(w: *Io.Writer, text: []const u8) !void {
+        const third = text.len / 3;
+        for ([_][]const u8{ text[0..third], text[third..][0..third], text[2 * third ..] }, 0..) |part, i| {
+            try w.writeByte(@as(u8, if (i == 0) 1 else 0) | @as(u8, if (i == 2) 128 else 0));
+            try w.writeByte(127);
+            try w.writeInt(u64, part.len, .big);
+            try w.writeAll(part);
+            if (i == 0) try w.writeAll("\x89\x01?");
+        }
+        try w.flush();
+    }
+
+    /// Return the request of each response.
+    fn serve(listener: *Io.net.Server, a: std.mem.Allocator, ws: bool, replies: []const []const []const u8) ![]const []const u8 {
+        const bodies = try a.alloc([]const u8, replies.len);
+        var done: usize = 0;
+        while (done < bodies.len) {
+            const stream = try listener.accept(t.io);
+            defer stream.close(t.io);
+            var in: [65536]u8 = undefined;
+            var out: [4096]u8 = undefined;
+            var reader = stream.reader(t.io, &in);
+            var writer = stream.writer(t.io, &out);
+            const w = &writer.interface;
+            var server = std.http.Server.init(&reader.interface, w);
+            var req = try server.receiveHead();
+            if (ws) {
+                var socket = try req.respondWebSocket(.{ .key = req.upgradeRequested().websocket.? });
+                try w.flush();
+                while (done < bodies.len) : (done += 1) {
+                    bodies[done] = while (true) {
+                        const msg = try socket.readSmallMessage();
+                        if (msg.opcode == .text) break try a.dupe(u8, msg.data);
+                    };
+                    for (replies[done]) |event| if (event.len > size) try fragments(w, event) else try socket.writeMessage(event, .text);
+                }
+            } else {
+                bodies[done] = try req.readerExpectNone(&.{}).allocRemaining(a, .limited(65536));
+                try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                for (replies[done]) |event| try w.print("data: {s}\n\n", .{event});
+                try w.flush();
+                done += 1;
+            }
+        }
+        return bodies;
+    }
+};
+
+test "a picture in an answer is left out, its cost is unknown, and the rest of the answer stays" {
+    for ([_]bool{ true, false }) |ws| {
+        errdefer std.debug.print("ws={}\n", .{ws});
+        var rig: Rig = undefined;
+        try rig.init(.{ .model = "m", .session_id = "s", .price = .{ .input = 1, .output = 1 }, .link = .{
+            .url = "",
+            .key = "fixture",
+            .mode = if (ws) .ws else .sse,
+            .policy = .{ .max_attempts = 1 },
+        } });
+        defer rig.deinit();
+        const a = rig.arena.allocator();
+        try rig.env.put("PATH", t.environ.getPosix("PATH").?);
+        var seen: Drawing = .{ .reports = .init(a) };
+        rig.r.observer = .{ .ptr = &seen, .receive = Drawing.observe };
+
+        var peer = try t.io.concurrent(Drawing.serve, .{ &rig.listener, a, ws, try Drawing.script(a) });
+        defer _ = peer.cancel(t.io) catch {};
+        try rig.r.run(.human, "draw");
+        try t.expectEqual(1, seen.notices);
+        try rig.r.run(.human, "draw again");
+        const bodies = try peer.await(t.io);
+
+        // One line for each response with a picture, none for the last.
+        try t.expectEqual(2, seen.notices);
+        try t.expectEqual(2, seen.answers);
+        var turns: usize = 0;
+        for (rig.r.session.tree().nodes) |node| if (node.kind == .model_turn) {
+            const turn = node.kind.model_turn;
+            turns += 1;
+            try t.expectEqual(.completed, turn.status);
+            try t.expectEqualStrings(if (turns == 2) "" else "here", turn.assistant_text);
+            try t.expectEqual(@as(usize, if (turns == 1) 1 else 0), turn.opaque_blobs.len);
+            try t.expectEqual(7, turn.usage.input);
+            try t.expectEqual(5, turn.usage.output);
+            try t.expectEqual(turns == 3, turn.usage.cost_microusd != null);
+            try t.expect(!turn.usage.isUnreported());
+        };
+        try t.expectEqual(3, turns);
+        try t.expectEqual(null, rig.r.costs().total);
+
+        // A continuation names the response; a full replay keeps the reasoning and the text.
+        for (bodies[1..], [_][]const u8{ "r1", "r2" }) |body, id| {
+            const wire = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+            if (ws) try t.expectEqualStrings(id, wire.get("previous_response_id").?.string) else try t.expect(!wire.contains("previous_response_id"));
+        }
+        if (!ws) for ([_][]const u8{ "cipher", "here", "draw again" }) |text| try t.expect(std.mem.find(u8, bodies[1], text) != null);
+        try t.expect(std.mem.find(u8, bodies[2], "function_call_output") != null and std.mem.find(u8, bodies[2], "\"output\":\"drawn") != null);
+
+        const journal = try rig.tmp.dir.readFileAlloc(t.io, "session.jsonl", a, .unlimited);
+        for ([_][]const u8{ journal, bodies[1], bodies[2], seen.reports.written() }) |bytes| {
+            try t.expect(std.mem.find(u8, bytes, "AAAAAAAA") == null);
+            try t.expect(std.mem.find(u8, bytes, "image_generation_call") == null);
+        }
+    }
+}
+
+test "a hard cost limit stops after a picture, whose cost is unknown even if the response then fails" {
+    const picture = "{\"type\":\"image_generation_call\",\"result\":\"AAAA\"}";
+    for ([_]bool{ false, true }) |fails| {
+        errdefer std.debug.print("fails={}\n", .{fails});
+        var rig: Rig = undefined;
+        try rig.init(.{ .model = "m", .session_id = "s", .price = .{ .input = 1, .output = 1 }, .limits = .{ .hard = true, .max_cost_microusd = 1_000_000 }, .link = .{ .url = "", .key = "fixture", .mode = .sse, .idle_timeout_ms = 2000, .policy = .{ .max_attempts = 1 } } });
+        defer rig.deinit();
+        const a = rig.arena.allocator();
+        const events: []const []const u8 = if (fails) &.{
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ picture ++ "}",
+            "{\"type\":\"error\",\"status\":500}",
+        } else &.{try Drawing.completed(a, "r1", picture ++ "," ++ Drawing.call)};
+        var peer = try t.io.concurrent(Drawing.serve, .{ &rig.listener, a, false, &.{events} });
+        defer _ = peer.cancel(t.io) catch {};
+        if (fails) try t.expectError(error.ProviderFailed, rig.r.run(.human, "draw"));
+        // No second request is sent.
+        try t.expectError(error.LimitReached, rig.r.run(.human, "draw"));
+        _ = try peer.await(t.io);
+        try t.expectEqual(@intFromBool(!fails), rig.r.spend.turns);
+        try t.expect(rig.r.costs().total == null);
+    }
+}

@@ -1179,3 +1179,64 @@ test "Api.routeParts and baseUrl build canonical route identities consistently w
         try t.expectEqualStrings(ep.base, tr.baseUrl(ep.base));
     }
 }
+
+test "only a picture is left out: its status and repeats do not matter, other items keep their checks" {
+    const picture = "{\"type\":\"image_generation_call\",\"id\":\"ig\",\"status\":\"generating\",\"result\":\"AAAA\"}";
+    const again = "{\"type\":\"image_generation_call\",\"id\":\"other\",\"status\":\"failed\",\"result\":null}";
+    const message = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}";
+    const think = "{\"type\":\"reasoning\",\"id\":\"rs\"}";
+    const usage = "\"usage\":{\"input_tokens\":4,\"output_tokens\":2}";
+    const Case = struct { events: []const []const u8 = &.{}, output: ?[]const u8, fails: ?anyerror = null };
+    for ([_]Case{
+        .{ .output = picture ++ "," ++ message },
+        .{ .events = &.{ "added\",\"output_index\":0,\"item\":" ++ again, "done\",\"output_index\":0,\"item\":" ++ picture, "done\",\"output_index\":0,\"item\":" ++ again }, .output = picture ++ "," ++ message },
+        // No final list: the streamed items count.
+        .{ .events = &.{ "added\",\"output_index\":0,\"item\":" ++ picture, "done\",\"output_index\":1,\"item\":" ++ message }, .output = null },
+        .{ .output = "{\"type\":\"message\",\"status\":\"generating\"}", .fails = error.UnfinishedItem },
+        .{ .output = "{\"type\":\"web_search_call\",\"status\":\"completed\"}", .fails = error.UnknownOutputItem },
+        // The final list lacks a streamed picture: at the end, in the middle, and either one of two.
+        .{ .events = &.{ "done\",\"output_index\":0,\"item\":" ++ message, "done\",\"output_index\":1,\"item\":" ++ picture }, .output = message },
+        .{ .events = &.{ "done\",\"output_index\":0,\"item\":" ++ think, "done\",\"output_index\":1,\"item\":" ++ picture, "done\",\"output_index\":2,\"item\":" ++ message }, .output = think ++ "," ++ message },
+        .{ .events = &.{ "done\",\"output_index\":0,\"item\":" ++ picture, "done\",\"output_index\":1,\"item\":" ++ again, "done\",\"output_index\":2,\"item\":" ++ message }, .output = picture ++ "," ++ message },
+        .{ .events = &.{ "done\",\"output_index\":0,\"item\":" ++ picture, "done\",\"output_index\":1,\"item\":" ++ again, "done\",\"output_index\":2,\"item\":" ++ message }, .output = again ++ "," ++ message },
+        // Any other item that is missing or different still fails.
+        .{ .events = &.{ "done\",\"output_index\":0,\"item\":" ++ message, "done\",\"output_index\":1,\"item\":" ++ picture, "done\",\"output_index\":2,\"item\":" ++ think }, .output = message, .fails = error.InvalidItemIndex },
+        .{ .events = &.{ "done\",\"output_index\":0,\"item\":" ++ picture, "done\",\"output_index\":1,\"item\":" ++ think }, .output = message, .fails = error.ItemMismatch },
+        .{ .events = &.{"added\",\"output_index\":0,\"item\":" ++ message}, .output = picture, .fails = error.ItemMismatch },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var s: c.Stream = .{ .arena = a };
+        for (case.events) |event| _ = try s.feed(try a.print("{{\"type\":\"response.output_item.{s}}}", .{event}));
+        const output = if (case.output) |items| try a.print("\"output\":[{s}],", .{items}) else "";
+        const last = s.feed(try a.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",{s}{s}}}}}", .{ output, usage }));
+        if (case.fails) |err| {
+            try t.expectError(err, last);
+            continue;
+        }
+        const got = (try last).completed;
+        try t.expect(got.picture);
+        try t.expectEqualStrings("ok", got.model.assistant_text);
+        try t.expectEqual(4, got.usage.?.input_tokens);
+        try t.expectEqual(null, got.usage.?.writes);
+    }
+    // A response that fails after the picture keeps its counts, unless they contradict each other.
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    var s: c.Stream = .{ .arena = ar.allocator() };
+    const failed = try s.feed("{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"output\":[" ++ picture ++ "]," ++ usage ++ "}}");
+    try t.expect(failed.failed.incomplete);
+    const kept = (try s.latest_usage).?;
+    try t.expectEqual(4, kept.input_tokens);
+    try t.expectEqual(null, kept.writes);
+    for ([_][]const u8{
+        "{\"type\":\"response.incomplete\",\"response\":{\"output\":[" ++ picture ++ "],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":3,\"cache_write_tokens\":8}}}}",
+        "{\"type\":\"response.failed\",\"response\":{\"output\":[" ++ picture ++ "]}}",
+    }) |event| {
+        s = .{ .arena = ar.allocator() };
+        _ = try s.feed(event);
+        try t.expectError(error.InvalidUsage, s.latest_usage);
+    }
+}

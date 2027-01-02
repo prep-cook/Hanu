@@ -4231,3 +4231,25 @@ test "clipped settlement preview selection stops before the ellipsis for ASCII a
         try t.expectEqualStrings(case[2], out.items);
     }
 }
+
+test "the line about a left-out picture stays in the transcript after the turn, in each language" {
+    const t = std.testing;
+    for ([_]m.Language{ .en, .@"zh-CN", .@"zh-TW" }, [_][]const u8{
+        "▲ The answer included a picture, which was not saved",
+        "▲ 回答含有图片，未保存",
+        "▲ 回答含有圖片，未保存",
+    }) |lang, line| {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try projection.update(&view, .{ .answer = "here" });
+        try projection.update(&view, .{ .diagnostic = m.feedback.picture_omitted });
+        try projection.update(&view, .{ .status = .{ .done = .{} } });
+        const rows = try committedRows(a, &view, 80);
+        const at = rowOf(rows, line) orelse return error.MissingLine;
+        try t.expect(rowOf(rows, "here").? < at);
+        try t.expectEqual(1, mem.count(u8, try mem.join(a, "\n", rows), "▲"));
+    }
+}

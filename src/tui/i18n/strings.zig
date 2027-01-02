@@ -159,6 +159,7 @@ pub const Chat = struct {
     bg_not_found: []const u8,
     bg_unavailable: []const u8,
     no_rewind_point: []const u8,
+    picture_omitted: []const u8,
     bg_discarded: []const u8,
     bg_count: []const u8,
     slot: []const u8,

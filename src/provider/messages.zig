@@ -452,7 +452,7 @@ pub const Stream = struct {
     pub fn feed(s: *Stream, frame: Frame) !common.Update {
         if (s.finished) return error.InvalidFinish;
         errdefer common.markFinished(s);
-        try common.countPayload(&s.bytes, frame.data.len);
+        try common.countPayload(&s.bytes, frame.data.len, common.event_limit);
         const tmp = s.scratch.allocator();
         defer _ = s.scratch.reset(.retain_capacity);
         const value = try std.json.parseFromSliceLeaky(Value, tmp, frame.data, .{});

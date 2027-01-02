@@ -260,6 +260,8 @@ pub fn update(s: *View, e: rt.Report) !void {
             try s.note(s.words().interrupted);
         },
         .diagnostic => |text| {
+            // A hint would go when the turn ends.
+            if (mem.eql(u8, text, m.feedback.picture_omitted)) return s.logLine(.{ .level = .warn, .text = s.words().picture_omitted });
             // A command the worker refuses reports its error name; only `/bg` raises this one.
             if (mem.eql(u8, text, "TaskUnavailable")) try tasks.bgRefused(s);
             const plain = notices.plain(s, text);

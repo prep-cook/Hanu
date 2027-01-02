@@ -415,7 +415,7 @@ pub const Stream = struct {
     pub fn feed(s: *Stream, frame: Frame) !common.Update {
         if (s.finished) return error.InvalidFinish;
         errdefer common.markFinished(s);
-        try common.countPayload(&s.bytes, frame.data.len);
+        try common.countPayload(&s.bytes, frame.data.len, common.event_limit);
         if (eq(u8, frame.data, "[DONE]")) return s.done();
         // Temporary JSON trees must not accumulate over thousands of tiny deltas.
         const tmp = s.scratch.allocator();

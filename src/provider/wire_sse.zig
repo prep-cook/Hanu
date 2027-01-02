@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const A = std.mem.Allocator;
-const limit = @import("wire_ws.zig").limit;
 
 pub const Frame = struct { event: ?[]const u8, data: []const u8 };
 
@@ -11,6 +10,7 @@ pub const Frames = struct {
     event: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     heartbeat: ?*@import("deadline.zig") = null,
+    limit: usize = @import("common.zig").event_limit,
     first: bool = true,
     after_cr: bool = false,
 
@@ -37,7 +37,7 @@ pub const Frames = struct {
                     s.after_cr = b == '\r';
                     break;
                 }
-                if (s.line.items.len >= limit) return error.MessageTooLong;
+                if (s.line.items.len >= s.limit) return error.MessageTooLong;
                 try s.line.append(a, b);
             }
             var line: []const u8 = s.line.items;
@@ -66,7 +66,7 @@ pub const Frames = struct {
                 continue;
             }
             if (!std.mem.eql(u8, name, "data")) continue;
-            if (val.len + @intFromBool(has_data) > limit - s.data.items.len) return error.MessageTooLong;
+            if (val.len + @intFromBool(has_data) > s.limit - s.data.items.len) return error.MessageTooLong;
             if (has_data) try s.data.append(a, '\n');
             try s.data.appendSlice(a, val);
             has_data = true;

@@ -128,6 +128,7 @@ pub const strings: Strings = .{
         .bg_not_found = "找不到已登記的工作",
         .bg_unavailable = "/bg 僅適用於使用 Responses API 的 hanu advisor",
         .no_rewind_point = "無法回溯此 ID · 使用 /rewind 選擇節點",
+        .picture_omitted = "回答含有圖片，未保存",
         .bg_discarded = "中斷時已捨棄未發佈的工作操作",
         .bg_count = "N 項背景工作",
         .slot = "欄位",

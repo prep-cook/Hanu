@@ -158,6 +158,7 @@ Responses 在 WS 和 HTTP SSE 下共用 `provider/codec.zig`。Chat Completions 
 `wire_sse.Frames.next` 返回 `{event?, data}`。跳过开头的 UTF-8 BOM。注释行表示连接仍然有效，不会提交或清空正在解析的帧。接受 LF、CRLF 和 CR。空行结束一帧。若至少有一个 `data` 字段，返回最后一个事件名和用 LF 连接的 data 值。将 `[DONE]` 作为 data 原样传递。
 
 - Responses 从 JSON 读取事件类型，忽略 SSE 名称。在终止事件之前收到 `[DONE]` 表示连接断开，而不是成功。
+- 网关可能自行在 Responses 请求中加入 OpenAI 托管的 `image_generation` 工具。跳过所有 `image_generation_call` 项，不论其状态；保留回答的其余内容，包括图片之前的推理。最终的 `output` 可以缺少此前流式传输的图片，其他各项仍须一致。图片不会写入日志，也不会进入后续请求或前端；用一条 `diagnostic` 说明图片未保存，前端报告失败不会中止本轮。图片可能在 token 之外另行计费，因此保留 token 计数，并将该响应的费用记为未知，响应随后失败时也一样。多张图片合计超过[流上限](6-invariants.md#61-resource-limits)时，该响应失败。
 - Chat 要求在 `[DONE]` 之前收到成功的结束事件。一次结束事件可以封口多个调用。读取下一帧前，排空所有已就绪的预览。
 - 回答完整，但用量报告缺失或不可用（计数缺失、类型错误或互相矛盾）时，Responses 和 Chat 保留回答，并将费用记为未知。报告为零的计数仍按零处理。
 - Chat 的计数是累计值，因此以最后一份报告为准。有效报告之后又收到不可用的报告时，费用也记为未知。
