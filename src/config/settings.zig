@@ -160,7 +160,8 @@ const Patch = struct {
 };
 
 /// `locale`: no layer set `language`, so the run read LC_ALL, LC_MESSAGES or LANG.
-pub const Source = enum { default, @"models.json", user, project, env, session, flag, locale };
+/// `cache`: no layer set `context_window`, so the run took the gateway's last reported limit.
+pub const Source = enum { default, cache, @"models.json", user, project, env, session, flag, locale };
 
 pub fn keyIndex(comptime name: []const u8) usize {
     for (keys, 0..) |key, i| if (mem.eql(u8, key.name, name)) return i;

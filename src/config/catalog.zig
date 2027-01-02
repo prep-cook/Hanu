@@ -1,4 +1,4 @@
-//! Remote gateway observations and AA benchmarks. Never used to resolve a launch.
+//! Remote gateway observations and AA benchmarks. A launch takes only an unset window from them.
 const std = @import("std");
 const files = @import("files.zig");
 const Io = std.Io;
@@ -24,6 +24,7 @@ pub const Query = struct {
 const transport = @import("hanu_provider").transport;
 const catalog = @import("hanu_provider").catalog;
 const cache = @import("cache.zig");
+pub const Gateway = cache.Gateway;
 
 fn family(entry: Entry, id: Text, buf: *[256]u8) ?Text {
     if (entry.field_sources.aa_slug != null) return entry.aa_slug;
@@ -258,6 +259,25 @@ fn preferDetail(now: i64, list: ?i64, detail: i64) bool {
     const stamp = list orelse return true;
     if ((stamp <= now) != (detail <= now)) return detail <= now;
     return detail >= stamp;
+}
+
+/// What the cache holds for one base URL, whatever its age. Empty without a usable cache.
+pub fn cached(a: A, io: Io, path: ?files.Path, base: Text) !cache.Gateway {
+    var tx: cache.Transaction = .{};
+    defer tx.deinit(io);
+    tx.load(a, io, path);
+    return cache.visible(tx.disk, try cache.baseKey(a, base));
+}
+
+/// The input limit that the preferred observation of a wire model reports, if usable.
+pub fn window(io: Io, g: cache.Gateway, wire: Text) ?u64 {
+    const row = for (g.details) |d| {
+        if (eq(u8, d.id, wire) and preferDetail(seconds(io), g.listTime(), d.fetched_at)) break d.row;
+    } else for (if (g.list) |list| list.rows else &.{}) |item| {
+        if (eq(u8, item.id, wire)) break item;
+    } else return null;
+    const n = row.max_input_tokens orelse return null;
+    return if (n == 0 or n > std.math.maxInt(u32)) null else n;
 }
 
 const Plan = struct {

@@ -72,7 +72,7 @@ test "Messages request: grouped roles, notes, auto Bash, adaptive effort and onl
         try t.expectEqualStrings(model, root.get("model").?.string);
         try t.expect(root.get("stream").?.bool);
         try t.expectEqual(16384, root.get("max_tokens").?.integer);
-        try expectJson(a, "{\"type\":\"adaptive\"}", root.get("thinking").?);
+        try expectJson(a, "{\"type\":\"adaptive\",\"display\":\"summarized\"}", root.get("thinking").?);
         try t.expectEqualStrings(effort, root.get("output_config").?.object.get("effort").?.string);
         try expectJson(a, "{\"type\":\"auto\"}", root.get("tool_choice").?);
         try expectJson(a, "{\"type\":\"ephemeral\"}", root.get("cache_control").?);
@@ -471,8 +471,45 @@ test "Messages reject malformed transitions, mismatched names and unsupported bl
     const delta = try feed(&hidden,
         \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private"}}
     );
-    try t.expect(delta == .content and hidden.seen);
-    try t.expectEqualStrings("", hidden.partial().reasoning_summary);
+    try t.expectEqualStrings("private", delta.notice.reasoning);
+    try t.expect(hidden.seen);
+    try t.expectEqualStrings("private", hidden.partial().reasoning_summary);
+}
+
+test "Messages summarize reasoning from block starts and deltas, and a refusal discards it" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]Text{ "end_turn", "refusal" }) |reason| {
+        var s = try request(a);
+        _ = try feed(&s, start);
+        const first = try feed(&s,
+            \\{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"A","signature":""}}
+        );
+        try t.expectEqualStrings("A", first.notice.reasoning);
+        const second = try feed(&s,
+            \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"B"}}
+        );
+        try t.expectEqualStrings("B", second.notice.reasoning);
+        try t.expect(try feed(&s,
+            \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}
+        ) == .none);
+        _ = try feed(&s,
+            \\{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}
+        );
+        _ = try feed(&s, block_stop);
+        try t.expectEqualStrings("AB", s.partial().reasoning_summary);
+        _ = try feed(&s, try a.print("{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":7}}}}", .{reason}));
+        const last = try feed(&s, stop);
+        if (std.mem.eql(u8, reason, "refusal")) {
+            try t.expectEqual(c.FailureCode.refusal, last.failed.code);
+            try t.expectEqualStrings("", s.partial().reasoning_summary);
+            continue;
+        }
+        try t.expectEqualStrings("AB", last.completed.model.reasoning_summary);
+        const block = (try json(a, last.completed.blobs[0].bytes)).get("item").?.object.get("content").?.array.items[0];
+        try expectJson(a, "{\"type\":\"thinking\",\"thinking\":\"AB\",\"signature\":\"sig\"}", block);
+    }
 }
 
 test "Messages answer a call with bad input and replay a block the API accepts" {
@@ -626,15 +663,20 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
         .messages = &.{.{ .text = "go" }},
     })).stream;
     var f = try Fixture.init(a, "thinking");
+    var summary: std.ArrayList(u8) = .empty;
     const turn = while (true) {
         switch (try f.next(&s)) {
             .completed => |v| break v,
-            .notice => |n| try t.expectEqualStrings("OK", n.text),
+            .notice => |n| switch (n) {
+                .reasoning => |text| try summary.appendSlice(a, text),
+                else => try t.expectEqualStrings("OK", n.text),
+            },
             .none, .ignored, .content => {},
             .failed => return error.UnexpectedFailure,
         }
     };
     try t.expectEqualStrings("OK", turn.model.assistant_text);
+    try t.expectEqualStrings(summary.items, turn.model.reasoning_summary);
     const ref = turn.blobs[0].hash.hex();
     const req = try msg.encode(a, endpoint, .{
         .model = model,
@@ -647,6 +689,7 @@ test "Messages M3: replay joined thinking bytes with the recorded signature" {
     const block = assistant.get("content").?.array.items[0].object;
     try t.expectEqualStrings("thinking", block.get("type").?.string);
     try t.expectEqualStrings("5e5e1b781d495f9e8e99d09c89ac6cef10603e50e5f8cffc55bac7985c037f0f", &m.BlobHash.of(block.get("thinking").?.string).hex());
+    try t.expectEqualStrings(summary.items, block.get("thinking").?.string);
     try t.expectEqualStrings("dbf11c3eea54a1d58de342e14d5e1c4ea85b3388566d0862e9ce001453922ca5", &m.BlobHash.of(block.get("signature").?.string).hex());
 }
 

@@ -3,6 +3,7 @@ import os
 import select
 import signal
 import sys
+import threading
 import time
 from wire import (case, discovered, failure, first_tool_request, handshake,
                   initialize, mark, read, reply, request, send)
@@ -21,6 +22,9 @@ if case.startswith('probe-'):
     if case == 'probe-silent':
         cancelled(1)
     elif case == 'probe-exit':
+        sys.exit(7)
+    elif case == 'probe-noisy':
+        sys.stderr.write('x' * (256 * 1024) + '\nlast words\n')
         sys.exit(7)
     elif case == 'probe-killed':
         os.kill(os.getpid(), signal.SIGKILL)
@@ -62,6 +66,23 @@ if case == 'stderr':
     sys.stderr.buffer.write(noise)
     sys.stderr.buffer.flush()
     print(response[20:], flush=True)
+    sys.exit()
+
+if case == 'stderr-flood':
+    def flood():
+        while not done.is_set():
+            os.write(2, b'x' * 65536)
+
+    done = threading.Event()
+    noise = threading.Thread(target=flood)
+    noise.start()
+    idx = first_tool_request('tools/call', name='echo', arguments={})
+    send(reply(idx, dict(resultType='complete', content=[dict(type='text', text='ok')])))
+    assert not sys.stdin.buffer.read()
+    done.set()
+    noise.join()
+    os.write(2, b'x' * (512 * 1024))
+    mark('eof')
     sys.exit()
 
 if case == 'stalled-write':

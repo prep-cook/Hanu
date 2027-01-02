@@ -180,6 +180,29 @@ test "call: stderr bursts before discovery and mid-reply cannot block stdout" {
     try f.reaped("");
 }
 
+test "call: endless stderr neither delays the reply nor the exit" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.fault("stderr-flood");
+    f.cmd.started_ms -= 50_000;
+    const result = try f.cmd.call(f.arena.allocator(), opts, "echo", "{}");
+    try t.expectEqualStrings("ok", result.content[0].object.get("text").?.string);
+    try t.expectEqualStrings("", f.cmd.diagnostic.stderr);
+    try f.reaped("eof\n");
+}
+
+test "a failed handshake keeps only the end of stderr" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const opts = try f.fault("probe-noisy");
+    try t.expectError(error.EndOfStream, f.cmd.list(f.arena.allocator(), opts));
+    const tail = f.cmd.diagnostic.stderr;
+    try t.expect(tail.len >= mcp.stderr_tail and tail.len <= 2 * mcp.stderr_tail);
+    try t.expectStringEndsWith(tail, "x\nlast words\n");
+    try t.expect(f.cmd.diagnostic.stderr_cut);
+    try f.reaped("");
+}
+
 test "call: reject incompatible results, invalid media and input requests" {
     for ([_]Text{ "link", "object", "scalar", "input_required", "unknown", "missing", "bad64", "bad-block", "bad-flag" }, [_]Revision{ march, march, june, modern, modern, modern, modern, modern, modern }) |case, rev| {
         var f = Fixture.init();

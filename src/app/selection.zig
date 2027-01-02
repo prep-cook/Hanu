@@ -24,6 +24,7 @@ pub fn service(self: *const Selection) Model.Service {
 const Snapshot = struct {
     inputs: config.Inputs,
     compatible: bool,
+    seen: config.catalog.Gateway = .{ .base_key = "" },
 };
 
 fn sameHeaders(lhs: []const std.http.Header, rhs: []const std.http.Header) bool {
@@ -47,7 +48,7 @@ fn read(self: *const Selection, a: A, hint: config.files.Hint) !Snapshot {
     const compatible = eql(u8, urls.base, self.launch.urls.base) and eql(u8, disk.api_key_env, fixed.api_key_env) and
         disk.store == fixed.store and disk.transport == fixed.transport and
         sameHeaders(disk.extra_headers, fixed.extra_headers);
-    return .{ .inputs = inputs, .compatible = compatible };
+    return .{ .inputs = inputs, .compatible = compatible, .seen = try config.catalog.cached(a, ctx.io, self.launch.cache_dir, urls.base) };
 }
 
 /// What a fresh launch with `--model id` and the same flags, environment and files would use.
@@ -62,7 +63,7 @@ fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
     const authorized = !self.saved_key or eql(u8, id, launched.model) or (trusted != null and std.meta.eql(trusted.?, api));
     // A process keeps one connection.
     const restarts = !snap.compatible or !authorized or !eql(u8, gateway, launched.providerName() orelse "") or !std.meta.eql(api, self.launch.api);
-    var s: schema.Settings = .{ .model = id };
+    var s: schema.Settings = .{ .model = id, .providers = snap.inputs.settings.providers };
     var invalid = false;
     var layers = snap.inputs.layers;
     layers.getPtr(.flag).id = id;
@@ -71,9 +72,14 @@ fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
     const level = if (!restarts and found == null and self.launch.directory.get(id) == null and eql(u8, id, launched.model)) launch: {
         s = launched.*;
         break :launch s.reasoning_effort;
-    } else config.bind(&s, layers, entry, false) catch blk: {
-        invalid = true;
-        break :blk null;
+    } else fresh: {
+        const bound = config.bind(&s, layers, entry, false) catch blk: {
+            invalid = true;
+            break :blk null;
+        };
+        if (!restarts and s.sources[comptime schema.keyIndex("context_window")] == .default)
+            s.context_window = config.catalog.window(self.settings.source.io, snap.seen, s.wireModel()) orelse 0;
+        break :fresh bound;
     };
     const effort = if (entry.selectEffort(level, false)) |name|
         std.meta.stringToEnum(Effort, name)

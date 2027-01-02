@@ -398,6 +398,12 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
     };
     s.diagnostic = null; // Only this resolve reports through it.
     const cache_dir = schema.location(env, "XDG_CACHE_HOME", home, ".cache/hanu");
+    if (purpose == .run and s.sources[comptime keyIndex("context_window")] == .default) {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const seen = try catalog.cached(scratch.allocator(), io, cache_dir, urls.base);
+        if (catalog.window(io, seen, s.wireModel())) |v| s.assign("context_window", .cache, v);
+    }
     return .{
         .settings = s,
         .directory = dir,

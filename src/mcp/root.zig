@@ -24,7 +24,7 @@ pub const CallResult = struct {
     content: []const Value,
     structured_content: ?Value,
 };
-/// Only local method names and numeric codes, never server messages or error data.
+/// Local method names and numeric codes, never RPC messages or error data.
 /// A lost call reply sets effects_unknown. A tool-level isError is a normal result.
 pub const Diagnostic = struct {
     method: Text = "server/discover",
@@ -32,7 +32,12 @@ pub const Diagnostic = struct {
     effects_unknown: bool = false,
     /// How the server ended, if it did so before the handshake.
     term: ?std.process.Child.Term = null,
+    /// The unredacted end of the server's stderr if the handshake failed. Lives in Command.
+    stderr: Text = "",
+    stderr_cut: bool = false,
 };
+/// Keep at least this much of a longer stderr.
+pub const stderr_tail = 1024;
 
 /// Share one command across sequential server contacts to share the time and
 /// wire budgets. The caller can signal interruption via cancel or Io cancellation.
@@ -42,6 +47,8 @@ pub const Command = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     remaining: usize = 4 * 1024 * 1024,
     diagnostic: Diagnostic = .{},
+    stderr: [2 * stderr_tail]u8 = undefined,
+    stderr_len: usize = 0,
 
     /// Start the monotonic budget before any contact with a server.
     pub fn start(io: std.Io) Command {

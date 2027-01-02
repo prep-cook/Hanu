@@ -384,7 +384,7 @@ pub const strings: Strings = .{
             .credentials_symlink = "{path} 是符號連結 · 改用一般檔案",
             .credentials_readable = "其他使用者可讀取金鑰檔案 · 執行 chmod 600 {path}",
         },
-        .sources = .{ .default = "預設", .user = "使用者", .project = "專案", .env = "環境變數", .saved = "已儲存", .flag = "啟動參數", .locale = "系統語言" },
+        .sources = .{ .default = "預設", .cache = "快取", .user = "使用者", .project = "專案", .env = "環境變數", .saved = "已儲存", .flag = "啟動參數", .locale = "系統語言" },
         .saved_provider = .{ "已儲存（", "）" },
         .need_key = "輸入金鑰，或選擇保留",
         .add_provider = "新增服務商",

@@ -171,7 +171,7 @@ pub fn encode(a: A, endpoint: Text, in: common.Input) !Request {
         .model = in.model,
         .stream = true,
         .max_tokens = if (in.probe) 1 else in.max_tokens orelse 16_384,
-        .thinking = .{ .type = "adaptive" },
+        .thinking = .{ .type = "adaptive", .display = "summarized" },
         .output_config = if (in.effort) |effort| .{ .effort = effort } else null,
         .tool_choice = if (in.probe) null else .{ .type = "auto" },
         .tools = if (in.probe) null else .{tool},
@@ -295,6 +295,7 @@ pub const Stream = struct {
     open: ?Open = null,
     content: std.ArrayList(Value) = .empty,
     text: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(m.Call) = .empty,
     ids: std.StringHashMapUnmanaged(void) = .empty,
     counts: Counts = .{},
@@ -303,7 +304,7 @@ pub const Stream = struct {
 
     pub fn partial(s: *const Stream) m.ModelTurn {
         if (s.reason == .refusal) return .{ .status = .incomplete };
-        return .{ .status = .incomplete, .assistant_text = s.text.items, .tool_calls = s.calls.items };
+        return .{ .status = .incomplete, .assistant_text = s.text.items, .reasoning_summary = s.reasoning.items, .tool_calls = s.calls.items };
     }
 
     fn usage(s: *Stream, obj: Object) void {
@@ -318,12 +319,13 @@ pub const Stream = struct {
         if (report) |valid| s.latest_usage = valid;
     }
 
-    fn visible(s: *Stream, bytes: Text) !common.Update {
+    fn visible(s: *Stream, comptime kind: enum { text, reasoning }, bytes: Text) !common.Update {
         if (bytes.len == 0) return .none;
         s.seen = true;
-        const start = s.text.items.len;
-        try s.text.appendSlice(s.arena, bytes);
-        return .{ .notice = .{ .text = s.text.items[start..] } };
+        const list = &@field(s, @tagName(kind));
+        const start = list.items.len;
+        try list.appendSlice(s.arena, bytes);
+        return .{ .notice = @unionInit(common.Notice, @tagName(kind), list.items[start..]) };
     }
 
     fn begin(s: *Stream, raw: Text) !common.Update {
@@ -342,11 +344,13 @@ pub const Stream = struct {
             .text => {
                 const text = try string(fields, "text");
                 try b.data.appendSlice(s.arena, text);
-                return s.visible(text);
+                return s.visible(.text, text);
             },
             .thinking => {
-                try b.data.appendSlice(s.arena, try string(fields, "thinking"));
+                const text = try string(fields, "thinking");
+                try b.data.appendSlice(s.arena, text);
                 if (fields.contains("signature")) try b.signature.appendSlice(s.arena, try string(fields, "signature"));
+                if (text.len != 0) return s.visible(.reasoning, text);
             },
             .redacted_thinking => if ((try string(fields, "data")).len == 0) return error.InvalidBlock,
             .tool_use => {},
@@ -364,13 +368,15 @@ pub const Stream = struct {
                 if (!eq(u8, kind, "text_delta")) return error.InvalidBlock;
                 const text = try string(d, "text");
                 try b.data.appendSlice(s.arena, text);
-                return s.visible(text);
+                return s.visible(.text, text);
             },
             .thinking => {
                 if (eq(u8, kind, "signature_delta")) {
                     try b.signature.appendSlice(s.arena, try string(d, "signature"));
                 } else if (eq(u8, kind, "thinking_delta") and b.signature.items.len == 0) {
-                    try b.data.appendSlice(s.arena, try string(d, "thinking"));
+                    const text = try string(d, "thinking");
+                    try b.data.appendSlice(s.arena, text);
+                    return s.visible(.reasoning, text);
                 } else return error.InvalidBlock;
             },
             .tool_use => {
@@ -435,7 +441,7 @@ pub const Stream = struct {
         const report = if (s.invalid_usage) null else try s.latest_usage;
         if (s.probe) return .{ .completed = .{ .served_model = s.served_model, .system_fingerprint = s.system_fingerprint, .model = .{}, .blobs = &.{}, .usage = report } };
         const a = s.arena;
-        return s.producer.complete(a, .{ .assistant_text = s.text.items, .tool_calls = s.calls.items }, report, s.served_model, s.system_fingerprint, Replay{
+        return s.producer.complete(a, .{ .assistant_text = s.text.items, .reasoning_summary = s.reasoning.items, .tool_calls = s.calls.items }, report, s.served_model, s.system_fingerprint, Replay{
             .projection = try common.assistantDigest(a, s.text.items, s.calls.items),
             .prefix = s.prefix,
             .content = s.content.items,

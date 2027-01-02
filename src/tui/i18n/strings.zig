@@ -701,7 +701,7 @@ pub const Tui = struct {
 pub const Config = struct {
     /// Shared by /model, /config and setup.
     refusal: @import("hanu_model").Refusal.Words,
-    sources: struct { default: []const u8, user: []const u8, project: []const u8, env: []const u8, saved: []const u8, flag: []const u8, locale: []const u8 },
+    sources: struct { default: []const u8, cache: []const u8, user: []const u8, project: []const u8, env: []const u8, saved: []const u8, flag: []const u8, locale: []const u8 },
     saved_provider: [2][]const u8,
     need_key: []const u8,
     add_provider: []const u8,

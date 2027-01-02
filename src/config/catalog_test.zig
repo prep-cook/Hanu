@@ -683,3 +683,70 @@ test "bad AA source or page count drops only AA; lock rereads and write failures
     try t.expect(transient.gateway_status.state == .fresh);
     try t.expect(std.mem.findScalar(cache.Warning, transient.warnings, .cache_write_failed) != null);
 }
+
+test "a launch takes only an unset window from the cache, whatever its age" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Text{ ".config/hanu", ".hanu" }) |dir| try tmp.dir.createDirPath(io, dir);
+    _ = try tmp.dir.createDirPathStatus(io, ".cache/hanu", .fromMode(0o700));
+    const base = "https://gateway.test/v1";
+    const key = try cache.baseKey(a, base);
+    const now = @divFloor(Io.Clock.real.now(io).toMilliseconds(), 1000);
+    const Case = struct {
+        want: u64,
+        source: Text = "cache",
+        list: ?i64 = 1,
+        limit: u64 = 1000,
+        detail: ?i64 = null,
+        base_key: ?Text = null,
+        user: Text = "",
+        models: Text = "",
+        project: Text = "{}",
+        env: ?Text = null,
+        flags: []const Text = &.{},
+    };
+    for ([_]Case{
+        .{ .want = 1000 },
+        .{ .want = 2000, .list = null, .detail = 1 },
+        .{ .want = 2000, .list = now - 9, .detail = now - 5 },
+        .{ .want = 1000, .list = now - 5, .detail = now - 9 },
+        .{ .want = 1000, .list = now - 5, .detail = now + 900 },
+        .{ .want = 0, .source = "default", .base_key = &@as([64]u8, @splat('0')) },
+        .{ .want = 0, .source = "default", .base_key = "corrupt" },
+        .{ .want = 0, .source = "default", .limit = 0 },
+        .{ .want = std.math.maxInt(u32), .limit = std.math.maxInt(u32) },
+        .{ .want = 0, .source = "default", .limit = std.math.maxInt(u32) + 1 },
+        // A budget is checked against the configured window only.
+        .{ .want = 1000, .user = ",\"context_budget\":5000" },
+        .{ .want = 7, .source = "models.json", .models = "\"m\":{\"context_window\":7}" },
+        .{ .want = 0, .source = "models.json", .models = "\"m\":{\"context_window\":0}" },
+        .{ .want = 7, .source = "user", .user = ",\"context_window\":7" },
+        .{ .want = 0, .source = "user", .user = ",\"context_window\":0" },
+        .{ .want = 7, .source = "project", .project = "{\"context_window\":7}" },
+        .{ .want = 7, .source = "env", .env = "7" },
+        .{ .want = 7, .source = "flag", .flags = &.{ "--context-window", "7" } },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = ".config/hanu/config.json", .data = try a.print("{{\"model\":\"m\",\"base_url\":\"{s}\"{s}}}", .{ base, case.user }) });
+        try tmp.dir.writeFile(io, .{ .sub_path = ".config/hanu/models.json", .data = try a.print("{{\"version\":1,\"models\":{{{s}}}}}", .{case.models}) });
+        try tmp.dir.writeFile(io, .{ .sub_path = ".hanu/config.json", .data = case.project });
+        const details = [_]struct { id: Text, fetched_at: i64, row: catalog.Model }{.{ .id = "m", .fetched_at = case.detail orelse 0, .row = .{ .id = "m", .max_input_tokens = 2000 } }};
+        try seed(tmp.dir, a, .{ .version = 1, .gateway = .{
+            .base_key = case.base_key orelse key,
+            .list = if (case.list) |at| .{ .fetched_at = at, .rows = &[_]catalog.Model{ .{ .id = "other", .max_input_tokens = 9 }, .{ .id = "m", .max_input_tokens = case.limit } } } else null,
+            .details = details[0..@intFromBool(case.detail != null)],
+        } });
+        var env = std.process.Environ.Map.init(a);
+        try env.put("HOME", try tmp.dir.realPathFileAlloc(io, ".", a));
+        if (case.env) |v| try env.put("HANU_CONTEXT_WINDOW", v);
+        const s = (try config.resolve(a, io, tmp.dir, &env, case.flags, .run)).settings;
+        try t.expectEqual(case.want, s.context_window);
+        try t.expectEqualStrings(case.source, @tagName(s.sources[comptime config.schema.keyIndex("context_window")]));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = ".hanu/config.json", .data = "{\"context_budget\":0.5}" });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(io, ".", a));
+    try t.expectError(error.InvalidConfig, config.resolve(a, io, tmp.dir, &env, &.{}, .run));
+}

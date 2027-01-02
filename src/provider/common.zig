@@ -131,7 +131,7 @@ pub const Secrets = struct {
         return std.mem.trim(u8, h.value, " \t");
     }
 
-    fn prefix(secrets: Secrets, text: []const u8) usize {
+    pub fn prefix(secrets: Secrets, text: []const u8) usize {
         // A short header can be a prefix of another value or of the key.
         var len: usize = if (std.mem.startsWith(u8, text, secrets.key)) secrets.key.len else 0;
         for (secrets.headers) |h| {

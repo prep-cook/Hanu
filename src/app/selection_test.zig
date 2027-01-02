@@ -411,6 +411,31 @@ test "selection unlisted launch: restore A after saving B" {
     try t.expectEqual(2, (try svc.load(svc.ctx, f.a(), b, null, null)).rows.len);
 }
 
+test "selection cache: unset windows follow the cache, an unlisted launch model keeps its own" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write(user, "{\"model\":\"A\",\"base_url\":\"https://gateway.test/v1\"}");
+    try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{\"price\":{\"input\":1,\"output\":2}},\"C\":{\"context_window\":0}}}");
+    _ = try f.tmp.dir.createDirPathStatus(t.io, ".cache/hanu", .fromMode(0o700));
+    for ([_]u64{ 1000, 3000 }) |n| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("https://gateway.test/v1", &digest, .{});
+        const file = try f.tmp.dir.createFile(t.io, ".cache/hanu/models-cache.json", .{ .permissions = .fromMode(0o600) });
+        defer file.close(t.io);
+        try file.writeStreamingAll(t.io, try f.a().print(
+            \\{{"version":1,"gateway":{{"base_key":"{s}","list":{{"fetched_at":1,"rows":[{{"id":"A","max_input_tokens":{d}}},{{"id":"B","max_input_tokens":{d}}},{{"id":"C","max_input_tokens":9}}]}}}}}}
+        , .{ &std.fmt.bytesToHex(digest, .lower), n, n + 1 }));
+        if (n == 1000) try f.start();
+        const rows = (try f.load()).rows;
+        for (rows, [_]Text{ "A", "B", "C" }, [_]u64{ 1000, n + 1, 0 }) |r, id, want| {
+            try t.expectEqualStrings(id, r.model);
+            try t.expectEqual(want, r.context_window);
+            try t.expectEqual(want, (try f.choose(id, .medium, false)).install.?.context_window);
+        }
+    }
+}
+
 const Override = enum { flag, environment, project, none };
 const Setting = struct { key: Text, flag: Text, env: Text, value: Text, json: Text };
 

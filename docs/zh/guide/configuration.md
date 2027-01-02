@@ -104,7 +104,7 @@ chmod 600 "$HOME/.config/hanu/credentials"
 
 ## 限额与价格
 
-`context_window` 设置模型容量，`context_budget` 设置软预算，可填 token 数；已知窗口大小时也可填 `0.5` 这样的比例。脚本中的轮数、费用和时间上限见 [Headless](headless.md#上限)。
+`context_window` 设置模型容量，`context_budget` 设置软预算，可填 token 数；配置了 `context_window` 时也可填 `0.5` 这样的比例。未设置 `context_window` 时，Hanu 采用 `hanu model list` 最近缓存的上限。脚本中的轮数、费用和时间上限见 [Headless](headless.md#上限)。
 
 历史超出窗口时，用 `/rewind` 回到较早轮次，或用 `/branch NAME ID` 从那里分支；`/compact` 也需要完整历史。
 
