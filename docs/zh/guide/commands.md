@@ -93,6 +93,8 @@ set -g allow-passthrough on
 
 选择从下一轮起生效。选用另一个服务商的模型，或 `api`、连接设置不同的模型时，Hanu 重启并回到同一会话。含有后台结果的对话不能切换到 Chat Completions 或 Messages。如果项目配置覆盖了新默认值，当前会话不变。添加服务商见[服务商](configuration.md#服务商)。
 
+`/model` 和 `/effort` 列出你在 `models.json` 中为模型设置的 `efforts`。未设置时，列出 `hanu model list` 最近返回的强度，并保留当前强度和启动时会使用的强度（例如默认的 `medium`）。
+
 ## 会话
 
 | 命令 | 作用 |

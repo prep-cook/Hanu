@@ -473,6 +473,72 @@ test "selection cache: a model of another API shows the window its launch would 
     }
 }
 
+test "the pickers offer the levels a gateway lists and those in use; choices and launches accept the others" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const Levels = std.EnumSet(config.models.Effort);
+    const original =
+        \\{"model":"A","base_url":"https://gateway.test/v1","reasoning_effort":"xhigh","providers":{"other":{"base_url":"https://gateway.test/v1","api_key_env":"OTHER_KEY"}}}
+    ;
+    const models =
+        \\{"version":1,"models":{"B":{"api":"messages","default_effort":"xhigh"},"C":{"efforts":["low","xhigh"],"default_effort":"low"},"D":{},"E":{},"F":{"api":"chat_completions","profile":"glm"},"other/A":{"api":"responses"}}}
+    ;
+    try f.write(user, original);
+    try f.write(catalog, models);
+    const levels = "\"efforts\":[\"none\",\"low\",\"high\",\"max\"]";
+    try observe(&f, "https://gateway.test/v1", try f.a().print(
+        \\{{"id":"A",{s}}},{{"id":"B",{s}}},{{"id":"C",{s}}},{{"id":"D",{s}}},{{"id":"E"}},{{"id":"F","efforts":["medium"]}}
+    , .{ levels, levels, levels, levels }));
+    try f.start();
+    f.running = .{ .model = "A", .effort = .minimal };
+    const shown = try f.load();
+    const used: Levels = .initMany(&.{ .none, .minimal, .low, .high, .xhigh, .max }); // Runs on minimal, configured as xhigh.
+    try t.expectEqual(used, shown.levels);
+    for (shown.rows, [_]Text{ "A", "B", "C", "D", "E", "F", "other/A" }, [_]Levels{
+        used,
+        .initMany(&.{ .low, .high, .xhigh, .max }), // Messages has no none.
+        .initMany(&.{ .low, .xhigh }), // The user's list.
+        .initMany(&.{ .none, .low, .medium, .high, .max }), // A launch would use medium.
+        .full,
+        .initMany(&.{ .low, .high, .max }), // Chat has no medium, so the report does not count.
+        .full,
+    }, [_]?config.models.Effort{ .minimal, .xhigh, .low, .medium, .medium, .high, .medium }) |r, id, want, effort| {
+        try t.expectEqualStrings(id, r.model);
+        try t.expectEqual(want, r.levels);
+        try t.expectEqual(effort, r.effort);
+    }
+    // Only the pickers leave levels out.
+    try t.expectEqual(Levels.full, (try f.choose("D", .ultra, false)).install.?.levels);
+    try t.expectEqual(.ultra, (try f.choose(null, .ultra, false)).install.?.effort);
+    const next = try config.resolve(f.a(), t.io, f.tmp.dir, &f.env, &.{ "--model", "D", "--effort", "ultra" }, .run);
+    try t.expectEqualStrings("ultra", next.settings.reasoning_effort);
+    try t.expectEqualStrings(original, try f.bytes(user));
+    try t.expectEqualStrings(models, try f.bytes(catalog));
+
+    // An effort that --effort passes on and Chat rejects leaves F without one, never without levels.
+    f.adapter.source.flags = &.{ "--effort", "medium" };
+    const row = (try f.load()).rows[5];
+    try t.expectEqual(null, row.effort);
+    try t.expectEqual(3, row.levels.count());
+    f.adapter.source.flags = &.{};
+
+    // The user's list wins, also one with every level that the API allows.
+    try f.write(catalog,
+        \\{"version":1,"models":{"A":{"efforts":["none","minimal","low","medium","high","xhigh","max","ultra"]}}}
+    );
+    const own = try f.load();
+    try t.expectEqual(Levels.full, own.levels);
+    try t.expectEqual(Levels.full, own.rows[0].levels);
+
+    // /effort keeps to the gateway it runs on.
+    try f.write(catalog, models);
+    try f.write(user, "{\"model\":\"A\",\"base_url\":\"https://moved.test/v1\"}");
+    try t.expectEqual(Levels.initMany(&.{ .none, .minimal, .low, .medium, .high, .max }), (try f.load()).levels);
+    try observe(&f, "https://moved.test/v1", "{\"id\":\"A\",\"efforts\":[\"low\"]}");
+    try t.expectEqual(Levels.full, (try f.load()).levels);
+}
+
 const Override = enum { flag, environment, project, none };
 const Setting = struct { key: Text, flag: Text, env: Text, value: Text, json: Text };
 

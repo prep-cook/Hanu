@@ -66,6 +66,8 @@ pub const Tab = struct {
 pub const Catalog = struct {
     rows: []Row,
     versions: [4]?[32]u8,
+    /// What `/effort` offers for the running model.
+    levels: std.EnumSet(m.Effort),
     /// Empty with a single provider. Together the tabs hold every row in order.
     tabs: []const Tab = &.{},
 };

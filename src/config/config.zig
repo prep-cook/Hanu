@@ -402,7 +402,7 @@ pub fn resolve(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         const seen = try catalog.cached(scratch.allocator(), io, cache_dir, urls.base);
-        if (catalog.window(io, seen, s.wireModel())) |v| s.assign("context_window", .cache, v);
+        if (catalog.reported(io, seen, s.wireModel()).max_input_tokens) |v| s.assign("context_window", .cache, v);
     }
     return .{
         .settings = s,

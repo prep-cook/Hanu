@@ -124,7 +124,7 @@ pub fn PanelIO(comptime App: type) type {
             const rows = if (mode == .effort) try arena.allocator().dupe(Choice.Row, &.{.{
                 .model = try arena.allocator().dupe(u8, live),
                 .notes = null,
-                .levels = sel.levels,
+                .levels = catalog.levels,
                 .effort = sel.effort,
                 .price = sel.price,
                 .context_window = sel.context_window,
