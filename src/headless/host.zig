@@ -90,6 +90,9 @@ terminal_status: ?Status = null,
 dropped_after_tool: bool = false,
 /// The last response finished without text to print.
 unanswered: bool = false,
+window_warned: bool = false,
+/// Input of the last response that completed in this process.
+measured: ?u64 = null,
 limits: ?Limits = null,
 turn_usage: m.Spend = .{},
 models: Models = .{},
@@ -142,6 +145,7 @@ pub fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, served: ?rt.ServedModel) 
     if (served) |model| {
         v.models.served = model;
         v.models.pending = true;
+        v.measured = usage.input;
     }
 }
 
@@ -229,6 +233,15 @@ fn finishAnswer(v: *HeadlessHost, w: *Io.Writer) !void {
     try w.flush();
     v.answer.clearRetainingCapacity();
     v.heartbeat.wrote(v.io);
+}
+
+/// Say once per process that a measured input exceeds the context window.
+/// A budget from history does not count.
+fn windowWarning(v: *HeadlessHost, a: std.mem.Allocator, b: m.Budget) ?[]const u8 {
+    const used = b.last_in orelse return null;
+    if (v.window_warned or used != v.measured or b.last_stale or b.capacity == 0 or used <= b.capacity) return null;
+    v.window_warned = true;
+    return a.print("input {d} exceeds the context window {d}", .{ used, b.capacity }) catch null;
 }
 
 fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
@@ -349,14 +362,17 @@ pub fn emit(ptr: *anyopaque, e: rt.Report) !void {
     defer if (e == .budget) {
         v.models.pending = false;
     };
+    const over = if (e == .budget) v.windowWarning(a, e.budget) else null;
     if (v.json) {
         if (e == .budget and v.models.pending) {
             try writeJson(v.out, .{ .budget = ResponseBudget{ .budget = e.budget, .models = &v.models } });
         } else try writeJson(v.out, e);
+        if (over) |text| try writeJson(v.out, rt.Report{ .diagnostic = text });
         v.heartbeat.wrote(v.io);
     } else {
         try v.plain(a, if (e == .answer) .{ .answer = answer } else e);
         try v.err.flush();
+        if (over) |text| v.tryLine(a.print("[warning] {s}\n", .{text}) catch return);
     }
     if (v.tty) |w| {
         switch (e) {

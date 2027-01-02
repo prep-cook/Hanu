@@ -265,6 +265,87 @@ test "plain budget and edit reports are complete, one line each and never silent
     try t.expect(std.mem.find(u8, text, "$0") == null and std.mem.findScalar(u8, text, 27) == null);
 }
 
+test "an input over the context window is reported once, after its budget" {
+    const t = std.testing;
+    const over = (m.Budget{ .capacity = 10000 }).measured(.{ .input = 12000 });
+    const text = "input 12000 exceeds the context window 10000";
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer Io.Threaded.closeFd(pipe[0]);
+    defer Io.Threaded.closeFd(pipe[1]);
+    var buf: [1024]u8 = undefined;
+    var stderr = (Io.File{ .handle = pipe[1], .flags = .{ .nonblocking = false } }).writerStreaming(t.io, &buf);
+    for ([_]bool{ false, true }) |json| {
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &stderr.interface, .tty = null, .host = "local", .json = json, .heartbeat = .{ .fd = pipe[1] } };
+        try HeadlessHost.emit(&v, .{ .budget = over }); // from history
+        HeadlessHost.charge(&v, .{ .input = 12000 }, .{});
+        // At the limit, without a known window, and measured before an edit.
+        for ([_]m.Budget{ over.configured(12000, 0), over.configured(0, 0), over.projected(.{}, 1) }) |b| try HeadlessHost.emit(&v, .{ .budget = b });
+        for (0..2) |_| try HeadlessHost.emit(&v, .{ .budget = over });
+        var got: [8192]u8 = undefined;
+        var lines = std.mem.splitScalar(u8, if (json) out.written() else got[0..try posix.read(pipe[0], &got)], '\n');
+        for (0..5) |_| try t.expect(std.mem.find(u8, lines.next().?, "budget") != null);
+        try t.expectEqualStrings(if (json) "{\"diagnostic\":\"" ++ text ++ "\"}" else "[warning] " ++ text, lines.next().?);
+        try t.expect(std.mem.find(u8, lines.next().?, "budget") != null);
+        try t.expectEqualStrings("", lines.rest());
+    }
+    // A full stderr drops the line. The budget goes elsewhere here, so only the warning meets the pipe.
+    try fillBlockingPipe(pipe[1]);
+    var sink: Io.Writer.Discarding = .init(&.{});
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &sink.writer, .err = &sink.writer, .tty = null, .host = "local", .json = false, .heartbeat = .{ .fd = pipe[1] } };
+    HeadlessHost.charge(&v, .{ .input = 12000 }, null);
+    try HeadlessHost.emit(&v, .{ .budget = over });
+    const plain = sink.fullCount();
+    HeadlessHost.charge(&v, .{ .input = 12000 }, .{});
+    v.models.pending = false; // without the model names
+    try HeadlessHost.emit(&v, .{ .budget = over });
+    try t.expect(v.window_warned);
+    try t.expectEqual(2 * plain, sink.fullCount());
+}
+
+test "only a new response uses up the context window warning of a resumed session" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "{\"control\":\"/segment\"}\n{\"user\":\"again\"}" });
+    const session = try tmp.dir.createDirPathOpen(t.io, "session", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
+    defer session.close(t.io);
+    const large: TestPeer.Reply = .{ .body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ TestPeer.text ++ "],\"usage\":{\"input_tokens\":12000,\"output_tokens\":2}}}\n\n" };
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    for ([_]bool{ false, true }) |resumed| {
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &.{large} });
+        defer peer.cancel(t.io) catch {};
+        const stdin = if (resumed) try tmp.dir.openFile(t.io, "input", .{}) else try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+        defer stdin.close(t.io);
+        var out: Io.Writer.Allocating = .init(a);
+        try t.expectEqual(0, try run(t.allocator, t.io, session, &env, "/", .{
+            .model = "local",
+            .session_id = "turn-session",
+            .context_window = if (resumed) 10000 else 0,
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
+        }, .{ .in = stdin, .out = &out.writer, .err = &out.writer, .version = "test", .prompt = if (resumed) null else "go", .json = true, .resumed = resumed }));
+        try peer.await(t.io);
+        const text = out.written();
+        const warning = std.mem.find(u8, text, "{\"diagnostic\":\"input 12000 exceeds the context window 10000\"}");
+        if (!resumed) {
+            try t.expect(warning == null);
+            continue;
+        }
+        try t.expect(std.mem.find(u8, text, "\"last_in\":12000").? < std.mem.find(u8, text, "\"action\":\"segment\"").?);
+        try t.expect(std.mem.find(u8, text, "\"action\":\"segment\"").? < warning.?);
+        try t.expect(std.mem.find(u8, text, "{\"user\":\"again\"}").? < warning.?);
+        try t.expectEqual(1, std.mem.count(u8, text, " exceeds the context window "));
+    }
+}
+
 test "plain soft share and JSON budget use the same measurement, never journal usage" {
     const t = std.testing;
     var out: Io.Writer.Allocating = .init(t.allocator);
