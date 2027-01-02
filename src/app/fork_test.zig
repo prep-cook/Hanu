@@ -292,6 +292,46 @@ test "-C --fork rejects another worktree and gives the original project's handof
     const hint = "hanu session export source -f md";
     try p.failure(&(.{ "-C", "other" } ++ fork), 2, "CrossWorktree", hint);
     try p.failure(&.{ "-C", "other", "-c", "--fork", "--json-events" }, 2, "CrossWorktree", hint);
+    // The command needs the ID, whatever --resume was given.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = try p.a.print("{s}/source/name", .{p.sessions}), .data = "the source" });
+    try p.failure(&.{ "-C", "other", "--resume", "the source", "--fork", "--json-events" }, 2, "CrossWorktree", hint);
+}
+
+test "--resume takes an ID, then a name only one session has" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const p = try Project.init(ar.allocator(), tmp.dir);
+    for ([_][2]Text{
+        .{ "one", "flaky test" },
+        .{ "two", "twice" },
+        .{ "three", "twice" },
+        .{ "four", "source" }, // the ID of another session
+        .{ "five", "../decoy" },
+        .{ "six", "work" }, // also a valid ID
+    }) |s| _ = try p.run(&.{ "--session-id", s[0], "-n", s[1], "--json-events" }, 0);
+    // A session where the name would lead if it were a path.
+    const decoy = try p.a.print("{s}/../decoy", .{p.sessions});
+    try tmp.dir.createDir(t.io, decoy, .default_dir);
+    // A name that cannot be read is not a match and stops nothing.
+    try tmp.dir.createDirPath(t.io, try p.a.print("{s}/broken/name", .{p.sessions}));
+    for ([_][2]Text{ .{ "flaky test", "one" }, .{ "source", "source" }, .{ "../decoy", "five" }, .{ "work", "six" }, .{ "two", "two" } }) |c| {
+        const r = try p.run(&.{ "--resume", c[0], "--json-events" }, 0);
+        const Start = struct { start: struct { session_id: Text, resumed: bool } };
+        const s = (try std.json.parseFromSliceLeaky(Start, p.a, std.mem.sliceTo(r.stdout, '\n'), .{ .ignore_unknown_fields = true })).start;
+        try t.expectEqualStrings(c[1], s.session_id);
+        try t.expect(s.resumed);
+    }
+    try p.failure(&.{ "--resume", "twice", "--json-events" }, 1, "AmbiguousSession", "2 sessions are named 'twice'; --resume needs an ID");
+    // Exact: no prefix, no other case.
+    for ([_]Text{ "flaky", "Flaky test", "decoy", "../five" }) |name| {
+        const r = try p.run(&.{ "--resume", name, "--json-events" }, 1);
+        try t.expect(std.mem.find(u8, r.stdout, "\"code\":\"SessionNotFound\"") != null);
+        try t.expect(std.mem.find(u8, r.stderr, try p.a.print("no session {s} in this project", .{name})) != null);
+        try t.expect(std.mem.find(u8, r.stderr, "--resume takes an ID or a unique name") != null);
+    }
+    _ = try p.run(&.{ "--resume", "flaky test", "--fork", "--session-id", "copy", "--json-events" }, 0);
 }
 
 test "-c --fork skips an unpublished copy and launches with the new session key" {

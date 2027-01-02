@@ -11,7 +11,7 @@ Sessions belong to the directory Hanu was started in. Run these there, or put `-
 
 Rewinding is not `git reset`: file edits, Git refs and other side effects stay.
 
-`-n NAME` names a new session and `--session-id ID` picks its ID. `-c` skips sessions with no messages, name or extra branch. A role given on the command line must match the session's.
+`-n NAME` names a new session and `--session-id ID` picks its ID. `--resume` takes either; if several sessions have the name, it needs the ID. `-c` skips sessions with no messages, name or extra branch. A role given on the command line must match the session's.
 
 ## What carries over
 

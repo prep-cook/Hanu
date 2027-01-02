@@ -273,7 +273,7 @@ const chat_options =
     \\  --handoff DIR          export stopped turns here (default: session's handoff/)
     \\  --no-handoff           disable automatic headless exports
     \\  --handoff-note | --no-handoff-note  ask for a note at a soft limit (off)
-    \\  --resume [SESSION]     resume a session; without one, pick it from a list
+    \\  --resume [SESSION]     resume by ID or name; without one, pick from a list
     \\  -c, --continue         resume the newest session of this directory
     \\  --fork                 with --resume SID or -c, copy history to a new session
     \\                         Both sessions edit the same files.

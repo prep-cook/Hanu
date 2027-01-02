@@ -488,6 +488,10 @@ test "new sessions take a name and a caller-chosen id; -C comes first" {
     // The rule /rename applies: no space at either end.
     for ([_][]const u8{ " padded", "padded ", "\u{a0}padded", "padded\u{3000}" }) |name|
         try t.expectError(error.InvalidName, testParse(a, &.{ "hanu", "-n", name, "-p", "x" }, false));
+    // --resume takes an ID or a name, and a name may hold a path.
+    for ([_]Text{ "run-7", "flaky test", "../x" }) |id|
+        try t.expectEqualStrings(id, (try testParse(a, &.{ "hanu", "--resume", id, "-p", "x" }, false)).session.?);
+    try t.expectError(error.InvalidName, testParse(a, &.{ "hanu", "--resume", "bad\nname", "-p", "x" }, false));
     try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "--resume", "s", "-n", "x" }, false));
     try t.expectError(error.ConflictingOptions, testParse(a, &.{ "hanu", "-c", "--session-id", "x" }, true));
     try t.expectError(error.MisplacedOption, testParse(a, &.{ "hanu", "session", "list", "-C", "/w" }, false));
@@ -528,8 +532,8 @@ test "object usage errors name the problem and the command" {
         .{ .argv = &.{ "hanu", "model", "list", "--offline", "--refresh" }, .err = "error: '--offline' and '--refresh' cannot be combined\nRun 'hanu model list --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "model", "list", "--base-url", "a", "--base-url", "b" }, .err = "error: option '--base-url' is given more than once\nRun 'hanu model list --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "session", "list", "-C", "x" }, .err = "error: '-C' must come first, as in 'hanu -C DIR session list'\nRun 'hanu session list --help' for usage.\n" },
-        .{ .argv = &.{ "hanu", "--resume" }, .err = "error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n" ++ top },
-        .{ .argv = &.{ "hanu", "--resume", "-p", "x" }, .err = "error: '--resume' needs a session id; 'hanu session list' shows the sessions here\n" ++ top },
+        .{ .argv = &.{ "hanu", "--resume" }, .err = "error: '--resume' needs a session ID or name; 'hanu session list' shows the sessions here\n" ++ top },
+        .{ .argv = &.{ "hanu", "--resume", "-p", "x" }, .err = "error: '--resume' needs a session ID or name; 'hanu session list' shows the sessions here\n" ++ top },
         .{ .argv = &.{ "hanu", "-c", "--resume", "s" }, .tty = true, .err = "error: '-c' and '--resume' cannot be combined\n" ++ top },
         .{ .argv = &.{ "hanu", "help", "session", "lst" }, .err = "error: unknown action 'lst' for 'hanu session'\nDid you mean 'list'?\nRun 'hanu session --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "help", "session", "list", "x" }, .err = "error: unexpected argument 'x'\nRun 'hanu session list --help' for usage.\n" },
@@ -733,7 +737,7 @@ test "chat usage errors name the argument, suggest a near match and exit 2 on st
         .{ .argv = &.{ "hanu", "agent" }, .err = "error: no prompt: use -p PROMPT, --json-events or --resume SESSION\nRun 'hanu agent --help' for usage.\n" },
         .{ .argv = &.{ "hanu", "look", "--image", "x" }, .tty = true, .err = "error: --image requires -p PROMPT\n" ++ hint },
         .{ .argv = &.{ "hanu", "-p", "x", "extra" }, .err = "error: unexpected argument 'extra'\n" ++ hint },
-        .{ .argv = &.{ "hanu", "--resume", "a/b" }, .err = "error: invalid session id 'a/b'; 'hanu session list' shows IDs and names\n" ++ hint },
+        .{ .argv = &.{ "hanu", "--session-id", "a/b" }, .err = "error: invalid session id 'a/b'; 'hanu session list' shows IDs and names\n" ++ hint },
     };
     for (cases) |c| {
         const r = try testStart(a, c.argv, c.tty);

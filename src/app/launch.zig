@@ -91,7 +91,11 @@ pub fn enter(init: std.process.Init, parsed: cli.Args, path: []const u8, out: *s
         const to = dir.realPathFileAlloc(init.io, ".", arena) catch |err| return try startFailure(parsed.json, out, err);
         if (foreignWorktree(init.io, from, to) catch |err| return try startFailure(parsed.json, out, err)) |worktree| {
             // Resolve -c here, before changing directory, only for the handoff hint.
-            const sid = parsed.session orelse (newest(arena, init.io, init.environ_map, parsed.role, true, false) catch null);
+            var found: usize = 0;
+            const sid = if (parsed.session) |want|
+                resolve(arena, init.io, parsed, config.sessionRoot(arena, init.io, .cwd(), init.environ_map) catch null, want, &found) catch null
+            else
+                newest(arena, init.io, init.environ_map, parsed.role, true, false) catch null;
             const hint = if (sid) |id| try arena.print("Export a handoff (hanu session export {s} -f md) and start a new session there.", .{id}) else "Start a new session there.";
             const msg = try arena.print("--fork stays in DIR's project; you are in worktree {f}. {s}", .{ output.safe(worktree), hint });
             return try reportFailure(parsed.json, out, error.CrossWorktree, msg);
@@ -119,10 +123,10 @@ pub const Launch = struct {
 
 pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, tty: bool, out: *std.Io.Writer, err_writer: *std.Io.Writer, launch: *Launch, config_diagnostic: *?config.models.CatalogDiagnostic) !u8 {
     const arena = init.arena.allocator();
-    const session = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork, true)) orelse {
+    const asked = if (parsed.cont) (try newest(arena, init.io, init.environ_map, parsed.role, parsed.fork, true)) orelse {
         return reportFailure(parsed.json, out, error.SessionNotFound, "no session to continue in this directory; 'hanu session list' shows them");
     } else parsed.session;
-    launch.sid = session;
+    launch.sid = asked;
     const prompt = parsed.prompt;
     const json = parsed.json;
     const interactive = runsTui(parsed, tty);
@@ -139,24 +143,24 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
         };
         return reportFailure(json, out, err, try arena.print("image '{f}': {s}", .{ output.safe(image_path), why }));
     };
-    const session_root = if (session != null) try config.sessionRoot(arena, init.io, project, init.environ_map) else null;
+    const session_root = if (asked != null) try config.sessionRoot(arena, init.io, project, init.environ_map) else null;
     if (!sameProject(parsed.resume_project, session_root)) {
         const msg = "this directory no longer leads to the project /resume checked; run hanu --resume from the session's own directory";
-        return reportFailure(json, out, error.ProjectMoved, try sourceMessage(arena, parsed, session, msg));
+        return reportFailure(json, out, error.ProjectMoved, try sourceMessage(arena, parsed, asked, msg));
     }
     const has_tui = @import("features").tui;
     const cwd = try project.realPathFileAlloc(init.io, ".", arena);
-    const resumed = if (session) |sid| dir: {
-        const path = try std.Io.Dir.path.join(arena, &.{ session_root orelse return error.MissingDataHome, sid });
-        break :dir std.Io.Dir.openDirAbsolute(init.io, path, .{ .follow_symlinks = false }) catch |err| {
-            if (err != error.FileNotFound) return err;
-            const msg = try arena.print("no session {s} in this project ({f}); --resume takes an ID, and 'hanu session list' shows IDs and names; sessions are stored per project, so resume from the directory the session ran in", .{ sid, output.safe(cwd) });
-            try err_writer.print("hanu: {s}\n", .{msg});
-            try err_writer.flush();
-            if (json) try headless.writeStartMessage(out, error.SessionNotFound, msg);
-            return headless.startCode(error.SessionNotFound);
-        };
+    var found: usize = 0;
+    const session = if (asked) |want| try resolve(arena, init.io, parsed, session_root, want, &found) orelse {
+        if (found > 1) return reportFailure(json, out, error.AmbiguousSession, try arena.print("{d} sessions are named '{f}'; --resume needs an ID", .{ found, output.safe(want) }));
+        const msg = try arena.print("no session {f} in this project ({f}); --resume takes an ID or a unique name, and 'hanu session list' shows IDs and names; sessions are stored per project, so resume from the directory the session ran in", .{ output.safe(want), output.safe(cwd) });
+        try err_writer.print("hanu: {s}\n", .{msg});
+        try err_writer.flush();
+        if (json) try headless.writeStartMessage(out, error.SessionNotFound, msg);
+        return headless.startCode(error.SessionNotFound);
     } else null;
+    launch.sid = session;
+    const resumed = if (session) |sid| try std.Io.Dir.openDirAbsolute(init.io, try std.Io.Dir.path.join(arena, &.{ session_root.?, sid }), .{ .follow_symlinks = false }) else null;
     defer if (resumed) |d| d.close(init.io);
     const prior = if (resumed) |d| try runtime.inspectLaunch(init.gpa, arena, init.io, d, parsed.role) else null;
     const identity: runtime.Identity = if (prior) |r| r.identity else .{ .role = parsed.role orelse .agent };
@@ -495,6 +499,66 @@ pub fn skipCredential(hint: []const u8, json: bool, w: *std.Io.Writer) !u8 {
     }
     return 77;
 }
+
+/// The ID of the session with the ID `want`, or else of the only one named
+/// `want`. `found` counts the names that match. A name never becomes a path.
+/// Only a user types a name: -c and a relaunch already chose the ID.
+fn resolve(a: std.mem.Allocator, io: std.Io, parsed: cli.Args, sessions: ?[]const u8, want: []const u8, found: *usize) !?[]const u8 {
+    const path = sessions orelse return error.MissingDataHome;
+    if (runtime.inventory.validId(want)) {
+        // Opening the session reports any other error.
+        if (std.Io.Dir.accessAbsolute(io, try std.Io.Dir.path.join(a, &.{ path, want }), .{})) |_| return want else |err| if (err != error.FileNotFound) return want;
+    }
+    if (parsed.cont or parsed.resume_project != null) return null;
+    const root = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer root.close(io);
+    var names: Names = .{ .a = a, .want = want, .found = found };
+    try runtime.inventory.eachIn(io, root, "", &names);
+    return if (found.* == 1) names.id else null;
+}
+
+test "only a typed operand falls back to a session name" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.createDir(t.io, "other", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other/name", .data = "gone" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]struct { cli.Args, ?[]const u8 }{
+        .{ .{ .action = .run, .session = "gone" }, "other" },
+        .{ .{ .action = .run, .cont = true }, null },
+        .{ .{ .action = .run, .session = "gone", .resume_project = "project" }, null },
+    }) |c| {
+        var found: usize = 0;
+        const id = try resolve(a, t.io, c[0], root, "gone", &found);
+        try t.expectEqualDeep(c[1], id);
+        // An ID is an ID from any of them.
+        try t.expectEqualStrings("other", (try resolve(a, t.io, c[0], root, "other", &found)).?);
+    }
+}
+
+const Names = struct {
+    a: std.mem.Allocator,
+    want: []const u8,
+    found: *usize,
+    id: ?[]const u8 = null,
+
+    pub fn visit(n: *Names, io: std.Io, _: []const u8, id: []const u8, dir: std.Io.Dir) !void {
+        const name = runtime.inventory.readName(n.a, io, dir) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return, // 'hanu session list' shows no name for it either
+        };
+        if (!std.mem.eql(u8, name orelse return, n.want)) return;
+        n.found.* += 1;
+        n.id = try n.a.dupe(u8, id);
+    }
+};
 
 /// A fork may read a live session. Never even probe its journal lock.
 fn newest(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, role: ?runtime.Role, fork: bool, report: bool) !?[]const u8 {
