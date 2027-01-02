@@ -248,6 +248,7 @@ const Packet = struct {
     @"error": std.json.Value = .null,
     code: std.json.Value = .null,
     message: std.json.Value = .null,
+    param: std.json.Value = .null,
 };
 
 fn strCode(name: []const u8) common.FailureCode {
@@ -346,6 +347,8 @@ pub const Stream = struct {
     system_fingerprint: SystemFingerprint = .{},
     producer: ?common.Producer = null,
     store: bool = false,
+    /// The request carried previous_response_id.
+    continued: bool = false,
     id: ?[]const u8 = null,
     seen: bool = false,
     finished: bool = false,
@@ -492,12 +495,17 @@ pub const Stream = struct {
             };
             const fault = if (p.@"error" != .null) p.@"error" else if (p.response) |r| r.@"error" else .null;
             const excerpt: common.Excerpt = .fromFault(fault, s.secrets);
+            const status = faultStatus(p.status, fault);
+            const nested = common.field(fault, "param");
+            const param = if (nested == .null) p.param else nested;
             return .{ .failed = .{
                 .code = if (incomplete and p.response != null and valueCode(common.field(p.response.?.incomplete_details, "reason")) == .context_length_exceeded)
                     .context_length_exceeded
+                else if (s.continued and status == 400 and param == .string and eq(u8, param.string, "previous_response_id"))
+                    .previous_response_not_found
                 else
                     faultCode(fault, p.code),
-                .status = faultStatus(p.status, fault),
+                .status = status,
                 .incomplete = incomplete,
                 .retry_after = retryAfterHeader(p.headers),
                 .excerpt = if (excerpt.len != 0) excerpt else .fromFault(p.message, s.secrets),

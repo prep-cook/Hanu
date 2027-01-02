@@ -459,6 +459,29 @@ test "Messages refusal does not turn a Responses error into a transient code" {
     ));
 }
 
+test "a refused continuation needs its param and status 400 together" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    // Each error with its code after a continuation and after a full request.
+    for ([_]struct { []const u8, common.FailureCode, common.FailureCode }{
+        .{ "{\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_error\",\"param\":\"previous_response_id\"}}", .previous_response_not_found, .unknown },
+        .{ "{\"type\":\"error\",\"status\":400,\"error\":{\"code\":\"server_error\",\"param\":\"previous_response_id\"}}", .previous_response_not_found, .server_error },
+        .{ "{\"type\":\"error\",\"status\":400,\"code\":\"invalid_value\",\"param\":\"previous_response_id\"}", .previous_response_not_found, .unknown },
+        .{ "{\"type\":\"error\",\"status\":400,\"error\":{\"param\":null},\"param\":\"previous_response_id\"}", .previous_response_not_found, .unknown },
+        .{ "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":400,\"param\":\"previous_response_id\"}}}", .previous_response_not_found, .unknown },
+        .{ "{\"type\":\"error\",\"status\":400,\"error\":{\"code\":\"previous_response_not_found\"}}", .previous_response_not_found, .previous_response_not_found },
+        .{ "{\"type\":\"error\",\"status\":400,\"error\":{\"code\":\"previous_response_not_found\",\"param\":\"previous_response_id\"}}", .previous_response_not_found, .previous_response_not_found },
+        .{ "{\"type\":\"error\",\"status\":400,\"error\":{\"message\":\"previous_response_id\",\"param\":\"input\"}}", .unknown, .unknown },
+        .{ "{\"type\":\"error\",\"status\":422,\"error\":{\"param\":\"previous_response_id\"}}", .unknown, .unknown },
+        .{ "{\"type\":\"error\",\"error\":{\"param\":\"previous_response_id\"}}", .unknown, .unknown },
+        .{ "{\"type\":\"error\",\"status\":409,\"code\":\"previous_response_refused\"}", .unknown, .unknown },
+    }) |case| for ([_]bool{ true, false }) |continued| {
+        errdefer std.debug.print("continued={} {s}\n", .{ continued, case[0] });
+        var s: c.Stream = .{ .arena = ar.allocator(), .continued = continued };
+        try t.expectEqual(if (continued) case[1] else case[2], (try s.feed(case[0])).failed.code);
+    };
+}
+
 test "S1 newest starts and results share the replay budget without weakening lineage" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();

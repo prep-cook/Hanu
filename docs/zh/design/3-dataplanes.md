@@ -219,6 +219,7 @@ WS 续传只发送新消息中的图片。base64 直接写入请求正文。
 | 工具边界 | 段龄 ≥ `min(ws_soft_ttl_s + 480, 3300)`（默认 `3180 s`） | 等当前 Bash 返回，再在发送前切段；绝不打断运行中的工具 |
 | 前缀改变 | 已接受的上下文编辑、换 head、显式 `/segment`，或响应中有[无效调用](2-model.md#from-preview-to-commit) | 清空旧前缀；从选中的 head 重放 |
 | 对端丢失状态 | `websocket_connection_limit_reached` / `previous_response_not_found` | 在共享预算内重连并全量重放；即使 HTTP 400 也按状态丢失处理，而非 WS 不支持 |
+| 对端拒绝续传 | 请求带有 `previous_response_id`，对端返回状态 `400` 且 `param` 为 `previous_response_id`，不论错误代码 | 与 `previous_response_not_found` 相同；请求未带该字段时，错误保留自己的代码 |
 
 <a id="retries-and-io"></a>
 ### 重试与 I/O

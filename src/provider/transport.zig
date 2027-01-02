@@ -238,7 +238,7 @@ pub const Session = struct {
                 return .{
                     .wire = b.wire,
                     .body = try codec.encode(arena, b.wire, in, s.prefix(b)),
-                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .producer = in.producer, .secrets = s.opts.secrets() } },
+                    .stream = .{ .responses = .{ .arena = arena, .store = in.store, .continued = s.prefix(b) != null, .producer = in.producer, .secrets = s.opts.secrets() } },
                     .timeouts = b.timeouts,
                 };
             },
