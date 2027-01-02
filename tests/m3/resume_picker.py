@@ -5,7 +5,7 @@ session header still above it; `hanu --resume` without an id opens it at start."
 import json, os, pathlib, subprocess, sys, termios, threading, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fixture
-from fixture import Lab, Terminal, answer, click, complete, setup, users, wait
+from fixture import Lab, Terminal, answer, click, complete, exit_line, setup, users, wait
 
 
 def sessions():
@@ -93,7 +93,7 @@ def guards(lab):
         os.write(t.fd, keys)
         t.pump(.4)
         assert any('Resume session' in line for line in rows(t)), t.screen.lines()
-        assert b'Hanu session' not in t.raw[at:], 'the click opened a session'
+        assert not exit_line(t.raw[at:]), 'the click opened a session'
 
     with Terminal('click-guard', ('--resume',)) as t:
         see(t, '❯ drop new')
@@ -232,8 +232,8 @@ def main():
             # Enter ends this session as /exit does, then the same process resumes the other.
             at = len(term.raw)
             os.write(term.fd, b'\r')
-            term.until(at, [b'hanu session log '])
-            term.until(term.raw.find(b'hanu session log ', at), [term.osc('idle')])
+            term.until(at, [b'hanu --resume '])
+            term.until(term.raw.find(b'hanu --resume ', at), [term.osc('idle')])
             term.pump(.3)
             assert term.pid == pid and os.waitpid(pid, os.WNOHANG) == (0, 0)
             # Its earlier turn is back on screen, and the next turn continues it.
@@ -283,7 +283,7 @@ def main():
             # mode, so its own exit leaves cooked mode, not the raw mode a skipped restore leaves.
             at = len(term.raw)
             os.write(term.fd, b'\x03\x03')
-            term.until(at, [b'hanu session log '])
+            term.until(at, [b'hanu --resume '])
             end = time.monotonic() + 5
             while not (got := os.waitpid(term.pid, os.WNOHANG))[0]:
                 assert time.monotonic() < end, 'no exit'

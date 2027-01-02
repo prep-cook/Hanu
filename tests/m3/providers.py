@@ -3,7 +3,7 @@ import json, os, pathlib, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from settings import close, see
 from config_connection import KEY, DOWN, HOME, REVIEW, UP, keys, paste
-from fixture import Gateway, Lab, Terminal, answer, complete, exe, outputs, project, setup, tool, users, wait
+from fixture import Gateway, Lab, Terminal, answer, complete, exe, exit_line, outputs, project, setup, tool, users, wait
 
 
 class Strict(Gateway):
@@ -338,7 +338,7 @@ touch $1.ok
         t.submit('five')
         red.model = 'x'
         assert sent(red) == ['one', 'three', 'four', 'five'] and sent(blue) == ['two']
-        assert b'Hanu session ' not in t.raw
+        assert not exit_line(t.raw)
         # A project file can neither pick another gateway nor block the draft.
         repo.write_text(json.dumps(dict(model='local/x')))
         config.write_text(json.dumps(dict(cfg, model='x')))

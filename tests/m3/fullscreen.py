@@ -2,7 +2,7 @@
 import json, os, pathlib, shutil, signal, sys, threading, time
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from fixture import QUERY, Lab, Screen, Terminal, answer, complete, exe, project, setup, tool, users, wait
+from fixture import QUERY, Lab, Screen, Terminal, answer, complete, exe, exit_line, project, setup, tool, users, wait
 from groups import steady_groups
 from pty_overlay import BP_RESET, CLEAR, check_hangup, check_tmux, cooked, reaped
 
@@ -60,7 +60,7 @@ class Full(Terminal):
         if self.sid not in sessions():
             assert turns == 0
             return b'Hanu session not saved: no messages.\r\n'
-        return f'Hanu session {self.sid} · {10*turns} input / {3*turns} output tokens · hanu --resume {self.sid}\r\n'.encode()
+        return f'hanu --resume {self.sid}\r\n'.encode()
 
     def finish(self, turns, code=0, extra=b''):
         wait(lambda: self.pump(.05) or self.closed, 'exit')
@@ -212,7 +212,7 @@ def panic():
                 wait(lambda: t.pump(.05) or t.closed, 'panic exit')
                 code = reaped(t.pid)
                 t.exited = True
-                assert code != 0 and b'Hanu session ' not in t.raw
+                assert code != 0 and not exit_line(t.raw)
                 t.restored()
 
 
@@ -230,7 +230,7 @@ def suspend():
                 t.until(at, [b'Stopped'])
                 t.until(at, [t.prompt])
                 t.restored(n)
-                assert b'Hanu session' not in t.raw
+                assert not exit_line(t.raw)
                 at = len(t.raw)
                 os.write(t.fd, b'stty tostop; bg; echo shell-output\r')
                 t.until(at, [b'\r\nshell-output\r\n'])
@@ -240,7 +240,7 @@ def suspend():
                 if n == 3:
                     os.write(t.fd, b'kill -TERM %1; wait %1; echo "status=$?"\r')
                     t.until(at, [b'status=0'])
-                    assert b'Hanu session' not in t.raw and CLEAR not in t.raw[at:]
+                    assert not exit_line(t.raw) and CLEAR not in t.raw[at:]
                     break
                 os.write(t.fd, b'fg\r')
                 t.until(at, [t.osc('done')])
@@ -307,13 +307,13 @@ def switch():
             act(b'/tui default\r', idle)
             see(SECRET + '-two')
             assert t.screen.primary is None and not t.screen.mouse_modes and mode() == 'default'
-            assert b'Hanu session ' not in t.raw and nulls() == opened, (opened, nulls())
+            assert not exit_line(t.raw) and nulls() == opened, (opened, nulls())
             t.submit('back')
             see(SECRET + '-back')
             # The launch flag, not this session's choice, reaches another session.
             act(b'/resume\r', b'Resume session')
             act(b'other\r', idle)
-            assert t.raw.count(b'Hanu session ' + sid.encode()) == 1
+            assert t.raw.count(b'hanu --resume ' + sid.encode()) == 1
             t.submit('three')
             see(SECRET + '-three')
             os.write(t.fd, b'/exit\r')
@@ -432,7 +432,7 @@ def twins():
             press(b'/resume\r', 'Resume session')
             press(b'\x01', 'All projects')
             press(b'twin-there\r', SECRET + '-twin-there')
-            assert t.raw.count(b'Hanu session twin ') == 1, t.raw[-900:]
+            assert t.raw.count(b'hanu --resume twin\r') == 1, t.raw[-900:]
             os.write(t.fd, b'/exit\r')
             wait(lambda: t.pump(.05) or t.closed, 'exit')
             assert reaped(t.pid) == 0

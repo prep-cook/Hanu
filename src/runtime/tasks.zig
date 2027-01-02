@@ -357,24 +357,10 @@ pub fn Tasks(comptime Runtime: type) type {
             const a = ar.allocator();
             if (op == .list) {
                 const view = r.taskWindow(0);
-                const rows = try a.alloc(Runtime.BgAnswer.Row, view.rows.len);
-                const now = Io.Clock.awake.now(r.io).toMilliseconds();
-                for (view.rows, rows) |v, *row| {
-                    row.* = .{ .slot = v.slot, .id = v.id, .state = v.state, .progress = v.progress };
-                    if (v.state == .unknown) continue;
-                    const s = r.slots.get(v.slot).?;
-                    row.origin = if (v.state == .staged) r.session.meta.head else s.token.origin_head;
-                    if (v.start_ms) |start| row.elapsed_ms = @max(0, now - start);
-                    if (v.progress) |p| if (p.hasArchive()) {
-                        row.archive = s.path;
-                    };
-                }
                 return r.report(.{ .bg_list = .{ .list = .{
-                    .branch = r.session.meta.branch,
-                    .max_tasks = r.opts.background.max_tasks,
                     .total = view.total,
                     .running = view.running + view.cancel_requested,
-                    .rows = rows,
+                    .rows = view.rows,
                     .recent = try r.recent(a),
                 } } });
             }

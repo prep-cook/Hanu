@@ -56,7 +56,7 @@ def controlling_pty(tui):
         fx.wait(lambda: t.pump(.02) or 'Esc cancel' in '\n'.join(t.screen.lines()), '/fb picker')
         os.write(t.fd, b'-\tdarwin picker\r')
         fx.wait(lambda: t.pump(.02) or 'Message Hanu' in '\n'.join(t.screen.lines()), 'picker submit')
-    # Terminal.__exit__ sends two Ctrl+C bytes, checks the log hint and wait status 0.
+    # Terminal.__exit__ sends two Ctrl+C bytes, checks the exit line and wait status 0.
     pkey = hashlib.sha256(os.path.realpath(fx.project).encode()).hexdigest()
     fb_file = Path(os.environ['XDG_DATA_HOME']) / 'hanu/feedback' / f'{pkey}.jsonl'
     assert fb_file.is_file() and stat.S_IMODE(fb_file.stat().st_mode) == 0o600

@@ -161,9 +161,8 @@ pub const Chat = struct {
     no_rewind_point: []const u8,
     picture_omitted: []const u8,
     bg_discarded: []const u8,
-    bg_count: []const u8,
-    slot: []const u8,
-    archive_pending: []const u8,
+    bg_running_one: []const u8,
+    bg_running: []const u8,
     selection_changed: []const u8,
     empty_editor: []const u8,
     not_queued: []const u8,
@@ -230,9 +229,6 @@ pub const Chat = struct {
     ack_receipts: []const u8,
     badges: [9][]const u8,
     /// The line printed after the TUI closes.
-    exit_session: []const u8,
-    exit_input: []const u8,
-    exit_output: []const u8,
     exit_unsaved: []const u8,
 };
 
@@ -361,8 +357,6 @@ pub const Turn = struct {
     todo: []const u8,
     plan: []const u8,
     done: []const u8,
-    task: []const u8,
-    tasks: []const u8,
     am: []const u8,
     pm: []const u8,
     paused: []const u8,

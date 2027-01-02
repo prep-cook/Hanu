@@ -110,7 +110,7 @@ def handback():
                     os.write(term.fd, b'fg\r')
                     term.until(at, [LIGHT])  # the answer was kept
                     os.write(term.fd, b'\x03\x03')
-                    term.until(at, [b'hanu session log ', *unsaved])
+                    term.until(at, [b'hanu --resume ', *unsaved])
                 os.write(term.fd, b'exit\r')
                 wait(lambda: term.pump(.05) or term.closed, 'exit')
                 reaped(term.pid)

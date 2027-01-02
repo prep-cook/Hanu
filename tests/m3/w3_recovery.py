@@ -220,7 +220,7 @@ def drop(lab):
         live = frame(t)
         at = t.submit('/logs', None)
         t.until(at, [b'Bash calls'])
-        assert '#1 NOT STARTED $touch never' in frame(t, 'Bash calls')
+        assert '#1 NOT STARTED $ touch never' in frame(t, 'Bash calls')
         os.write(t.fd, b'q')
     tui_session, = set(root.glob('*/*')) - prior
     for sd in [locate(rows[0]['start']['session_id']), locate(plain_session(plain_text)), tui_session]:
@@ -235,7 +235,7 @@ def drop(lab):
         # One partial turn: the streamed cells are sealed in place, never repeated.
         assert screen.count(PARTIAL) == 2 and screen.count('partial answer') == 1, screen
         assert '○ Bash(touch never) ⎿ not started' in screen, screen
-        assert 'QUEUED' not in screen and '0ms' not in screen, screen
+        assert 'QUEUED' not in screen and '0.0s' not in screen, screen
     with Terminal('drop-after-tool') as t:
         t.submit('DROP-AFTER-TOOL', 'error')
         screen = frame(t)

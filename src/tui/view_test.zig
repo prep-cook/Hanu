@@ -686,7 +686,7 @@ test "sealed cards and both partial captions survive live rollback and replay" {
         try @import("panel/picker.zig").logRow(&view, a, w, 10, 0, .{}, .{});
         const row = try rowText(a, w, 10);
         try t.expect(mem.find(u8, row, "NOT STARTED") != null);
-        try t.expect(mem.find(u8, row, "0ms") == null and mem.find(u8, row, "0 B") == null);
+        try t.expect(mem.find(u8, row, "0.0s") == null and mem.find(u8, row, "0 B") == null);
         // Neither a second partial nor a later real execution owns the original card.
         try projection.update(&view, .{ .tool_call = calls[0] });
         try t.expectEqual(3, view.calls.items.len);
@@ -788,8 +788,8 @@ test "a cancelled turn names its calls once: on their cards, or in the notice wi
     const stopped: m.ToolExec = .{ .call_id = "one", .command = "sleep 30", .effective_cwd = "/", .cancelled = true, .duration_ms = 1200, .total_bytes = 5, .head_tail_output = "busy\n\n" ++ m.ToolExec.stopped };
     const Case = struct { lang: m.Language, label: []const u8, cancel: []const u8, rewind: []const u8, fact: []const u8 };
     for ([_]Case{
-        .{ .lang = .en, .label = "  ⎿  Cancelled while running; partial side effects possible · 1.2s", .cancel = "Interrupted (/cancel)\nWorkspace files and Git are not reverted.", .rewind = "\nRewinds the conversation only. Workspace files and Git are not reverted.", .fact = "Cancelled while running; partial side effects possible: Bash \"one\"" },
-        .{ .lang = .@"zh-TW", .label = "  ⎿  執行中取消，可能已造成變更 · 1.2s", .cancel = "回合已中斷 (/cancel)\n工作區檔案和 Git 未還原", .rewind = "\n只回溯對話 · 工作區檔案和 Git 不會還原", .fact = "執行中取消，可能已造成變更：Bash \"one\"" },
+        .{ .lang = .en, .label = "  ⎿  Cancelled while running; partial side effects possible · 1.2s", .cancel = "Interrupted\nWorkspace files and Git are not reverted.", .rewind = "\nRewinds the conversation only. Workspace files and Git are not reverted.", .fact = "Cancelled while running; partial side effects possible: Bash \"one\"" },
+        .{ .lang = .@"zh-TW", .label = "  ⎿  執行中取消，可能已造成變更 · 1.2s", .cancel = "回合已中斷\n工作區檔案和 Git 未還原", .rewind = "\n只回溯對話 · 工作區檔案和 Git 不會還原", .fact = "執行中取消，可能已造成變更：Bash \"one\"" },
     }) |case| {
         for ([_]bool{ false, true }) |restored| {
             var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = case.lang };
@@ -878,7 +878,7 @@ test "warning rails wrap the entire narrow body and idle preserves the interrupt
     try t.expectEqual(.interruption, view.blocks.items[0].kind);
     // The card has the reminder; the status line does not repeat it.
     try t.expect(mem.endsWith(u8, view.blocks.items[0].doc.text.items, m.feedback.workspace));
-    try t.expectEqualStrings("Turn interrupted", view.hint.items);
+    try t.expectEqualStrings("", view.hint.items);
 }
 
 test "done projects exit counts into the turn summary without rewriting the wire status" {
@@ -1190,7 +1190,7 @@ test "plan retires only at turn end; identical reads never resurrect it and Prog
         try t.expect(mem.find(u8, idle, "1/2 ·   ○ next") != null and mem.count(u8, idle, "Ctrl+T") == 1);
         try projection.update(&view, .{ .status = .{ .working = .{} } });
         try projection.update(&view, .{ .status = .{ .done = .{} } });
-        try t.expect(mem.endsWith(u8, view.blocks.items[0].doc.text.items, try a.print(" · {s} 1/2", .{label})));
+        try t.expectEqual(null, mem.find(u8, view.blocks.items[0].doc.text.items, label)); // the dock keeps an open plan
         try t.expectEqual(1, Dock.layout(12, &view, 100, 1).plan);
         try projection.update(&view, .{ .status = .{ .working = .{} } });
         const finished = "- [x] read\n  - [x] next\n";
@@ -1360,10 +1360,27 @@ test "live estimates yield to each measured response, without carrying usage int
     try projection.update(&view, .{ .status = .{ .done = .{} } });
     const summary = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
     try t.expectEqual(verb, view.turn.verb);
-    try t.expect(mem.endsWith(u8, summary, " · 1.2k tokens · 2 tasks still running"));
+    try t.expect(mem.endsWith(u8, summary, " · 1.2k tokens"));
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     try chrome.statusLine(&view, a, w, 2, view.began, .{}, .{});
     try t.expect(mem.endsWith(u8, try rowText(a, w, 2), "… (↓ 0 tokens) · Esc to interrupt"));
+}
+
+test "a cancelled turn says so once, in the chat and without the command" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][]const u8{ "nterrupted", "已中斷", "已中断" }) |lang, word| {
+        var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        var editor: Editor = .{};
+        try projection.update(&view, .{ .status = .{ .working = .{} } });
+        try projection.update(&view, .{ .interrupted = .{ .action = .cancel, .calls = &.{} } });
+        try projection.update(&view, .{ .status = .idle });
+        const shown = try mem.concat(a, u8, &.{ try mem.join(a, "\n", try committedRows(a, &view, 80)), try chatText(a, &view, &editor, 80) });
+        try t.expectEqual(1, mem.count(u8, shown, word));
+        try t.expectEqual(null, mem.find(u8, shown, "/cancel"));
+    }
 }
 
 test "unmeasured Chat output stays estimated across commits, even with measured siblings" {
@@ -1887,13 +1904,12 @@ test "lost live background receipt replaces working OSC and survives transient f
     defer r.deinit();
     try rt.testWatches(&r, &.{"true"});
     try projection.restore(&view, &r);
-    try t.expectEqual(1, view.bg_count);
     try t.expect(view.tasks[0].?.start_ms != null);
     try projection.update(&view, .{ .status = .{ .working = .{} } });
     r.slots.get(0).?.awaitWorker();
     r.slots.get(0).?.result = null;
     try t.expectError(error.EffectsUnknown, r.drainBackground());
-    try t.expect(view.unknown_bg == 1 and view.bg_count == 0 and view.status == .@"error");
+    try t.expect(view.unknown_bg == 1 and view.status == .@"error");
     try t.expect(mem.find(u8, view.state_record.items, "state=error") != null and mem.endsWith(u8, view.pending.items, view.state_record.items));
     const receipt = view.blocks.items[view.blocks.items.len - 1];
     try t.expect(receipt.kind == .effects and mem.find(u8, receipt.doc.text.items, r.session.meta.pending_bg[0].id) != null);
@@ -1953,7 +1969,7 @@ test "dock ranks before clipping, keeps live slots stable, and never guesses unk
     view.began = 9000;
     try d.paint(&view, a, w, 10_000);
     const head = try rowText(a, w, d.top);
-    try t.expect(mem.startsWith(u8, head, "  Background  1 unknown") and mem.find(u8, head, "2 ready · +2 more") != null);
+    try t.expect(mem.startsWith(u8, head, "  Background  1 unknown") and mem.find(u8, head, "2 finished · +2 more") != null);
     for ([_]usize{ 4, 2, 3, 1 }, [_]v.Color{ pal.@"error", pal.warning, pal.focus, pal.subtle }, 2..) |i, color, row| {
         const y: u16 = @intCast(row);
         try t.expect(mem.find(u8, try rowText(a, w, y), try list[i].id.text(a)) != null);
@@ -2046,7 +2062,7 @@ test "task dock deduplicates visible counts and restores the status fallback wit
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .bg_count = 4, .queued = 2 };
+    var view: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low", .tasks = fourTasks(), .queued = 2 };
     const w = try testWindow(a, 108, 26);
     view.steering = queuedInputs();
     view.steering.len = 2;
@@ -2912,21 +2928,21 @@ test "a notice closes the group before it, so both commit in order while the tur
     try runCall(&view, "a", "true", 0, "");
     try runCall(&view, "b", "true", 0, "");
     try projection.update(&view, .{ .published = @fromBackingInt(1) });
-    try projection.update(&view, .{ .bg_list = .{ .list = .{ .branch = "main", .total = 1 } } });
+    try projection.update(&view, .{ .bg_list = .{ .list = .{ .total = 1 } } });
     const rows = try committedRows(a, &view, 60);
     try t.expectEqualStrings("● Ran 2 shell commands (Ctrl+O to expand)", rows[0]);
-    try t.expectEqualStrings("▸ bg 1 tasks · main · running: 0", rows[2]);
+    try t.expectEqualStrings("▸ 0 background tasks running", rows[2]);
     // A call still running keeps its group open: the line is not final yet.
     try runCall(&view, "c", "true", 0, "");
     try projection.update(&view, .{ .tool_call = .{ .call_id = "d", .args = .{ .command = "sleep 1" } } });
     try projection.update(&view, .{ .tool_started = "d" });
     try projection.update(&view, .{ .published = @fromBackingInt(2) });
-    try projection.update(&view, .{ .bg_list = .{ .list = .{ .branch = "main", .total = 1 } } });
+    try projection.update(&view, .{ .bg_list = .{ .list = .{ .total = 1 } } });
     try t.expectEqual(0, (try committedRows(a, &view, 60)).len);
     try projection.update(&view, .{ .tool_summary = .{ .id = "d", .output = "", .code = 0, .failed = false, .bytes = 0, .ms = 5 } });
     const after = try committedRows(a, &view, 60);
     try t.expectEqualStrings("● Ran 2 shell commands (Ctrl+O to expand)", after[0]);
-    try t.expectEqualStrings("▸ bg 1 tasks · main · running: 0", after[2]);
+    try t.expectEqualStrings("▸ 0 background tasks running", after[2]);
 }
 
 test "an open group stays two rows from the first call through thinking, output and silence at 60x12" {
@@ -3057,8 +3073,8 @@ test "stop-task cells: a staged task revoked, one already finished or not found,
     try t.expectEqualStrings("  ⎿  make watch · cancel failed", (try committedRows(a, &view, 60))[1]);
     // A listing answers a listing, not a cancel.
     try view.asked.append(view.a, .list);
-    try projection.update(&view, .{ .bg_list = .{ .list = .{ .branch = "main", .total = 2 } } });
-    try t.expect(mem.startsWith(u8, (try committedRows(a, &view, 60))[0], "▸ bg 2 tasks"));
+    try projection.update(&view, .{ .bg_list = .{ .list = .{ .total = 2 } } });
+    try t.expect(mem.startsWith(u8, (try committedRows(a, &view, 60))[0], "▸ 0 background tasks running"));
     // An accepted cancel revokes the staged task: it leaves its slot, and that is its stop.
     try view.asked.append(view.a, .{ .cancel = staged });
     try task_view.setTasks(&view, .{ .rows = tasks[0..1], .total = 1 });
@@ -3818,14 +3834,15 @@ test "dock headings fit whole groups, offer Advisor /bg without per-task command
     for (std.enums.values(m.Language)) |lang| {
         view.lang = lang;
         const words = @import("i18n.zig").of(lang);
-        for ([_]u16{ 60, 80, 140 }) |width| {
+        for ([_]u16{ 60, 80, 140, 150 }) |width| {
             const w = try testWindow(a, width, 18);
             try chrome.render(&view, a, w, &.{});
             const d = Dock.layout(14, &view, width, 2);
             const head = try rowText(a, w, d.top + (if (d.split) 0 else d.plan));
             try t.expect(mem.find(u8, head, "…") == null and mem.find(u8, head, "Ctrl+T") != null);
             try t.expect(mem.find(u8, head, words.viewer.running) != null and mem.find(u8, head, try @import("turn_status.zig").counted(a, words.chat.more, if (d.split) 2 else 3)) != null);
-            if (width == 140) try t.expect(mem.find(u8, head, words.chat.ready) != null);
+            // "finished" is the last count to drop: in English it needs more than 140 columns.
+            if (width == 150 or (width == 140 and lang != .en)) try t.expect(mem.find(u8, head, words.chat.ready) != null);
         }
         const tiny = try testWindow(a, 32, 6);
         try chrome.render(&view, a, tiny, &.{});
@@ -3958,14 +3975,18 @@ test "Chinese /bg receipts use the answer kind and keep task data" {
         for ([_]rt.BgAnswer{ .{ .kind = .requested }, .{ .kind = .not_found }, .{ .kind = .finished }, .{ .kind = .discarded } }) |answer| {
             try projection.update(&view, .{ .bg_list = answer });
             const message = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
-            const en = try @import("notices.zig").bgAnswer(a, .en, answer);
+            view.lang = .en;
+            const en = try @import("notices.zig").bgAnswer(a, &view, answer);
+            view.lang = lang;
             try t.expect(message.len != 0 and !mem.eql(u8, message, en));
         }
-        const row: rt.BgAnswer.Row = .{ .id = fourTasks()[0].?.id, .state = .running, .slot = 9, .progress = .{ .observed_bytes = 7, .saved_bytes = 7 }, .archive = "archive/ready" };
-        try projection.update(&view, .{ .bg_list = .{ .list = .{ .branch = "running: main", .running = 1, .total = 1, .max_tasks = 4, .rows = &.{row}, .recent = &.{cancelledResult("bg-2-1-4")} } } });
+        var task = fourTasks()[0].?;
+        task.state = .running;
+        task.progress = .{ .observed_bytes = 9, .saved_bytes = 7, .log_incomplete = true };
+        try projection.update(&view, .{ .bg_list = .{ .list = .{ .running = 1, .total = 1, .rows = &.{task}, .recent = &.{cancelledResult("bg-2-1-4")} } } });
         const text = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
-        for ([_][]const u8{ "running: main", "archive/ready", "background.max_tasks=4", "bg-12-3-1", "bg-2-1-4", "7/7 B" }) |data| try t.expect(mem.find(u8, text, data) != null);
-        for ([_][]const u8{ " tasks", "slot ", "origin #", "saved ", "cancelled", "memory:" }) |english| try t.expect(mem.find(u8, text, english) == null);
+        for ([_][]const u8{ "bg-12-3-1", "bg-2-1-4", "7/9 B", mem.sliceTo(&task.command, 0) }) |data| try t.expect(mem.find(u8, text, data) != null);
+        for ([_][]const u8{ " tasks", " task ", "saved ", "incomplete", "cancelled" }) |english| try t.expect(mem.find(u8, text, english) == null);
     }
 }
 
@@ -4197,28 +4218,80 @@ test "replay hydrates only the latest sixteen settlements and never looks past a
     for (view.blocks.items, 0..) |*b, i| try t.expectEqualStrings(if (i < 2) "" else "inside", b.preview.items);
 }
 
-test "background list aligns slot, ID, state, origin and elapsed time without losing archive or recent results" {
+test "/bg gives each task one row with its command, and a second one only for a damaged log" {
     const t = std.testing;
     var ar: std.heap.ArenaAllocator = .init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const rows = [_]rt.BgAnswer.Row{
-        .{ .slot = 2, .id = try m.task.Id.parse("bg-2-1-1"), .state = .running, .origin = @fromBackingInt(2), .elapsed_ms = 72000, .progress = .{ .saved_bytes = 7, .observed_bytes = 7 }, .archive = "kept" },
-        .{ .slot = 105, .id = try m.task.Id.parse("bg-123-1-2"), .state = .ready, .origin = @fromBackingInt(105), .elapsed_ms = 8000, .progress = .{} },
-        .{ .slot = 106, .id = try m.task.Id.parse("bg-123-1-3"), .state = .unknown, .elapsed_ms = 123000 },
+    const Frozen = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .fromNanoseconds(1_000_000 * std.time.ns_per_ms);
+        }
     };
-    var recent: [16]m.BackgroundResult = undefined;
-    for (&recent, 1..) |*r, i| r.* = cancelledResult(try a.print("bg-1-1-{d}", .{i}));
-    const text = try @import("notices.zig").bgAnswer(a, .en, .{ .list = .{ .branch = "main", .max_tasks = 8, .total = 3, .running = 1, .rows = &rows, .recent = &recent } });
-    var lines = mem.splitScalar(u8, text, '\n');
-    try t.expect(mem.find(u8, lines.next().?, "bg 3 tasks · main · background.max_tasks=8 · running: 1") != null);
-    const one = lines.next().?;
-    const two = lines.next().?;
-    for ([_][]const u8{ "bg-", "origin #", "saved" }) |key| try t.expectEqual(mem.find(u8, one, key).?, mem.find(u8, two, key).?);
-    try t.expect(mem.find(u8, one, "1m12s  saved 7/7 B · kept") != null and mem.find(u8, two, "8s  saved 0/0 B") != null);
-    const lost = lines.next().?;
-    try t.expect(mem.find(u8, lost, "slot 106") != null and mem.find(u8, lost, "unknown") != null and mem.find(u8, lost, "2m03s") == null);
-    try t.expectEqual(16, mem.count(u8, text, "cancelled"));
+    var vtable = t.io.vtable.*;
+    vtable.now = Frozen.now;
+    const io: std.Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][6][]const u8{
+        .{ "2 background tasks running", "running", "unknown", "exited 1", "exited 0", "finished" },
+        .{ "2 項背景工作執行中", "執行中", "未知", "結束代碼 1", "結束代碼 0", "已結束" },
+        .{ "2 个后台任务运行中", "运行中", "未知", "退出码 1", "退出码 0", "已结束" },
+    }) |lang, words| {
+        var view: View = .{ .a = a, .io = io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+        const now = view.now();
+        var rows = [_]rt.TaskView{
+            .{ .slot = 2, .id = try m.task.Id.parse("bg-2-1-1"), .state = .running, .timeout_s = 600, .start_ms = now - 72_500, .progress = .{ .saved_bytes = 7, .observed_bytes = 7 } },
+            .{ .slot = 105, .id = try m.task.Id.parse("bg-123-1-2"), .state = .running, .timeout_s = 600, .start_ms = now - 8_500, .progress = .{ .saved_bytes = 4, .observed_bytes = 9, .cut = .archive_max, .cut_offset = 4, .log_incomplete = true } },
+            .{ .slot = 106, .id = try m.task.Id.parse("bg-123-1-3"), .state = .unknown, .timeout_s = 600 },
+            .{ .slot = 107, .id = try m.task.Id.parse("bg-123-1-4"), .state = .ready, .timeout_s = 600 },
+        };
+        rows[0].preview("zig build test --summary all");
+        rows[1].preview("make 檢查全部翻譯與文件");
+        // A settled task keeps the command seen while it ran.
+        var done: rt.TaskView = .{ .id = try m.task.Id.parse("bg-1-1-1"), .state = .running, .timeout_s = 600 };
+        done.preview("echo failed; exit 1");
+        try view.titles.append(a, .{ .id = done.id, .command = done.command });
+        var recent: [16]m.BackgroundResult = undefined;
+        recent[0] = exitedResult("bg-1-1-1", 1, "kept", 53);
+        recent[1] = exitedResult("bg-1-1-2", 0, null, 53);
+        for (recent[2..], 3..) |*result, i| result.* = cancelledResult(try a.print("bg-1-1-{d}", .{i}));
+        recent[15].status = .spawn_failed;
+        recent[15].cause = "ProcessFdQuotaExceeded";
+        const report: rt.Report = .{ .bg_list = .{ .list = .{ .total = rows.len + 2, .running = 2, .rows = &rows, .recent = &recent } } };
+        try projection.update(&view, report);
+        const text = view.blocks.items[view.blocks.items.len - 1].doc.text.items;
+        for ([_][]const u8{ "origin", "slot", "kept", "max_tasks", "7/7", "GiB", "need=" }) |gone| try t.expect(mem.find(u8, text, gone) == null);
+        var lines = mem.splitScalar(u8, text, '\n');
+        try t.expectEqualStrings(words[0], lines.next().?);
+        const first = lines.next().?;
+        const second = lines.next().?;
+        try t.expect(mem.startsWith(u8, first, "bg-2-1-1    ") and mem.find(u8, first, words[1]) != null and mem.endsWith(u8, first, "  1m12s  zig build test --summary all"));
+        try t.expect(mem.startsWith(u8, second, "bg-123-1-2  ") and mem.endsWith(u8, second, "     8s  make 檢查全部翻譯與文件"));
+        const fault = lines.next().?;
+        try t.expect(mem.startsWith(u8, fault, "  ") and mem.find(u8, fault, "4/9 B") != null and mem.find(u8, fault, "archive_max") != null);
+        try t.expectEqualStrings(words[2], mem.trim(u8, lines.next().?["bg-123-1-3".len..], " "));
+        // Its exit status is not settled yet, but it no longer runs.
+        try t.expectEqualStrings(words[5], mem.trim(u8, lines.next().?["bg-123-1-4".len..], " "));
+        try t.expect(mem.find(u8, lines.next().?, "2") != null); // two tasks beyond the page
+        const failed = lines.next().?;
+        try t.expect(mem.find(u8, failed, words[3]) != null and mem.endsWith(u8, failed, "  echo failed; exit 1"));
+        try t.expect(mem.find(u8, lines.next().?, words[4]) != null);
+        try t.expectEqual(14, mem.count(u8, lines.rest(), "\n") + 1);
+        // Every line keeps one row at every width, except the facts of the damaged log.
+        for ([_]u16{ 30, 50, 120 }) |width| {
+            var page: View = .{ .a = a, .io = io, .host = "local", .model = "m", .effort = "low", .lang = lang };
+            try projection.update(&page, report);
+            const shown = try committedRows(a, &page, width);
+            var filled: usize = 0;
+            for (shown) |row| filled += @intFromBool(row.len != 0);
+            const facts = rowOf(shown, "bg-123-1-3").? - rowOf(shown, "4/9 B").?;
+            try t.expect(rowOf(shown, "archive_max") != null and (facts == 1 or width < 120));
+            try t.expectEqual(1 + rows.len + facts + 1 + recent.len, filled);
+            // The long cause of one result leaves the others their time and the start of their command.
+            const first_row = shown[rowOf(shown, "bg-2-1-1").?];
+            try t.expectEqual(width < 120, mem.endsWith(u8, first_row, "…"));
+            if (width >= 50) try t.expect(mem.find(u8, first_row, "1m12s  zig b") != null);
+        }
+    }
 }
 
 test "a settlement preview that cannot be allocated is dropped and the card stays" {

@@ -216,7 +216,7 @@ fn replaceOutput(s: *View, b: *Block, bytes_in: []const u8, total: u64, task_id:
 pub fn update(s: *View, e: rt.Report) !void {
     switch (e) {
         .inspect, .reconciled, .effects_resolved => {}, // owner-synchronous actions handled by App
-        .limit => {},
+        .limit, .bg_count => {},
         .feedback_ack => |ack| {
             const msg = try feedbackAckMessage(s.a, s.lang, ack);
             defer s.a.free(msg);
@@ -226,17 +226,16 @@ pub fn update(s: *View, e: rt.Report) !void {
         .effects_unknown => |lost| {
             s.unknown_effects = lost.intents;
             s.unknown_bg += 1;
-            s.bg_count -|= 1;
             const text = if (s.lang == .en) try m.feedback.unknownBackground(s.a, lost.bg_id) else try Turn.substitute(s.a, s.words().lost, lost.bg_id);
             defer s.a.free(text);
             _ = try s.block(.effects, text, false);
         },
-        .bg_count => |n| s.bg_count = n,
         .bg_list => |answer| {
             if (try tasks.bgAnswer(s, answer)) return;
             var ar = std.heap.ArenaAllocator.init(s.a);
             defer ar.deinit();
-            _ = try s.block(.background, try notices.bgAnswer(ar.allocator(), s.lang, answer), false);
+            const i = try s.block(.background, try notices.bgAnswer(ar.allocator(), s, answer), false);
+            s.blocks.items[i].doc.mode = .lines;
         },
         .background_result => |settled| tasks.hydrate(s, try background(s, settled.result), settled.tail),
         .turn_incomplete => |turn| {
@@ -257,7 +256,6 @@ pub fn update(s: *View, e: rt.Report) !void {
             const text = try notices.interrupted(s, .{ .action = event.action, .calls = if (shown) &.{} else event.calls });
             defer s.a.free(text);
             _ = try s.block(.interruption, text, false);
-            try s.note(s.words().interrupted);
         },
         .diagnostic => |text| {
             // A hint would go when the turn ends.
@@ -540,14 +538,9 @@ fn turnSummary(s: *View) !void {
     });
     const calls = s.calls.items.len -| s.turn_start;
     if (calls != 0) try text.print(a, kit.glyph.sep ++ "{s}", .{try Turn.counted(a, if (calls == 1) words.call else words.calls, calls)});
-    if (s.bg_count != 0) try text.print(a, kit.glyph.sep ++ "{s}", .{try Turn.counted(a, if (s.bg_count == 1) words.task else words.tasks, s.bg_count)});
     if (s.done_msg.items.len != 0) try text.print(a, " · {s}", .{s.done_msg.items});
-    if (s.todo.active()) {
-        const done = s.todo.done();
-        const total = s.todo.items.items.len;
-        try text.print(a, kit.glyph.sep ++ "{s} {d}/{d}", .{ words.plan, done, total });
-        if (done == total) try text.appendSlice(a, " " ++ kit.glyph.ok);
-    }
+    const total = s.todo.items.items.len;
+    if (s.todo.active() and s.todo.done() == total) try text.print(a, kit.glyph.sep ++ "{s} {d}/{d} " ++ kit.glyph.ok, .{ words.plan, total, total });
     _ = try s.block(.summary, text.items, false);
 }
 
@@ -647,7 +640,6 @@ fn syncState(s: *View, r: *rt) !void {
     tasks.dropGoneStops(s, r);
     s.steering = r.steeringView();
     s.queued = s.steering.len;
-    s.bg_count = pos.pending;
 }
 
 pub fn dropUnpublished(s: *View) void {

@@ -2715,7 +2715,7 @@ test "shutdown hands the terminal back before it joins the worker, then prints w
     const out = tty.writer().buffered();
     const back = std.mem.find(u8, out, proto.clear) orelse return error.TestExpectedEqual;
     const late = out[back..];
-    try t.expect(std.mem.find(u8, late, "Interrupted (/cancel)\n") != null);
+    try t.expect(std.mem.find(u8, late, "Interrupted\n") != null);
     try t.expect(std.mem.find(u8, late, "\x1b[") == null);
 }
 
@@ -5549,7 +5549,7 @@ fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
     try inlineFrame(&s, a, 40, 80, null);
     Terminal.release(&s);
     Frame.printLate(&s);
-    App.writeExitLine(w, .en, view.session_id, null);
+    App.writeExitLine(w, view.session_id);
     return w.buffered();
 }
 

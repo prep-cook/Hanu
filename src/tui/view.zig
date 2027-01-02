@@ -103,7 +103,6 @@ problem: Bytes = .empty,
 done_msg: Bytes = .empty,
 unknown_effects: usize = 0,
 unknown_bg: usize = 0,
-bg_count: usize = 0,
 /// The dock: the highest priority rows of the first owner window.
 tasks: DockTasks = @splat(null),
 /// The rows Progress lists, copied from the runtime's borrowed window that
@@ -261,7 +260,6 @@ pub fn clearHistory(s: *View) void {
     s.batch_start = 0;
     s.unknown_effects = 0;
     s.unknown_bg = 0;
-    s.bg_count = 0;
     s.tasks = @splat(null);
     s.hidden_tasks = 0;
     s.hidden_states = .initFill(0);

@@ -89,7 +89,8 @@ const RawLinks = struct {
 
 pub const Row = units.Row;
 const State = enum { normal, esc, esc_intermediate, csi, osc, string, osc_esc, string_esc };
-const Mode = enum { raw, prose, markdown };
+/// `lines` wraps only indented lines; the painter cuts the others at the width.
+const Mode = enum { raw, prose, markdown, lines };
 
 // A checkpoint carries only the VT/UTF-8 state, never the decoded window.
 pub const Decoder = struct {
@@ -348,13 +349,16 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
     const s = d.text.items;
     const suffix = s[start..];
     const origin = start;
+    const spaced = d.mode == .prose or d.mode == .lines;
+    var whole = d.wholeLine(start);
     var it = v.unicode.graphemeIterator(suffix);
     while (it.next()) |g| {
         const at = origin + g.start;
         const glyph = g.bytes(suffix);
         if (std.mem.eql(u8, glyph, "\n")) {
-            try d.rows.append(a, .{ .start = start, .end = if (col > width) space.?.end else at });
+            try d.rows.append(a, .{ .start = start, .end = if (!whole and col > width) space.?.end else at });
             start = at + 1;
+            whole = d.wholeLine(start);
             col = 0;
             gap = null;
             space = null;
@@ -364,7 +368,7 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
             continue;
         }
         const cells = @min(width, v.gwidth.gwidth(glyph, .unicode));
-        if (d.mode == .prose and col != 0 and units.isSpace(glyph)) {
+        if (spaced and col != 0 and units.isSpace(glyph)) {
             // Defer the decision until the next word; a whole run is one break.
             col += cells;
             const end = if (space) |run| run.end else at;
@@ -374,9 +378,9 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
         if (space) |cut| {
             (if (prev.breaksAtSpace(glyph)) &gap else &loose).* = cut;
             space = null;
-        } else if (d.mode == .prose and col != 0 and units.breaks(prev.glyph, glyph)) gap = .{ .end = at, .next = at, .after = col, .cjk = prev.cjk };
+        } else if (spaced and col != 0 and units.breaks(prev.glyph, glyph)) gap = .{ .end = at, .next = at, .after = col, .cjk = prev.cjk };
         // After a break before unbreakable text, that text can still be too wide.
-        while (col + cells > width) {
+        while (!whole and col + cells > width) {
             if (gap orelse loose) |br| {
                 try d.rows.append(a, .{ .start = start, .end = br.end });
                 start = br.next;
@@ -396,7 +400,11 @@ fn wrap(d: *Doc, a: A, width: u16) !void {
         col += cells;
         prev.push(glyph);
     }
-    try d.rows.append(a, .{ .start = start, .end = if (col > width) space.?.end else s.len });
+    try d.rows.append(a, .{ .start = start, .end = if (!whole and col > width) space.?.end else s.len });
+}
+
+fn wholeLine(d: *const Doc, start: usize) bool {
+    return d.mode == .lines and !std.mem.startsWith(u8, d.text.items[start..], " ");
 }
 
 pub fn paint(d: *const Doc, pal: *const theme.Palette, w: v.Window, y: u16, row: Row, base: v.Style, links: ?Links) void {

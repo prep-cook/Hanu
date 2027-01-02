@@ -1,6 +1,6 @@
 """Black-box helpers. Refuse to start without a disposable Linux sandbox."""
 import base64, collections, errno, fcntl, hashlib, http.server, json, os, pathlib, pty, select, signal
-import shutil, socket, struct, subprocess, termios, threading, time, traceback, unicodedata, zlib
+import re, shutil, socket, struct, subprocess, termios, threading, time, traceback, unicodedata, zlib
 
 P = pathlib.Path
 project, records = P('/tmp/project'), P('/tmp/records')
@@ -487,6 +487,11 @@ class Screen:
 unsaved = [s.encode() for s in ('Hanu session not saved:', '未儲存工作階段：', '未保存会话：')]
 
 
+def exit_line(raw):
+    """The command that resumes the session, or the note that it has no messages."""
+    return re.search(b'hanu --resume |Hanu session not saved:', raw)
+
+
 class Terminal:
     """Hanu on a PTY. With shell=True an interactive bash starts it as a job in its own
     process group, and pid is the shell's."""
@@ -645,7 +650,7 @@ class Terminal:
         try:
             at = len(self.raw)
             os.write(self.fd, b'\x03\x03')
-            self.until(at, [b'hanu session log ', *unsaved])
+            self.until(at, [b'hanu --resume ', *unsaved])
             if self.shell:
                 # The shell exits with Hanu's status.
                 self.until(at, [self.prompt])
@@ -774,7 +779,7 @@ def selftest():
     check((s.lines(), s.y, s.x), (['p', ''], 0, 1), 'primary grid resized while hidden')
     # The Zig frame test compares every byte. Replay those same bytes through
     # both screens here, including the cursor saved across each panel.
-    for rows, cols, expected in ((40, 120, '394e91aa15321a062d06c0817a1a87eec66fc0581becdda56b1c67f62bd316e5'), (20, 60, 'f0697ca3156a960cf541f05ce7ce6cf0b7b6a37c1fce06260124ae50dca27e6a')):
+    for rows, cols, expected in ((40, 120, 'c2eb76a6240d4a742925ebb4b4c8bd813452db303acd4f4e7bc7e001401b29e8'), (20, 60, 'b5ab48188a2ff1d126cfa0d9f20ef39e02d4f61dca7ec7606652d176c58b1e42')):
         data = (P(__file__).resolve().parents[2] / f'src/tui/fixtures/inline-{cols}x{rows}.vt').read_bytes()
         screen = Screen(rows, cols)
         screen.y = 2
