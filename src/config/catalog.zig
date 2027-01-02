@@ -269,15 +269,17 @@ pub fn cached(a: A, io: Io, path: ?files.Path, base: Text) !cache.Gateway {
     return cache.visible(tx.disk, try cache.baseKey(a, base));
 }
 
-/// The input limit that the preferred observation of a wire model reports, if usable.
-pub fn window(io: Io, g: cache.Gateway, wire: Text) ?u64 {
-    const row = for (g.details) |d| {
+/// The preferred observation of a wire model, without an unusable input limit. Empty if there is none.
+pub fn reported(io: Io, g: cache.Gateway, wire: Text) catalog.Model {
+    var row = for (g.details) |d| {
         if (eq(u8, d.id, wire) and preferDetail(seconds(io), g.listTime(), d.fetched_at)) break d.row;
     } else for (if (g.list) |list| list.rows else &.{}) |item| {
         if (eq(u8, item.id, wire)) break item;
-    } else return null;
-    const n = row.max_input_tokens orelse return null;
-    return if (n == 0 or n > std.math.maxInt(u32)) null else n;
+    } else return .{ .id = wire };
+    if (row.max_input_tokens) |n| if (n == 0 or n > std.math.maxInt(u32)) {
+        row.max_input_tokens = null;
+    };
+    return row;
 }
 
 const Plan = struct {

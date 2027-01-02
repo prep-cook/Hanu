@@ -93,6 +93,8 @@ In the reader, press `/` to search and `n` or `N` for the next or previous match
 
 A choice applies from the next turn. Choosing a model on another provider or with another `api` or connection setting restarts Hanu into the same session. A conversation with background results cannot move to Chat Completions or Messages. If project config overrides your new default, the running session does not change. To add a provider, see [Providers](configuration.md#providers).
 
+`/model` and `/effort` offer the `efforts` you list for the model in `models.json`. Without them, they offer the levels that `hanu model list` last reported, plus the level in use and the one a launch would use, such as the default `medium`.
+
 ## Sessions
 
 | Command | Effect |

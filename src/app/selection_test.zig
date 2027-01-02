@@ -417,15 +417,10 @@ test "selection cache: unset windows follow the cache, an unlisted launch model 
     defer f.deinit();
     try f.write(user, "{\"model\":\"A\",\"base_url\":\"https://gateway.test/v1\"}");
     try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{\"price\":{\"input\":1,\"output\":2}},\"C\":{\"context_window\":0}}}");
-    _ = try f.tmp.dir.createDirPathStatus(t.io, ".cache/hanu", .fromMode(0o700));
     for ([_]u64{ 1000, 3000 }) |n| {
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash("https://gateway.test/v1", &digest, .{});
-        const file = try f.tmp.dir.createFile(t.io, ".cache/hanu/models-cache.json", .{ .permissions = .fromMode(0o600) });
-        defer file.close(t.io);
-        try file.writeStreamingAll(t.io, try f.a().print(
-            \\{{"version":1,"gateway":{{"base_key":"{s}","list":{{"fetched_at":1,"rows":[{{"id":"A","max_input_tokens":{d}}},{{"id":"B","max_input_tokens":{d}}},{{"id":"C","max_input_tokens":9}}]}}}}}}
-        , .{ &std.fmt.bytesToHex(digest, .lower), n, n + 1 }));
+        try observe(&f, "https://gateway.test/v1", try f.a().print(
+            \\{{"id":"A","max_input_tokens":{d}}},{{"id":"B","max_input_tokens":{d}}},{{"id":"C","max_input_tokens":9}}
+        , .{ n, n + 1 }));
         if (n == 1000) try f.start();
         const rows = (try f.load()).rows;
         for (rows, [_]Text{ "A", "B", "C" }, [_]u64{ 1000, n + 1, 0 }) |r, id, want| {
@@ -434,6 +429,114 @@ test "selection cache: unset windows follow the cache, an unlisted launch model 
             try t.expectEqual(want, (try f.choose(id, .medium, false)).install.?.context_window);
         }
     }
+}
+
+/// The models cache as `hanu model list` leaves it for `base`; `rows` is its JSON.
+fn observe(f: *Fixture, base: Text, rows: Text) !void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try f.a().print("{f}", .{try std.Uri.parse(base)}), &digest, .{});
+    _ = try f.tmp.dir.createDirPathStatus(t.io, ".cache/hanu", .fromMode(0o700));
+    const file = try f.tmp.dir.createFile(t.io, ".cache/hanu/models-cache.json", .{ .permissions = .fromMode(0o600) });
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, try f.a().print(
+        \\{{"version":1,"gateway":{{"base_key":"{s}","list":{{"fetched_at":1,"rows":[{s}]}}}}}}
+    , .{ &std.fmt.bytesToHex(digest, .lower), rows }));
+}
+
+test "selection cache: a model of another API shows the window its launch would use, another provider's does not" {
+    const ids = [_]Text{ "A", "B", "C", "D", "E", "other/B" };
+    const plain = "https://gateway.test";
+    // Without /v1 in the setting, Messages has its own base, and the cache belongs to one of the two.
+    for ([_]Text{ plain ++ "/v1", plain, plain }, [_]Text{ plain ++ "/v1", plain, plain ++ "/v1" }, [_]u64{ 1, 1, 0 }, [_]u64{ 1, 0, 1 }) |base, asked, others, messages| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.write(user, try f.a().print(
+            \\{{"model":"A","base_url":"{s}","providers":{{"other":{{"base_url":"{s}","api_key_env":"OTHER_KEY"}}}}}}
+        , .{ base, base }));
+        try f.write(catalog,
+            \\{"version":1,"models":{"B":{"api":"messages"},"C":{"api":"chat_completions","profile":"glm"},"D":{"api":"messages","context_window":0},"E":{"api":"messages","context_window":70},"other/B":{"api":"messages"}}}
+        );
+        try observe(&f, asked,
+            \\{"id":"A","max_input_tokens":1000},{"id":"B","max_input_tokens":2000},{"id":"C","max_input_tokens":3000},{"id":"D","max_input_tokens":4000},{"id":"E","max_input_tokens":5000}
+        );
+        try f.start();
+        const rows = (try f.load()).rows;
+        for (rows, ids, [_]u64{ 1000 * others, 2000 * messages, 3000 * others, 0, 70, 0 }) |r, id, want| {
+            try t.expectEqualStrings(id, r.model);
+            try t.expectEqual(want, r.context_window);
+        }
+        for (rows[0..5]) |r| {
+            const next = try config.resolve(f.a(), t.io, f.tmp.dir, &f.env, &.{ "--model", r.model }, .run);
+            try t.expectEqual(next.settings.context_window, r.context_window);
+        }
+    }
+}
+
+test "the pickers offer the levels a gateway lists and those in use; choices and launches accept the others" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const Levels = std.EnumSet(config.models.Effort);
+    const original =
+        \\{"model":"A","base_url":"https://gateway.test/v1","reasoning_effort":"xhigh","providers":{"other":{"base_url":"https://gateway.test/v1","api_key_env":"OTHER_KEY"}}}
+    ;
+    const models =
+        \\{"version":1,"models":{"B":{"api":"messages","default_effort":"xhigh"},"C":{"efforts":["low","xhigh"],"default_effort":"low"},"D":{},"E":{},"F":{"api":"chat_completions","profile":"glm"},"other/A":{"api":"responses"}}}
+    ;
+    try f.write(user, original);
+    try f.write(catalog, models);
+    const levels = "\"efforts\":[\"none\",\"low\",\"high\",\"max\"]";
+    try observe(&f, "https://gateway.test/v1", try f.a().print(
+        \\{{"id":"A",{s}}},{{"id":"B",{s}}},{{"id":"C",{s}}},{{"id":"D",{s}}},{{"id":"E"}},{{"id":"F","efforts":["medium"]}}
+    , .{ levels, levels, levels, levels }));
+    try f.start();
+    f.running = .{ .model = "A", .effort = .minimal };
+    const shown = try f.load();
+    const used: Levels = .initMany(&.{ .none, .minimal, .low, .high, .xhigh, .max }); // Runs on minimal, configured as xhigh.
+    try t.expectEqual(used, shown.levels);
+    for (shown.rows, [_]Text{ "A", "B", "C", "D", "E", "F", "other/A" }, [_]Levels{
+        used,
+        .initMany(&.{ .low, .high, .xhigh, .max }), // Messages has no none.
+        .initMany(&.{ .low, .xhigh }), // The user's list.
+        .initMany(&.{ .none, .low, .medium, .high, .max }), // A launch would use medium.
+        .full,
+        .initMany(&.{ .low, .high, .max }), // Chat has no medium, so the report does not count.
+        .full,
+    }, [_]?config.models.Effort{ .minimal, .xhigh, .low, .medium, .medium, .high, .medium }) |r, id, want, effort| {
+        try t.expectEqualStrings(id, r.model);
+        try t.expectEqual(want, r.levels);
+        try t.expectEqual(effort, r.effort);
+    }
+    // Only the pickers leave levels out.
+    try t.expectEqual(Levels.full, (try f.choose("D", .ultra, false)).install.?.levels);
+    try t.expectEqual(.ultra, (try f.choose(null, .ultra, false)).install.?.effort);
+    const next = try config.resolve(f.a(), t.io, f.tmp.dir, &f.env, &.{ "--model", "D", "--effort", "ultra" }, .run);
+    try t.expectEqualStrings("ultra", next.settings.reasoning_effort);
+    try t.expectEqualStrings(original, try f.bytes(user));
+    try t.expectEqualStrings(models, try f.bytes(catalog));
+
+    // An effort that --effort passes on and Chat rejects leaves F without one, never without levels.
+    f.adapter.source.flags = &.{ "--effort", "medium" };
+    const row = (try f.load()).rows[5];
+    try t.expectEqual(null, row.effort);
+    try t.expectEqual(3, row.levels.count());
+    f.adapter.source.flags = &.{};
+
+    // The user's list wins, also one with every level that the API allows.
+    try f.write(catalog,
+        \\{"version":1,"models":{"A":{"efforts":["none","minimal","low","medium","high","xhigh","max","ultra"]}}}
+    );
+    const own = try f.load();
+    try t.expectEqual(Levels.full, own.levels);
+    try t.expectEqual(Levels.full, own.rows[0].levels);
+
+    // /effort keeps to the gateway it runs on.
+    try f.write(catalog, models);
+    try f.write(user, "{\"model\":\"A\",\"base_url\":\"https://moved.test/v1\"}");
+    try t.expectEqual(Levels.initMany(&.{ .none, .minimal, .low, .medium, .high, .max }), (try f.load()).levels);
+    try observe(&f, "https://moved.test/v1", "{\"id\":\"A\",\"efforts\":[\"low\"]}");
+    try t.expectEqual(Levels.full, (try f.load()).levels);
 }
 
 const Override = enum { flag, environment, project, none };

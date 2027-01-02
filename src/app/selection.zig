@@ -8,6 +8,7 @@ const Text = []const u8;
 const Selection = @This();
 const rt = @import("hanu_runtime");
 const launch_model = @import("launch_model.zig");
+const transport = @import("hanu_provider").transport;
 const Effort = config.models.Effort;
 const Entry = config.models.Entry;
 const Model = tui.ModelChoice;
@@ -24,7 +25,8 @@ pub fn service(self: *const Selection) Model.Service {
 const Snapshot = struct {
     inputs: config.Inputs,
     compatible: bool,
-    seen: config.catalog.Gateway = .{ .base_key = "" },
+    /// The cache for the running provider: Messages adds /v1 to a URL without it, so its base can differ.
+    seen: [2]config.catalog.Gateway = @splat(.{ .base_key = "" }),
 };
 
 fn sameHeaders(lhs: []const std.http.Header, rhs: []const std.http.Header) bool {
@@ -48,11 +50,25 @@ fn read(self: *const Selection, a: A, hint: config.files.Hint) !Snapshot {
     const compatible = eql(u8, urls.base, self.launch.urls.base) and eql(u8, disk.api_key_env, fixed.api_key_env) and
         disk.store == fixed.store and disk.transport == fixed.transport and
         sameHeaders(disk.extra_headers, fixed.extra_headers);
-    return .{ .inputs = inputs, .compatible = compatible, .seen = try config.catalog.cached(a, ctx.io, self.launch.cache_dir, urls.base) };
+    var snap: Snapshot = .{ .inputs = inputs, .compatible = compatible };
+    for (&snap.seen, [_]transport.Api{ .responses, .messages }) |*seen, api| {
+        const own = transport.endpoints(a, disk.base_url, api) catch continue;
+        seen.* = try config.catalog.cached(a, ctx.io, self.launch.cache_dir, own.base);
+    }
+    return snap;
+}
+
+/// The allowed levels that the gateway reports, if any, and those of `used`.
+fn offer(allowed: std.EnumSet(Effort), reported: ?[]const Effort, used: [2]?Effort) std.EnumSet(Effort) {
+    var levels = allowed.intersectWith(.initMany(reported orelse return allowed));
+    if (levels.count() == 0) return allowed;
+    for (used) |effort| if (effort) |level| levels.insert(level);
+    return levels.intersectWith(allowed);
 }
 
 /// What a fresh launch with `--model id` and the same flags, environment and files would use.
-fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
+/// With `live`, the levels are those to offer.
+fn row(self: *const Selection, snap: *const Snapshot, id: Text, live: ?rt.Selection) Model.Row {
     const launched = &self.launch.settings;
     const prefix = snap.inputs.settings.providers.prefix(id);
     const gateway = prefix orelse "";
@@ -62,8 +78,10 @@ fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
     const trusted = (config.models.capabilities(snap.inputs.trusted.user.?, id, prefix) orelse Entry{}).trustedApi();
     const authorized = !self.saved_key or eql(u8, id, launched.model) or (trusted != null and std.meta.eql(trusted.?, api));
     // A process keeps one connection.
-    const restarts = !snap.compatible or !authorized or !eql(u8, gateway, launched.providerName() orelse "") or !std.meta.eql(api, self.launch.api);
+    const same_provider = eql(u8, gateway, launched.providerName() orelse "");
+    const restarts = !snap.compatible or !authorized or !same_provider or !std.meta.eql(api, self.launch.api);
     var s: schema.Settings = .{ .model = id, .providers = snap.inputs.settings.providers };
+    const report = config.catalog.reported(self.settings.source.io, if (same_provider) snap.seen[@intFromBool(api == .messages)] else .{ .base_key = "" }, s.wireModel());
     var invalid = false;
     var layers = snap.inputs.layers;
     layers.getPtr(.flag).id = id;
@@ -77,8 +95,7 @@ fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
             invalid = true;
             break :blk null;
         };
-        if (!restarts and s.sources[comptime schema.keyIndex("context_window")] == .default)
-            s.context_window = config.catalog.window(self.settings.source.io, snap.seen, s.wireModel()) orelse 0;
+        if (s.sources[comptime schema.keyIndex("context_window")] == .default) s.context_window = report.max_input_tokens orelse 0;
         break :fresh bound;
     };
     const effort = if (entry.selectEffort(level, false)) |name|
@@ -88,7 +105,7 @@ fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
     return .{
         .model = id,
         .notes = entry.notes,
-        .levels = entry.allowedEfforts(),
+        .levels = if (live == null or entry.efforts != null) entry.allowedEfforts() else offer(entry.allowedEfforts(), report.efforts, .{ effort, if (eql(u8, id, live.?.model)) live.?.effort else null }),
         .effort = effort,
         .price = launch_model.startupPrice(api, entry.price, .{}) catch unreachable,
         .context_window = s.context_window,
@@ -162,16 +179,22 @@ fn load(ctx: *const anyopaque, a: A, live: rt.Selection, typed: ?Text, hint: con
     }
     const rows = try a.alloc(Model.Row, dir.count() + missing.items.len);
     var ids = dir.keyIterator();
+    var levels = live.levels;
     for (rows) |*r| {
         const id = if (ids.next()) |key| key.* else missing.pop().?;
-        r.* = self.row(&snap, try a.dupe(u8, id));
-        if (eql(u8, id, live.model)) r.effort = live.effort;
+        r.* = self.row(&snap, try a.dupe(u8, id), live);
+        if (eql(u8, id, live.model)) {
+            // The cache of the running connection counts, unless the user lists levels.
+            const seen = try config.catalog.cached(scratch.allocator(), self.settings.source.io, self.launch.cache_dir, self.launch.urls.base);
+            if ((config.models.capabilities(dir, id, snap.inputs.settings.providers.prefix(id)) orelse Entry{}).efforts == null) levels = offer(levels, config.catalog.reported(self.settings.source.io, seen, (schema.Settings{ .model = id, .providers = self.launch.settings.providers }).wireModel()).efforts, .{ r.effort, live.effort });
+            r.effort = live.effort;
+        }
         if (r.notes) |notes| r.notes = try a.dupe(u8, notes);
         if (r.gateway) |name| r.gateway = try a.dupe(u8, name);
     }
     const settings = &snap.inputs.settings;
     std.mem.sort(Model.Row, rows, settings, less);
-    return .{ .rows = rows, .versions = snap.inputs.versions(), .tabs = try tabs(a, settings, rows, live.model, userDefault(&snap)) };
+    return .{ .rows = rows, .versions = snap.inputs.versions(), .levels = levels, .tabs = try tabs(a, settings, rows, live.model, userDefault(&snap)) };
 }
 
 /// Resolve the launch that reopens this session with `choice` typed, over the staged User
@@ -202,7 +225,7 @@ fn confirm(ctx: *const anyopaque, a: A, live: rt.Selection, choice: Model.Choice
     var reopens = false;
     if (choice.model) |id| {
         if (!validId(&snap.inputs.settings, id)) return error.UnknownModel;
-        const target = self.row(&snap, id);
+        const target = self.row(&snap, id, null);
         if (target.disabled != null) return error.InvalidConfig;
         reopens = target.gateway != null;
         if (reopens) {

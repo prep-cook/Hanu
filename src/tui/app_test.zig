@@ -5254,7 +5254,7 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
             };
             const rows = try a.alloc(Choice.Row, 2);
             for (rows, [_][]const u8{ "B", "m" }) |*row, id| row.* = .{ .model = try a.dupe(u8, id), .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
-            return .{ .rows = rows, .versions = @splat(null) };
+            return .{ .rows = rows, .versions = @splat(null), .levels = .initMany(&.{ .low, .medium, .high }) };
         }
         fn confirm(ctx: *const anyopaque, a: A, _: rt.Selection, req: Choice.Choice) !Choice.Result {
             const count: *usize = @ptrCast(@alignCast(@constCast(ctx)));
@@ -5296,6 +5296,7 @@ test "selection owner: ended worker, stale opening and shutdown cannot save; pub
     try t.expect(try PanelIO.openModel(&s, .effort, null));
     try s.decoder.feed(&s, "s\rq\x1b[201~");
     try t.expect(s.overlay.?.model.form.mode == .effort);
+    try t.expectEqual(3, s.overlay.?.model.form.row().levels.count());
     try s.decoder.feed(&s, "\x03/m\r");
     const opening = s.opened.load(.monotonic);
     try t.expect(s.overlay.?.model.form.mode == .model);
@@ -5356,11 +5357,11 @@ test "a model on another gateway reopens this session with the pick; a refusal k
         key: bool = false,
         fail: ?anyerror = null,
         moved: bool = false,
-        fn load(ctx: *const anyopaque, a: A, _: rt.Selection, _: ?[]const u8, _: ?*?m.Refusal) !Choice.Catalog {
+        fn load(ctx: *const anyopaque, a: A, live: rt.Selection, _: ?[]const u8, _: ?*?m.Refusal) !Choice.Catalog {
             const f: *const @This() = @ptrCast(@alignCast(ctx));
             const rows = try a.alloc(Choice.Row, 2);
             for (rows, [_][]const u8{ "m", "gw/x" }, [_]?[]const u8{ if (f.moved) "" else null, "gw" }) |*row, id, gateway| row.* = .{ .model = id, .gateway = gateway, .effort = .low, .levels = .initMany(&.{ .low, .high }), .price = null, .context_window = 0, .context_budget = 0, .notes = null, .max_tokens = null };
-            return .{ .rows = rows, .versions = @splat(null), .tabs = try a.dupe(Choice.Tab, &.{
+            return .{ .rows = rows, .versions = @splat(null), .levels = live.levels, .tabs = try a.dupe(Choice.Tab, &.{
                 .{ .prefix = "", .label = "flat.invalid", .rows = rows[0..1] },
                 .{ .prefix = "gw/", .label = "gw", .rows = rows[1..] },
             }) };
