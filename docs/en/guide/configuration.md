@@ -104,7 +104,7 @@ Advisor background tasks on the top-level gateway can get a separate key: set `w
 
 ## Limits and prices
 
-`context_window` sets the model's capacity and `context_budget` a soft budget, as a token count or, with a known window, a fraction such as `0.5`. For turn, cost and time limits in scripts, see [Headless](headless.md#limits).
+`context_window` sets the model's capacity and `context_budget` a soft budget, as a token count or, with a configured `context_window`, a fraction such as `0.5`. Without `context_window`, Hanu uses the limit last cached by `hanu model list`. For turn, cost and time limits in scripts, see [Headless](headless.md#limits).
 
 If history no longer fits the window, `/rewind` to an earlier turn or `/branch NAME ID` there; `/compact` needs the full history too.
 

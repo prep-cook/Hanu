@@ -53,7 +53,10 @@ def catalog():
         assert models[OPUS]['api'] == 'messages' and models[OPUS]['profile'] is None
         assert models['claude-opus-5']['api'] is None
         row, = lab.cli('model', 'show', OPUS, '--offline', '-f', 'json')[0]['models']
-        assert row['max_tokens'] == 128000 and lab.gets == 1 and not lab.posts
+        assert row['max_tokens'] == 128000
+        window, = (line.split() for line in run('config', 'show').splitlines() if line.startswith('context_window'))
+        assert window[1:] == [str(row['max_input_tokens']), 'cache'] and row['max_input_tokens'], window
+        assert lab.gets == 1 and not lab.posts
         os.environ['HANU_MODEL'] = GLM
         try:
             row, = lab.cli('model', 'show', SONNET, '--refresh', '-f', 'json', '-c', 'max_input_tokens', '-c', 'max_tokens')[0]['models']

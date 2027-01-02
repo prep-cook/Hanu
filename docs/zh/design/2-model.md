@@ -100,7 +100,7 @@ Agent 和 Advisor 只暴露 `bash(command, timeout_s?, cwd?, description?)`。�
 
 每条新工具结果以一行 `[meter ...]` 结尾。计量行、底栏和 `/context` 渲染同一个 `L0.Budget`。`MeterSnapshot` 提供累计总量。
 
-- `last_in` 显示本轮实测输入 token（含缓存读取和写入）占配置容量的比例。`last_cached` 只统计读取。`0*` 表示记录为零（提供方可能不报告命中），`?` 表示未知。接受编辑后，将陈旧输入替换为 `(pre-edit)`，将陈旧缓存计数替换为 `?`。无界面文本使用相同定义。底栏省略缓存明细。JSON 保留原始数字或 `null`。已完成的轮次若没有可用的用量，则没有实测值，各 `last_*` 均为未知。日志用 `cost_estimated:true` 和值为 null 的费用标记这种轮次，因此已记录的零含义不变。
+- `last_in` 显示本轮实测输入 token（含缓存读取和写入）占模型[容量](5.1-config.md#context-capacity-and-budget)（已配置或来自缓存）的比例。`last_cached` 只统计读取。`0*` 表示记录为零（提供方可能不报告命中），`?` 表示未知。接受编辑后，将陈旧输入替换为 `(pre-edit)`，将陈旧缓存计数替换为 `?`。无界面文本使用相同定义。底栏省略缓存明细。JSON 保留原始数字或 `null`。已完成的轮次若没有可用的用量，则没有实测值，各 `last_*` 均为未知。日志用 `cost_estimated:true` 和值为 null 的费用标记这种轮次，因此已记录的零含义不变。
 - 启用时，`last_in` 后紧跟 `soft=461000(130%)`。按整数截断计算 `last_in * 100 / soft_budget`，不封顶、不扣缓存、不用累计量。陈旧或未实测的轮次显示 `soft=461000(?)`。`/context` 和无界面 `[budget]` 显示 `soft 461000 (130%)`，括号中代入 `pre-edit (stale)` 或 `?`。禁用的预算从文本中消失。`--json-events` 始终在 `budget.soft_budget` 中报告最终 token 数（禁用时为 `0`）。
 - 使用当前配置，恢复或换头时不沿用历史设置。只有新回执记录当前预算。旧回执作为数据原样重放，不改 `MeterSnapshot` 或日志中的 `usage`。提示词只在静态说明中解释软预算。达到预算从不触发压缩、裁剪或阻止请求。
 - `total` 汇总谱系的 `in/cached/out`。若任一响应费用未知，累计 `cost` 为 `?`；已知为零时为 `$0`。缺少读取计数意味着读取为零，并带 `~` 估算前缀。

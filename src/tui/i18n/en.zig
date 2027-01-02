@@ -370,7 +370,7 @@ pub const strings: Strings = .{
     },
     .config = .{
         .refusal = @import("hanu_model").Refusal.english,
-        .sources = .{ .default = "default", .user = "user", .project = "project", .env = "env", .saved = "saved", .flag = "flag", .locale = "locale" },
+        .sources = .{ .default = "default", .cache = "cache", .user = "user", .project = "project", .env = "env", .saved = "saved", .flag = "flag", .locale = "locale" },
         .saved_provider = .{ "saved (", ")" },
         .need_key = "Type a key or choose Keep.",
         .add_provider = "Add provider",
