@@ -16,7 +16,7 @@
 
 `--json-events` 从 stdin 每行读取一个 JSON 对象：`{"user":"文本"}`、`{"cancel":true}`、`{"control":"/retry off"}` 或 `{"feedback":{"rating":"up"}}`。
 
-- 可用的控制命令是 `/retry`、`/bg`、`/branch`、`/rewind ID`、`/clear`、`/segment`、`/cancel` 和 `/ack-effects`，它们不产生 `result`。
+- 可用的控制命令是 `/retry`、`/bg`、`/branch`、`/rewind ID`、`/clear`、`/segment`、`/cancel` 和 `/ack-effects`，它们不产生 `result`。写在 `user` 中时，Hanu 拒绝执行，也不发送。
 - `feedback` 评价会话或最近一个任务：`rating` 为 `up`、`down` 或 `note`，`note` 字段填写说明。它不启动轮次，结果以 `feedback_ack` 返回。见[全部字段](../design/5.3-herdr.md#json-input)。
 - 事件流以一条 schema 2 的 `start` 记录开头（启动失败时为 `start_error`），每轮输出一条带 `stop_reason` 的 `result`。
 - 读到 EOF 后，完成当前轮和队列中的输入再退出。

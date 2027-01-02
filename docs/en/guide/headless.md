@@ -16,7 +16,7 @@ Hanu exits `2` without a request when the prompt is blank, starts with a command
 
 `--json-events` reads one JSON object per stdin line: `{"user":"text"}`, `{"cancel":true}`, `{"control":"/retry off"}` or `{"feedback":{"rating":"up"}}`.
 
-- Controls are `/retry`, `/bg`, `/branch`, `/rewind ID`, `/clear`, `/segment`, `/cancel` and `/ack-effects`. They emit no `result`.
+- Controls are `/retry`, `/bg`, `/branch`, `/rewind ID`, `/clear`, `/segment`, `/cancel` and `/ack-effects`. They emit no `result`. As `user` text they are refused, not sent.
 - `feedback` rates the session or its latest task: `rating` is `up`, `down` or `note`, and `note` adds text. It starts no turn and is answered by `feedback_ack`. See [all fields](../design/5.3-herdr.md#json-input).
 - The stream starts with a schema-2 `start` record (`start_error` on failure) and emits one `result` with a `stop_reason` per turn.
 - EOF finishes the active turn and the queued input, then exits.

@@ -126,7 +126,9 @@ test "headless slash grammar; a user entry refuses what -p refuses" {
         try std.testing.expectError(error.TuiOnly, input.command(ar.allocator(), "{\"user\":\"" ++ verb ++ " x\"}"));
     }
     try std.testing.expectError(error.UnknownSlashCommand, input.command(ar.allocator(), "{\"user\":\"/claer\"}"));
-    inline for (.{ "/etc/hosts is wrong", "/modle gpt-6", "/retry off", "/bg", "/bg cancel", "/clear", "use /model" }) |text| {
+    inline for (.{ "/clear", "/retry off", "/bg", "/bg cancel", "/rewind 99", "/branch my branch", " /cancel", "/clear it" }) |text|
+        try std.testing.expectError(error.HeadlessCommand, input.command(ar.allocator(), "{\"user\":\"" ++ text ++ "\"}"));
+    inline for (.{ "/etc/hosts is wrong", "/modle gpt-6", "use /clear", "use /model" }) |text| {
         const sent = try input.command(ar.allocator(), "{\"user\":\"" ++ text ++ "\"}");
         try std.testing.expectEqualStrings(text, sent.steer);
     }
@@ -414,7 +416,7 @@ test "JSONL stdin stays literal and reports only input codes" {
     defer tmp.cleanup();
     const path = "input";
     const line_prefix = "{\"cancel\":true}\n{\"control\":\"/rewind root\"}\n{\"SECRET\":\"SECRET\"}\n{\"user\":\"one\",\"user\":\"two\"}\n\x03\x1b\n";
-    const line_suffix = "\n{\"user\":\"\"}\n{\"user\":\" \\t\\u3000\"}\n{\"user\":\"/usage SECRET\"}\n{\"user\":\"/claer\"}\n{\"user\":\"/rewind 1\"}";
+    const line_suffix = "\n{\"user\":\"\"}\n{\"user\":\" \\t\\u3000\"}\n{\"user\":\"/usage SECRET\"}\n{\"user\":\"/claer\"}\n{\"user\":\"/rewind 1\"}\n{\"user\":\"/etc/hosts is wrong\"}";
     const data = try t.allocator.alloc(u8, line_prefix.len + input.json_line_max + 1 + line_suffix.len);
     defer t.allocator.free(data);
     @memcpy(data[0..line_prefix.len], line_prefix);
@@ -429,14 +431,15 @@ test "JSONL stdin stays literal and reports only input codes" {
     const text = out.written();
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"NoActiveTurn\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 3: unknown key\"") != null);
-    try t.expectEqual(8, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
+    try t.expectEqual(9, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 6: line too long\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 7: empty user text\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 8: empty user text\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 9: terminal interface command\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 10: unknown command\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 11: headless command; use control\"") != null);
     try t.expect(std.mem.find(u8, text, "SECRET") == null);
-    try t.expect(std.mem.find(u8, text, "\"user\":\"/rewind 1\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"user\":\"/etc/hosts is wrong\"") != null);
     try t.expectEqual(1, std.mem.count(u8, text, "\"reconciled\":"));
     try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
 }
