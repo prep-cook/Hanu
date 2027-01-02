@@ -393,6 +393,7 @@ pub const Stream = struct {
             .model_context_window_exceeded => return .{ .failed = .{ .incomplete = true, .code = .context_length_exceeded, .status = 0 } },
             .network_error => return .{ .failed = .{ .incomplete = false, .code = .server_error, .status = 0 } },
             .insufficient_system_resource => return .{ .failed = .{ .incomplete = false, .code = .overloaded, .status = 0 } },
+            .length => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0, .excerpt = .fromText("output limit reached", .{}) } },
             else => return .{ .failed = .{ .incomplete = true, .code = .unknown, .status = 0 } },
         }
         const u = s.latest_usage catch null;

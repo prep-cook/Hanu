@@ -1607,10 +1607,32 @@ test "a long reason keeps the wait on an 80-column status row" {
     var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
     const w = try testWindow(a, 80, 1);
     try projection.update(&view, .{ .status = .{ .@"error" = .{ .msg = "http 429, retry after 46m18s: " ++ @as([80]u8, @splat('x')) } } });
-    for ([_]m.Language{ .en, .@"zh-TW" }, [_][]const u8{ "error Too many requests (429), retry after 46m18s: xx", "請求過多（429），46m18s 後可重試：xx" }) |lang, want| {
+    for ([_]m.Language{ .en, .@"zh-TW" }, [_][]const u8{ "error Too many requests, retry after 46m18s: xx", "請求過多，46m18s 後可重試：xx" }) |lang, want| {
         view.lang = lang;
         try chrome.statusLine(&view, a, w, 0, view.began, .{}, .{});
         try t.expect(mem.find(u8, try rowText(a, w, 0), want) != null);
+    }
+}
+
+test "a 50-column status row shows the whole wait, and the words when there is none" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var view: View = .{ .a = a, .io = t.io, .host = "host", .model = "m", .effort = "low" };
+    const w = try testWindow(a, 50, 1);
+    for ([_][4][]const u8{
+        .{ "http 429, retry after 2880m0s", "error Too many requests, retry after 2880m0s", "錯誤 請求過多，2880m0s 後可重試", "错误 请求过多，2880m0s 后可重试" },
+        .{ "http 429", "error Too many requests (429)", "錯誤 請求過多（429）", "错误 请求过多（429）" },
+    }) |case| {
+        try projection.update(&view, .{ .status = .{ .@"error" = .{ .msg = case[0] } } });
+        for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, case[1..]) |lang, want| {
+            view.lang = lang;
+            try chrome.statusLine(&view, a, w, 0, view.began, .{}, .{});
+            const row = try rowText(a, w, 0);
+            try t.expect(mem.find(u8, row, want) != null);
+            try t.expect(mem.find(u8, row, "…") == null);
+        }
     }
 }
 

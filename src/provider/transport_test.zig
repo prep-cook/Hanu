@@ -568,6 +568,39 @@ test "Messages stop diagnostics name the model setting or the context recovery c
     }
 }
 
+test "an incomplete response names its reason on SSE, WebSocket and Chat" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const fields = "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":";
+    for ([_][2][]const u8{
+        .{ fields ++ "\"max_output_tokens\"}}}", "incomplete: output limit reached" },
+        .{ fields ++ "\"content_filter\"}}}", "incomplete: content_filter" },
+        .{ fields ++ "\"a\\nsecret-key\"}}}", "incomplete: a\\n[redacted]" },
+        .{ fields ++ "\"" ++ @as([300]u8, @splat('x')) ++ "\"}}}", "incomplete: " ++ @as([common.Excerpt.limit]u8, @splat('x')) },
+        .{ fields ++ "7}}}", "incomplete" },
+        .{ fields ++ "\"content_filter\"},\"error\":{\"message\":\"blocked\"}}}", "incomplete: blocked" },
+        .{ "{\"type\":\"response.incomplete\"}", "incomplete" },
+        .{ "{\"type\":\"response.incomplete\",\"status\":400,\"response\":{\"error\":{\"code\":\"context_length_exceeded\"},\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}", "http 400: context window exceeded; use /rewind or /branch from an earlier turn; /compact also needs the full history" },
+    }) |case| for ([_]bool{ false, true }) |ws| {
+        var x: Exchange = .{ .stream = .{ .responses = .{ .arena = a, .secrets = .{ .key = "secret-key", .headers = &.{.{ .name = "X-Route", .value = "limit" }} } } }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+        if (ws) try x.feedResponses(case[0]) else try x.feedSse(.{ .event = null, .data = case[0] });
+        const why = x.result.?.failed.why;
+        var buf: [seg.Failure.description_limit]u8 = undefined;
+        try t.expectEqualStrings(case[1], try why.describe(&buf, false));
+        var b = seg.Budget.init(.sse);
+        try b.issue(.{});
+        try t.expectEqual(seg.Decision.incomplete, b.failed(.{}, why, false, 0));
+    };
+    const req = try @import("chat.zig").encode(a, .deepseek, "https://example.org/v1/chat/completions", .{ .model = "m" });
+    var x: Exchange = .{ .stream = .{ .chat_completions = req.stream }, .obs = .{}, .deadline = .{ .io = t.io, .idle_ms = 1000 } };
+    try x.feedSse(.{ .event = null, .data = "{\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}" });
+    try x.feedSse(.{ .event = null, .data = "[DONE]" });
+    var buf: [seg.Failure.description_limit]u8 = undefined;
+    try t.expectEqualStrings("incomplete: output limit reached", try x.result.?.failed.why.describe(&buf, false));
+}
+
 test "Exchange preserves served_model and system_fingerprint across complete, failed and interrupted outcomes on all APIs" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
