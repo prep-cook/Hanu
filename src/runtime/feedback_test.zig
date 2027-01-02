@@ -191,6 +191,17 @@ const TestRig = struct {
     }
 };
 
+fn savedBinds(a: A, data_root: Io.Dir) ![]const uf.BindRecord {
+    const raw = try data_root.readFileAlloc(std.testing.io, "feedback/" ++ project_key ++ ".jsonl", a, .limited(64 * 1024));
+    var binds: std.ArrayList(uf.BindRecord) = .empty;
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
+    while (lines.next()) |line| switch ((try uf.Envelope.decode(a, line)).payload) {
+        .bind => |b| try binds.append(a, b),
+        else => {},
+    };
+    return binds.items;
+}
+
 fn completedResponsesSse(a: A, model: []const u8, fp: ?[]const u8, items_json: []const u8) ![]u8 {
     if (fp) |f| return std.fmt.allocPrint(a, "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"{s}\",\"system_fingerprint\":\"{s}\",\"output\":[{s}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}\n\n", .{ model, f, items_json });
     return std.fmt.allocPrint(a, "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"{s}\",\"output\":[{s}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}\n\n", .{ model, items_json });
@@ -1230,6 +1241,91 @@ test "mid-run idempotent retry emits one bind and conflicting ID does not suppre
     const show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-mid-id")).?;
     try t.expectEqual(uf.BindState.bound, show.entry.binding);
     try t.expect(show.entry.folded.target.start_node != null and show.entry.folded.target.end_node != null);
+}
+
+test "feedback refused for a reused ID in later turns leaves the original on its own turn" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-reused-id", lb.url, .{});
+    defer rig.deinit();
+
+    // Turn 2 publishes and writes a `bound`; the rewind in turn 3 writes an `unbound`.
+    for ([_][]const u8{ "first", "second", "third" }, 0..) |note, i| {
+        const cmd: Mail.Command = .{ .feedback = .{ .id = "fb-reused", .rating = .down, .note = note } };
+        var gate: Io.Event = .unset;
+        rig.obs.arm(if (i == 2) &.{ cmd, .{ .rewind = .root } } else &.{cmd}, &.{}, if (i == 2) null else &gate);
+        const tail = try completedResponsesSse(a, "gpt-test", "fp1", try assistantItem(a, "done"));
+        var peer = try t.io.concurrent(serveScript, .{ &lb.listener, a, PeerScript{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n", .gate = &gate, .tail = tail } });
+        defer {
+            gate.set(t.io);
+            _ = peer.cancel(t.io) catch {};
+        }
+        if (i == 2) {
+            try t.expectError(error.Canceled, rig.r.run(.human, "run task"));
+        } else {
+            try rig.r.run(.human, "run task");
+            try peer.await(t.io);
+        }
+    }
+    try t.expectEqualDeep(Runtime.FlushSummary{ .failed = 2 }, rig.r.flushFeedback(5000));
+    try rig.obs.waitAcks(3, 5000);
+    try t.expect(rig.obs.acks.items[0].saved);
+    for (rig.obs.acks.items[1..]) |ack| try t.expectEqualStrings("ConflictingSubmissionId", ack.err.?);
+
+    var data_dir = try rig.openRoot();
+    defer data_dir.close(t.io);
+    try t.expectEqual(3, (try savedBinds(a, data_dir)).len);
+    const show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-reused")).?;
+    try t.expectEqualStrings("first", show.entry.folded.feedback.note.?);
+    try t.expectEqual(uf.BindState.bound, show.entry.binding);
+    try t.expectEqual(@as(?u64, 1), show.entry.folded.target.turn_seq);
+}
+
+test "identical feedback repeated after part of the turn was committed keeps the first target" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    var lb = try Loopback.init(a, t.io);
+    defer lb.deinit(t.io);
+    var rig: TestRig = undefined;
+    try rig.init("sess-repeat", lb.url, .{});
+    defer rig.deinit();
+
+    // Saved while the command runs, then repeated while the second response streams.
+    const cmd: Mail.Command = .{ .feedback = .{ .id = "fb-repeat", .rating = .down, .target_type = .episode } };
+    var gate: Io.Event = .unset;
+    rig.obs.arm(&.{cmd}, &.{cmd}, &gate);
+    const scripts = [_]PeerScript{
+        .{ .body = try completedResponsesSse(a, "gpt-test", null, try bashCallItem(a, "call-1", "sleep 0.15; printf hi")) },
+        .{ .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"working\"}\n\n", .gate = &gate, .tail = try completedResponsesSse(a, "gpt-test", null, try assistantItem(a, "done")) },
+    };
+    var peer = try t.io.concurrent(serveScripts, .{ &lb.listener, a, &scripts });
+    defer {
+        gate.set(t.io);
+        _ = peer.cancel(t.io) catch {};
+    }
+    try rig.r.run(.human, "run task");
+    try peer.await(t.io);
+    try t.expectEqualDeep(Runtime.FlushSummary{}, rig.r.flushFeedback(5000));
+    try rig.obs.waitAcks(2, 5000);
+    try t.expect(rig.obs.acks.items[1].deduplicated);
+
+    var data_dir = try rig.openRoot();
+    defer data_dir.close(t.io);
+    const binds = try savedBinds(a, data_dir);
+    try t.expectEqual(2, binds.len);
+    try t.expect(!binds[0].target.?.eql(binds[1].target.?));
+    const show = (try Runtime.feedback.show(t.allocator, a, t.io, data_dir, project_key, "fb-repeat")).?;
+    try t.expectEqual(uf.BindState.bound, show.entry.binding);
+    try t.expectEqualDeep(binds[0].target.?, show.entry.folded.target);
 }
 
 test "corrupt active feedback log fails write ack and skips orphan bind" {

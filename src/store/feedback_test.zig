@@ -476,7 +476,7 @@ test "feedback: pending -> bind -> resolution folding, target provenance, and mi
         .fb_id = "fb-ep",
         .ts_ms = 1100,
         .status = .bound,
-        .target = .{ .type = .episode, .project_key = &proj_a, .session_id = "sid-1", .start_node = 1, .end_node = 3 },
+        .target = .{ .type = .episode, .project_key = &proj_a, .session_id = "sid-1", .start_node = 1, .end_node = 3, .run_id = "run-1", .turn_seq = 1 },
     });
     _ = try fb.appendResolution(t.allocator, t.io, tmp.dir, &proj_a, .{ .id = "res-ep-1", .fb_id = "fb-ep", .ts_ms = 1300, .status = .promoted, .proposal_id = "prop-1" });
 

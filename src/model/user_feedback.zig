@@ -621,11 +621,17 @@ pub const Folder = struct {
             },
             .bind => |b| {
                 const st = f.entries.getPtr(b.fb_id) orelse return;
+                // A reused ID also gets binds from other turns. The target is set once, by its own turn.
+                if (st.binding == .bound) return;
+                if (b.status == .bound) {
+                    const tgt = b.target orelse return;
+                    if (!optStrEql(tgt.run_id, st.target.run_id) or tgt.turn_seq != st.target.turn_seq) return;
+                    st.target = tgt;
+                }
                 st.binding = switch (b.status) {
                     .bound => .bound,
                     .unbound => .unbound,
                 };
-                if (b.target) |tgt| st.target = tgt;
                 st.latest_bind = b;
             },
             .resolution => |r| {

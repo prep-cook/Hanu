@@ -846,7 +846,7 @@ test "signals: mine, exportBundle and exportExplicit redact secrets, pseudonymiz
     defer sdir.setFilePermissions(t.io, "blobs", .fromMode(0o700), .{}) catch {};
     try fs.atomic(t.io, tmp.dir, "credentials", "CANARY_CREDENTIALS_DO_NOT_OPEN");
 
-    const ep_target: uf.Target = .{ .type = .episode, .project_key = &proj_a, .session_id = sid, .start_node = 1, .end_node = 2 };
+    const ep_target: uf.Target = .{ .type = .episode, .project_key = &proj_a, .session_id = sid, .start_node = 1, .end_node = 2, .run_id = "run-" ++ api_secret, .turn_seq = 1 };
     try appendFb(tmp.dir, &proj_a, .{
         .id = fb_id,
         .ts_ms = 1200,
