@@ -1,4 +1,4 @@
-//! One gateway slot and one independent AA snapshot. Only a complete, validated source replaces its predecessor.
+//! A bounded list of gateways and one independent AA snapshot. Only a complete, validated source replaces its predecessor.
 
 const std = @import("std");
 const files = @import("files.zig");
@@ -10,6 +10,8 @@ const Text = []const u8;
 const eq = std.mem.eql;
 const filename = "models-cache.json";
 const max_bytes = 8 * 1024 * 1024;
+const format = 2;
+pub const max_gateways = 16;
 pub const gateway_ttl = 3600;
 pub const aa_ttl = 86400;
 
@@ -81,7 +83,16 @@ pub const Analysis = struct {
     reason: ?Reason = null,
 };
 
-pub const Disk = struct { version: u8 = 1, gateway: ?Gateway = null, aa: Analysis = .{} };
+pub const Disk = struct { version: u8 = format, gateways: []const Gateway = &.{}, aa: Analysis = .{} };
+
+/// `gateways` with `g` first, in place of what that gateway had.
+pub fn put(a: A, gateways: []const Gateway, g: Gateway) ![]const Gateway {
+    var kept: std.ArrayList(Gateway) = .empty;
+    try kept.append(a, g);
+    kept.items[0].details = g.details[g.details.len -| 256..];
+    for (gateways) |old| if (!eq(u8, old.base_key, g.base_key)) try kept.append(a, old);
+    return kept.items;
+}
 
 pub fn baseKey(a: A, base: Text) !Text {
     var uri = try std.Uri.parse(base);
@@ -95,10 +106,11 @@ fn validModel(row: catalog.Model) bool {
     return catalog.validId(row.id) and catalog.clean(row.object orelse "", 64) and catalog.clean(row.owned_by orelse "", 256);
 }
 
-fn parseGateway(a: A, v: std.json.Value) !Gateway {
+fn parseGateway(a: A, v: std.json.Value, earlier: []const Gateway) !Gateway {
     const g = try std.json.parseFromValueLeaky(Gateway, a, v, .{});
     if (g.base_key.len != 64 or g.details.len > 256 or g.reason == .detail_unavailable) return error.InvalidCache;
     for (g.base_key) |c| if (!std.ascii.isHex(c)) return error.InvalidCache;
+    for (earlier) |old| if (eq(u8, old.base_key, g.base_key)) return error.InvalidCache;
     var ids: std.StringHashMapUnmanaged(void) = .empty;
     if (g.list) |l| {
         if (l.rows.len > 4096 or l.fetched_at < 0) return error.InvalidCache;
@@ -107,6 +119,13 @@ fn parseGateway(a: A, v: std.json.Value) !Gateway {
     ids.clearRetainingCapacity();
     for (g.details) |d| if (d.fetched_at < 0 or !eq(u8, d.row.id, d.id) or !validModel(d.row) or (try ids.getOrPut(a, d.id)).found_existing) return error.InvalidCache;
     return g;
+}
+
+fn parseGateways(a: A, v: std.json.Value) ![]const Gateway {
+    if (v != .array or v.array.items.len > max_gateways) return error.InvalidCache;
+    const gateways = try a.alloc(Gateway, v.array.items.len);
+    for (gateways, v.array.items, 0..) |*g, item, i| g.* = try parseGateway(a, item, gateways[0..i]);
+    return gateways;
 }
 
 fn parseAA(a: A, v: std.json.Value) !Analysis {
@@ -129,13 +148,11 @@ fn read(a: A, io: Io, dir: Io.Dir, invalid: *bool) !Disk {
     const obj = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
     if (obj != .object) return error.InvalidCache;
     const version = obj.object.get("version") orelse return error.InvalidCache;
-    if (version != .integer or version.integer != 1) return error.InvalidCache;
+    if (version != .integer or version.integer != format) return .{};
     var disk: Disk = .{};
-    if (obj.object.get("gateway")) |g| if (g != .null) {
-        disk.gateway = parseGateway(a, g) catch blk: {
-            invalid.* = true;
-            break :blk null;
-        };
+    if (obj.object.get("gateways")) |v| disk.gateways = parseGateways(a, v) catch blk: {
+        invalid.* = true;
+        break :blk &.{};
     };
     if (obj.object.get("aa")) |v| disk.aa = parseAA(a, v) catch blk: {
         invalid.* = true;
@@ -144,12 +161,16 @@ fn read(a: A, io: Io, dir: Io.Dir, invalid: *bool) !Disk {
     return disk;
 }
 
-fn save(a: A, io: Io, dir: Io.Dir, tmp: *Io.File.Atomic, data: Disk) !void {
+fn save(a: A, io: Io, dir: Io.Dir, tmp: *Io.File.Atomic, data: Disk, good: Disk) !void {
     var disk = data;
-    if (disk.gateway) |*g| g.details = g.details[g.details.len -| 256..];
-    const bytes = try std.json.Stringify.valueAlloc(a, disk, .{});
-    if (bytes.len > max_bytes) return error.CacheTooLarge;
-    try tmp.file.writeStreamingAll(io, bytes);
+    var left = good;
+    var w = Io.Writer.fixed(try a.alloc(u8, max_bytes));
+    while (disk.gateways.len > max_gateways or std.meta.isError(std.json.Stringify.value(disk, .{}, &w))) : (w.end = 0) {
+        if (left.gateways.len == 0) return error.CacheTooLarge;
+        disk = left;
+        left.gateways.len -= 1;
+    }
+    try tmp.file.writeStreamingAll(io, w.buffered());
     try tmp.file.sync(io);
     try tmp.replace(io);
     try files.syncDir(dir);
@@ -211,7 +232,7 @@ pub fn schedule(source: anytype, now: i64, at: ?i64, ttl: i64, force: bool, has_
 }
 
 pub fn visible(disk: Disk, key: Text) Gateway {
-    if (disk.gateway) |g| if (eq(u8, g.base_key, key)) return g;
+    for (disk.gateways) |g| if (eq(u8, g.base_key, key)) return g;
     return .{ .base_key = key };
 }
 
@@ -248,7 +269,8 @@ pub const Transaction = struct {
         tx.tmp = try d.createFileAtomic(io, filename, .{ .permissions = files.private, .replace = true });
     }
 
-    pub fn publish(tx: *Transaction, a: A, io: Io) !void {
-        if (tx.tmp) |*tmp| try save(a, io, tx.dir.?, tmp, tx.disk);
+    /// `good` has no new failure. Without room for everything, only it is stored, less its oldest gateways.
+    pub fn publish(tx: *Transaction, a: A, io: Io, good: Disk) !void {
+        if (tx.tmp) |*tmp| try save(a, io, tx.dir.?, tmp, tx.disk, good);
     }
 };

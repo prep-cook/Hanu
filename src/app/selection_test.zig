@@ -439,7 +439,7 @@ fn observe(f: *Fixture, base: Text, rows: Text) !void {
     const file = try f.tmp.dir.createFile(t.io, ".cache/hanu/models-cache.json", .{ .permissions = .fromMode(0o600) });
     defer file.close(t.io);
     try file.writeStreamingAll(t.io, try f.a().print(
-        \\{{"version":1,"gateway":{{"base_key":"{s}","list":{{"fetched_at":1,"rows":[{s}]}}}}}}
+        \\{{"version":2,"gateways":[{{"base_key":"{s}","list":{{"fetched_at":1,"rows":[{s}]}}}}]}}
     , .{ &std.fmt.bytesToHex(digest, .lower), rows }));
 }
 

@@ -655,7 +655,7 @@ test "model benchmark output escapes Unicode bidi and ANSI control sequences" {
     defer cache_file.close(t.io);
     try cache_file.setPermissions(t.io, .fromMode(0o600));
     try cache_file.writeStreamingAll(t.io,
-        \\{"version":1,"gateway":null,"aa":{"source":"aa-v2-language-free-v1","fetched_at":1700000000,"pages":1,"variants":[{"slug":"astra-high","name":"Astra (High)","creator":"Evil\u202eCorp","iq":60}]}}
+        \\{"version":2,"gateways":[],"aa":{"source":"aa-v2-language-free-v1","fetched_at":1700000000,"pages":1,"variants":[{"slug":"astra-high","name":"Astra (High)","creator":"Evil\u202eCorp","iq":60}]}}
     );
 
     var env = std.process.Environ.Map.init(a);

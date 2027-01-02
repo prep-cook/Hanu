@@ -177,8 +177,9 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try t.expectEqual(first.gateway.listTime(), detail.gateway.listTime());
     try t.expect(st.inode != (try tmp.dir.statFile(io, name, .{})).inode);
     in.query = .{};
-    var disk = cache.Disk{ .gateway = detail.gateway, .aa = detail.aa };
-    disk.gateway.?.list.?.fetched_at -= 3600;
+    var gw = detail.gateway;
+    var disk = cache.Disk{ .gateways = (&gw)[0..1], .aa = detail.aa };
+    gw.list.?.fetched_at -= 3600;
     disk.aa.fetched_at.? -= 120;
     try seed(tmp.dir, a, disk);
     _ = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
@@ -192,15 +193,17 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try t.expect(denied.gateway_status.reason == .denied and denied.aa_status.reason == .rate_limited);
     try t.expectEqual(partial.gateway.list.?.fetched_at, denied.gateway.list.?.fetched_at);
     try t.expect(denied.gateway_status.refresh_failed and denied.aa_status.refresh_failed);
-    disk = .{ .gateway = denied.gateway, .aa = denied.aa };
+    gw = denied.gateway;
+    disk.aa = denied.aa;
     disk.aa.retry_at = denied.now;
     try seed(tmp.dir, a, disk);
     const reverse = try collect(a, in, &g, &aa, 1, .forbidden, 4, .ok);
     try t.expect(reverse.aa.fetched_at.? >= denied.now);
     try t.expectEqual(partial.gateway.list.?.fetched_at, reverse.gateway.list.?.fetched_at);
-    disk = .{ .gateway = reverse.gateway, .aa = reverse.aa };
-    disk.gateway.?.retry_at = 0;
-    disk.gateway.?.list.?.fetched_at -= 86400;
+    gw = reverse.gateway;
+    disk.aa = reverse.aa;
+    gw.retry_at = 0;
+    gw.list.?.fetched_at -= 86400;
     disk.aa.fetched_at.? -= 86400;
     try seed(tmp.dir, a, disk);
     in.query = .{ .offline = true };
@@ -210,7 +213,7 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     const other = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
     try t.expect(other.gateway.list == null and other.aa.variants.len == 4);
     in.base = base;
-    disk.gateway.?.list.?.fetched_at = reverse.now + 600;
+    gw.list.?.fetched_at = reverse.now + 600;
     disk.aa.fetched_at = reverse.now + 600;
     try seed(tmp.dir, a, disk);
     const future = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
@@ -223,11 +226,11 @@ test "dual loopback catalog: exact GETs, disjoint credentials, hot cache, failur
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "broken" });
     const repaired = try collect(a, in, &g, &aa, 1, .ok, 4, .ok);
     try t.expect(repaired.warnings[0] == .cache_invalid and repaired.aa.pages == 4);
-    // A route failure in the gateway slot invalidates even a fresh list, but not AA.
+    // A route failure in the gateway list invalidates even a fresh list, but not AA.
     var obsolete = repaired.gateway;
     obsolete.reason = .detail_unavailable;
     obsolete.retry_at = repaired.now + 300;
-    try seed(tmp.dir, a, cache.Disk{ .gateway = obsolete, .aa = repaired.aa });
+    try seed(tmp.dir, a, cache.Disk{ .gateways = &.{obsolete}, .aa = repaired.aa });
     const refetched = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
     try t.expectEqualSlices(cache.Warning, &.{.cache_invalid}, refetched.warnings);
     try t.expect(refetched.gateway_status.state == .fresh and refetched.gateway.reason == null);
@@ -328,6 +331,179 @@ test "the gateway's limits and levels show under each name, and a bad value cost
     try t.expectEqualSlices(config.models.Effort, &.{.low}, r.rows[cases.len].efforts.?);
     // The observed levels restrict no launch.
     try t.expectEqualStrings("xhigh", (try config.resolve(a, io, tmp.dir, &env, &.{ "--model", "m0", "--effort", "xhigh" }, .run)).settings.reasoning_effort);
+}
+
+test "listing one gateway keeps the windows of another, and listing it again replaces only its own" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var first = try Peer.init(false);
+    defer first.listener.deinit(io);
+    var second = try Peer.init(false);
+    defer second.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &first, &aa);
+    in.aa_key = "";
+    in.query.refresh = true;
+    const bases = [_]Text{ in.base, try second.url(a) };
+    const Step = struct { peer: usize, status: std.http.Status = .ok, body: Text = "{}", want: [2][2]?u64 };
+    for ([_]Step{
+        .{ .peer = 0, .body = "{\"data\":[{\"id\":\"m\",\"context_length\":1000},{\"id\":\"n\",\"context_length\":1001}]}", .want = .{ .{ 1000, 1001 }, .{ null, null } } },
+        .{ .peer = 1, .body = "{\"data\":[{\"id\":\"m\",\"context_length\":2000}]}", .want = .{ .{ 1000, 1001 }, .{ 2000, null } } },
+        .{ .peer = 0, .body = "{\"data\":[{\"id\":\"m\",\"context_length\":3000}]}", .want = .{ .{ 3000, null }, .{ 2000, null } } },
+        .{ .peer = 1, .status = .internal_server_error, .want = .{ .{ 3000, null }, .{ 2000, null } } },
+    }) |step| {
+        const peer = ([_]*Peer{ &first, &second })[step.peer];
+        peer.script = &.{.{ .target = list_path, .body = step.body }};
+        in.base = bases[step.peer];
+        const r = try collect(a, in, peer, &aa, 1, step.status, 0, .ok);
+        try t.expectEqual(0, r.warnings.len);
+        for (bases, step.want) |base, want| {
+            const seen = try config.catalog.cached(a, io, in.path, base);
+            for ([_]Text{ "m", "n" }, want) |id, window| try t.expectEqual(window, config.catalog.reported(io, seen, id).max_input_tokens);
+        }
+    }
+    var tx: cache.Transaction = .{};
+    defer tx.deinit(io);
+    tx.load(a, io, in.path);
+    try t.expectEqual(2, tx.disk.gateways.len);
+}
+
+test "the saved gateways are bounded by count and size, and the one stored longest ago goes first" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &g, &aa);
+    in.aa_key = "";
+    var keys: [cache.max_gateways + 1]Text = undefined;
+    for (&keys, 0..) |*key, i| key.* = try cache.baseKey(a, try a.print("https://gateway-{d}.test/v1", .{i}));
+    var disk: cache.Disk = .{};
+    for (keys[0..cache.max_gateways]) |key| disk.gateways = try cache.put(a, disk.gateways, .{ .base_key = key, .list = .{ .fetched_at = 1, .rows = &.{} } });
+    disk.gateways = try cache.put(a, disk.gateways, .{ .base_key = keys[0], .list = .{ .fetched_at = 2, .rows = &.{} } });
+    try t.expectEqual(cache.max_gateways, disk.gateways.len);
+    _ = try tmp.dir.createDirPathStatus(io, ".cache/hanu", .fromMode(0o700));
+    try seed(tmp.dir, a, disk);
+
+    // A gateway that fails takes no place from one that answered.
+    _ = try collect(a, in, &g, &aa, 1, .internal_server_error, 0, .ok);
+    var tx: cache.Transaction = .{};
+    defer tx.deinit(io);
+    tx.load(a, io, in.path);
+    try t.expectEqualDeep(disk, tx.disk);
+
+    disk.gateways = try cache.put(a, disk.gateways, .{ .base_key = keys[cache.max_gateways], .list = .{ .fetched_at = 3, .rows = &.{} } });
+    disk = try store(a, in, disk);
+    try t.expectEqual(cache.max_gateways, disk.gateways.len);
+    for (keys, 0..) |key, i| try t.expectEqual(i != 1, cache.visible(disk, key).list != null);
+
+    // Each list is about 1 MiB, so they do not all fit in the file.
+    const rows = try a.alloc(catalog.Model, 4096);
+    for (rows, 0..) |*row, i| row.* = .{ .id = try a.print("model-{d}", .{i}), .owned_by = &@as([200]u8, @splat('o')) };
+    for (keys[0..cache.max_gateways]) |key| disk.gateways = try cache.put(a, disk.gateways, .{ .base_key = key, .list = .{ .fetched_at = 4, .rows = rows } });
+    const saved = (try store(a, in, disk)).gateways;
+    try t.expect(saved.len > 1 and saved.len < cache.max_gateways);
+    try t.expectEqualDeep(disk.gateways[0..saved.len], saved);
+}
+
+/// What the file holds after a successful query left `disk`.
+fn store(a: std.mem.Allocator, in: config.catalog.Input, disk: cache.Disk) !cache.Disk {
+    var tx: cache.Transaction = .{};
+    defer tx.deinit(io);
+    try tx.prepare(a, io, in.path);
+    tx.disk = disk;
+    try tx.publish(a, io, disk);
+    tx.load(a, io, in.path);
+    try t.expect(!tx.invalid);
+    return tx.disk;
+}
+
+test "a failed query is not stored when the file has no room for it" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &g, &aa);
+    in.aa_key = "";
+    in.query.refresh = true;
+    const known = in.base;
+    const fresh = try a.print("{s}/other", .{known});
+
+    // Ten bytes short of the limit, less than a failure takes.
+    const rows = try a.alloc(catalog.Model, 4096);
+    for (rows, 0..) |*row, i| row.* = .{ .id = try a.print("model-{d:0>4}", .{i}), .owned_by = &@as([256]u8, @splat('o')) };
+    const last = try a.dupe(catalog.Model, rows);
+    var gateways: [cache.max_gateways]cache.Gateway = undefined;
+    for (&gateways, 0..) |*item, i| item.* = .{
+        .base_key = try cache.baseKey(a, if (i == 1) known else try a.print("https://gateway-{d}.test/v1", .{i})),
+        .list = .{ .fetched_at = 1, .rows = rows },
+    };
+    const target = 8 * 1024 * 1024 - 10;
+    var n: usize = 2;
+    while (try size(a, gateways[0..n]) < target) n += 1;
+    try t.expect(n < cache.max_gateways);
+    const oldest = &gateways[n - 1].list.?;
+    const full = try size(a, gateways[0..n]);
+    oldest.rows = last[0 .. last.len - 1];
+    const each = full - try size(a, gateways[0..n]);
+    oldest.rows = last[0 .. last.len - (full - target) / each];
+    var rest = (full - target) % each;
+    for (last) |*row| {
+        const cut = @min(rest, 256);
+        row.owned_by = row.owned_by.?[cut..];
+        rest -= cut;
+    }
+    try t.expectEqual(target, try size(a, gateways[0..n]));
+    _ = try tmp.dir.createDirPathStatus(io, ".cache/hanu", .fromMode(0o700));
+    try seed(tmp.dir, a, cache.Disk{ .gateways = gateways[0..n] });
+    const name = ".cache/hanu/models-cache.json";
+    const before = try tmp.dir.readFileAlloc(io, name, a, .unlimited);
+    for ([_]Text{ fresh, known }, [_]Text{ "/proxy/v1/other/models", list_path }) |base, path| {
+        in.base = base;
+        g.script = &.{.{ .target = path }};
+        const r = try collect(a, in, &g, &aa, 1, .internal_server_error, 0, .ok);
+        try t.expect(r.gateway_status.reason == .server_error and r.warnings.len == 0);
+        try t.expect(eq(u8, before, try tmp.dir.readFileAlloc(io, name, a, .unlimited)));
+    }
+}
+
+fn size(a: std.mem.Allocator, gateways: []const cache.Gateway) !usize {
+    return (try std.json.Stringify.valueAlloc(a, cache.Disk{ .gateways = gateways }, .{})).len;
+}
+
+test "a file in another format counts as missing, and one gateway twice as damaged" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var g = try Peer.init(false);
+    defer g.listener.deinit(io);
+    var aa = try Peer.init(true);
+    defer aa.listener.deinit(io);
+    var in = try peerInput(a, tmp.dir, &g, &aa);
+    const good = try collect(a, in, &g, &aa, 1, .ok, 4, .ok);
+    in.query.offline = true;
+    try seed(tmp.dir, a, .{ .version = 1, .gateway = good.gateway, .aa = good.aa });
+    const old = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
+    try t.expect(old.warnings.len == 0 and old.gateway.list == null and old.aa.fetched_at == null);
+    try seed(tmp.dir, a, cache.Disk{ .gateways = &.{ good.gateway, good.gateway }, .aa = good.aa });
+    const twice = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
+    try t.expectEqualSlices(cache.Warning, &.{.cache_invalid}, twice.warnings);
+    try t.expect(twice.gateway.list == null);
 }
 
 test "short Content-Length with valid JSON cannot publish an empty gateway list" {
@@ -590,7 +766,7 @@ test "one observation drives rollback, exact hits, unlisted static rows and deta
     gw.list.?.fetched_at = now - 50;
     const id = "gpt-6.3-astra";
     try gw.upsert(a, .{ .id = id, .owned_by = "future" }, now + 60);
-    try seed(tmp.dir, a, cache.Disk{ .gateway = gw });
+    try seed(tmp.dir, a, cache.Disk{ .gateways = &.{gw} });
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", in.path.?.root);
     try env.put("HANU_BASE_URL", in.base);
@@ -618,7 +794,7 @@ test "one observation drives rollback, exact hits, unlisted static rows and deta
         d.* = .{ .id = name, .row = .{ .id = name }, .fetched_at = now + 120 };
     }
     gw.details = &full;
-    try seed(tmp.dir, a, cache.Disk{ .gateway = gw });
+    try seed(tmp.dir, a, cache.Disk{ .gateways = &.{gw} });
     in.query.id = "vendor/m?#%";
     const confirmed = try collect(a, in, &g, &aa, 1, .ok, 0, .ok);
     try t.expect(confirmed.known.get(in.query.id.?).?.detail);
@@ -649,13 +825,14 @@ test "bad AA source or page count drops only AA; lock rereads and write failures
         .{ .source = good.aa.source, .fetched_at = good.now, .pages = 5, .variants = good.aa.variants },
         .{ .source = good.aa.source, .fetched_at = good.now, .pages = 1, .variants = many },
     }) |bad| {
-        try seed(tmp.dir, a, .{ .version = 1, .gateway = good.gateway, .aa = bad });
+        try seed(tmp.dir, a, .{ .version = 2, .gateways = &[_]cache.Gateway{good.gateway}, .aa = bad });
         const partial = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
         try t.expectEqualDeep(good.gateway, partial.gateway);
         try t.expect(partial.aa.fetched_at == null and partial.warnings[0] == .cache_invalid);
     }
-    var old = cache.Disk{ .gateway = good.gateway, .aa = good.aa };
-    old.gateway.?.list.?.fetched_at -= 7200;
+    var stale = good.gateway;
+    stale.list.?.fetched_at -= 7200;
+    const old = cache.Disk{ .gateways = &.{stale}, .aa = good.aa };
     {
         var tx: cache.Transaction = .{};
         defer tx.deinit(io);
@@ -672,7 +849,7 @@ test "bad AA source or page count drops only AA; lock rereads and write failures
     in.query.offline = false;
     const unavailable = try collect(a, in, &g, &aa, 0, .ok, 0, .ok);
     try t.expect(unavailable.warnings[0] == .cache_unavailable and unavailable.gateway_status.reason == .cache_unavailable);
-    try t.expectEqualDeep(old.gateway.?, unavailable.gateway);
+    try t.expectEqualDeep(stale, unavailable.gateway);
     try tmp.dir.deleteDir(io, lock);
     const name = ".cache/hanu/models-cache.json";
     try tmp.dir.deleteFile(io, name);
@@ -733,11 +910,11 @@ test "a launch takes only an unset window from the cache, whatever its age" {
         try tmp.dir.writeFile(io, .{ .sub_path = ".config/hanu/models.json", .data = try a.print("{{\"version\":1,\"models\":{{{s}}}}}", .{case.models}) });
         try tmp.dir.writeFile(io, .{ .sub_path = ".hanu/config.json", .data = case.project });
         const details = [_]struct { id: Text, fetched_at: i64, row: catalog.Model }{.{ .id = "m", .fetched_at = case.detail orelse 0, .row = .{ .id = "m", .max_input_tokens = 2000 } }};
-        try seed(tmp.dir, a, .{ .version = 1, .gateway = .{
+        try seed(tmp.dir, a, .{ .version = 2, .gateways = .{.{
             .base_key = case.base_key orelse key,
             .list = if (case.list) |at| .{ .fetched_at = at, .rows = &[_]catalog.Model{ .{ .id = "other", .max_input_tokens = 9 }, .{ .id = "m", .max_input_tokens = case.limit } } } else null,
             .details = details[0..@intFromBool(case.detail != null)],
-        } });
+        }} });
         var env = std.process.Environ.Map.init(a);
         try env.put("HOME", try tmp.dir.realPathFileAlloc(io, ".", a));
         if (case.env) |v| try env.put("HANU_CONTEXT_WINDOW", v);
