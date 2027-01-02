@@ -71,4 +71,4 @@ SSE 和 WebSocket 都适用：
 2. 整个请求交给连接后，若在终止事件前断连，服务商仍可能计费，Hanu 报告费用未知。默认会重试；`retry.retry_on_midstream_drop: false` 禁止这类重试。同一请求有两次尝试因 300 秒限制结束时，Hanu 不再重试。
 3. 连续 30 分钟没有文本、推理、拒答或工具数据时停止，不重试。本次生成会计费。
 
-使用 `-p` 时，每次重试在 stderr 输出一行 `[retry 2/11] in 1000ms · REASON`。重试不会重复执行此前的工具调用。本轮执行过工具、且连接中断或关闭后部分响应最终未能补全时，结果为 `stream_dropped_after_tool`；若因软性 `--timeout` 停止重试，则为 `timeout`。启用 `retry.respect_retry_after` 时遵循 `Retry-After`（秒数或 HTTP 日期），等待不超过 `retry.max_delay_ms`。
+使用 `-p` 时，每次重试在 stderr 输出一行 `[retry 2/11] in 1000ms · REASON`。重试不会重复执行此前的工具调用。本轮执行过工具、且连接中断或关闭后部分响应最终未能补全时，结果为 `stream_dropped_after_tool`；若因软性 `--timeout` 停止重试，则为 `timeout`。启用 `retry.respect_retry_after` 时遵循 `Retry-After`（秒数或 HTTP 日期），等待不超过 `retry.max_delay_ms`。对于原样重发的请求，如果剩余尝试都按此上限等待仍短于要求的时间，本轮立即结束，错误中注明等待时间，如 `retry after 46m18s`。

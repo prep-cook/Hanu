@@ -683,11 +683,13 @@ pub fn Turn(comptime Runtime: type) type {
                             const effect = r.session.meta.intents.len != 0 or batch.results.items.len != 0;
                             const d = r.link.afterFailure(&budget, failure.why, effect);
                             const left = Accounting.retryLeft(r);
-                            r.retry_expired = d == .retry and left == 0;
+                            r.retry_expired = (d == .retry or d == .too_long) and left == 0;
                             decide: switch (if (r.retry_expired) .stop else d) {
                                 .canceled => return error.Canceled,
-                                .stop, .incomplete => {
-                                    r.provider_error = try failure.why.describe(&r.retry_buf, full and snap.background.len != 0);
+                                .stop, .incomplete, .too_long => {
+                                    var why = failure.why;
+                                    why.too_long = d == .too_long;
+                                    r.provider_error = try why.describe(&r.retry_buf, full and snap.background.len != 0);
                                     // A model without image input refuses every replay of the image.
                                     // A WS continuation sends only new messages, and a refused handshake sends none.
                                     if (!failure.why.handshake and (images.len != 0 or (full and snap.images.len != 0))) switch (failure.why.status) {

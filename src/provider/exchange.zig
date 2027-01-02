@@ -166,7 +166,7 @@ fn apply(x: *Exchange, update: common.Update) void {
         .completed => |v| x.result = .{ .complete = v },
         .failed => |c| {
             const retry_after = if (c.retry_after) |raw|
-                http.retryAfter(raw, @divFloor(Io.Clock.real.now(x.deadline.io).toMilliseconds(), 1000), 300_000)
+                http.retryAfter(raw, @divFloor(Io.Clock.real.now(x.deadline.io).toMilliseconds(), 1000), std.math.maxInt(u32))
             else
                 null;
             x.fail(.{ .kind = if (c.incomplete) .incomplete else .remote, .code = c.code, .status = c.status, .retry_after = retry_after, .excerpt = c.excerpt });

@@ -213,6 +213,7 @@ pub const Chat = struct {
     export_read: []const u8,
     export_failed: []const u8,
     limited: []const u8,
+    retry_after: []const u8,
     connect_refused: []const u8,
     connect_timeout: []const u8,
     response_timeout: []const u8,
