@@ -3359,6 +3359,76 @@ test "a finished cancellation keeps the panel opened since; a rewind closes it" 
     }
 }
 
+test "the /rewind picker puts the first dropped message in an empty composer, only when idle" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const env = std.process.Environ.Map.init(t.allocator);
+    var opts = edit_opts;
+    opts.interactive = true;
+    var r = try rt.init(t.allocator, t.io, tmp.dir, &env, "/", opts, false, .{});
+    defer r.deinit();
+    var s = testApp(&r);
+    defer s.view.deinit();
+    defer Worker.stop(&s);
+    r.observer = Worker.observer(&s);
+    try projection.restore(&s.view, &r);
+    const long: [@import("editor.zig").Editor.limit + 1]u8 = @splat('x');
+    const png = "\x89PNG\r\n\x1a\n";
+    const image = try m.Image.init(ar.allocator(), png);
+    _ = try r.session.putBlob(png);
+    var heads: [7]m.NodeId = undefined;
+    for ([_][]const u8{ "first", "second\nline", "/tmp is full", "!important", &long, "look", "last" }, &heads, 0..) |text, *head, i| {
+        const g = try r.session.begin(ar.allocator(), .human);
+        defer r.session.releaseGuard(g);
+        head.* = (try r.session.commit(g, &.{ .{ .user_message = .{ .text = text, .images = if (i == 5) &.{image} else &.{} } }, .{ .model_turn = .{} } }, 1)).head;
+    }
+    const tip = heads[6];
+    const Case = struct { to: m.NodeId, draft: []const u8 = "", worker: enum { none, busy, finished } = .none, text: []const u8 };
+    for ([_]Case{
+        .{ .to = .root, .text = "first" },
+        .{ .to = heads[0], .text = "second\nline" },
+        .{ .to = heads[1], .text = "" },
+        .{ .to = heads[2], .text = "" },
+        .{ .to = heads[3], .text = "" },
+        .{ .to = heads[4], .text = "" },
+        .{ .to = heads[5], .text = "last" },
+        .{ .to = tip, .text = "" },
+        .{ .to = heads[0], .draft = "my draft", .text = "my draft" },
+        .{ .to = heads[0], .worker = .busy, .text = "" },
+        .{ .to = heads[0], .worker = .finished, .text = "second\nline" },
+    }) |case| {
+        try Worker.observe(&s, .{ .inspect = .tree });
+        const tree = &s.overlay.?.tree;
+        tree.picker.selected = for (tree.entries.items, 0..) |e, i| {
+            if (e.id == case.to) break i;
+        } else return error.NoRow;
+        try s.editor.set(s.a, case.draft);
+        if (case.worker != .none) s.worker = .{ .any_future = null, .result = {} };
+        s.finished.store(case.worker == .finished, .release);
+        try s.decoder.feed(&s, "\r");
+        try t.expectEqualStrings(case.text, s.editor.bytes.items);
+        try t.expectEqual(s.editor.bytes.items.len, s.editor.cursor);
+        s.worker = null;
+        try r.drainCommands();
+        try t.expectEqual(case.to, r.position().head);
+        try t.expectEqual(0, r.steered);
+        // From here the turns above are on another branch.
+        if (case.to == .root) {
+            try Worker.observe(&s, .{ .inspect = .tree });
+            s.overlay.?.tree.picker.selected = s.overlay.?.tree.entries.items.len - 1;
+            s.editor.clear(s.a);
+            try s.decoder.feed(&s, "\r");
+            try t.expectEqualStrings("", s.editor.bytes.items);
+        }
+        s.editor.clear(s.a);
+        try r.post(.{ .rewind = tip });
+        try r.drainCommands();
+    }
+}
+
 test "the /resume preview follows the interface language" {
     const t = std.testing;
     var s = testApp(undefined);

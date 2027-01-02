@@ -146,6 +146,8 @@ printf '\033]2;FAKE_TITLE\007PAGER-END\n' '''
             keys('pageup','pagedown','up','enter');find('(stash)','10/?','BASE-ANSWER',gone=('FORK-ANSWER','turn 2'));mr,cr,_=lab.snapshot(sd,'selected');assert mr['head']==m1['head'] and cr==c1 and mr['usage']==m1['usage'] and journal.stat().st_size==size
             expected={'main':m1['head'],'feature':m2['head'],'stash':m1['head']};assert {x['name']:x['head'] for x in mr['branches']}==expected
             wait(lambda:hc('get','--json',ui).get('foreground',{}).get('cwd')==m1['cwd'],'foreground cwd sample');print('picker selected committed ancestor; restored viewport + telemetry; branch table:',expected,flush=True)
+            # The dropped message is in the composer, unsent.
+            find('❯ OTHER');keys('ctrl+u');find('Message Hanu…')
             # Esc in a modal during a real partial stream must NOT cancel that stream.
             send('HOLD');assert started.wait(4);status('working');send('/context');find('r file order');keys('i');find('8 MiB');keys('esc');find('r file order');keys('esc');find('stream in flight');status('working');send('/rewind');find('committed boundary tree');keys('q');status('working');send('/segment');status('idle');release.set();assert meta()['head']==m1['head'] and 'LATE-UNWANTED' not in screen()
             exit_ui();ui='m3-restored';launch('--resume',sd.name);find('(stash)','10/?','BASE-ANSWER',gone=('FORK-ANSWER','turn 2'))
