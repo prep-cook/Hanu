@@ -108,9 +108,28 @@ fn writesPlan(cmd: Str) bool {
     return last.len == 0 or mem.findNone(u8, last, "0123456789") != null;
 }
 
+/// `cat > PLAN <<'X'`, the redirections in either order, when the command ends
+/// with the heredoc. An unquoted delimiter leaves `$` and backticks to the shell.
+/// `<<-` ends at other lines and is not read.
+fn heredocPlan(a: A, cmd: Str) !bool {
+    const line, const body = mem.cutScalar(u8, cmd, '\n') orelse return false;
+    const at = mem.find(u8, line, "<<") orelse return false;
+    if (mem.startsWith(u8, line[at + 2 ..], "-")) return false;
+    var words: Words = .{ .rest = line[at + 2 ..] };
+    const end = words.next() orelse return false;
+    const quoted = oneOf((end.ptr - 1)[0..1], &.{ "'", "\"" });
+    if (!quoted and mem.findAny(u8, body, "$`") != null) return false;
+    var lines = mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |text| {
+        if (mem.eql(u8, text, end)) break;
+    } else return false;
+    const command = try mem.concat(a, u8, &.{ line[0..at], words.rest });
+    return lines.index == null and mem.startsWith(u8, line, "cat ") and writesPlan(mem.trimEnd(u8, command, Words.separators));
+}
+
 fn classify(a: A, cmd: Str, output: Str, ok: bool) !Action {
     var words = Words{ .rest = mem.trim(u8, cmd, " \t\r\n") };
-    if (ok and writesPlan(words.rest)) return .plan;
+    if (ok and (writesPlan(words.rest) or try heredocPlan(a, words.rest))) return .plan;
     const action = try simpleCommand(a, &words, output, ok);
     if (action == .other) return .other;
     // The exit status and output belong to the whole call, not its first command.
@@ -231,6 +250,15 @@ test "completed Bash group classifies simple commands, not chains or description
     const Case = struct { commands: []const []const u8, want: []const u8, output: []const u8 = "", ok: bool = true, edited: usize = 0 };
     for ([_]Case{
         .{ .commands = &.{ "printf '%s\\n' '- [>] build' > \"$HANU_TODO_FILE\"", "echo done >>working/todo.md" }, .want = "Updated plan" },
+        .{ .commands = &.{ "cat > \"$HANU_TODO_FILE\" <<'EOF'\n- [x] read `a`\n- [>] fix $b\nEOF\n", "cat <<EOF > working/todo.md\n- [ ] build\nEOF", "cat >>$HANU_TODO_FILE << \"X\"\nX" }, .want = "Updated plan" },
+        .{ .commands = &.{
+            "cat > working/todo.md <<'X'\na\nX\nmake",                          "cat > working/todo.md <<'X' && make\na\nX",  "cat > working/todo.md <<X\n$(make)\nX",
+            "cat > working/todo.md <<X\n`make`\nX",                             "cat > notes.md <<'X'\na\nX",                 "bash > working/todo.md <<'X'\nmake\nX",
+            "cd src\ncat > working/todo.md <<'X'\na\nX",                        "cat > working/todo.md <<'X'\na\nX\nmake\nX", "cat > working/todo.md 3<<'X'\na\nX",
+            "cat > working/todo.md <<'X' > other\na\nX",                        "cat > working/todo.md <<'X'\na\n  X",        "cat > working/todo.md <<< 'X'\na\nX",
+            "cat >working/todo.md <<-X\nplan\nX\ncat >other <<'-X'\nother\n-X", "cat > working/todo.md <<-X\na\nX",
+        }, .want = "Ran 14 shell commands" },
+        .{ .commands = &.{"cat > working/todo.md <<'X'\na\nX"}, .ok = false, .want = "Ran 1 shell command" },
         .{ .commands = &.{ "hanu task watch --timeout-s 30 -- 'make test'", "hanu task watch --timeout-s 5 -- 'echo one | cat'", "hanu task cancel bg-1-2-1" }, .want = "Started 2 background tasks, requested cancellation of 1 background task" },
         .{ .commands = &.{ "hanu task cancel bg-1-2-1", "hanu task watch -- make", "hanu task cancel bg-1-2-2" }, .output = "\n[host: task operations discarded: /bg cancel all]", .want = "Ran 3 shell commands" },
         .{ .commands = &.{ "hanu task watch job | cat", "echo a && echo b > working/todo.md", "hanu task cancel bg-2-1-1; ls", "echo x 2>working/todo.md", "cat working/todo.md | tee working/todo.md", "hanu task watch $(cmd)", "echo x > '$HANU_TODO_FILE'" }, .want = "Ran 7 shell commands" },
