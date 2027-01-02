@@ -172,6 +172,8 @@ pub fn command(a: std.mem.Allocator, line: []const u8) !rt.Command {
         if (text.len > user_max) return error.UserTooLong;
         if (m.isBlank(text)) return error.EmptyUser;
         try checkSlash(text);
+        // `-p` runs or refuses these too.
+        if (rt.control(text) catch return error.HeadlessCommand) |_| return error.HeadlessCommand;
         break :blk .{ .steer = text };
     } else if (std.mem.eql(u8, key, "cancel")) blk: {
         if (value != .true) return error.ExpectedTrue;
@@ -203,6 +205,7 @@ pub fn submitLine(c: *Controller, bytes: []const u8, number: usize, overflow: bo
             error.EmptyUser => "empty user text",
             error.TuiOnly => "terminal interface command",
             error.UnknownSlashCommand => "unknown command",
+            error.HeadlessCommand => "headless command; use control",
             error.InvalidControl => "invalid control",
             error.UnknownFeedbackField => "unknown feedback field",
             error.DuplicateFeedbackField => "duplicate feedback field",

@@ -295,6 +295,7 @@ pub fn snapshot(a: A, io: Io, dir: Io.Dir, dest: Destination, access: Access, li
         const out = hint orelse return err;
         const place: Place = .of(path);
         if (err == error.ReadableCredentials) out.* = readable;
+        if (err == error.AccessDenied) place.explainFile(dest, hint, .denied);
         if (err == error.SymLinkLoop) place.explainFile(dest, hint, if (dest == .credentials) .credentials_symlink else .file_symlink);
         if (err == error.UnsafeFile and access != .credentials) {
             const st = dir.statFile(io, @tagName(dest), .{ .follow_symlinks = false }) catch return err;

@@ -126,7 +126,9 @@ test "headless slash grammar; a user entry refuses what -p refuses" {
         try std.testing.expectError(error.TuiOnly, input.command(ar.allocator(), "{\"user\":\"" ++ verb ++ " x\"}"));
     }
     try std.testing.expectError(error.UnknownSlashCommand, input.command(ar.allocator(), "{\"user\":\"/claer\"}"));
-    inline for (.{ "/etc/hosts is wrong", "/modle gpt-6", "/retry off", "/bg", "/bg cancel", "/clear", "use /model" }) |text| {
+    inline for (.{ "/clear", "/retry off", "/bg", "/bg cancel", "/rewind 99", "/branch my branch", " /cancel", "/clear it" }) |text|
+        try std.testing.expectError(error.HeadlessCommand, input.command(ar.allocator(), "{\"user\":\"" ++ text ++ "\"}"));
+    inline for (.{ "/etc/hosts is wrong", "/modle gpt-6", "use /clear", "use /model" }) |text| {
         const sent = try input.command(ar.allocator(), "{\"user\":\"" ++ text ++ "\"}");
         try std.testing.expectEqualStrings(text, sent.steer);
     }
@@ -261,6 +263,87 @@ test "plain budget and edit reports are complete, one line each and never silent
     for ([_][]const u8{ "last_in=80/200(cfg) last_cached=0*", "last_in=80(pre-edit)/200(cfg) last_cached=?", "input share pre-edit (stale)", "total_in=130 cached=5 (3%) total_out=5", "users removed 1", "added 1", "tools altered 1" }) |fact| try t.expect(std.mem.find(u8, text, fact) != null);
     try t.expectEqual(1, std.mem.count(u8, text, "~40%"));
     try t.expect(std.mem.find(u8, text, "$0") == null and std.mem.findScalar(u8, text, 27) == null);
+}
+
+test "an input over the context window is reported once, after its budget" {
+    const t = std.testing;
+    const over = (m.Budget{ .capacity = 10000 }).measured(.{ .input = 12000 });
+    const text = "input 12000 exceeds the context window 10000";
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer Io.Threaded.closeFd(pipe[0]);
+    defer Io.Threaded.closeFd(pipe[1]);
+    var buf: [1024]u8 = undefined;
+    var stderr = (Io.File{ .handle = pipe[1], .flags = .{ .nonblocking = false } }).writerStreaming(t.io, &buf);
+    for ([_]bool{ false, true }) |json| {
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &out.writer, .err = &stderr.interface, .tty = null, .host = "local", .json = json, .heartbeat = .{ .fd = pipe[1] } };
+        try HeadlessHost.emit(&v, .{ .budget = over }); // from history
+        HeadlessHost.charge(&v, .{ .input = 12000 }, .{});
+        // At the limit, without a known window, and measured before an edit.
+        for ([_]m.Budget{ over.configured(12000, 0), over.configured(0, 0), over.projected(.{}, 1) }) |b| try HeadlessHost.emit(&v, .{ .budget = b });
+        for (0..2) |_| try HeadlessHost.emit(&v, .{ .budget = over });
+        var got: [8192]u8 = undefined;
+        var lines = std.mem.splitScalar(u8, if (json) out.written() else got[0..try posix.read(pipe[0], &got)], '\n');
+        for (0..5) |_| try t.expect(std.mem.find(u8, lines.next().?, "budget") != null);
+        try t.expectEqualStrings(if (json) "{\"diagnostic\":\"" ++ text ++ "\"}" else "[warning] " ++ text, lines.next().?);
+        try t.expect(std.mem.find(u8, lines.next().?, "budget") != null);
+        try t.expectEqualStrings("", lines.rest());
+    }
+    // A full stderr drops the line. The budget goes elsewhere here, so only the warning meets the pipe.
+    try fillBlockingPipe(pipe[1]);
+    var sink: Io.Writer.Discarding = .init(&.{});
+    var v: HeadlessHost = .{ .a = t.allocator, .io = t.io, .out = &sink.writer, .err = &sink.writer, .tty = null, .host = "local", .json = false, .heartbeat = .{ .fd = pipe[1] } };
+    HeadlessHost.charge(&v, .{ .input = 12000 }, null);
+    try HeadlessHost.emit(&v, .{ .budget = over });
+    const plain = sink.fullCount();
+    HeadlessHost.charge(&v, .{ .input = 12000 }, .{});
+    v.models.pending = false; // without the model names
+    try HeadlessHost.emit(&v, .{ .budget = over });
+    try t.expect(v.window_warned);
+    try t.expectEqual(2 * plain, sink.fullCount());
+}
+
+test "only a new response uses up the context window warning of a resumed session" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "{\"control\":\"/segment\"}\n{\"user\":\"again\"}" });
+    const session = try tmp.dir.createDirPathOpen(t.io, "session", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
+    defer session.close(t.io);
+    const large: TestPeer.Reply = .{ .body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ TestPeer.text ++ "],\"usage\":{\"input_tokens\":12000,\"output_tokens\":2}}}\n\n" };
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", t.environ.getPosix("PATH").?);
+    for ([_]bool{ false, true }) |resumed| {
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, &.{large} });
+        defer peer.cancel(t.io) catch {};
+        const stdin = if (resumed) try tmp.dir.openFile(t.io, "input", .{}) else try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+        defer stdin.close(t.io);
+        var out: Io.Writer.Allocating = .init(a);
+        try t.expectEqual(0, try run(t.allocator, t.io, session, &env, "/", .{
+            .model = "local",
+            .session_id = "turn-session",
+            .context_window = if (resumed) 10000 else 0,
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
+        }, .{ .in = stdin, .out = &out.writer, .err = &out.writer, .version = "test", .prompt = if (resumed) null else "go", .json = true, .resumed = resumed }));
+        try peer.await(t.io);
+        const text = out.written();
+        const warning = std.mem.find(u8, text, "{\"diagnostic\":\"input 12000 exceeds the context window 10000\"}");
+        if (!resumed) {
+            try t.expect(warning == null);
+            continue;
+        }
+        try t.expect(std.mem.find(u8, text, "\"last_in\":12000").? < std.mem.find(u8, text, "\"action\":\"segment\"").?);
+        try t.expect(std.mem.find(u8, text, "\"action\":\"segment\"").? < warning.?);
+        try t.expect(std.mem.find(u8, text, "{\"user\":\"again\"}").? < warning.?);
+        try t.expectEqual(1, std.mem.count(u8, text, " exceeds the context window "));
+    }
 }
 
 test "plain soft share and JSON budget use the same measurement, never journal usage" {
@@ -414,7 +497,7 @@ test "JSONL stdin stays literal and reports only input codes" {
     defer tmp.cleanup();
     const path = "input";
     const line_prefix = "{\"cancel\":true}\n{\"control\":\"/rewind root\"}\n{\"SECRET\":\"SECRET\"}\n{\"user\":\"one\",\"user\":\"two\"}\n\x03\x1b\n";
-    const line_suffix = "\n{\"user\":\"\"}\n{\"user\":\" \\t\\u3000\"}\n{\"user\":\"/usage SECRET\"}\n{\"user\":\"/claer\"}\n{\"user\":\"/rewind 1\"}";
+    const line_suffix = "\n{\"user\":\"\"}\n{\"user\":\" \\t\\u3000\"}\n{\"user\":\"/usage SECRET\"}\n{\"user\":\"/claer\"}\n{\"user\":\"/rewind 1\"}\n{\"user\":\"/etc/hosts is wrong\"}";
     const data = try t.allocator.alloc(u8, line_prefix.len + input.json_line_max + 1 + line_suffix.len);
     defer t.allocator.free(data);
     @memcpy(data[0..line_prefix.len], line_prefix);
@@ -429,14 +512,15 @@ test "JSONL stdin stays literal and reports only input codes" {
     const text = out.written();
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"NoActiveTurn\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 3: unknown key\"") != null);
-    try t.expectEqual(8, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
+    try t.expectEqual(9, std.mem.count(u8, text, "\"diagnostic\":\"InvalidInput at line "));
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 6: line too long\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 7: empty user text\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 8: empty user text\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 9: terminal interface command\"") != null);
     try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 10: unknown command\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"diagnostic\":\"InvalidInput at line 11: headless command; use control\"") != null);
     try t.expect(std.mem.find(u8, text, "SECRET") == null);
-    try t.expect(std.mem.find(u8, text, "\"user\":\"/rewind 1\"") != null);
+    try t.expect(std.mem.find(u8, text, "\"user\":\"/etc/hosts is wrong\"") != null);
     try t.expectEqual(1, std.mem.count(u8, text, "\"reconciled\":"));
     try t.expectEqual(1, std.mem.count(u8, text, "\"result\":"));
 }
@@ -944,6 +1028,38 @@ test "truncated worker ledger is marked in the limit event and handoff JSON" {
     const bytes = try Io.Dir.cwd().readFileAlloc(t.io, paths.json, a, .unlimited);
     const handoff = try std.json.parseFromSliceLeaky(Flag, a, bytes, .{ .ignore_unknown_fields = true });
     try t.expect(handoff.ledger_truncated);
+}
+
+test "a full disk during a turn names the session directory" {
+    const t = std.testing;
+    const Full = struct {
+        fn write(_: ?*anyopaque, _: Io.File, _: []const u8, _: []const []const u8, _: usize, _: u64) Io.File.WritePositionalError!usize {
+            return error.NoSpaceLeft;
+        }
+    };
+    for ([_]bool{ false, true }) |json| {
+        var ar = std.heap.ArenaAllocator.init(t.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = json };
+        var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true, .eof = true };
+        defer ctl.deinit();
+        var ops = t.io.vtable.*;
+        ops.fileWritePositional = Full.write;
+        rig.r.session.io.vtable = &ops;
+        defer rig.r.session.io = t.io;
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &.{TestPeer.answered} });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(1, try ctl.turn("go"));
+        const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const line = if (json) try a.print("\"error\":\"NoSpaceLeft\",\"error_detail\":\"{s}\"", .{dir}) else try a.print("error: NoSpaceLeft: {s}\n", .{dir});
+        try t.expect(std.mem.find(u8, out.written(), line) != null);
+    }
 }
 
 test "soft zero announces before input" {

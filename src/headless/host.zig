@@ -22,10 +22,14 @@ pub const Outcome = struct {
     note_file: ?[]const u8 = null,
     handoff_error: ?[]const u8 = null,
 
-    fn detail(o: Outcome, r: *const rt) ?[]const u8 {
-        const err = o.failure orelse return null;
-        if (err == error.EmptyAnswer) return "the last response has no answer text";
-        return if (err == error.ProviderFailed) r.provider_error else null;
+    fn detail(o: Outcome, a: std.mem.Allocator, r: *const rt) ?[]const u8 {
+        return switch (o.failure orelse return null) {
+            error.EmptyAnswer => "the last response has no answer text",
+            error.ProviderFailed => r.provider_error,
+            // Every write that can fail a turn goes to the session directory.
+            error.NoSpaceLeft => r.sessionDir().realPathFileAlloc(r.io, ".", a) catch null,
+            else => null,
+        };
     }
 
     pub fn unknown(o: Outcome) bool {
@@ -90,6 +94,9 @@ terminal_status: ?Status = null,
 dropped_after_tool: bool = false,
 /// The last response finished without text to print.
 unanswered: bool = false,
+window_warned: bool = false,
+/// Input of the last response that completed in this process.
+measured: ?u64 = null,
 limits: ?Limits = null,
 turn_usage: m.Spend = .{},
 models: Models = .{},
@@ -142,6 +149,7 @@ pub fn charge(ptr: *anyopaque, usage: m.MeterSnapshot, served: ?rt.ServedModel) 
     if (served) |model| {
         v.models.served = model;
         v.models.pending = true;
+        v.measured = usage.input;
     }
 }
 
@@ -229,6 +237,15 @@ fn finishAnswer(v: *HeadlessHost, w: *Io.Writer) !void {
     try w.flush();
     v.answer.clearRetainingCapacity();
     v.heartbeat.wrote(v.io);
+}
+
+/// Say once per process that a measured input exceeds the context window.
+/// A budget from history does not count.
+fn windowWarning(v: *HeadlessHost, a: std.mem.Allocator, b: m.Budget) ?[]const u8 {
+    const used = b.last_in orelse return null;
+    if (v.window_warned or used != v.measured or b.last_stale or b.capacity == 0 or used <= b.capacity) return null;
+    v.window_warned = true;
+    return a.print("input {d} exceeds the context window {d}", .{ used, b.capacity }) catch null;
 }
 
 fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
@@ -349,14 +366,17 @@ pub fn emit(ptr: *anyopaque, e: rt.Report) !void {
     defer if (e == .budget) {
         v.models.pending = false;
     };
+    const over = if (e == .budget) v.windowWarning(a, e.budget) else null;
     if (v.json) {
         if (e == .budget and v.models.pending) {
             try writeJson(v.out, .{ .budget = ResponseBudget{ .budget = e.budget, .models = &v.models } });
         } else try writeJson(v.out, e);
+        if (over) |text| try writeJson(v.out, rt.Report{ .diagnostic = text });
         v.heartbeat.wrote(v.io);
     } else {
         try v.plain(a, if (e == .answer) .{ .answer = answer } else e);
         try v.err.flush();
+        if (over) |text| v.tryLine(a.print("[warning] {s}\n", .{text}) catch return);
     }
     if (v.tty) |w| {
         switch (e) {
@@ -376,6 +396,10 @@ pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r
     v.stream_lock.lockUncancelable(v.io);
     defer v.stream_lock.unlock(v.io);
     v.models.pending = false;
+    var ar = std.heap.ArenaAllocator.init(v.a);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const detail = outcome.detail(a, r);
     if (costs) |cost| return writeJson(v.out, .{ .result = .{
         .schema = schema,
         .turn = turn,
@@ -383,7 +407,7 @@ pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r
         .stop_reason = outcome.reason,
         .effects_unknown = outcome.unknown(),
         .@"error" = if (outcome.failure) |err| @errorName(err) else null,
-        .error_detail = outcome.detail(r),
+        .error_detail = detail,
         .limits_crossed = crossed,
         .cost_own = cost.own,
         .cost_children = cost.children,
@@ -403,14 +427,11 @@ pub fn finish(v: *HeadlessHost, outcome: Outcome, duration_ms: u64, turn: u64, r
         .model = v.models.served.name(),
     } });
     try v.finishAnswer(if (outcome.code == 0) v.out else v.err);
-    var ar = std.heap.ArenaAllocator.init(v.a);
-    defer ar.deinit();
-    const a = ar.allocator();
     try v.line(a, try a.print("[result] status={s} {s}", .{ outcome.status, try v.models.plain(a) }));
     try v.err.flush();
     if (outcome.failure) |err| {
         try v.err.print("error: {t}", .{err});
-        if (outcome.detail(r)) |detail| try v.err.print(": {s}", .{detail});
+        if (detail) |text| try v.err.print(": {s}", .{try proto.printable(a, text)});
         try v.err.writeByte('\n');
         try v.err.flush();
         v.heartbeat.wrote(v.io);

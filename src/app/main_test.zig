@@ -514,3 +514,40 @@ test "config set theme refuses a theme that cannot be loaded" {
     for ([_][2][]const u8{ .{ "tui", "default" }, .{ "theme", "mine" }, .{ "theme", "moon" }, .{ "theme", "auto" } }) |set|
         try t.expectEqual(0, try objects.run(cx, try testParse(a, &.{ "hanu", "config", "set", set[0], set[1] }, false)));
 }
+
+test "config set names the file it cannot write" {
+    const t = std.testing;
+    const testParse = @import("cli_test.zig").testParse;
+    const Fault = struct {
+        fn create(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
+            return error.AccessDenied;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    var ops = t.io.vtable.*;
+    ops.dirCreateFile = Fault.create;
+    var out: std.Io.Writer = .failing;
+    var err: std.Io.Writer.Allocating = .init(a);
+    const cx: objects.Context = .{ .project = tmp.dir, .gpa = t.allocator, .arena = a, .io = .{ .userdata = t.io.userdata, .vtable = &ops }, .env = &env, .out = &out, .err = &err.writer, .width = null };
+    try t.expectEqual(1, try objects.run(cx, try testParse(a, &.{ "hanu", "config", "set", "model", "m" }, false)));
+    try t.expectEqual(1, try objects.run(cx, try testParse(a, &.{ "hanu", "config", "set", "--project", "model", "m" }, false)));
+    try t.expectEqualStrings(try a.print("error: {s}/.config/hanu/config.json: AccessDenied\nerror: .hanu/config.json: AccessDenied\n", .{home}), err.written());
+    // An existing file that cannot be read stops the edit before it writes.
+    err.clearRetainingCapacity();
+    const file = try tmp.dir.createFile(t.io, ".hanu/config.json", .{ .permissions = .fromMode(0o600) });
+    defer file.close(t.io);
+    try file.setPermissions(t.io, .fromMode(0));
+    if (tmp.dir.openFile(t.io, ".hanu/config.json", .{})) |readable| {
+        readable.close(t.io);
+        return error.SkipZigTest;
+    } else |_| {}
+    try t.expectEqual(1, try objects.run(cx, try testParse(a, &.{ "hanu", "config", "set", "--project", "model", "m" }, false)));
+    try t.expectEqualStrings("hanu: .hanu/config.json: permission denied\n", err.written());
+}
