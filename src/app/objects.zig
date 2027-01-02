@@ -555,7 +555,12 @@ fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
                 return 1;
             };
         }
-        try edit.publish(a, cx.io, cx.project);
+        edit.publish(a, cx.io, cx.project) catch |err| {
+            const dir = edit.write.path;
+            const file = try Io.Dir.path.join(a, &.{ if (args.project) "" else dir.root, dir.relative, "config.json" });
+            try cx.err.print("error: {f}: {t}\n", .{ output.safe(file), err });
+            return 1;
+        };
         return 0;
     }
     const items = try config.explain(a, cx.io, cx.project, cx.env, .{ .diagnostic = cx.config_diagnostic });
