@@ -230,7 +230,7 @@ fn taskRow(s: *const View, a: A, w: v.Window, y: u16, task: *const rt.TaskView, 
         if (s.ui.hits) |hits| hits.add(w, y, 0, w.width, .{ .codepoint = 0 }, .command(.pager, task.id));
     };
     var body = theme.strip(w, @min(2, w.width), w.width);
-    const fault = if (facts) |p| if (tasks.damaged(p)) p else null else null;
+    const fault = tasks.visibleArchive(facts);
     // Reserve the evidence first, even if both the clock and the ID must go.
     const detail = if (fault) |p| try tasks.faultText(a, s.lang, p, body.width) else "";
     const reserve = theme.width(detail);
@@ -239,10 +239,6 @@ fn taskRow(s: *const View, a: A, w: v.Window, y: u16, task: *const rt.TaskView, 
     if (task.state == .unknown) return;
     const cmd = try Doc.single(a, std.mem.sliceTo(&task.command, 0));
     const out = if (live and fault == null) tasks.taskTail(s, task.id) else "";
-    if (fault == null and !task.archive_pending) if (facts) |p| if (p.observed_bytes > 0) {
-        const min_x = @as(u16, @min(theme.width(cmd), 24)) + @min(theme.width(out), 12) + 4;
-        body = rightCell(pal, body, y, try cells.bytes(a, p.observed_bytes), .{ .fg = pal.muted }, min_x, 2);
-    };
     const end = body.width;
     const cmd_width = if (fault != null) end -| (reserve + 2) else if (out.len != 0) @min(40, end -| @min(end / 2, theme.width(out) + 2)) else end;
     // A lone ellipsis before the evidence reads like part of the warning.

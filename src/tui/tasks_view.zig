@@ -91,10 +91,10 @@ pub fn damaged(p: m.task.Progress) bool {
     return p.log_incomplete or p.cut != null or p.archive_error != null;
 }
 
-/// The dock and Progress need no archive column or row for a silent task.
+/// The dock and Progress show archive facts only for a damaged log.
 pub fn visibleArchive(progress: ?m.task.Progress) ?m.task.Progress {
     const p = progress orelse return null;
-    return if (p.observed_bytes != 0 or damaged(p)) p else null;
+    return if (damaged(p)) p else null;
 }
 
 /// Narrow rows keep cuts and I/O failures ahead of byte counts.

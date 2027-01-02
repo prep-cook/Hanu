@@ -2017,7 +2017,7 @@ test "one row per task: output and compact size never move the clock or change h
         if (cols >= 80) {
             const at = mem.find(u8, row, "Compiling app").?;
             try t.expectEqual(pal.muted, w.readCell(theme.width(row[0..at]), 2).?.style.fg);
-            try t.expect(mem.find(u8, row, "1.4 MiB") != null);
+            try t.expect(mem.find(u8, row, "MiB") == null);
         }
     }
 }
@@ -3340,7 +3340,7 @@ fn archiveTasks() [6]rt.TaskView {
     return tasks;
 }
 
-test "dock rows show saved and observed bytes, each cut with its offset and an I/O failure apart from it" {
+test "dock rows show bytes only for a damaged log, each cut with its offset and an I/O failure apart from it" {
     const t = std.testing;
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
@@ -3355,7 +3355,7 @@ test "dock rows show saved and observed bytes, each cut with its offset and an I
     };
     // On a narrow row a cut or failure keeps its labels and drops the counts.
     const brief = [_][]const u8{
-        "saved 9/9 B",
+        "",
         "cut archive_max@9",
         "cut archive_total@0",
         "I/O failure: open",
@@ -3376,11 +3376,15 @@ test "dock rows show saved and observed bytes, each cut with its offset and an I
                 const row = try rowText(a, w, y);
                 const p = all[from + i].progress.?;
                 const index = from + i;
-                const text = if (index == 0) "9 B" else if (theme.width(want[index]) > cols - 4) brief[index] else want[index];
+                if (cols == 160) try t.expect(mem.endsWith(u8, row, "running") and mem.find(u8, row, "make") != null);
+                if (index == 0) {
+                    try t.expect(mem.find(u8, row, "9 B") == null);
+                    continue;
+                }
+                const text = if (theme.width(want[index]) > cols - 4) brief[index] else want[index];
                 errdefer std.debug.print("dock {d} expected {s}, got {s}\n", .{ cols, text, row });
                 try t.expect(mem.find(u8, row, text) != null);
-                if (cols == 160) try t.expect(mem.endsWith(u8, row, "running") and mem.find(u8, row, "make") != null);
-                const color = if (p.archive_error != null) view.palette().@"error" else if (p.cut != null) view.palette().warning else view.palette().muted;
+                const color = if (p.archive_error != null) view.palette().@"error" else view.palette().warning;
                 try t.expectEqual(color, w.readCell(theme.width(row[0..mem.find(u8, row, text).?]), y).?.style.fg);
             }
         }
@@ -3796,7 +3800,7 @@ test "dock headings fit whole groups, offer Advisor /bg without per-task command
     try t.expect(mem.find(u8, wide, "Ctrl+T · /bg") != null);
     for ([_][]const u8{ "/bg cancel", "/pager", "waiting" }) |cmd| try t.expect(mem.find(u8, wide, cmd) == null);
     const narrow = try chatText(a, &view, &editor, 60);
-    try t.expect(mem.find(u8, narrow, "15 B") != null and mem.find(u8, narrow, "/bg") == null);
+    try t.expect(mem.find(u8, narrow, "15 B") == null and mem.find(u8, narrow, "/bg") == null);
     try editor.set(a, "draft");
     const draft = try chatText(a, &view, &editor, 120);
     try t.expect(mem.find(u8, draft, "/bg") == null and mem.find(u8, draft, "/pager") == null);

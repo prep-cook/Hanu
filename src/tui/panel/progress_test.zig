@@ -254,8 +254,7 @@ test "progress follow paints a task archive's last rows, a carriage return redra
     try tmp.dir.deleteFile(t.io, name);
     const rows = try paintAt(&p, a, try testWindow(a, 60, 8), &ui, 110_000);
     try t.expect(mem.find(u8, rows[2], "Bash(zig build)") != null);
-    for ([_][]const u8{ kit.glyph.elbow ++ "  line 38", "line 39", "Compiling 9/9" }, rows[3..6]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
-    try t.expectEqualStrings(try a.print("saved {d}/{d} B", .{ log.items.len, log.items.len }), mem.trim(u8, rows[6], " "));
+    for ([_][]const u8{ kit.glyph.elbow ++ "  line 37", "line 38", "line 39", "Compiling 9/9" }, rows[3..7]) |want, got| try t.expectEqualStrings(want, mem.trim(u8, got, " "));
 }
 
 test "a poll between a result and the removal of its row never opens the settled archive" {
