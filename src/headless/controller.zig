@@ -204,6 +204,7 @@ pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
     v.terminal_status = null;
     v.dropped_after_tool = false;
     v.unanswered = false;
+    r.commanded = false;
     const ran, const succeeded, const frozen = blk: {
         var ticker = Ticker.start(c, start.toMilliseconds());
         defer if (ticker) |*f| f.cancel(r.io);
@@ -231,6 +232,7 @@ pub fn turn(c: *Controller, initial: ?[]const u8) !u8 {
         outcome.failure = error.EmptyAnswer;
         if (outcome.reason == .done) outcome.reason = .@"error";
     }
+    outcome.code = HeadlessHost.failureCode(outcome.code, r.commanded);
     r.closeFiles();
     const elapsed = start.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds();
     var kinds: [std.enums.values(m.LimitKind).len]m.LimitKind = undefined;

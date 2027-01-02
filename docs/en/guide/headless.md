@@ -38,7 +38,7 @@ With `-p` or `--json-events`:
 
 Limits are soft by default: the model is told with its next tool result and may continue, so a `*_limit` stop reason can also follow a completed turn. Even a hard limit cannot stop a request already sent; set a budget at the gateway for a strict cap. With a hard cost limit and without a price that `--max-cost` needs, Hanu exits before sending anything (`CostUnenforceable`, exit `2`). If the cost becomes unknown later, it refuses the next request.
 
-A soft `--timeout` also stops retries. A retry wait ends at the limit, and no request is retried after it. A turn that would have retried then fails with the last provider error and `stop_reason` `timeout`, and Hanu exits `1` if it is the last turn. A failure that Hanu does not retry keeps its own reason. A request already sent may finish within the [provider deadlines](#provider-deadlines-and-billing).
+A soft `--timeout` also stops retries. A retry wait ends at the limit, and no request is retried after it. A turn that would have retried then fails with the last provider error and `stop_reason` `timeout`, and if it is the last turn, Hanu exits `1`, or `5` after a command. A failure that Hanu does not retry keeps its own reason. A request already sent may finish within the [provider deadlines](#provider-deadlines-and-billing).
 
 `stop_reason` is `done`, `cancelled`, `error`, `stream_dropped_after_tool`, `turn_limit`, `cost_limit` or `timeout`.
 
@@ -55,6 +55,7 @@ When `stop_reason` is not `done`, Hanu writes JSON and Markdown handoff files to
 | `2` | Usage error |
 | `3` | Hard limit |
 | `4` | Unknown effects ([after a crash](sessions.md#after-a-crash)) |
+| `5` | Same as `1`, but a command started in this turn, so running the prompt again can repeat its effects |
 | `77` | No API key |
 | `124` | Hard timeout |
 | `129`, `130`, `131`, `143` | SIGHUP, SIGINT or cancel, SIGQUIT, SIGTERM |

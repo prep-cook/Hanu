@@ -56,6 +56,11 @@ pub const Outcome = struct {
     }
 };
 
+/// Running a turn again repeats its commands, so a failure after one has its own code.
+pub fn failureCode(code: u8, commanded: bool) u8 {
+    return if (code == 1 and commanded) 5 else code;
+}
+
 pub const Limits = struct {
     max_turns: ?u32,
     max_cost_microusd: ?u64,

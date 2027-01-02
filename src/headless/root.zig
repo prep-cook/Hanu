@@ -117,20 +117,21 @@ fn unread(io: Io, file: Io.File) bool {
 pub fn run(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch) !u8 {
     var local = false;
     const started = launch.started orelse &local;
-    return runSession(gpa, io, dir, env, cwd, opts, launch, started) catch |err| {
+    var commanded = false;
+    return runSession(gpa, io, dir, env, cwd, opts, launch, started, &commanded) catch |err| {
         if (!started.* and (launch.forked_from != null or (if (opts.storing) |at| at.* else false))) return err;
-        if (err == error.WriteFailed or
+        if ((err == error.WriteFailed and !commanded) or
             (!started.* and launch.resumed and (err == error.SessionRunning or rt.inventory.Issue.from(err) != null))) return err;
         std.log.warn("session {s}: {t}", .{ opts.session_id, err });
         if (!started.* and launch.json) {
             try writeStartError(launch.out, err);
             return startCode(err);
         }
-        return HeadlessHost.Outcome.of(err, null).code;
+        return HeadlessHost.failureCode(HeadlessHost.Outcome.of(err, null).code, commanded);
     };
 }
 
-fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch, started: *bool) !u8 {
+fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, cwd: []const u8, opts: rt.Options, launch: Launch, started: *bool, commanded: *bool) !u8 {
     if (opts.limits.max_cost_microusd != null and opts.price == null) {
         try launch.err.writeAll("warning: model price unknown; cost limit cannot be enforced\n");
         try launch.err.flush();
@@ -180,6 +181,7 @@ fn runSession(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, env: *const std.proce
         return err;
     };
     defer engine.deinit();
+    defer commanded.* = engine.commanded;
     var run_arena = std.heap.ArenaAllocator.init(gpa);
     defer run_arena.deinit();
     var c: Controller = .{ .r = &engine, .v = &view, .images = launch.images, .active = launch.prompt != null and control == null };

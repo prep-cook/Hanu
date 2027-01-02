@@ -331,6 +331,8 @@ wall_start_ms: i64,
 started_ms: i64,
 note_file: ?[]const u8 = null,
 limit_hit: ?m.LimitKind = null,
+/// A command was allowed to start since the frontend last cleared this.
+commanded: bool = false,
 /// A soft time limit stopped this turn's retries.
 retry_expired: bool = false,
 limit_state: std.EnumArray(m.LimitKind, Accounting.LimitState) = .initFill(.{}),

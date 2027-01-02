@@ -308,6 +308,7 @@ pub fn Turn(comptime Runtime: type) type {
                     return err;
                 };
                 authorized = true;
+                r.commanded = true;
                 job.authorized.set(r.io);
                 // Only a published move can return without joining. Keep a concrete
                 // receipt even when a foreground observer fails.

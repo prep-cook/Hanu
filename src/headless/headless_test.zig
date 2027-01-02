@@ -472,7 +472,7 @@ test "plain stdout is only the final answer and remains empty on failure" {
         try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &err.writer, .version = "test", .prompt = "go" }, &.{
             TestPeer.served("local", note ++ "," ++ call),
             if (fail) .{ .body = "bad request", .status = .bad_request } else TestPeer.complete(final),
-        }, if (fail) 1 else 0);
+        }, if (fail) 5 else 0);
         try t.expectEqualStrings(if (fail) "" else "final\n", out.written());
         try t.expectEqual(if (fail) @as(usize, 2) else 1, std.mem.count(u8, err.written(), "model=local"));
         try t.expect(std.mem.find(u8, err.written(), if (fail) "[result] status=error model=local" else "[result] status=done requested=local served=?") != null);
@@ -1094,7 +1094,7 @@ test "retry charges, hard send boundaries, soft publication and final crossings"
         .{ .replies = &.{end}, .limits = .{ .hard = true, .max_cost_microusd = 1 }, .code = 0, .cost = 5, .reason = "done" },
         .{ .replies = &.{ call, end }, .limits = .{ .max_cost_microusd = 5, .max_turns = 1 }, .code = 0, .cost = 10, .reason = "cost_limit" },
         // A soft limit keeps its reason, but does not excuse an empty answer.
-        .{ .replies = &.{ call, TestPeer.complete("") }, .limits = .{ .max_cost_microusd = 5, .max_turns = 1 }, .code = 1, .cost = 10, .reason = "cost_limit" },
+        .{ .replies = &.{ call, TestPeer.complete("") }, .limits = .{ .max_cost_microusd = 5, .max_turns = 1 }, .code = 5, .cost = 10, .reason = "cost_limit" },
     }) |case| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -1253,10 +1253,10 @@ test "a soft time limit ends retries, not an attempt in progress" {
         .{ .name = "retry disabled", .steps = &.{busy}, .timeout_ms = 0, .retry = false, .requests = 1, .reason = "error", .detail = "http 429: rate limited" },
         .{ .name = "attempts exhausted", .steps = &.{busy}, .timeout_ms = 0, .attempts = 1, .requests = 1, .reason = "error", .detail = "http 429: rate limited" },
         .{ .name = "limit passed before the first failure", .steps = &.{ busy, busy }, .timeout_ms = 0, .requests = 1, .detail = "http 429: rate limited" },
-        .{ .name = "limit passed before a later request fails", .steps = &.{ work, busy, busy }, .requests = 2, .detail = "http 429: rate limited" },
+        .{ .name = "limit passed before a later request fails", .steps = &.{ work, busy, busy }, .requests = 2, .code = 5, .detail = "http 429: rate limited" },
         .{ .name = "no response", .steps = &.{.{ .wait_ms = 30_000 }}, .idle_ms = 700, .requests = 1, .detail = "response headers timed out" },
         .{ .name = "dropped after output", .steps = &.{ .{ .first = text, .pause_ms = 600 }, busy }, .requests = 1, .detail = "drop" },
-        .{ .name = "dropped after a tool call", .steps = &.{ work, .{ .first = text }, busy }, .requests = 2, .detail = "drop" },
+        .{ .name = "dropped after a tool call", .steps = &.{ work, .{ .first = text }, busy }, .requests = 2, .code = 5, .detail = "drop" },
         .{ .name = "slow headers", .steps = &.{.{ .wait_ms = 600, .rest = end }}, .requests = 1, .code = 0, .reason = "done" },
         .{ .name = "streaming", .steps = &.{.{ .first = text, .pause_ms = 600, .rest = end }}, .requests = 1, .code = 0, .reason = "done" },
         .{ .name = "request starts after the limit", .steps = &.{ work, .{ .rest = end } }, .requests = 2, .code = 0 },
@@ -1301,7 +1301,7 @@ test "a soft time limit ends retries, not an attempt in progress" {
         try t.expectEqual(1, std.mem.count(u8, out.written(), "\"limit\":{"));
         const failed = std.mem.eql(u8, case.reason, "error");
         if (!failed) try expectHandoff(a, out.written(), case.reason, 1);
-        if (case.code != 1) continue;
+        if (case.code != 1 and case.code != 5) continue;
         const Result = struct { result: struct { status: []const u8, stop_reason: []const u8, @"error": []const u8, error_detail: ?[]const u8, limits_crossed: []const m.LimitKind } };
         const row = out.written()[std.mem.find(u8, out.written(), "{\"result\":").?..];
         const result = (try std.json.parseFromSliceLeaky(Result, a, std.mem.sliceTo(row, '\n'), .{ .ignore_unknown_fields = true })).result;
@@ -1358,7 +1358,8 @@ test "final answer after tool rounds: retry, opt-out and exhaustion" {
         defer ctl.deinit();
         var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, case.replies });
         defer peer.cancel(t.io) catch {};
-        try t.expectEqual(@as(u8, @intFromBool(case.reason != .done)), try ctl.driveJson("go"));
+        const code: u8 = if (case.reason == .done) 0 else if (case.started == 0) 1 else 5;
+        try t.expectEqual(code, try ctl.driveJson("go"));
         try peer.await(t.io);
         try t.expectEqual(case.started, std.mem.count(u8, out.written(), "\"tool_started\":"));
         try t.expectEqual(@intFromBool(!case.opt_out), std.mem.count(u8, out.written(), "\"retrying\":"));
@@ -1382,7 +1383,7 @@ test "a last response without text to print fails the turn" {
         .{ .name = "blank", .replies = &.{TestPeer.complete(message ++ " \\n\"}]}")} },
         .{ .name = "controls only", .replies = &.{TestPeer.complete(message ++ "\\u001b\"}]}")} },
         .{ .name = "reasoning only", .replies = &.{TestPeer.complete("{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thinking\"}]}")} },
-        .{ .name = "text beside a call, then nothing", .replies = &.{ TestPeer.complete(message ++ "working\"}]}," ++ call), TestPeer.complete("") } },
+        .{ .name = "text beside a call, then nothing", .replies = &.{ TestPeer.complete(message ++ "working\"}]}," ++ call), TestPeer.complete("") }, .code = 5 },
         .{ .name = "a call, then text", .replies = &.{ TestPeer.complete(call), TestPeer.answered }, .code = 0 },
     }) |case| for ([_]bool{ false, true }) |json| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
@@ -1516,6 +1517,88 @@ test "a plain retry prints one line and drops it when stderr is full" {
     try t.expectEqual(0, w.end);
 }
 
+test "a failure after a command exits 5, only in that turn and also when the output is gone" {
+    const t = std.testing;
+    const call = TestPeer.complete(
+        \\{"type":"function_call","name":"bash","call_id":"one","arguments":"{\"command\":\"true\"}"}
+    );
+    const refused: TestPeer.Reply = .{ .body = "bad request", .status = .bad_request };
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var out: Io.Writer.Allocating = .init(a);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var rig = try ControllerFixture.init(a, tmp.dir, view.observer());
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true };
+        defer ctl.deinit();
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &.{ call, refused, refused } });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(5, try ctl.turn("go"));
+        try t.expectEqual(1, try ctl.turn("again"));
+        try peer.await(t.io);
+    }
+    {
+        // The command is announced, but its intent cannot be stored, so it never starts.
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const Block = struct {
+            var dir: Io.Dir = undefined;
+
+            fn emit(ptr: *anyopaque, report: rt.Report) !void {
+                try HeadlessHost.emit(ptr, report);
+                if (report != .tool_started) return;
+                try dir.deleteFile(t.io, "meta.json");
+                try dir.createDir(t.io, "meta.json", .default_dir);
+            }
+        };
+        Block.dir = tmp.dir;
+        var out: Io.Writer.Allocating = .init(a);
+        var view: HeadlessHost = .{ .a = a, .io = t.io, .out = &out.writer, .err = &out.writer, .tty = null, .host = "local", .json = true };
+        var observer = view.observer();
+        observer.receive = Block.emit;
+        var rig = try ControllerFixture.init(a, tmp.dir, observer);
+        defer rig.deinit();
+        var ctl: Controller = .{ .r = &rig.r, .v = &view, .active = true };
+        defer ctl.deinit();
+        // The fixture's shell starts in "/".
+        const arguments = try std.json.Stringify.valueAlloc(a, .{ .command = try a.print("touch {s}/ran", .{try tmp.dir.realPathFileAlloc(t.io, ".", a)}) }, .{});
+        const item = try std.json.Stringify.valueAlloc(a, .{ .type = "function_call", .name = "bash", .call_id = "one", .arguments = arguments }, .{});
+        const touch: TestPeer.Reply = .{ .body = try a.print("data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{s}],\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}}}\n\n", .{item}) };
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &rig.listener, &.{touch} });
+        defer peer.cancel(t.io) catch {};
+        try t.expectEqual(1, try ctl.turn("go"));
+        try t.expectEqual(1, std.mem.count(u8, out.written(), "\"tool_started\":"));
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "ran", .{}));
+        try peer.await(t.io);
+    }
+    const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+    defer stdin.close(t.io);
+    for ([_][]const TestPeer.Reply{ &.{ call, TestPeer.answered }, &.{TestPeer.answered} }) |replies| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PATH", t.environ.getPosix("PATH").?);
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(t.io, .{});
+        defer listener.deinit(t.io);
+        var peer = try t.io.concurrent(TestPeer.reply, .{ &listener, replies });
+        defer peer.cancel(t.io) catch {};
+        var closed: Io.Writer = .fixed(&.{});
+        var err: Io.Writer.Allocating = .init(a);
+        const code = run(t.allocator, t.io, tmp.dir, &env, try tmp.dir.realPathFileAlloc(t.io, ".", a), .{
+            .model = "fixture",
+            .session_id = "gone",
+            .link = .{ .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}), .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
+        }, .{ .version = "test", .in = stdin, .out = &closed, .err = &err.writer, .prompt = "go" });
+        if (replies.len == 2) try t.expectEqual(5, try code) else try t.expectError(error.WriteFailed, code);
+        try peer.await(t.io);
+    }
+}
+
 test "headless result ends a successful turn" {
     try expectResult(&.{TestPeer.answered}, null, "done", 3, 2);
 }
@@ -1557,7 +1640,7 @@ fn expectResult(replies: []const TestPeer.Reply, failure: ?anyerror, status: []c
         .session_id = "turn-session",
         .link = .{ .url = url, .key = "fixture", .mode = .sse, .policy = .{ .max_attempts = 1 } },
     }, false, "go", &out.writer);
-    try t.expectEqual(@as(u8, if (failure != null) 1 else 0), outcome);
+    try t.expectEqual(@as(u8, if (failure == null) 0 else if (replies.len == 1) 1 else 5), outcome);
     try expectResultRows(a, out.written(), replies.len, "turn-session", status, input_tokens, output_tokens);
     if (failure == null) {
         var files = handoff.iterate();
