@@ -417,21 +417,58 @@ test "selection cache: unset windows follow the cache, an unlisted launch model 
     defer f.deinit();
     try f.write(user, "{\"model\":\"A\",\"base_url\":\"https://gateway.test/v1\"}");
     try f.write(catalog, "{\"version\":1,\"models\":{\"B\":{\"price\":{\"input\":1,\"output\":2}},\"C\":{\"context_window\":0}}}");
-    _ = try f.tmp.dir.createDirPathStatus(t.io, ".cache/hanu", .fromMode(0o700));
     for ([_]u64{ 1000, 3000 }) |n| {
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash("https://gateway.test/v1", &digest, .{});
-        const file = try f.tmp.dir.createFile(t.io, ".cache/hanu/models-cache.json", .{ .permissions = .fromMode(0o600) });
-        defer file.close(t.io);
-        try file.writeStreamingAll(t.io, try f.a().print(
-            \\{{"version":1,"gateway":{{"base_key":"{s}","list":{{"fetched_at":1,"rows":[{{"id":"A","max_input_tokens":{d}}},{{"id":"B","max_input_tokens":{d}}},{{"id":"C","max_input_tokens":9}}]}}}}}}
-        , .{ &std.fmt.bytesToHex(digest, .lower), n, n + 1 }));
+        try observe(&f, "https://gateway.test/v1", try f.a().print(
+            \\{{"id":"A","max_input_tokens":{d}}},{{"id":"B","max_input_tokens":{d}}},{{"id":"C","max_input_tokens":9}}
+        , .{ n, n + 1 }));
         if (n == 1000) try f.start();
         const rows = (try f.load()).rows;
         for (rows, [_]Text{ "A", "B", "C" }, [_]u64{ 1000, n + 1, 0 }) |r, id, want| {
             try t.expectEqualStrings(id, r.model);
             try t.expectEqual(want, r.context_window);
             try t.expectEqual(want, (try f.choose(id, .medium, false)).install.?.context_window);
+        }
+    }
+}
+
+/// The models cache as `hanu model list` leaves it for `base`; `rows` is its JSON.
+fn observe(f: *Fixture, base: Text, rows: Text) !void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try f.a().print("{f}", .{try std.Uri.parse(base)}), &digest, .{});
+    _ = try f.tmp.dir.createDirPathStatus(t.io, ".cache/hanu", .fromMode(0o700));
+    const file = try f.tmp.dir.createFile(t.io, ".cache/hanu/models-cache.json", .{ .permissions = .fromMode(0o600) });
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, try f.a().print(
+        \\{{"version":1,"gateway":{{"base_key":"{s}","list":{{"fetched_at":1,"rows":[{s}]}}}}}}
+    , .{ &std.fmt.bytesToHex(digest, .lower), rows }));
+}
+
+test "selection cache: a model of another API shows the window its launch would use, another provider's does not" {
+    const ids = [_]Text{ "A", "B", "C", "D", "E", "other/B" };
+    const plain = "https://gateway.test";
+    // Without /v1 in the setting, Messages has its own base, and the cache belongs to one of the two.
+    for ([_]Text{ plain ++ "/v1", plain, plain }, [_]Text{ plain ++ "/v1", plain, plain ++ "/v1" }, [_]u64{ 1, 1, 0 }, [_]u64{ 1, 0, 1 }) |base, asked, others, messages| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.write(user, try f.a().print(
+            \\{{"model":"A","base_url":"{s}","providers":{{"other":{{"base_url":"{s}","api_key_env":"OTHER_KEY"}}}}}}
+        , .{ base, base }));
+        try f.write(catalog,
+            \\{"version":1,"models":{"B":{"api":"messages"},"C":{"api":"chat_completions","profile":"glm"},"D":{"api":"messages","context_window":0},"E":{"api":"messages","context_window":70},"other/B":{"api":"messages"}}}
+        );
+        try observe(&f, asked,
+            \\{"id":"A","max_input_tokens":1000},{"id":"B","max_input_tokens":2000},{"id":"C","max_input_tokens":3000},{"id":"D","max_input_tokens":4000},{"id":"E","max_input_tokens":5000}
+        );
+        try f.start();
+        const rows = (try f.load()).rows;
+        for (rows, ids, [_]u64{ 1000 * others, 2000 * messages, 3000 * others, 0, 70, 0 }) |r, id, want| {
+            try t.expectEqualStrings(id, r.model);
+            try t.expectEqual(want, r.context_window);
+        }
+        for (rows[0..5]) |r| {
+            const next = try config.resolve(f.a(), t.io, f.tmp.dir, &f.env, &.{ "--model", r.model }, .run);
+            try t.expectEqual(next.settings.context_window, r.context_window);
         }
     }
 }

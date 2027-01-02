@@ -8,6 +8,7 @@ const Text = []const u8;
 const Selection = @This();
 const rt = @import("hanu_runtime");
 const launch_model = @import("launch_model.zig");
+const transport = @import("hanu_provider").transport;
 const Effort = config.models.Effort;
 const Entry = config.models.Entry;
 const Model = tui.ModelChoice;
@@ -24,7 +25,8 @@ pub fn service(self: *const Selection) Model.Service {
 const Snapshot = struct {
     inputs: config.Inputs,
     compatible: bool,
-    seen: config.catalog.Gateway = .{ .base_key = "" },
+    /// The cache for the running provider: Messages adds /v1 to a URL without it, so its base can differ.
+    seen: [2]config.catalog.Gateway = @splat(.{ .base_key = "" }),
 };
 
 fn sameHeaders(lhs: []const std.http.Header, rhs: []const std.http.Header) bool {
@@ -48,7 +50,12 @@ fn read(self: *const Selection, a: A, hint: config.files.Hint) !Snapshot {
     const compatible = eql(u8, urls.base, self.launch.urls.base) and eql(u8, disk.api_key_env, fixed.api_key_env) and
         disk.store == fixed.store and disk.transport == fixed.transport and
         sameHeaders(disk.extra_headers, fixed.extra_headers);
-    return .{ .inputs = inputs, .compatible = compatible, .seen = try config.catalog.cached(a, ctx.io, self.launch.cache_dir, urls.base) };
+    var snap: Snapshot = .{ .inputs = inputs, .compatible = compatible };
+    for (&snap.seen, [_]transport.Api{ .responses, .messages }) |*seen, api| {
+        const own = transport.endpoints(a, disk.base_url, api) catch continue;
+        seen.* = try config.catalog.cached(a, ctx.io, self.launch.cache_dir, own.base);
+    }
+    return snap;
 }
 
 /// What a fresh launch with `--model id` and the same flags, environment and files would use.
@@ -62,7 +69,8 @@ fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
     const trusted = (config.models.capabilities(snap.inputs.trusted.user.?, id, prefix) orelse Entry{}).trustedApi();
     const authorized = !self.saved_key or eql(u8, id, launched.model) or (trusted != null and std.meta.eql(trusted.?, api));
     // A process keeps one connection.
-    const restarts = !snap.compatible or !authorized or !eql(u8, gateway, launched.providerName() orelse "") or !std.meta.eql(api, self.launch.api);
+    const same_provider = eql(u8, gateway, launched.providerName() orelse "");
+    const restarts = !snap.compatible or !authorized or !same_provider or !std.meta.eql(api, self.launch.api);
     var s: schema.Settings = .{ .model = id, .providers = snap.inputs.settings.providers };
     var invalid = false;
     var layers = snap.inputs.layers;
@@ -77,8 +85,8 @@ fn row(self: *const Selection, snap: *const Snapshot, id: Text) Model.Row {
             invalid = true;
             break :blk null;
         };
-        if (!restarts and s.sources[comptime schema.keyIndex("context_window")] == .default)
-            s.context_window = config.catalog.window(self.settings.source.io, snap.seen, s.wireModel()) orelse 0;
+        if (same_provider and s.sources[comptime schema.keyIndex("context_window")] == .default)
+            s.context_window = config.catalog.window(self.settings.source.io, snap.seen[@intFromBool(api == .messages)], s.wireModel()) orelse 0;
         break :fresh bound;
     };
     const effort = if (entry.selectEffort(level, false)) |name|
