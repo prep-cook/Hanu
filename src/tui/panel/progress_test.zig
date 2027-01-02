@@ -135,8 +135,7 @@ test "Progress separates main from stable priority groups and folds only success
     }) |c| try t.expectEqual(c[2], w.readCell(c[0], c[1]).?.style.fg);
     for ([_]usize{ 2, 11, 21 }) |y| try t.expectEqual(98, theme.width(rows[y]));
     try t.expect(mem.endsWith(u8, rows[11], "  9s"));
-    try t.expectEqualStrings("  Output  main", rows[14]);
-    try t.expectEqualStrings("● running", rows[15]);
+    for (rows[12..21]) |r| try t.expectEqualStrings("", r);
     try t.expect(mem.find(u8, rows[21], "d show done") == null);
     try t.expect(mem.startsWith(u8, rows[21], "  Enter todos · o follow") and mem.endsWith(u8, rows[21], " Esc/q close"));
     _ = try press(&p, &ui, &.{'d'});
@@ -314,6 +313,47 @@ test "progress scrolls an expanded plan longer than the window to its last item"
     _ = try paintAt(&p, a, w, &ui, 110_000);
     _ = try press(&p, &ui, &.{ v.Key.page_down, v.Key.page_down, v.Key.page_down });
     try t.expect(hasText(try paintAt(&p, a, w, &ui, 110_000), "step 20"));
+}
+
+test "Progress opens at the current step with what follows it, and a scroll stays put" {
+    const t = std.testing;
+    var ar: std.heap.ArenaAllocator = .init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ui = try testView(a);
+    const Size = struct { cols: u16, rows: u16 };
+    for ([_]struct { steps: usize, current: usize }{ .{ .steps = 14, .current = 12 }, .{ .steps = 30, .current = 12 }, .{ .steps = 30, .current = 29 } }) |plan| {
+        var text: std.ArrayList(u8) = .empty;
+        for (1..plan.steps + 1) |i| try text.print(a, "- [{s}] step {d}.\n", .{ if (i < plan.current) "x" else if (i == plan.current) ">" else " ", i });
+        try ui.todo.update(a, text.items, 60_000);
+        for ([_]Size{ .{ .cols = 50, .rows = 4 }, .{ .cols = 50, .rows = 20 }, .{ .cols = 80, .rows = 24 }, .{ .cols = 120, .rows = 40 } }) |size| {
+            var p: Progress = .{};
+            const w = try testWindow(a, size.cols, size.rows);
+            const rows = try paintAt(&p, a, w, &ui, 110_000);
+            try t.expect(hasText(rows, try a.print("▸ step {d}.", .{plan.current})) and !hasText(rows, "Output"));
+            // Five tasks and their heading follow the plan.
+            const after = plan.steps - plan.current + 6;
+            try t.expectEqual(after < size.rows - 4, hasText(rows, "bg-3-1-2"));
+            // The list never ends above the footer while steps are hidden above.
+            if (p.list.top != 0) try t.expect(rows[size.rows - 2].len != 0);
+            p.scroll(-100);
+            for (0..2) |_| {
+                try t.expect(mem.find(u8, (try paintAt(&p, a, w, &ui, 111_000))[2], "main") != null);
+                _ = try press(&p, &ui, &.{'d'});
+            }
+        }
+    }
+    const w = try testWindow(a, 80, 24);
+    var p: Progress = .{};
+    _ = try paintAt(&p, a, w, &ui, 110_000);
+    _ = try press(&p, &ui, &.{'2'});
+    try t.expect(hasText(try paintAt(&p, a, w, &ui, 110_000), "Output  bg-4-1-3"));
+    for ([_][]const u8{ "- [x] one\n- [x] two\n", "" }) |plan| {
+        try ui.todo.update(a, plan, 120_000);
+        p = .{};
+        const rows = try paintAt(&p, a, w, &ui, 120_000);
+        try t.expect(mem.find(u8, rows[2], "main") != null and hasText(rows, "bg-3-1-2") and !hasText(rows, "Output"));
+    }
 }
 
 test "progress follow: o follows the selected line, [ ] move between lines, shift keeps ID, esc goes back" {

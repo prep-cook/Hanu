@@ -260,7 +260,6 @@ pub fn key(p: *Progress, ui: *View, k: v.Key) !Action {
     }
     if (k.matches('d', .{})) {
         p.show_done = !p.show_done;
-        p.list.reveal = true;
     } else if (k.matches('o', .{})) {
         p.follow = true;
     } else if (k.matches('x', .{})) {
@@ -426,7 +425,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     const words = &i18n.of(ui.lang).viewer;
     if (win.height > 1) kit.panelHeader(pal, win, 0, words.progress_title, &.{try report.dollars(a, ui.budget.usage.cost_microusd, ui.budget.usage.cost_estimated)});
     const rows = layoutRows(pal, win);
-    const preview: u16 = if (win.height >= 14) @min(8, win.height / 3) else 0;
+    const preview: u16 = if (selected.task != null and win.height >= 14) @min(8, win.height / 3) else 0;
     p.list.page = @max(1, rows.footer - rows.top - preview);
     const body = kit.panel(win);
     const c = Cols.of(body.width, all.list);
@@ -443,6 +442,12 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
         if (i == p.selected) last = total;
         if (i == 0 and section) total += 1;
     }
+    // Main reveals its current step, the row before it and as much after it as fits.
+    if (p.selected == 0) if (ui.todo.focus()) |at| for (plan, 0..) |part, before| if (part.item == at) {
+        first = if (p.list.page == 1) before + 1 else before;
+        last = total;
+        break;
+    };
     p.list.fit(total, first, last);
     p.at_end = p.list.top + p.list.page >= total;
     const toggle = if (p.show_done) words.hide_done else words.show_done;
@@ -485,9 +490,9 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     }
     if (preview != 0) {
         const y = rows.footer - preview;
-        kit.headerFacts(pal, win, y, words.output, selected.name(), if (selected.task == null) "" else selected.word, &.{});
+        kit.headerFacts(pal, win, y, words.output, selected.name(), selected.word, &.{});
         const out = body.child(.{ .y_off = y + 1, .height = preview - 1 });
-        if (selected.task) |id| try taskTail(pal, a, out, ui, selected, id) else try mainOutput(a, out, ui, selected);
+        try taskTail(pal, a, out, ui, selected, selected.task.?);
     }
     if (rows.footer == win.height) return;
     if (p.confirm) |id| {
@@ -517,8 +522,8 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
     f.jump(words.jump, digits);
 }
 
-/// Read immutable snippets only. In a pane the chat owns the shared layout,
-/// including while following main, so it must never be reflowed here.
+/// Main followed in a pane. Read immutable snippets only: the chat owns the
+/// shared layout, so it must never be reflowed here.
 fn mainOutput(a: A, w: v.Window, ui: *const View, line: Line) !void {
     if (w.height == 0) return;
     const pal = ui.palette();
