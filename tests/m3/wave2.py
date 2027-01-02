@@ -31,7 +31,7 @@ def settle(term):
 def wait_ready(term, ids):
     # The foreground Guard holds these slots until the peer is released. Only
     # the owner can attest to ready (after reap, archive sync and notification).
-    patterns = [re.compile(rf'\b{re.escape(task)}  +ready\b') for task in ids]
+    patterns = [re.compile(rf'\b{re.escape(task)}  +finished\b') for task in ids]
 
     def ready():
         # Each listing is a notice, committed (printed whole) once.

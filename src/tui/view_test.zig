@@ -1969,7 +1969,7 @@ test "dock ranks before clipping, keeps live slots stable, and never guesses unk
     view.began = 9000;
     try d.paint(&view, a, w, 10_000);
     const head = try rowText(a, w, d.top);
-    try t.expect(mem.startsWith(u8, head, "  Background  1 unknown") and mem.find(u8, head, "2 ready · +2 more") != null);
+    try t.expect(mem.startsWith(u8, head, "  Background  1 unknown") and mem.find(u8, head, "2 finished · +2 more") != null);
     for ([_]usize{ 4, 2, 3, 1 }, [_]v.Color{ pal.@"error", pal.warning, pal.focus, pal.subtle }, 2..) |i, color, row| {
         const y: u16 = @intCast(row);
         try t.expect(mem.find(u8, try rowText(a, w, y), try list[i].id.text(a)) != null);
@@ -3834,14 +3834,15 @@ test "dock headings fit whole groups, offer Advisor /bg without per-task command
     for (std.enums.values(m.Language)) |lang| {
         view.lang = lang;
         const words = @import("i18n.zig").of(lang);
-        for ([_]u16{ 60, 80, 140 }) |width| {
+        for ([_]u16{ 60, 80, 140, 150 }) |width| {
             const w = try testWindow(a, width, 18);
             try chrome.render(&view, a, w, &.{});
             const d = Dock.layout(14, &view, width, 2);
             const head = try rowText(a, w, d.top + (if (d.split) 0 else d.plan));
             try t.expect(mem.find(u8, head, "…") == null and mem.find(u8, head, "Ctrl+T") != null);
             try t.expect(mem.find(u8, head, words.viewer.running) != null and mem.find(u8, head, try @import("turn_status.zig").counted(a, words.chat.more, if (d.split) 2 else 3)) != null);
-            if (width == 140) try t.expect(mem.find(u8, head, words.chat.ready) != null);
+            // "finished" is the last count to drop: in English it needs more than 140 columns.
+            if (width == 150 or (width == 140 and lang != .en)) try t.expect(mem.find(u8, head, words.chat.ready) != null);
         }
         const tiny = try testWindow(a, 32, 6);
         try chrome.render(&view, a, tiny, &.{});
@@ -4230,10 +4231,10 @@ test "/bg gives each task one row with its command, and a second one only for a 
     var vtable = t.io.vtable.*;
     vtable.now = Frozen.now;
     const io: std.Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
-    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][5][]const u8{
-        .{ "2 background tasks running", "running", "unknown", "exited 1", "exited 0" },
-        .{ "2 項背景工作執行中", "執行中", "未知", "結束代碼 1", "結束代碼 0" },
-        .{ "2 个后台任务运行中", "运行中", "未知", "退出码 1", "退出码 0" },
+    for ([_]m.Language{ .en, .@"zh-TW", .@"zh-CN" }, [_][6][]const u8{
+        .{ "2 background tasks running", "running", "unknown", "exited 1", "exited 0", "finished" },
+        .{ "2 項背景工作執行中", "執行中", "未知", "結束代碼 1", "結束代碼 0", "已結束" },
+        .{ "2 个后台任务运行中", "运行中", "未知", "退出码 1", "退出码 0", "已结束" },
     }) |lang, words| {
         var view: View = .{ .a = a, .io = io, .host = "local", .model = "m", .effort = "low", .lang = lang };
         const now = view.now();
@@ -4241,6 +4242,7 @@ test "/bg gives each task one row with its command, and a second one only for a 
             .{ .slot = 2, .id = try m.task.Id.parse("bg-2-1-1"), .state = .running, .timeout_s = 600, .start_ms = now - 72_500, .progress = .{ .saved_bytes = 7, .observed_bytes = 7 } },
             .{ .slot = 105, .id = try m.task.Id.parse("bg-123-1-2"), .state = .running, .timeout_s = 600, .start_ms = now - 8_500, .progress = .{ .saved_bytes = 4, .observed_bytes = 9, .cut = .archive_max, .cut_offset = 4, .log_incomplete = true } },
             .{ .slot = 106, .id = try m.task.Id.parse("bg-123-1-3"), .state = .unknown, .timeout_s = 600 },
+            .{ .slot = 107, .id = try m.task.Id.parse("bg-123-1-4"), .state = .ready, .timeout_s = 600 },
         };
         rows[0].preview("zig build test --summary all");
         rows[1].preview("make 檢查全部翻譯與文件");
@@ -4267,6 +4269,8 @@ test "/bg gives each task one row with its command, and a second one only for a 
         const fault = lines.next().?;
         try t.expect(mem.startsWith(u8, fault, "  ") and mem.find(u8, fault, "4/9 B") != null and mem.find(u8, fault, "archive_max") != null);
         try t.expectEqualStrings(words[2], mem.trim(u8, lines.next().?["bg-123-1-3".len..], " "));
+        // Its exit status is not settled yet, but it no longer runs.
+        try t.expectEqualStrings(words[5], mem.trim(u8, lines.next().?["bg-123-1-4".len..], " "));
         try t.expect(mem.find(u8, lines.next().?, "2") != null); // two tasks beyond the page
         const failed = lines.next().?;
         try t.expect(mem.find(u8, failed, words[3]) != null and mem.endsWith(u8, failed, "  echo failed; exit 1"));
