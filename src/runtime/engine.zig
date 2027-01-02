@@ -226,21 +226,10 @@ pub const BgAnswer = struct {
 
     /// Borrowed for one report. Keep display text out of the task ledger.
     pub const List = struct {
-        branch: []const u8 = "",
-        max_tasks: u32 = 0,
         total: usize = 0,
         running: usize = 0,
-        rows: []const Row = &.{},
+        rows: []const TaskView = &.{},
         recent: []const m.BackgroundResult = &.{},
-    };
-    pub const Row = struct {
-        slot: u32,
-        id: m.task.Id,
-        state: @FieldType(TaskView, "state"),
-        origin: m.NodeId = .root,
-        elapsed_ms: i64 = 0,
-        progress: ?m.task.Progress = null,
-        archive: ?[]const u8 = null,
     };
 };
 

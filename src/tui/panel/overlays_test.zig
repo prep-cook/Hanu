@@ -258,7 +258,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
     defer vx.deinit(a, tty.writer());
     try vx.resize(a, tty.writer(), .{ .rows = 10, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
     var ui: View = .{ .a = a, .io = t.io, .host = "local", .model = "m", .effort = "low" };
-    const labels = [_][]const u8{ "OK", "exit=7", "TIMEOUT", "CANCELLED", "NO EXIT", "RUN", "QUEUED" };
+    const labels = [_][]const u8{ "OK", "exit 7", "TIMEOUT", "CANCELLED", "NO EXIT", "RUN", "QUEUED" };
     for (labels, 0..) |id, i| {
         try projection.update(&ui, .{ .tool_call = .{ .call_id = id, .args = .{ .command = "  printf \x1b[31mtest\nsecret" } } });
         // Durations, sizes and line counts of different widths.
@@ -270,7 +270,7 @@ test "logs reuse the rewind selector, show live call states and navigate by page
             .timed_out = i == 2,
             .cancelled = i == 3,
             .bytes = if (i == 3) 512 else 2048,
-            .ms = if (i == 2) 1234 else 9,
+            .ms = if (i == 2) 75_000 else 9,
             .archive = if (i == 0) "out.log" else null,
         } });
     }
@@ -285,19 +285,20 @@ test "logs reuse the rewind selector, show live call states and navigate by page
         const y: u16 = @intCast(i + 2);
         var text: std.ArrayList(u8) = .empty;
         for (0..w.width) |x| try text.appendSlice(a, w.readCell(@intCast(x), y).?.char.grapheme);
-        const label = try a.print("#{d} {s} $printf test…", .{ i + 1, state });
+        const label = try a.print("#{d} {s} $ printf test…", .{ i + 1, state });
         try t.expect(std.mem.find(u8, text.items, label) != null);
         if (i == 1) try t.expectEqual(pal.warning, w.readCell(5, y).?.style.fg);
         if (i >= 2 and i <= 4) try t.expectEqual(pal.@"error", w.readCell(5, y).?.style.fg);
         // The facts end at the right margin, `[log]` after the columns.
-        if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "9ms  2.0 KiB   2L  [log]  "));
+        if (i == 0) try t.expect(std.mem.endsWith(u8, text.items, "0.0s  2.0 KiB   2L  [log]  "));
         try t.expectEqual(i == 6, v.Color.eql(w.readCell(2, y).?.style.bg, pal.selection_bg));
     }
+    try t.expectEqualStrings("結束代碼 7", try ui.callAt(1).badge(a, .@"zh-TW"));
     // Each fact column ends in one column on every row that has facts, the
-    // durations (9ms, 1234ms), sizes (2.0 KiB, 512 B) and counts (2L, 12L)
+    // durations (0.0s, 1m15s), sizes (2.0 KiB, 512 B) and counts (2L, 12L)
     // of different widths: before the 5-column notes field at the margin.
     for (2..7) |y| {
-        for ([_]u16{ 55, 56, 65, 70 }, [_][]const u8{ "m", "s", "B", "L" }) |x, c| try t.expectEqualStrings(c, w.readCell(x, @intCast(y)).?.char.grapheme);
+        for ([_]u16{ 56, 65, 70 }, [_][]const u8{ "s", "B", "L" }) |x, c| try t.expectEqualStrings(c, w.readCell(x, @intCast(y)).?.char.grapheme);
     }
     try t.expectEqualStrings(kit.glyph.select, w.readCell(0, 8).?.char.grapheme);
     o.logs.picker.list.page = 3;

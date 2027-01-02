@@ -3,7 +3,7 @@ handed back on signals, Ctrl+Z and a failed relaunch."""
 import base64, fcntl, json, os, pathlib, pty, re, select, shutil, signal, socket, struct, subprocess, sys, termios, threading, time
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
-from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait, write_png
+from fixture import Lab, Terminal, answer, complete, exe, exit_line, locate, outputs, project, setup, tool, users, wait, write_png
 
 
 def main():
@@ -542,17 +542,17 @@ def check_hierarchy():
         send(b'\x10', b'Bash calls')
         send(b'\x1b[A\x1b[A')
         logs, _ = full()
-        assert '62/64' in logs[0] and any('#62 OK $g(){ git --no-optional-locks' in row for row in logs)
+        assert '62/64' in logs[0] and any('#62 OK $ g(){ git --no-optional-locks' in row for row in logs)
         send(b'f')
         issues = full()[0]
-        assert '1/1' in issues[0] and '#41 exit=1' in issues[2] and 'retained' in issues[-1]
+        assert '1/1' in issues[0] and '#41 exit 1' in issues[2] and 'retained' in issues[-1]
         send(b'/missing41')
         assert '1/1' in full()[0][0]
         send(b'\rc')
         copied(b'y', commands[41])
         send(b'\x1b', '❯'.encode())  # wait for the picker, not a pending diff or the Esc deadline
         restored = full()[0]
-        assert '1/1' in restored[0] and '#41 exit=1' in restored[2] and 'f all' in restored[-1] and '/missing41' in restored[-1]
+        assert '1/1' in restored[0] and '#41 exit 1' in restored[2] and 'f all' in restored[-1] and '/missing41' in restored[-1]
         send(b'f/\x1b[200~cbfqynN/\x1b[201~')
         empty = full()[0]
         assert '0/0' in empty[0] and 'cbfqynN/' in empty[-1] and not any(' $' in row for row in empty)
@@ -642,7 +642,7 @@ def check_hierarchy():
             assert 'theme: sky' in custom[composer(custom)-2], custom
             send(b'\x10f')
             errors = full()[0]
-            assert '/2' in errors[0] and '#41 exit=1' in errors[2] and '#71 NO EXIT' in errors[3]
+            assert '/2' in errors[0] and '#41 exit 1' in errors[2] and '#71 NO EXIT' in errors[3]
             close()
         finally:
             (project/'finish-queue').touch()
@@ -920,11 +920,13 @@ def check_tmux(fullscreen=False):
                 see('Message Hanu')
                 if fullscreen: see(marker)
                 else: assert tag in mux('capture-pane', '-p', '-S', '-')
-            keys('C-c', 'C-c'); see('Hanu session ' + sid)
+            keys('C-c', 'C-c')
+            # The shell line above it ends in the same words.
+            wait(lambda: 'hanu --resume ' + sid in screen().splitlines(), 'exit line')
             if fullscreen:
                 history = mux('capture-pane', '-p', '-S', '-')
                 assert marker not in history and 'REPLAY-END' not in history and tag in history
-                assert history.count('Hanu session ' + sid) == 1
+                assert history.splitlines().count('hanu --resume ' + sid) == 1
                 mux('copy-mode'); keys('-X', 'search-backward', 'PRIMARY-SENTINEL')
                 assert 'PRIMARY-SENTINEL' in mux('display-message', '-p', '#{copy_cursor_line}')
         finally:
@@ -996,8 +998,8 @@ def check_signals():
                     assert code == 0 and cooked(term.fd), (code, after[-400:])
                     assert BP_RESET in after and after.index(BP_RESET) < after.index(CLEAR), after[-400:]
                     # After a hangup nothing that could block follows the handback.
-                    assert (b'Hanu session ' in after) == (sig == signal.SIGTERM), after[-400:]
-                    if sig == signal.SIGTERM: assert after.index(CLEAR) < after.index(b'Hanu session '), after[-400:]
+                    assert bool(exit_line(after)) == (sig == signal.SIGTERM), after[-400:]
+                    if sig == signal.SIGTERM: assert after.index(CLEAR) < exit_line(after).start(), after[-400:]
                     assert term.screen.primary is None, 'left on the alternate screen'
                     if state == 'viewer': assert b'\x1b[?1002;1003;1004;1006;1016l' in after and b'\x1b[?1049l' in after
                     if state == 'busy':
@@ -1137,7 +1139,7 @@ def check_suspend():
             term.until(at, [b'status='])
             term.until(term.raw.index(b'status=', at), [term.prompt])
             after = bytes(term.raw[at:])
-            assert b'status=0' in after and b'Hanu session ' not in after, after[-600:]
+            assert b'status=0' in after and not exit_line(after), after[-600:]
             assert not any(seq in after for seq in (b'\x1b[?2026h', b'\x1b[6n', CLEAR)), after[-600:]
             os.write(term.fd, b'exit\r')
             assert reaped(term.pid) == 0
@@ -1209,7 +1211,7 @@ def check_exec():
             while not term.closed: term.pump(.05)
             after = bytes(term.raw[at:])
             assert code == 1 and cooked(term.fd), (code, after[-600:])
-            assert after.index(CLEAR) < after.index(b'Hanu session ') < after.index(hint), after[-600:]
+            assert after.index(CLEAR) < exit_line(after).start() < after.index(hint), after[-600:]
             assert after.count(b'FileNotFound') == 1, 'reported more than once: ' + repr(after[-600:])
             assert term.screen.primary is None
             print('exec failure:\n' + '\n'.join(line for line in term.screen.lines() if line.strip()), flush=True)

@@ -2,7 +2,7 @@
 import base64, hashlib, json, os, pathlib, shlex, subprocess, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, exe, locate, outputs, project, setup, tool, users, wait
-from wave2 import notices, wait_ready
+from wave2 import notices, running, wait_ready
 
 
 def meta(sd):
@@ -66,7 +66,7 @@ def resume(lab, sd, used):
     headless_refusals(lab, sd)
     count = len(lab.wires)
     with Terminal(lab.name + '-resume', ['--resume', sd.name]) as term:
-        local(term, '/bg ls', b'bg 0 tasks')
+        running(term, 0)
         quiet(term)
         assert len(lab.wires) == count
         assert meta(sd)['auto_used'] == used
@@ -124,7 +124,7 @@ def hard_cap():
             until(term, lambda: meta(sd)['turn_count'] == 6 and meta(sd)['status'] == 'done', 'four automatic requests')
             assert len(meta(sd)['pending_bg']) == 3 and meta(sd)['auto_used'] == 4
             local(term, '/theme', b'theme:')
-            local(term, '/bg ls', b'bg 3 tasks')
+            running(term, 3)
             assert len(lab.wires) == 6 and meta(sd)['auto_used'] == 4
             for n in [5, 6, 7]:
                 at = len(term.raw)
@@ -132,11 +132,11 @@ def hard_cap():
                 until(term, lambda: len(meta(sd)['pending_bg']) == 7 - n, f'settled {n}')
                 if n == 5:
                     term.until(at, [term.osc('done')])
-                    local(term, '/bg ls', b'bg 2 tasks')
+                    running(term, 2)
                 if n == 6:
                     paused(term, at, 'Auto paused 6/6 · send a message', blocked=False)
                 assert meta(sd)['auto_used'] == min(n, 6)
-            local(term, '/bg ls', b'bg 0 tasks')
+            running(term, 0)
             quiet(term)
             assert len(lab.wires) == 8 and len({conn for conn, _ in lab.wires}) == 7
             for n, (_, body) in enumerate(lab.wires[2:], 1):

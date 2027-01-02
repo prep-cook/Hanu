@@ -72,7 +72,8 @@ pub fn appendInterrupted(out: *Text, a: A, calls: []const m.CallFact) !void {
 pub fn interrupted(a: A, event: m.Interruption) ![]const u8 {
     var out: Text = .empty;
     errdefer out.deinit(a);
-    try out.print(a, "Interrupted (/{t})", .{event.action});
+    try out.appendSlice(a, "Interrupted");
+    if (event.action != .cancel) try out.print(a, " (/{t})", .{event.action});
     try appendInterrupted(&out, a, event.calls);
     try out.print(a, "\n{s}", .{scope(event.action)});
     return out.toOwnedSlice(a);
