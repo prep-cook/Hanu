@@ -263,7 +263,9 @@ Insert a separator with the omitted byte count only when bytes are missing betwe
 
 ## 3.4 MCP over stdio (`hanu_mcp`)
 
-Only L3 `hanu mcp` commands use this module. `Command.list` and `Command.call` each start one server as the user in its own session, without a controlling terminal or a sandbox. Run the executable in `/` without a shell. A missing executable returns `SpawnFailed` on Linux and macOS. Pass only `PATH`, `HOME` and explicit bindings. Discard stderr and exchange one UTF-8 JSON-RPC 2.0 message per line. If the server ends without an answer before the handshake completes, report its exit code or signal.
+Only L3 `hanu mcp` commands use this module. `Command.list` and `Command.call` each start one server as the user in its own session, without a controlling terminal or a sandbox. Run the executable in `/` without a shell. A missing executable returns `SpawnFailed` on Linux and macOS. Pass only `PATH`, `HOME` and explicit bindings. Exchange one UTF-8 JSON-RPC 2.0 message per line. If the server ends without an answer before the handshake completes, report its exit code or signal.
+
+Drain stderr through a separate pipe without ever waiting for it, and keep only its end in memory. Show at most its last 5 lines below the error, and only if the handshake fails and Hanu's own stderr is a terminal. Replace the values of the server's `env` bindings with `[redacted]`, drop a first line that the bound cut and escape control characters. In every other case discard it, so a model that runs `hanu mcp` through Bash never sees it.
 
 - Send `server/discover` with `2026-07-28` metadata. On a non-modern RPC error, send `initialize` once on the same child. If still waiting after `3 s`, process buffered lines before sending `initialize` and leave discovery open. Answer `ping` at any time. The first valid result wins, even late discovery. Modern errors `-32020` through `-32022` stop negotiation.
 - Require the tools capability. For `2025-03-26`, `2025-06-18` or `2025-11-25`, send `notifications/initialized` before using tools.

@@ -134,6 +134,7 @@ pub const Client = struct {
 
     pub fn connect(cmd: *mcp.Command, arena: A, opts: mcp.Options, duration_ms: i64) !Client {
         cmd.diagnostic = .{};
+        cmd.stderr_len = 0;
         var client: Client = .{
             .arena = arena,
             .info = .{ .version = opts.version },
@@ -143,6 +144,7 @@ pub const Client = struct {
             const term = client.conn.close();
             // After any other failure the server may end only because Hanu closed stdin.
             if (err == error.EndOfStream or err == error.BrokenPipe) cmd.diagnostic.term = term;
+            cmd.diagnostic.stderr = cmd.stderr[0..cmd.stderr_len];
             return err;
         };
         return client;

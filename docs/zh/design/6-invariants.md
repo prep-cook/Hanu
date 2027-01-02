@@ -55,6 +55,7 @@
 | L3 `mcp` | 格式化 stdout | `4 MiB` | 先缓冲再打印。拒绝溢出，不输出残缺 JSON。SIGINT 和 SIGTERM 触发清理。 |
 | L3 config | `mcp_servers` | 每个配置文件 `64 KiB`，`16` 个服务 | 要求名称唯一并匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`。在联系服务前拒绝无效定义。 |
 | L1 `mcp` | 参数 / 单行 / 命令 stdout / 嵌套 / 列表 | `64 KiB` / `1 MiB` / `4 MiB` / `128` 层 / `32` 页和 `256` 个工具 | 拒绝溢出、无效 UTF-8 和格式错误的 base64。绝不截断 JSON。 |
+| L1 `mcp` | 服务的 stderr | 末尾 `1–2 KiB` | 丢弃更早的输出。绝不阻塞协议或使其失败。 |
 | MCP | 单调期限 | `ls` 和 `show` 为 `30 s`，`call` 为 `60 s` | 各服务共享一个期限，包括启动和协商。进展绝不延长它。[取消并回收](3-dataplanes.md#34-mcp-over-stdio-hanu_mcp)。 |
 | L1 `provider` | 服务商返回的模型 ID | `256 B` | 保留响应中最后一个有效的 ID。含有 C0、DEL、C1 或 Unicode 双向控制字符的 ID 无效。忽略无效的 ID 以及包含请求密钥或非空额外请求头值的 ID，不截断 ID。 |
 | L1 `provider` | `system_fingerprint` | `128 B` 可打印 ASCII（`0x20`–`0x7E`），非空白 | 在完整、中断与未完成响应中保留最后一个有效观测值。忽略无效值以及包含活动密钥或非空额外请求头的值（记为 `null`），绝不截断。 |
@@ -101,7 +102,7 @@
 - 如果网关返回的模型目录字符串包含请求密钥或非空的额外请求头值，Hanu 拒绝这次响应，不缓存也不显示。向 Artificial Analysis 发请求时，只用对应的环境变量密钥，不发送网关的额外请求头。
 - Hanu 从 Bash 环境及其快照中排除所有服务商当前和已记录的密钥变量以及 `HANU_EXTRA_HEADERS`。worker 密钥不能与父进程实际使用的密钥相同，即使父进程使用的是已保存的密钥。只有使用顶层网关的父进程才会传递密钥。worker 只能在同一顶层网关使用该密钥，且不能再向下传递。以同一用户身份运行的 Bash 和 MCP 程序仍可读取明文凭据文件。
 - 使用顶层网关时，每条 Bash 命令都能读取已配置的 worker 密钥。环境变量过滤不是沙箱。在 Linux 上，`main` 首先请求将进程设为不可转储（`PR_SET_DUMPABLE=0`），请求被拒绝时忽略。该状态生效期间，同一用户的其他进程若没有 `CAP_SYS_PTRACE`，就不能读取 Hanu 的环境和内存，Hanu 也不产生核心转储。重新启动 Hanu 进程会重置该状态，直到 `main` 再次运行。命令仍可读取已保存的密钥、shell 启动文件，以及启动 Hanu 的进程的环境。在 macOS 上，命令还可通过 `ps` 读取 Hanu 的环境。若模型把 worker 密钥复制到另一个导出变量，会话会将其记录在 `env_delta`。
-- 绝不重试丢失的 `tools/call` 回复。在命令诊断中标记 `effects_unknown`。在 stderr 按服务、方法和数字错误码报告 RPC 错误，绝不报告对端的消息或数据。
+- 绝不重试丢失的 `tools/call` 回复。在命令诊断中标记 `effects_unknown`。在 stderr 按服务、方法和数字错误码报告 RPC 错误，绝不报告对端的消息或数据。服务的 stderr 只在握手失败后、且仅在终端上显示遮盖后的末尾部分。
 - 预留描述符不能保证启动成功。只结算失败的任务。若进程已经启动但缺少终态证据，则保留 `EffectsUnknown`。
 - 以 `0700` 创建 `feedback/` 与 `models/<route_key>/` 目录，以 `0600` 创建所有反馈日志、锁文件、`route.json` 及导出文件，并通过 `hanu_ownership` 校验已打开描述符（有效用户所有、普通文件、单一硬链接、`O_NOFOLLOW`）。写入方只获取短时的按日志独立锁 `feedback/<stem>.lock`（绝不获取会话日志锁），在锁下修复残缺 EOF 尾部、遇内部损坏拒绝追加，且仅在 `sync()` 后报告 `saved`。读取方无锁扫描并忽略残缺尾部。
 - 反馈导出对 `private_env` 键名与值、环境变量中的网关密钥和 worker 密钥及非空 `extra_headers` 值脱敏，绝不打开 `blobs/` 或 `credentials`，因此无法对已保存的密钥脱敏。轮次进行中提交的实时反馈冻结 `(run_id, turn_seq)`（若正在执行 Bash 则含活动 `call_id`）记为 `pending`，匹配提交后写入 `bind`，取消的轮次提交后也是如此；切换 `head`、失败或退出后没有匹配的提交时写入 `unbound`，绝不猜测 `head`。

@@ -1,4 +1,4 @@
-//! A single child and its two pipes. All deadlines use the awake clock.
+//! A single child and its three pipes. All deadlines use the awake clock.
 const std = @import("std");
 const mcp = @import("root.zig");
 const Io = std.Io;
@@ -45,12 +45,15 @@ fn spawn(opts: mcp.Options, exec_status: *?posix.fd_t) !std.process.Child {
     const out = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer closeFd(out[1]);
     errdefer closeFd(out[0]);
-    const sink = try posix.openat(posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-    defer closeFd(sink);
+    const log = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer closeFd(log[1]);
+    errdefer closeFd(log[0]);
     // A peer may stop reading even halfway through one tools/call.
     const flags: u32 = @bitCast(posix.O{ .NONBLOCK = true });
-    if (posix.errno(posix.system.fcntl(in[1], posix.F.SETFL, flags)) != .SUCCESS) return error.SpawnFailed;
-    const fds = [3]posix.fd_t{ in[0], out[1], sink };
+    for ([_]posix.fd_t{ in[1], log[0] }) |fd| {
+        if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, flags)) != .SUCCESS) return error.SpawnFailed;
+    }
+    const fds = [3]posix.fd_t{ in[0], out[1], log[1] };
     const pid = if (posix.SIG == linux.SIG)
         try spawnLinux(argv.ptr, envp.slice.ptr, fds, exec_status)
     else
@@ -60,7 +63,7 @@ fn spawn(opts: mcp.Options, exec_status: *?posix.fd_t) !std.process.Child {
         .thread_handle = {},
         .stdin = .{ .handle = in[1], .flags = .{ .nonblocking = true } },
         .stdout = .{ .handle = out[0], .flags = .{ .nonblocking = false } },
-        .stderr = null,
+        .stderr = .{ .handle = log[0], .flags = .{ .nonblocking = true } },
         .request_resource_usage_statistics = false,
     };
 }
@@ -176,6 +179,7 @@ pub const Connection = struct {
         posix.kill(-pid, .KILL) catch {};
         // Shutdown can race setsid before exec on Linux.
         if (!exited) posix.kill(pid, .KILL) catch {};
+        self.drain();
         const term = self.child.wait(io) catch return null;
         return if (own) term else null;
     }
@@ -206,6 +210,8 @@ pub const Connection = struct {
                     self.child.id = null;
                     self.child.stdout.?.close(self.cmd.io);
                     self.child.stdout = null;
+                    if (self.child.stderr) |file| file.close(self.cmd.io);
+                    self.child.stderr = null;
                     return error.NotChild;
                 },
                 .INTR => continue,
@@ -213,7 +219,9 @@ pub const Connection = struct {
             }
             const left = end - self.now();
             if (left <= 0) return false;
-            self.cmd.io.sleep(.fromMilliseconds(@min(left, 10)), .awake) catch unreachable;
+            const log = if (self.child.stderr) |file| file.handle else -1;
+            var fds = [_]posix.pollfd{.{ .fd = log, .events = posix.POLL.IN }};
+            if ((posix.poll(&fds, @intCast(@min(left, 10))) catch 0) != 0) self.drain();
         }
     }
 
@@ -229,13 +237,35 @@ pub const Connection = struct {
         return Io.Clock.awake.now(self.cmd.io).toMilliseconds();
     }
 
+    /// Empty the stderr pipe without waiting or failing, but at most one pipe's
+    /// worth at a time, so that a flood cannot hold up the protocol.
+    fn drain(self: *Connection) void {
+        const cmd = self.cmd;
+        for (0..64) |_| {
+            const file = self.child.stderr orelse return;
+            if (cmd.stderr_len == cmd.stderr.len) {
+                @memcpy(cmd.stderr[0..mcp.stderr_tail], cmd.stderr[mcp.stderr_tail..]);
+                cmd.stderr_len = mcp.stderr_tail;
+                cmd.diagnostic.stderr_cut = true;
+            }
+            const n = posix.read(file.handle, cmd.stderr[cmd.stderr_len..]) catch |err| if (err == error.WouldBlock) return else 0;
+            cmd.stderr_len += n;
+            if (n != 0) continue;
+            file.close(cmd.io);
+            self.child.stderr = null;
+        }
+    }
+
     fn ready(self: *Connection, fd: posix.fd_t, events: i16, until: i64) !bool {
-        var fds = [_]posix.pollfd{.{ .fd = fd, .events = events }};
         while (true) {
             const ms = try check(self.cmd, self.deadline);
             const left = @min(until, self.deadline) - ms;
             if (left <= 0) return false;
-            if (try posix.poll(&fds, @intCast(@min(20, left))) != 0) return true;
+            const log = if (self.child.stderr) |file| file.handle else -1;
+            var fds = [_]posix.pollfd{ .{ .fd = fd, .events = events }, .{ .fd = log, .events = posix.POLL.IN } };
+            if (try posix.poll(&fds, @intCast(@min(20, left))) == 0) continue;
+            if (fds[1].revents != 0) self.drain();
+            if (fds[0].revents != 0) return true;
         }
     }
 

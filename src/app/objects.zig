@@ -425,19 +425,47 @@ fn options(cx: Context, server: config.mcp.Server) !?mcp.Options {
     return .{ .argv = server.argv, .environ = cx.env, .env = env, .version = @import("features").version };
 }
 
-fn failure(w: *Writer, name: Text, diag: mcp.Diagnostic, err: anyerror) !void {
+fn failure(cx: Context, name: Text, opts: mcp.Options, diag: mcp.Diagnostic, err: anyerror) !void {
+    const w = cx.err;
     try w.print("error: {s}: {s}: {t}", .{ name, diag.method, err });
     if (diag.code) |code| try w.print(" ({d})", .{code});
     if (diag.term) |term| try w.print("; the server {f}", .{term});
     if (diag.effects_unknown) try w.writeAll("; effects unknown, check before retrying");
     try w.writeByte('\n');
+    if (diag.stderr.len != 0 and try Io.File.stderr().isTty(cx.io)) try printTail(cx.arena, w, opts.env, diag.stderr, diag.stderr_cut);
+}
+
+/// Redact before splitting: configured values can overlap and span lines.
+fn printTail(a: A, w: *Writer, env: []const mcp.Binding, tail: Text, cut: bool) !void {
+    const values = try a.alloc(std.http.Header, env.len);
+    var longest: usize = 0;
+    for (values, env) |*value, binding| {
+        value.* = .{ .name = binding.name, .value = std.mem.trim(u8, binding.value, " \t\r\n") };
+        longest = @max(longest, binding.value.len);
+    }
+    // The first line of a cut tail can hold the end of a value, and so can the next lines.
+    const from = if (cut) std.mem.findScalarPos(u8, tail, longest, '\n') orelse tail.len else 0;
+    const secrets: @import("hanu_provider").Secrets = .{ .headers = values };
+    var shown: std.ArrayList(u8) = .empty;
+    var end: usize = 0; // of the values found so far
+    for (tail, 0..) |byte, i| {
+        const begins = i == 0 or i > end;
+        end = @max(end, i + secrets.prefix(tail[i..]));
+        if (i < from or (i < end and !begins)) continue;
+        if (i < end) try shown.appendSlice(a, "[redacted]") else try shown.append(a, byte);
+    }
+    const all = std.mem.trimEnd(u8, shown.items, "\r\n");
+    var start = all.len;
+    for (0..5) |_| start = std.mem.findScalarLast(u8, all[0..start], '\n') orelse 0;
+    var lines = std.mem.tokenizeScalar(u8, all[start..], '\n');
+    while (lines.next()) |line| try w.print("  stderr: {f}\n", .{output.safe(std.mem.trimEnd(u8, line, "\r"))});
 }
 
 fn listTools(cx: Context, cmd: *mcp.Command, server: config.mcp.Server) !?mcp.List {
     const opts = try options(cx, server) orelse return null;
     const list = cmd.list(cx.arena, opts) catch |err| {
         if (err == error.Canceled) return err;
-        try failure(cx.err, server.name, cmd.diagnostic, err);
+        try failure(cx, server.name, opts, cmd.diagnostic, err);
         return null;
     };
     if (list.skipped != 0) try cx.err.print("warning: {s}: skipped {d} unsupported tool names\n", .{ server.name, list.skipped });
@@ -495,7 +523,7 @@ fn mcpRun(cx: Context, args: cli.Args, c: cli.Command, cmd: *mcp.Command) !u8 {
             try cx.err.print("error: {t}: expected a tool name and one JSON object\n", .{err});
             return 2;
         }
-        try failure(cx.err, name, cmd.diagnostic, err);
+        try failure(cx, name, opts, cmd.diagnostic, err);
         return 1;
     };
     if (args.format != .json and args.columns.len == 0) {
@@ -543,6 +571,26 @@ fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
     for (items, rows) |item, *row| row.* = try a.dupe(Cell, &.{ .{ .text = item.key }, .{ .raw = item.value }, .{ .text = item.source } });
     try emit(cx, args, c, rows);
     return 0;
+}
+
+test "MCP stderr hides configured values, even split or cut, and escapes controls" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env: []const mcp.Binding = &.{ .{ .name = "A", .value = "key" }, .{ .name = "B", .value = "key-one\ntwo" } };
+    var out: Writer.Allocating = .init(a);
+    try printTail(a, &out.writer, env, "bad key-one\ntwo\r\n\n\x1b[2Jkey \xff", false);
+    try std.testing.expectEqualStrings("  stderr: bad [redacted]\n  stderr: \\x1b[2J[redacted] \\xff\n", out.written());
+    out.clearRetainingCapacity();
+    // The cut can fall in any line of a value.
+    try printTail(a, &out.writer, env, "one\ntwo\nrest\nend", true);
+    try std.testing.expectEqualStrings("  stderr: end\n", out.written());
+    out.clearRetainingCapacity();
+    try printTail(a, &out.writer, &.{.{ .name = "A", .value = "sk-private" }}, "ivate and more\nend", true);
+    try std.testing.expectEqualStrings("  stderr: end\n", out.written());
+    out.clearRetainingCapacity();
+    try printTail(a, &out.writer, &.{ .{ .name = "A", .value = "prod-s" }, .{ .name = "B", .value = "sk-private\n" } }, "0\n1\n2\n3\n4\n(prod-sk-private) prod-sprod-s", false);
+    try std.testing.expectEqualStrings("  stderr: 1\n  stderr: 2\n  stderr: 3\n  stderr: 4\n  stderr: ([redacted]) [redacted]\n", out.written());
 }
 
 test "model benchmark output escapes Unicode bidi and ANSI control sequences" {

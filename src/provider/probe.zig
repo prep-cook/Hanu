@@ -10,6 +10,7 @@ pub const transport = @import("transport.zig");
 pub const Wire = segment.Wire;
 pub const Usage = @import("common.zig").Usage;
 pub const Message = @import("common.zig").Message;
+pub const Secrets = @import("common.zig").Secrets;
 pub const Result = union(enum) { completed: Usage, http_status: std.http.Status };
 
 pub const Options = struct {

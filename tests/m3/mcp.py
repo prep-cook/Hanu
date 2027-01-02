@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 import pathlib
+import pty
+import select
 import shutil
 import signal
 import socket
@@ -30,6 +32,8 @@ def serve():
         assert os.environ['PATH'] and os.environ['HOME']
         assert not {'MCP_TEST', 'HANU_API_KEY', 'UNRELATED', 'XDG_DATA_HOME'} & os.environ.keys()
         print('private-stderr', file=sys.stderr, flush=True)
+        if 'BROKEN' in os.environ:
+            sys.exit('\x1b[2Jcannot start with ' + os.environ['TOKEN'])
         for line in sys.stdin:
             req = json.loads(line)
             method, params = req['method'], req['params']
@@ -67,6 +71,10 @@ def serve():
             if 'error' not in response:
                 response['result'] = result
             print(json.dumps(response), flush=True)
+        if 'LOUD' in os.environ:
+            sys.stderr.write('x' * (4 * 1024 * 1024))
+            sys.stderr.flush()
+            print('finished', file=events)
 
 
 if sys.argv[1:] and sys.argv[1] == 'serve':
@@ -135,6 +143,24 @@ assert all(word in err for word in ('fixture42', 'tools/call', '-32001'))
 log.write_text('')
 assert 'effects unknown' in cli(*call, 'drop', '{}', code=1).stderr
 assert log.read_text().splitlines().count('tools/call') == 1
+# Only a terminal shows the stderr of a server that fails before the handshake.
+broken = dict(server, env={'TOKEN': 'MCP_TEST', 'BROKEN': 'MCP_TEST'})
+config.write_text(json.dumps({'mcp_servers': dict(servers, broken=broken)}))
+summary = 'error: broken: server/discover: EndOfStream; the server exited with code 1\n'
+assert cli('call', 'broken', 'echo', '{}', code=1).stderr == summary
+for name, code, text in (('broken', 1, summary + '  stderr: private-stderr\n  stderr: \\x1b[2Jcannot start with [redacted]\n'),
+                         ('fixture42', 0, '')):
+    leader, follower = pty.openpty()
+    with open(leader, 'rb', buffering=0) as screen:
+        res = subprocess.run([exe, 'mcp', 'call', name, 'echo', '{}'], cwd=project, stdout=subprocess.PIPE, stderr=follower, timeout=90)
+        shown = os.read(leader, 65536).decode().replace('\r\n', '\n') if select.select([screen], [], [], 0)[0] else ''
+    os.close(follower)
+    assert (res.returncode, shown) == (code, text), (res.returncode, shown)
+# A healthy server can write a lot after stdin closes and still end by itself.
+loud = dict(server, env={'TOKEN': 'MCP_TEST', 'LOUD': 'MCP_TEST'})
+config.write_text(json.dumps({'mcp_servers': dict(servers, loud=loud)}))
+assert cli('call', 'loud', 'echo', '{}').stdout == 'echo\n' and log.read_text().splitlines()[-1] == 'finished'
+config.write_text(json.dumps({'mcp_servers': servers}))
 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
     receiver.bind(handoff)
     receiver.settimeout(60)
