@@ -193,9 +193,6 @@ pub const strings: Strings = .{
         .ack_none = "No pending effects to acknowledge",
         .ack_receipts = "Unsettled background receipts; reopen before /ack-effects",
         .badges = .{ "QUEUED", "NOT STARTED", "UNKNOWN", "RUN", "BACKGROUND", "CANCELLED", "TIMEOUT", "OK", "NO EXIT" },
-        .exit_session = "Hanu session",
-        .exit_input = "input",
-        .exit_output = "output tokens",
         .exit_unsaved = "Hanu session not saved: no messages.",
     },
     .sessions = .{

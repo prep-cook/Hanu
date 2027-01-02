@@ -193,9 +193,6 @@ pub const strings: Strings = .{
         .ack_none = "没有待确认的更改",
         .ack_receipts = "后台结果尚未结算 · 重新打开会话后执行 /ack-effects",
         .badges = .{ "排队", "未启动", "未知", "运行中", "后台", "已取消", "超时", "成功", "无退出码" },
-        .exit_session = "Hanu 会话",
-        .exit_input = "输入",
-        .exit_output = "输出 token",
         .exit_unsaved = "未保存会话：没有消息",
     },
     .sessions = .{

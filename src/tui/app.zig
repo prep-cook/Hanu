@@ -1112,13 +1112,9 @@ fn drop(gpa: A, next: *?relaunch.Next) void {
     next.* = null;
 }
 
-const Tokens = struct { input: u64, output: u64 };
-
-pub fn writeExitLine(out: *Io.Writer, lang: m.Language, id: []const u8, tokens: ?Tokens) void {
-    const words = &@import("i18n.zig").of(lang).chat;
-    if (tokens) |t| {
-        out.print("{s} {s} · {d} {s} / {d} {s} · hanu --resume {s}\n", .{ words.exit_session, id, t.input, words.exit_input, t.output, words.exit_output, id }) catch {};
-    } else out.print("{s} {s} · hanu --resume {s} · hanu session log {s}\n", .{ words.exit_session, id, id, id }) catch {};
+/// Nothing else on the line, so the whole line can be copied.
+pub fn writeExitLine(out: *Io.Writer, id: []const u8) void {
+    out.print("hanu --resume {s}\n", .{id}) catch {};
     out.flush() catch {};
 }
 
@@ -1174,7 +1170,6 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
     var tty = try term.open(io, &ttybuf, fullscreen);
     // Whether Hanu still owned the terminal once shutdown had joined everything.
     var owned = false;
-    var tokens: ?Tokens = null;
     var discarded = false;
     var fb_unsaved: usize = 0;
     var fb_failed: usize = 0;
@@ -1189,7 +1184,7 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
             if (discarded) {
                 out.print("{s}\n", .{@import("i18n.zig").of(lang).chat.exit_unsaved}) catch {};
                 out.flush() catch {};
-            } else writeExitLine(out, lang, opts.session_id, tokens);
+            } else writeExitLine(out, opts.session_id);
         }
         if (owned and (fb_unsaved != 0 or fb_failed != 0)) {
             var fb_buf: [256]u8 = undefined;
@@ -1264,10 +1259,6 @@ fn serve(gpa: A, io: Io, dir: Io.Dir, base: *std.process.Environ.Map, cwd: []con
                 discarded = engine.session.discardUntouched(root, opts.session_id) catch false;
         }
         owned = Terminal.stopEngine(&app, &engine, owned);
-        if (started and app.view.ui.fullscreen) {
-            const usage = app.view.budget.usage;
-            tokens = .{ .input = usage.input, .output = usage.output };
-        }
         // No relaunch starts a TUI without the terminal, or after a signal.
         if (!owned) term.disown(io);
         if (!owned or app.stopped) drop(gpa, next);

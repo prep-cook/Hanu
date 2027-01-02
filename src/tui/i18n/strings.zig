@@ -229,9 +229,6 @@ pub const Chat = struct {
     ack_receipts: []const u8,
     badges: [9][]const u8,
     /// The line printed after the TUI closes.
-    exit_session: []const u8,
-    exit_input: []const u8,
-    exit_output: []const u8,
     exit_unsaved: []const u8,
 };
 

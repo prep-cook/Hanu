@@ -193,9 +193,6 @@ pub const strings: Strings = .{
         .ack_none = "沒有待確認的變更",
         .ack_receipts = "背景結果尚未結算 · 重新開啟工作階段後執行 /ack-effects",
         .badges = .{ "排隊", "未啟動", "未知", "執行中", "背景", "已取消", "逾時", "成功", "無結束碼" },
-        .exit_session = "Hanu 工作階段",
-        .exit_input = "輸入",
-        .exit_output = "輸出 token",
         .exit_unsaved = "未儲存工作階段：沒有訊息",
     },
     .sessions = .{

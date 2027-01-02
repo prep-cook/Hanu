@@ -3,7 +3,7 @@ import fcntl, json, os, pathlib, re, signal, struct, sys, threading, time
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from fixture import Lab, Terminal, answer, complete, project, setup, wait
-from fullscreen import Full, PRIMARY
+from fullscreen import Full, PRIMARY, sessions
 from pty_overlay import cooked, reaped
 
 P = pathlib.Path
@@ -187,7 +187,7 @@ def killed(t):
     assert not alive(seen['group']) and not P(seen['name']).parent.exists()
 
 
-def terminated(t):
+def terminated(t, sid):
     seen = press(t, 'raw-tree')
     at = len(t.raw)
     os.kill(t.pid, signal.SIGTERM)
@@ -197,7 +197,8 @@ def terminated(t):
     s = t.screen
     assert not alive(seen['group']) and not P(seen['name']).parent.exists()
     assert s.primary is None and s.cursor_visible and not s.mouse_modes and not s.focus_reports, s.mouse_modes
-    assert t.raw.rfind(b'\x1b[?2004l') > t.raw.rfind(b'\x1b[?2004h') and b'anu session' in t.raw[at:]
+    assert t.raw.rfind(b'\x1b[?2004l') > t.raw.rfind(b'\x1b[?2004h')
+    assert t.raw[at:].count(f'hanu --resume {sid}\r\n'.encode()) == 1, t.raw[at:]
     assert not keyboard(t.raw)
 
 
@@ -206,14 +207,16 @@ def case(make):
     def reply(body, i, conn):
         assert hold.wait(20)
         return [complete(str(i), answer('ANSWER-TEXT'))], False
+    old = sessions()
     with Lab('external', reply), make() as t:
+        sid, = sessions() - old
         sane = os.open(pts(t.fd), os.O_RDWR | os.O_NOCTTY)  # keeps the line discipline readable after the exit
         try:
             edits(t)
             os.write(t.fd, b'\x05\x15')
             turn(t, hold)
             killed(t)
-            terminated(t)
+            terminated(t, sid)
             assert cooked(sane)
         finally:
             os.close(sane)

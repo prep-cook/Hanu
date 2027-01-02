@@ -5549,7 +5549,7 @@ fn inlineStream(a: A, rows: u16, cols: u16) ![]const u8 {
     try inlineFrame(&s, a, 40, 80, null);
     Terminal.release(&s);
     Frame.printLate(&s);
-    App.writeExitLine(w, .en, view.session_id, null);
+    App.writeExitLine(w, view.session_id);
     return w.buffered();
 }
 
