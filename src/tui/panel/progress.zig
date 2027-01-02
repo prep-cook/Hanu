@@ -473,7 +473,7 @@ pub fn paint(p: *Progress, a: A, win: v.Window, ui: *View, all: Lines, now: i64)
             if (!part.first) continue;
             if (it.mark == .current) {
                 _ = pal.write(body, y, c.task_cell, words.now, .{ .fg = pal.focus });
-                c.clock(pal, body, y, try cells.duration(a, elapsed(now, it.started.?)), .{ .fg = pal.focus });
+                if (ui.status == .working) c.clock(pal, body, y, try cells.duration(a, elapsed(now, it.started.?)), .{ .fg = pal.focus });
             } else if (ui.todo.took(part.item)) |ms| c.clock(pal, body, y, try cells.duration(a, ms), .{ .fg = pal.muted });
         }
         if (section) {

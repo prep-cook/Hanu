@@ -213,6 +213,13 @@ test "Progress expands the plan by default, soft wraps child text and preserves 
     try t.expect(w.readCell(@intCast(column(rows[5], "multiple")), 5).?.style.bold);
     const text = try mem.join(a, "\n", rows[4..12]);
     try t.expect(mem.find(u8, text, "结果") != null and mem.count(u8, text, " now ") == 1 and mem.find(u8, text, "○ ship") != null);
+    // The step has no clock while nothing runs, and has it again with the next turn.
+    for ([_]@FieldType(View, "status"){ .idle, .blocked, .working }) |status| {
+        ui.status = status;
+        const line = (try paintAt(&p, a, w, &ui, 110_000))[4];
+        try t.expect(mem.find(u8, line, " now") != null);
+        try t.expectEqual(status == .working, mem.endsWith(u8, line, "1m00s"));
+    }
     _ = try press(&p, &ui, &.{v.Key.enter});
     try t.expect(ui.todo.collapsed);
     p = .{}; // reopening does not change the user's choice
