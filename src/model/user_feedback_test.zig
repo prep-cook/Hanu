@@ -291,7 +291,7 @@ test "fold reduces pending, bind and open/closed resolution transitions in appen
         .{ .bind = .{ .id = "bind-orphan", .fb_id = "fb-missing", .ts_ms = 12, .status = .unbound, .reason = "gone" } },
         .{ .resolution = .{ .id = "res-orphan", .fb_id = "fb-missing", .ts_ms = 13, .status = .wontfix } },
         // Bind fb-1 to published nodes and mark fb-2 unbound on cancel.
-        .{ .bind = .{ .id = "bind-1", .fb_id = "fb-1", .ts_ms = 20, .status = .bound, .target = .{ .type = .episode, .project_key = "p1", .session_id = "s1", .start_node = 3, .end_node = 8 } } },
+        .{ .bind = .{ .id = "bind-1", .fb_id = "fb-1", .ts_ms = 20, .status = .bound, .target = .{ .type = .episode, .project_key = "p1", .session_id = "s1", .start_node = 3, .end_node = 8, .run_id = "r1", .turn_seq = 2 } } },
         .{ .bind = .{ .id = "bind-2", .fb_id = "fb-2", .ts_ms = 21, .status = .unbound, .reason = "cancelled" } },
         // Resolution history on fb-1: triaged (open) -> duplicate ignored -> promoted (closed) -> reverted (open) -> wontfix (closed).
         .{ .resolution = .{ .id = "res-1", .fb_id = "fb-1", .ts_ms = 30, .status = .triaged } },
@@ -423,4 +423,58 @@ test "node targets distinguish prompt, steer and shell; clone owns all identifie
     inline for (.{ "project_key", "session_id", "call_id", "run_id" }) |field| {
         try t.expect(@field(target, field).?.ptr != @field(copy, field).?.ptr);
     }
+}
+
+test "fold keeps reused-ID feedback on the turn that saved it" {
+    const B = struct {
+        fn bound(id: []const u8, run_id: []const u8, turn_seq: u64, end: u64) uf.Payload {
+            return .{ .bind = .{ .id = id, .fb_id = "x", .ts_ms = 2, .status = .bound, .target = .{ .type = .episode, .start_node = 1, .end_node = end, .run_id = run_id, .turn_seq = turn_seq } } };
+        }
+        fn unbound(id: []const u8) uf.Payload {
+            return .{ .bind = .{ .id = id, .fb_id = "x", .ts_ms = 2, .status = .unbound, .reason = "cancelled" } };
+        }
+    };
+    const live: uf.FeedbackRecord = .{ .id = "x", .ts_ms = 1, .rating = .down, .target = .{ .type = .episode, .run_id = "r1", .turn_seq = 1 }, .binding = .pending };
+    const idle: uf.FeedbackRecord = .{ .id = "x", .ts_ms = 1, .rating = .down, .target = .{ .type = .episode, .start_node = 1, .end_node = 3 } };
+
+    const cases = [_]struct { name: []const u8, fb: uf.FeedbackRecord = live, binds: [2]uf.Payload, want: uf.BindState = .bound, by: ?[]const u8, end: ?u64 = 3 }{
+        .{ .name = "another turn", .binds = .{ B.bound("own", "r1", 1, 3), B.bound("other", "r1", 2, 9) }, .by = "own" },
+        .{ .name = "repeated later in the same turn", .binds = .{ B.bound("own", "r1", 1, 3), B.bound("again", "r1", 1, 9) }, .by = "own" },
+        .{ .name = "two sessions, the saved one ends first", .binds = .{ B.bound("own", "r1", 1, 3), B.bound("other", "r2", 1, 9) }, .by = "own" },
+        .{ .name = "two sessions, the refused one ends first", .binds = .{ B.bound("other", "r2", 1, 9), B.bound("own", "r1", 1, 3) }, .by = "own" },
+        // The first run stopped before its bind. A resumed session counts turns from 1 again.
+        .{ .name = "resumed session", .binds = .{ B.bound("other", "r2", 1, 9), B.bound("later", "r2", 2, 12) }, .want = .pending, .by = null, .end = null },
+        .{ .name = "unbound, then bound", .binds = .{ B.unbound("other"), B.bound("own", "r1", 1, 3) }, .by = "own" },
+        .{ .name = "unbound, then another turn of the same run", .binds = .{ B.unbound("own"), B.bound("other", "r1", 2, 9) }, .want = .unbound, .by = "own", .end = null },
+        .{ .name = "bound, then unbound", .binds = .{ B.bound("own", "r1", 1, 3), B.unbound("other") }, .by = "own" },
+        .{ .name = "saved while idle", .fb = idle, .binds = .{ B.bound("other", "r1", 1, 9), B.unbound("late") }, .by = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        const folded = try uf.fold(t.allocator, &.{ .{ .feedback = c.fb }, c.binds[0], c.binds[1] });
+        defer uf.freeFolded(t.allocator, folded);
+        try t.expectEqual(c.want, folded[0].binding);
+        try t.expectEqual(c.end, folded[0].target.end_node);
+        try t.expectEqualDeep(c.by, if (folded[0].latest_bind) |b| b.id else null);
+    }
+}
+
+test "fold corrects a log in which an earlier version saved a second bind" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const lines = [_][]const u8{
+        \\{"v":1,"hash":"8d27457968ede9e13de94d5f3a834d43cc24b46654c267fd29200825e80301fa","payload":{"type":"feedback","id":"fb-old","ts_ms":10,"source":"human","rating":"down","kind":"unknown","note":"first","target":{"type":"episode","project_key":"p1","session_id":"s1","run_id":"0123456789abcdef0123456789abcdef","turn_seq":1},"observed":{"head":0,"branch":"main"},"binding":"pending"}}
+        ,
+        \\{"v":1,"hash":"92874e639c5c18d783cfa3801fa6c047c8a5b2f4f8b221d77359d2c9d4915ec0","payload":{"type":"bind","id":"bind-old-1","fb_id":"fb-old","ts_ms":11,"status":"bound","target":{"type":"episode","project_key":"p1","session_id":"s1","start_node":1,"end_node":2,"run_id":"0123456789abcdef0123456789abcdef","turn_seq":1}}}
+        ,
+        \\{"v":1,"hash":"84b671027fc39996eb7e8ea2c052f357fff7d858753972d5998cb76f4c642a7e","payload":{"type":"bind","id":"bind-old-2","fb_id":"fb-old","ts_ms":12,"status":"bound","target":{"type":"episode","project_key":"p1","session_id":"s1","start_node":3,"end_node":4,"run_id":"0123456789abcdef0123456789abcdef","turn_seq":2}}}
+        ,
+    };
+    var records: [lines.len]uf.Payload = undefined;
+    for (lines, &records) |line, *rec| rec.* = (try uf.Envelope.decode(a, line)).payload;
+    const folded = try uf.fold(a, &records);
+    try t.expectEqual(uf.BindState.bound, folded[0].binding);
+    try t.expectEqual(@as(?u64, 1), folded[0].target.turn_seq);
+    try t.expectEqual(@as(?u64, 2), folded[0].target.end_node);
 }

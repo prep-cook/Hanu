@@ -68,7 +68,7 @@
 ### 反馈日志、路由映射与轮次结束注解
 
 - **轮次结束注解。** 手动模式下，前台轮次发布至少一个前台批次后，owner 追加一条带校验和的 `turn_end` 注解（`nodes:[]`，哈希对象为紧凑 JSON `{"turn_end":{…}}`），记录 `head`、`origin`（`human` 或 `auto`）和 `stop_reason`。每个已发布的前台 `head` 最多对应一条 `turn_end`，重复记录无法通过校验。与 `turn_files` 相同，`turn_end` 从不推进 `record_tip`，并在 `--fork` 时随已校验注解一并复制。
-- **反馈日志。** 项目反馈保存在数据根目录下的 `feedback/<project_key>.jsonl`（宿主级反馈保存在 `feedback/_global.jsonl`）。`feedback/` 目录权限为 `0700`，日志分段文件权限为 `0600`，所有已打开描述符都经 `hanu_ownership` 校验（归当前有效用户所有、单硬链接、不跟随符号链接）。每行是一条带版本和校验和的 JSONL 封套（编码后 `<= 4 KiB`，说明为 `<= 1,024 B` 且不含 NUL 的有效 UTF-8），承载 `feedback`、`bind` 或 `resolution` 负载。
+- **反馈日志。** 项目反馈保存在数据根目录下的 `feedback/<project_key>.jsonl`（宿主级反馈保存在 `feedback/_global.jsonl`）。`feedback/` 目录权限为 `0700`，日志分段文件权限为 `0600`，所有已打开描述符都经 `hanu_ownership` 校验（归当前有效用户所有、单硬链接、不跟随符号链接）。每行是一条带版本和校验和的 JSONL 封套（编码后 `<= 4 KiB`，说明为 `<= 1,024 B` 且不含 NUL 的有效 UTF-8），承载 `feedback`、`bind` 或 `resolution` 负载。只有 `run_id` 和 `turn_seq` 与 `pending` 记录一致的 `bound` 才能设定反馈目标，且只设定一次；它可以取代之前的 `unbound`。反馈状态变为 `bound` 后，忽略后续的 `bind` 记录。
 - **加锁、恢复与轮转。** 按日志独立的短写锁覆盖追加、幂等去重（相同提交 ID 与语义负载返回原回执；冲突复用被拒绝）以及 `16 MiB` 分段轮转，从不占用任何会话写锁。读取方忽略末尾半行；写入方在锁内修复残缺尾部，并拒绝内部损坏。所引用的会话被删除后，折叠后的反馈标记为 `missing_evidence`。
 - **路由反向映射。** 手动模式下，首次使用请求前计算的 `route_key` 时，运行时尽力一次写入 `models/<route_key>/route.json`（`0700`/`0600` 并经 `hanu_ownership` 校验），记录 `{version, route_key, normalized_base_url, api, profile?, wire_model}`，不含任何凭据或请求头。URL 或模型名包含密钥或请求头的值时不写入。`ModelTurn` 可选携带请求前冻结的 `route_key`、`effective_prompt_hash`、`profile_hash` 和 `run_purpose`，以及响应后观察到的 `served_model` 和 `system_fingerprint`；JSON 序列化省略 `null` 字段以保持旧日志校验和不变。已发布轮次的叠加规则哈希 `profile_hash` 会传入反馈来源元数据（`show` 与导出）和挖掘出的逐条响应。仅当各响应的哈希一致时，任务片段才报告该共同值。
 
