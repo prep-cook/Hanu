@@ -285,6 +285,8 @@ pub const Complete = struct {
     blobs: []const m.context.ResolvedBlob,
     /// Null means no valid report, not a report of zero tokens.
     usage: ?Usage,
+    /// The response held a picture, which was left out.
+    picture: bool = false,
 
     pub fn init(a: A, model: m.ModelTurn, blobs: []const Blob, usage: ?Usage, served_model: ServedModel, system_fingerprint: SystemFingerprint) !Complete {
         const hashes = try a.alloc(m.BlobHash, blobs.len);
@@ -315,9 +317,13 @@ pub fn markFinished(stream: anytype) void {
 }
 
 pub const item_limit = 1024;
+/// The most bytes of one SSE line or event.
+pub const event_limit = 1024 * 1024;
+/// A Responses event can carry a whole picture.
+pub const responses_event_limit = 8 * 1024 * 1024;
 
-pub fn countPayload(bytes: *usize, len: usize) !void {
-    if (len > 1024 * 1024 or bytes.* + len > 16 * 1024 * 1024) return error.StreamLimit;
+pub fn countPayload(bytes: *usize, len: usize, limit: usize) !void {
+    if (len > limit or bytes.* + len > 16 * 1024 * 1024) return error.StreamLimit;
     bytes.* += len;
 }
 

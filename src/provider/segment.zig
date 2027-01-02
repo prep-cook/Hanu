@@ -33,11 +33,13 @@ pub const Policy = struct {
     }
 };
 
-pub fn protocolFailure(stage: []const u8, err: anyerror, event_type: ?[]const u8, secrets: common.Secrets) Failure {
+pub fn protocolFailure(stage: []const u8, err: anyerror, event_type: ?[]const u8, secrets: common.Secrets, event_limit: usize) Failure {
     var buf: [common.Excerpt.limit]u8 = undefined;
+    var hint: [96]u8 = undefined;
+    const mib = event_limit / (1024 * 1024);
     const limit = switch (err) {
-        error.MessageTooLong => ": an event or SSE line is over 1 MiB",
-        error.StreamLimit => ": over 1 MiB per event, 16 MiB per response, 1,024 items or 128 nesting levels",
+        error.MessageTooLong => std.fmt.bufPrint(&hint, ": an event or SSE line is over {d} MiB", .{mib}) catch unreachable,
+        error.StreamLimit => std.fmt.bufPrint(&hint, ": over {d} MiB per event, 16 MiB per response, 1,024 items or 128 nesting levels", .{mib}) catch unreachable,
         else => "",
     };
     const text = if (event_type) |kind|
@@ -78,8 +80,13 @@ pub fn classify(err: anyerror, handshake: bool) Failure {
     return .{
         .kind = kind,
         .handshake = handshake,
-        .excerpt = if (kind == .protocol) protocolFailure(if (handshake) "handshake" else "transport", err, null, .{}).excerpt else .{},
+        .excerpt = if (kind == .protocol) protocolFailure(if (handshake) "handshake" else "transport", err, null, .{}, common.event_limit).excerpt else .{},
     };
+}
+
+/// A failed read of a frame that may hold at most `event_limit` bytes.
+pub fn readFailure(err: anyerror, event_limit: usize) Failure {
+    return if (err == error.MessageTooLong) protocolFailure("transport", err, null, .{}, event_limit) else classify(err, false);
 }
 
 pub const Phase = enum { opening, upgrade, upload, sent };

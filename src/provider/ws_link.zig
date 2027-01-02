@@ -171,7 +171,7 @@ pub const Link = struct {
         while (!l.stopping.load(.acquire)) {
             d.err = null;
             const f = frames.next(l.a, &d.reader) catch |err| {
-                l.broken(seg.classify(d.err orelse err, false));
+                l.broken(seg.readFailure(d.err orelse err, ws.limit));
                 return;
             };
             switch (f) {
@@ -206,7 +206,7 @@ pub const Link = struct {
                         return;
                     }
                     x.feedResponses(p) catch |err| {
-                        x.fail(seg.protocolFailure("responses", err, Exchange.peekType(p), x.secrets()));
+                        x.fail(seg.protocolFailure("responses", err, Exchange.peekType(p), x.secrets(), ws.limit));
                     };
                     if (x.result != null) x.deadline.finish();
                 },

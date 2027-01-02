@@ -795,6 +795,7 @@ pub fn Turn(comptime Runtime: type) type {
                             for (batch.results.items) |result| summary.include(result);
                             if (!std.mem.eql(u8, batch.shell.cwd, snap.shell.cwd)) try r.report(.{ .cwd = batch.shell.cwd });
                             if (v.model.assistant_text.len != 0) try r.report(.{ .answer = v.model.assistant_text });
+                            if (v.picture) r.report(.{ .diagnostic = m.feedback.picture_omitted }) catch {}; // never stops the turn
                             if (g.cancelled) {
                                 r.target.?.head = committed.head;
                                 return Controls.reconcileTo(r, Controls.takeTarget(r).?, &batch);

@@ -951,3 +951,77 @@ test "interrupted SSE leaves a split UTF-8 code point or surrogate pair out of t
         try t.expectEqualStrings("hi", stream.partial().assistant_text);
     }
 }
+
+/// Answer one request with `len` bytes of text and return why it failed.
+fn oversized(api: tr.Api, websocket: bool, len: usize) ![]const u8 {
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try tr.Session.init(t.allocator, io, .{
+        .url = try a.print("http://127.0.0.1:{d}/responses", .{listener.socket.address.getPort()}),
+        .key = "test",
+        .api = api,
+        .mode = if (websocket) .ws else .sse,
+    });
+    defer s.deinit();
+    var fence: tr.Fence = .{};
+    const request = try s.prepare(a, try s.budget(true, "test", null), .{ .model = "test", .max_tokens = 64 });
+    var job = try io.concurrent(tr.Session.attempt, .{ &s, request, fence.issue(), tr.Observer{} });
+    defer _ = job.cancel(io) catch {};
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var in: [8192]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var reader = stream.reader(io, &in);
+    var writer = stream.writer(io, &out);
+    const w = &writer.interface;
+    var http = std.http.Server.init(&reader.interface, w);
+    var req = try http.receiveHead();
+    if (websocket) {
+        var socket = try req.respondWebSocket(.{ .key = req.upgradeRequested().websocket.? });
+        try w.flush();
+        _ = try socket.readSmallMessage();
+        try w.writeAll("\x81\x7f");
+        try w.writeInt(u64, len, .big); // refused before any of the payload
+        try w.flush();
+    } else {
+        _ = try req.readerExpectNone(&.{}).discardRemaining();
+        try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+        // The client can hang up before it has read everything.
+        w.splatByteAll('x', len) catch {};
+        w.flush() catch {};
+    }
+    const why = (try job.await(io)).failed.why;
+    try t.expectEqual(.protocol, why.kind);
+    var buf: [seg.Failure.description_limit]u8 = undefined;
+    return t.allocator.dupe(u8, try why.describe(&buf, false));
+}
+
+test "Responses takes 8 MiB per event or line, Chat and Messages 1 MiB, and the error names the limit" {
+    const mib = 1024 * 1024;
+    const text = "protocol: transport MessageTooLong: an event or SSE line is over ";
+    const billed = "; attempt may have been billed; cost unknown";
+    const Case = struct { api: tr.Api, ws: bool = false, mib: usize };
+    for ([_]Case{
+        .{ .api = .responses, .ws = true, .mib = 8 },
+        .{ .api = .responses, .mib = 8 },
+        .{ .api = .{ .chat_completions = .deepseek }, .mib = 1 },
+        .{ .api = .messages, .mib = 1 },
+    }) |case| {
+        errdefer std.debug.print("api={t} ws={}\n", .{ case.api, case.ws });
+        const got = try oversized(case.api, case.ws, case.mib * mib + 1);
+        defer t.allocator.free(got);
+        var want: [160]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}{d} MiB{s}", .{ text, case.mib, billed }), got);
+    }
+    // Data lines can add up to more than one line may hold.
+    var total: usize = 0;
+    try t.expectError(error.StreamLimit, common.countPayload(&total, 8 * mib + 1, common.responses_event_limit));
+    try common.countPayload(&total, 8 * mib, common.responses_event_limit);
+    try common.countPayload(&total, 8 * mib, common.responses_event_limit);
+    try t.expectError(error.StreamLimit, common.countPayload(&total, 1, common.responses_event_limit)); // 16 MiB in all
+}

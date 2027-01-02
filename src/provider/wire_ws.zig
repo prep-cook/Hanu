@@ -4,7 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const A = std.mem.Allocator;
 
-pub const limit = 1024 * 1024;
+pub const limit = @import("common.zig").responses_event_limit; // no other API uses WS
 
 pub const Frame = union(enum) {
     text: []const u8,

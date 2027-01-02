@@ -2914,3 +2914,41 @@ test "headless EOF flush drains paused writer, reports unsaved on timeout and Pe
         try t.expect(rig.ctl.len == 1 and !rig.ctl.active);
     }
 }
+
+test "the line about a left-out picture appears once and is dropped when stderr is full" {
+    const t = std.testing;
+    const text = "The answer included a picture, which was not saved";
+    const picture = "{\"type\":\"image_generation_call\",\"status\":\"generating\",\"result\":\"AAAAAAAA\"}";
+    const call = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"a\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}";
+    const stdin = try Io.Dir.openFileAbsolute(t.io, "/dev/null", .{});
+    defer stdin.close(t.io);
+    const Case = struct { replies: []const TestPeer.Reply, code: u8 = 0, full: bool = false };
+    for ([_]Case{
+        .{ .replies = &.{TestPeer.complete(picture ++ "," ++ TestPeer.text)} },
+        .{ .replies = &.{TestPeer.complete(picture ++ "," ++ TestPeer.text)}, .full = true },
+        .{ .replies = &.{TestPeer.complete(picture)}, .code = 1 },
+        .{ .replies = &.{ TestPeer.complete(call), TestPeer.complete(picture) }, .code = 5 },
+    }, 0..) |case, i| for ([_]bool{ false, true }) |json| {
+        errdefer std.debug.print("case {d} json={}\n", .{ i, json });
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        defer Io.Threaded.closeFd(pipe[0]);
+        defer Io.Threaded.closeFd(pipe[1]);
+        if (case.full) try fillBlockingPipe(pipe[1]);
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var sink: Io.Writer.Discarding = .init(&.{});
+        // Only lines that must not block meet the pipe.
+        try runFixture(tmp.dir, .{ .in = stdin, .out = &out.writer, .err = &sink.writer, .heartbeat_fd = pipe[1], .version = "test", .prompt = "go", .json = json }, case.replies, case.code);
+        try t.expect(std.mem.find(u8, out.written(), "AAAAAAAA") == null);
+        if (json) {
+            try t.expectEqual(1, std.mem.count(u8, out.written(), "{\"diagnostic\":\"" ++ text ++ "\"}\n"));
+        } else try t.expectEqualStrings(if (case.code == 0) "ok\n" else "", out.written());
+        if (case.full) continue;
+        var fds = [_]posix.pollfd{.{ .fd = pipe[0], .events = posix.POLL.IN }};
+        try t.expectEqual(@intFromBool(!json), try posix.poll(&fds, 0));
+        var got: [256]u8 = undefined;
+        if (!json) try t.expectEqualStrings("[warning] " ++ text ++ "\n", got[0..try posix.read(pipe[0], &got)]);
+    };
+}

@@ -180,10 +180,10 @@ pub fn receiveSse(x: *Exchange, a: std.mem.Allocator, opened: *http.Opened) void
     var resp: std.http.Client.Response = .{ .request = &opened.req, .head = opened.head };
     var buf: [8192]u8 = undefined;
     const r = resp.reader(&buf);
-    var frames: sse.Frames = .{ .heartbeat = &x.deadline };
+    var frames: sse.Frames = .{ .heartbeat = &x.deadline, .limit = if (x.stream == .responses) common.responses_event_limit else common.event_limit };
     defer frames.deinit(a);
     while (x.result == null) {
-        const frame = frames.next(a, r) catch |err| return x.fail(seg.classify(err, false));
-        x.feedSse(frame) catch |err| x.fail(seg.protocolFailure("sse", err, frame.event orelse peekType(frame.data), x.secrets()));
+        const frame = frames.next(a, r) catch |err| return x.fail(seg.readFailure(err, frames.limit));
+        x.feedSse(frame) catch |err| x.fail(seg.protocolFailure("sse", err, frame.event orelse peekType(frame.data), x.secrets(), frames.limit));
     }
 }
