@@ -429,7 +429,8 @@ def stays_closed():
     with home() as root:
         def run(*args):
             return subprocess.run([exe, *args], cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12)
-        assert run().returncode == 0
+        r = run()
+        assert r.returncode == 2 and 'no prompt' in r.stderr and not r.stdout, r
         for args in (('-p', 'x'), ('--json-events', '-p', 'x')):
             r = run(*args)
             assert r.returncode == 77 and 'run hanu setup' in r.stdout + r.stderr, r

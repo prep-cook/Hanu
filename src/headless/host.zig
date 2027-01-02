@@ -304,7 +304,8 @@ fn plain(v: *HeadlessHost, a: std.mem.Allocator, e: rt.Report) !void {
         .limit => |l| if (l.kind == .cost and !l.known) "[limit] cost unknown" else try a.print("[limit] {t} reached", .{l.kind}),
         .feedback_ack => |ack| if (ack.saved) return else try a.print("[warning] feedback {s}: {s}", .{ ack.id, ack.@"error" orelse "failed" }),
         .diagnostic => |msg| {
-            std.log.warn("{s}", .{try proto.printable(a, msg)});
+            const why = if (std.mem.eql(u8, msg, "NotCommittedBoundary")) ": no committed point has this ID" else "";
+            std.log.warn("{s}{s}", .{ try proto.printable(a, msg), why });
             return v.heartbeat.wrote(v.io);
         },
         else => return,

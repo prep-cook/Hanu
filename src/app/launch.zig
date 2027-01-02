@@ -125,7 +125,13 @@ pub fn runAgent(init: std.process.Init, project: std.Io.Dir, parsed: cli.Args, t
     const prompt = parsed.prompt;
     const json = parsed.json;
     const interactive = runsTui(parsed, tty);
-    const control = if (!interactive and prompt != null) try runtime.control(prompt.?) else null;
+    const control = if (!interactive and prompt != null) runtime.control(prompt.?) catch |err| {
+        if (err != error.InvalidCommand) return err;
+        var words = std.mem.tokenizeAny(u8, prompt.?, &std.ascii.whitespace);
+        const verb = words.next().?;
+        if (std.mem.eql(u8, verb, "/branch")) return reportFailure(json, out, err, "InvalidCommand: usage: /branch NAME [ID]; NAME is 1 to 96 ASCII letters, digits or - . _ /");
+        return reportFailure(json, out, err, try arena.print("InvalidCommand: invalid arguments for '{f}'", .{output.safe(verb)}));
+    } else null;
     if (control != null and parsed.images.len != 0) return reportFailure(json, out, error.InvalidCommand, "--image needs a prompt, not a command");
     var image_path: []const u8 = "";
     const images = readImages(arena, init.io, parsed.images, &image_path) catch |err| {

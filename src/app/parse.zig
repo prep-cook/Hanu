@@ -1,6 +1,7 @@
 //! Parse the command prefix, then consume each option and its operands once.
 const std = @import("std");
 const config = @import("config");
+const headless = @import("headless");
 const runtime = @import("hanu_runtime");
 const output = @import("output.zig");
 const version = @import("features").version;
@@ -22,15 +23,6 @@ const removed = [_]struct { Text, Text }{
     .{ "log", "hanu session log" },
     .{ "models", "hanu model list" },
     .{ "skills", "hanu skill list" },
-};
-
-/// Names and aliases in src/tui/slash.zig that `runtime.control` does not run.
-pub const terminal_commands = [_]Text{
-    "/new",       "/reset",  "/undo",      "/checkpoint", "/resume", "/sessions", "/continue",  "/rename",     "/stop",    "/model",    "/models",
-    "/provider",  "/effort", "/reasoning", "/thinking",   "/theme",  "/colors",   "/tui",       "/fullscreen", "/context", "/ctx",      "/compact",
-    "/summarize", "/usage",  "/stats",     "/cost",       "/logs",   "/copy",     "/clipboard", "/status",     "/config",  "/settings", "/preferences",
-    "/pager",     "/open",   "/image",     "/tasks",      "/jobs",   "/help",     "/commands",  "/keys",       "/skill",   "/skills",   "/exit",
-    "/quit",      "/fb",     "/feedback",  "/export",
 };
 
 const Usage = error{
@@ -92,7 +84,7 @@ pub fn start(a: std.mem.Allocator, argv: []const Text, tty: bool, out: *Writer, 
         else => |usage| {
             try report(err, usage, diag);
             try err.flush();
-            if (diag.json) try @import("headless").writeStartError(out, usage);
+            if (diag.json) try headless.writeStartError(out, usage);
             return .{ .exit = 2 };
         },
     };
@@ -153,7 +145,6 @@ pub fn parse(a: std.mem.Allocator, argv: []const Text, tty: bool, diag: *Diag) (
         }
     }
     const invalid_cwd = failure != null;
-    if (rest.len == 0 and !tty and failure == null) return .{ .action = .help };
     const word = if (rest.len == 0) "" else rest[0];
     if (std.meta.stringToEnum(Verb, word)) |verb| {
         if (invalid_cwd and verb != .agent and verb != .advisor) return failure.?;
@@ -458,7 +449,11 @@ const State = struct {
         if (args.images.len != 0 and (!args.print_once or runtime.isBlank(args.prompt.?))) return error.ImageNeedsPrompt;
         if (args.prompt) |prompt| if (args.print_once or args.json) {
             if (runtime.isBlank(prompt)) return error.MissingPrompt;
-            try checkSlash(prompt, diag);
+            headless.input.checkSlash(prompt) catch |err| {
+                var words = std.mem.tokenizeAny(u8, prompt, &std.ascii.whitespace);
+                diag.arg = words.next().?;
+                return err;
+            };
         };
         if (args.pick and (args.prompt != null or args.json)) return error.ResumeNeedsId;
         // Only a relaunch passes them, always with --resume: anywhere else they are unknown.
@@ -559,21 +554,6 @@ const State = struct {
         }
     }
 };
-
-/// Refuse a prompt whose first word is a terminal command, or whose only word
-/// is an unknown command.
-fn checkSlash(prompt: Text, diag: *Diag) Usage!void {
-    var words = std.mem.tokenizeAny(u8, prompt, &std.ascii.whitespace);
-    const word = words.next() orelse return;
-    const name = std.mem.cutPrefix(u8, word, "/") orelse return;
-    diag.arg = word;
-    for (terminal_commands) |c| if (eq(u8, c, word)) return error.TuiOnly;
-    if (words.next() != null or name.len == 0) return;
-    const control = runtime.control(word) catch |err| return if (err == error.TuiOnly) error.TuiOnly;
-    if (control != null) return;
-    for (name) |b| if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return;
-    return error.UnknownSlashCommand;
-}
 
 /// `hanu help [OBJECT [ACTION]]` names the same page as `--help`.
 fn helpTopic(rest: []const Text, diag: *Diag) Usage!Args {

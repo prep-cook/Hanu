@@ -50,7 +50,14 @@ pub fn run(cx: Context, args: cli.Args) !u8 {
         .model_prompt_promote,
         .model_prompt_pin_base,
         .model_prompt_revert,
-        => @import("model_rsi_cmd.zig").run(cx, args, c),
+        => @import("model_rsi_cmd.zig").run(cx, args, c) catch |err| {
+            switch (err) {
+                error.RevisionNotFound => try cx.err.writeAll("error: no such prompt revision for this model, role and scope\n"),
+                error.MemoryEntryNotFound => try cx.err.print("error: no memory entry '{f}' for this model\n", .{output.safe(args.memory_id.?)}),
+                else => return err,
+            }
+            return 1;
+        },
         .mcp_ls, .mcp_show, .mcp_call => mcpCommand(cx, args, c),
         .skill_list, .skill_show => skill(cx, args, c),
         .config_show, .config_get, .config_set => settings(cx, args, c),
@@ -511,6 +518,15 @@ fn settings(cx: Context, args: cli.Args, c: cli.Command) !u8 {
             try cx.err.print("hanu: {f}\n", .{hint orelse return err});
             return 1;
         };
+        if (@import("features").tui and std.mem.eql(u8, args.targets[0], "theme")) {
+            const user = config.schema.location(cx.env, "XDG_CONFIG_HOME", config.schema.absolute(cx.env, "HOME") orelse "", ".config/hanu");
+            const config_dir = if (user) |path| try Io.Dir.path.join(a, &.{ path.root, path.relative }) else null;
+            _ = @import("tui").theme.load(a, cx.io, config_dir, args.targets[1], null) catch |err| {
+                if (err != error.InvalidTheme) return err;
+                try cx.err.print("error: cannot load theme '{f}'\n", .{output.safe(args.targets[1])});
+                return 1;
+            };
+        }
         try edit.publish(a, cx.io, cx.project);
         return 0;
     }

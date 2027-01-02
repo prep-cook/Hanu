@@ -95,9 +95,8 @@ pub fn Edit(comptime config: type) type {
             const access: files.Access = if (target == .user) .user else .project;
             const old = try original(arena, io, project, path, access, hint);
             var s: schema.Settings = if (changes.len == 1) .{ .diagnostic = changes[0].diagnostic, .editing = changes[0].name } else .{};
-            s.file = if (target == .user) path else null;
-            var root = try s.document(std.json.Value, arena, old orelse "{}", .{ .parse_numbers = false });
-            if (root != .object) return error.InvalidConfig;
+            s.user_dir = if (target == .user) path else null;
+            var root = try s.document(std.json.Value, arena, target == .user, old orelse "{}", .{ .parse_numbers = false });
             var preserve = false;
             var members: Members = .{};
             for (changes) |change| {
@@ -110,7 +109,10 @@ pub fn Edit(comptime config: type) type {
                     if (change.text == null and !root.object.contains(section)) continue;
                     const slot = try root.object.getOrPut(arena, section);
                     if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
-                    if (slot.value_ptr.* != .object) return error.InvalidConfig;
+                    if (slot.value_ptr.* != .object) {
+                        s.blame(arena, target == .user, "{s}: invalid value", .{section});
+                        return error.InvalidConfig;
+                    }
                     break :blk &slot.value_ptr.object;
                 } else &root.object;
                 if (change.text) |text| {
@@ -139,7 +141,10 @@ pub fn Edit(comptime config: type) type {
                 }
             }
             _ = schema.validate(arena, s, .run, .responses) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
-            if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) return s.invalid(arena, "reasoning_effort", error.InvalidConfig);
+            if (layer.effort) |v| if (std.meta.stringToEnum(models.Effort, v) == null) {
+                s.sources[comptime schema.keyIndex("reasoning_effort")] = if (target == .user) .user else .project;
+                return s.invalid(arena, "reasoning_effort", error.InvalidConfig);
+            };
             return .{ .target = target, .write = .{
                 .path = path,
                 .access = access,

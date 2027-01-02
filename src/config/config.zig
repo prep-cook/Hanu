@@ -197,6 +197,7 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
     var layers = Layers.initFill(.{});
     const cli = layers.getPtr(.flag);
     const user = schema.location(env, "XDG_CONFIG_HOME", home, ".config/hanu");
+    s.user_dir = user;
     const config_dir = if (user) |path| try Io.Dir.path.join(arena, &.{ path.root, path.relative }) else null;
     if (user != null) {
         var found: ?files.Refusal = null;
@@ -339,7 +340,14 @@ pub fn inputs(arena: Allocator, io: Io, project: Io.Dir, env: *const Env, flags:
 pub fn resolveModel(arena: Allocator, s: *schema.Settings, layers: Layers, entry: models.Entry, purpose: schema.Purpose) !provider.transport.Endpoints {
     if (purpose == .run or purpose == .probe) {
         const effort = try bind(s, layers, entry, purpose == .probe);
-        s.reasoning_effort = entry.selectEffort(effort, purpose == .probe) catch |err| return if (err == error.InvalidConfig) s.invalid(arena, "reasoning_effort", err) else err;
+        s.reasoning_effort = entry.selectEffort(effort, purpose == .probe) catch |err| switch (err) {
+            error.InvalidConfig => return s.invalid(arena, "reasoning_effort", err),
+            error.UnsupportedEffort => {
+                s.unsupportedEffort(arena, entry);
+                return err;
+            },
+            else => return err,
+        };
     }
     return s.connection(arena, purpose, entry.transportApi());
 }

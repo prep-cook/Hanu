@@ -404,7 +404,7 @@ def unavailable():
     before = set(sessions.glob('*/*'))
     bad = subprocess.run([exe, 'advisor', '-p', '/bg cancel'], cwd=project, env=env, stdin=subprocess.DEVNULL,
                          capture_output=True, text=True, timeout=5)
-    assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == 'error: InvalidCommand', bad
+    assert bad.returncode == 2 and not bad.stdout and bad.stderr.strip() == "error: InvalidCommand: invalid arguments for '/bg'", bad
     assert set(sessions.glob('*/*')) == before
     def reply(body, i, conn):
         return [complete(str(i), tool('deny', 'hanu task ls') if i % 2 else answer('ok'))], False

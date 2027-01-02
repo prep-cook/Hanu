@@ -57,7 +57,7 @@
 `src/headless/` 内的职责：
 
 - `root.zig` 管理启动和关闭。宿主在运行时初始化前创建，在运行时关闭后释放。只有测试构建加载 `headless_test.zig`。
-- `input.zig` 按大小限制读取 JSONL 命令。`controller.zig` 预留轮次、管理输入队列，处理取消、超时和交接。
+- `input.zig` 按大小限制读取 JSONL 命令，并提供与 `-p` 共用的斜杠命令检查。`controller.zig` 预留轮次、管理输入队列，处理取消、超时和交接。
 - `host.zig` 输出纯文本、JSONL 和终端状态。`heartbeat.zig` 跟踪静默时长，先核对活跃轮次，再尝试写入输出流。轮次锁和输出流锁从不嵌套。
 - `signals.zig` 在 Linux 上用 `signalfd`、在 macOS 上用 `kqueue` 处理终止信号和工作线程完成通知。
 

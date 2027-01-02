@@ -478,3 +478,39 @@ test "launch wires provenance, route.json, overlays, and rsi.mode=off gate" {
         try t.expect(saw_turn);
     }
 }
+
+test "config set theme refuses a theme that cannot be loaded" {
+    if (!@import("features").tui) return error.SkipZigTest;
+    const t = std.testing;
+    const testParse = @import("cli_test.zig").testParse;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    var out: std.Io.Writer = .failing;
+    var err: std.Io.Writer.Allocating = .init(a);
+    const cx: objects.Context = .{ .project = tmp.dir, .gpa = t.allocator, .arena = a, .io = t.io, .env = &env, .out = &out, .err = &err.writer, .width = null };
+    try tmp.dir.createDirPath(t.io, ".config/hanu/themes");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/themes/mine.json", .data = "{\"base\":\"mist\",\"colors\":{\"text\":\"#456789\"}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".config/hanu/themes/broken.json", .data = "{" });
+    const path = ".config/hanu/config.json";
+    const before = "{\"theme\":\"nosuch\"}";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = before });
+    for ([_]struct { []const []const u8, []const u8 }{
+        .{ &.{ "hanu", "config", "set", "theme", "nosuch" }, "error: cannot load theme 'nosuch'\n" },
+        .{ &.{ "hanu", "config", "set", "theme", "broken" }, "error: cannot load theme 'broken'\n" },
+        .{ &.{ "hanu", "config", "set", "--project", "theme", "nosuch" }, "error: cannot load theme 'nosuch'\n" },
+    }) |case| {
+        err.clearRetainingCapacity();
+        try t.expectEqual(1, try objects.run(cx, try testParse(a, case[0], false)));
+        try t.expectEqualStrings(case[1], err.written());
+    }
+    try t.expectEqualStrings(before, try tmp.dir.readFileAlloc(t.io, path, a, .unlimited));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".hanu/config.json", .{}));
+    // The missing theme already in the file does not stop a change of another key.
+    for ([_][2][]const u8{ .{ "tui", "default" }, .{ "theme", "mine" }, .{ "theme", "moon" }, .{ "theme", "auto" } }) |set|
+        try t.expectEqual(0, try objects.run(cx, try testParse(a, &.{ "hanu", "config", "set", set[0], set[1] }, false)));
+}

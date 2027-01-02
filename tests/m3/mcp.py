@@ -97,7 +97,7 @@ config.parent.mkdir(exist_ok=True)
 config.write_text(json.dumps({'mcp_servers': servers, 'context_budget': 'unrelated'}))
 local.write_text('{"mcp_servers":{}}')
 for args in [('ls',), ('show', 'fixture42', 'echo'), ('call', 'fixture42', 'echo', '{}')]:
-    assert 'InvalidConfig' in cli(*args, code=1).stderr
+    assert cli(*args, code=1).stderr == 'hanu: .hanu/config.json does not work: mcp_servers is a user-only key; correct it\n'
 local.write_text('{"mcp_servers":null}')
 for bad in ['[]', '{}{}', '{', '{"x":1,"x":2}', ' ' * 65536 + '{}']:
     assert not cli('call', 'fixture42', 'echo', bad, code=2).stdout

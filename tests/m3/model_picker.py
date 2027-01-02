@@ -357,12 +357,12 @@ def headless():
             data = json.dumps({'control': verb}) + '\n' + json.dumps({'user': verb}) + '\n'
             result = subprocess.run([exe, '--json-events'], cwd=project, text=True, input=data,
                                     capture_output=True, timeout=10)
-            assert result.returncode == 0 and 'invalid control' in result.stdout, result
-            assert users(lab.wires[-1][1]) == [verb]
+            assert result.returncode == 0 and 'line 1: invalid control' in result.stdout, result
+            assert 'line 2: terminal interface command' in result.stdout and '"result"' not in result.stdout, result
             lab.cli('-p', verb + 'x fails', '--json-events')
             assert users(lab.wires[-1][1]) == [verb + 'x fails']
-        assert len(lab.wires) == 4
-    print('PASS TUI-only prompts, JSON controls, literal users and near misses')
+        assert len(lab.wires) == 2
+    print('PASS TUI-only prompts, JSON controls and users, and near misses')
 
 
 if __name__ == '__main__':
