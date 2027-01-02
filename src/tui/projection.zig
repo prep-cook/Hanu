@@ -236,7 +236,8 @@ pub fn update(s: *View, e: rt.Report) !void {
             if (try tasks.bgAnswer(s, answer)) return;
             var ar = std.heap.ArenaAllocator.init(s.a);
             defer ar.deinit();
-            _ = try s.block(.background, try notices.bgAnswer(ar.allocator(), s.lang, answer), false);
+            const i = try s.block(.background, try notices.bgAnswer(ar.allocator(), s, answer), false);
+            s.blocks.items[i].doc.mode = .lines;
         },
         .background_result => |settled| tasks.hydrate(s, try background(s, settled.result), settled.tail),
         .turn_incomplete => |turn| {

@@ -88,7 +88,7 @@ pub fn resultLabel(a: A, lang: m.Language, r: m.BackgroundResult) !Text {
     return a.print("{s} · {s} · {s}{s}{s}", .{ r.id, try resultState(a, lang, r), try elapsed(a, r.duration_ms), if (size.len == 0) "" else kit.glyph.sep, size });
 }
 
-/// Full diagnostics in the transcript and the recent-results section of /bg.
+/// Full diagnostics in the transcript.
 pub fn background(a: A, lang: m.Language, r: m.BackgroundResult) !Text {
     const w = &i18n.of(lang).chat;
     const viewer = &i18n.of(lang).viewer;
@@ -113,9 +113,10 @@ pub fn background(a: A, lang: m.Language, r: m.BackgroundResult) !Text {
     return out.items;
 }
 
-pub fn bgAnswer(a: A, lang: m.Language, answer: @import("hanu_runtime").BgAnswer) !Text {
-    const w = &i18n.of(lang).chat;
-    const viewer = &i18n.of(lang).viewer;
+/// A `/bg` list has one row per task and a second one only for a damaged log.
+pub fn bgAnswer(a: A, s: *const View, answer: @import("hanu_runtime").BgAnswer) !Text {
+    const w = s.words();
+    const viewer = &i18n.of(s.lang).viewer;
     const list = switch (answer.kind) {
         .requested => return w.bg_requested,
         .finished => return w.bg_finished,
@@ -124,45 +125,48 @@ pub fn bgAnswer(a: A, lang: m.Language, answer: @import("hanu_runtime").BgAnswer
         .list => answer.list,
     };
     const turn = @import("turn_status.zig");
-    var out: std.ArrayList(u8) = .empty;
-    try out.print(a, "{s} · {s}", .{ try turn.counted(a, w.bg_count, list.total), list.branch });
-    if (list.max_tasks != 0) try out.print(a, " · background.max_tasks={d}", .{list.max_tasks});
-    try out.print(a, " · {s}: {d}", .{ viewer.running, list.running });
-    // Measure display columns, not UTF-8 bytes, once across the bounded page.
-    const columns = try a.alloc([5]Text, list.rows.len);
-    var widths: [5]u16 = @splat(0);
-    for (list.rows, columns) |row, *cols| {
-        cols.* = .{
-            try a.print("{s} {d}", .{ w.slot, row.slot }),
-            try row.id.text(a),
-            switch (row.state) {
+    const Row = struct { cols: [3]Text, command: Text, progress: ?m.task.Progress };
+    const rows = try a.alloc(Row, list.rows.len + list.recent.len);
+    for (list.rows, rows[0..list.rows.len]) |*task, *row| row.* = .{
+        .cols = .{
+            try task.id.text(a),
+            switch (task.state) {
                 .unknown => viewer.unknown,
                 .staged => viewer.staged,
                 .running => viewer.running,
                 .ready => w.ready,
-                .cancel_requested => if (lang == .en) @tagName(row.state) else w.requested,
+                .cancel_requested => w.requested,
             },
-            if (row.state == .unknown) "" else try a.print("{s} #{d}", .{ w.origin, @backingInt(row.origin) }),
-            if (row.state == .unknown) "" else try elapsed(a, @intCast(@max(0, row.elapsed_ms))),
-        };
-        for (&widths, cols) |*width, col| width.* = @max(width.*, theme.width(col));
-    }
-    for (list.rows, columns) |row, cols| {
+            if (task.start_ms) |start| try elapsed(a, @intCast(@max(0, s.now() - start))) else "",
+        },
+        .command = std.mem.sliceTo(&task.command, 0),
+        .progress = task.progress,
+    };
+    for (list.recent, rows[list.rows.len..]) |result, *row| row.* = .{
+        // A long cause is whole on the settlement card; here it would push out every row's command.
+        .cols = .{ result.id, try kit.cut(a, try resultState(a, s.lang, result), 20), try elapsed(a, result.duration_ms) },
+        .command = if (m.task.Id.parse(result.id) catch null) |id| tasks.taskTitle(s, id) orelse "" else "",
+        .progress = result.progress(),
+    };
+    // Measure display columns, not UTF-8 bytes, once across the bounded page.
+    var widths: [3]u16 = @splat(0);
+    for (rows) |row| for (&widths, row.cols) |*width, col| {
+        width.* = @max(width.*, theme.width(col));
+    };
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, try turn.counted(a, if (list.running == 1) w.bg_running_one else w.bg_running, list.running));
+    for (rows, 0..) |row, n| {
         try out.append(a, '\n');
-        for (widths, cols, 0..) |width, col, i| {
+        for (widths, row.cols, 0..) |width, col, i| {
             const pad = width - theme.width(col);
-            if (i == 4) try out.appendNTimes(a, ' ', pad);
+            if (i == 2) try out.appendNTimes(a, ' ', pad);
             try out.appendSlice(a, col);
-            try out.appendNTimes(a, ' ', if (i == 4) 2 else pad + 2);
+            try out.appendNTimes(a, ' ', if (i == 2) 2 else pad + 2);
         }
-        if (row.state == .unknown) {
-            try out.appendSlice(a, try turn.substitute(a, w.lost, cols[1]));
-        } else if (row.progress) |p| {
-            try out.print(a, "{s} · {s}", .{ try tasks.archiveText(a, lang, p, false), row.archive orelse w.no_archive });
-        } else try out.appendSlice(a, w.archive_pending);
+        try out.appendSlice(a, row.command);
+        if (row.progress) |p| if (tasks.damaged(p)) try out.print(a, "\n  {s}", .{try tasks.archiveText(a, s.lang, p, false)});
+        if (n + 1 == list.rows.len and list.total > n + 1) try out.print(a, "\n{s}", .{try turn.counted(a, w.more, list.total - n - 1)});
     }
-    if (list.total > list.rows.len) try out.print(a, "\n{s}", .{try turn.counted(a, w.more, list.total - list.rows.len)});
-    for (list.recent) |result| try out.print(a, "\n\n{s}", .{try background(a, lang, result)});
     return out.items;
 }
 

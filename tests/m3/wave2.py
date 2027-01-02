@@ -14,6 +14,13 @@ def send(term, line, needle):
     term.until(at, [needle])
 
 
+def running(term, n):
+    """The heading of `/bg ls` counts exactly n running tasks."""
+    at = term.submit('/bg ls', end=None)
+    heading = re.compile(rb'(?<!\d)%d background tasks running' % n)
+    wait(lambda: term.pump(.02) or heading.search(term.raw, at), f'{n} running')
+
+
 def settle(term):
     # The done OSC can be painted just before the owner hands the worker back.
     deadline = time.monotonic() + .2
@@ -24,7 +31,7 @@ def settle(term):
 def wait_ready(term, ids):
     # The foreground Guard holds these slots until the peer is released. Only
     # the owner can attest to ready (after reap, archive sync and notification).
-    patterns = [re.compile(rf'slot \d+  +{re.escape(task)}  +ready\b') for task in ids]
+    patterns = [re.compile(rf'\b{re.escape(task)}  +ready\b') for task in ids]
 
     def ready():
         # Each listing is a notice, committed (printed whole) once.
@@ -84,7 +91,7 @@ def policy():
                 assert len(starts) == (cap or 1), items
                 if cap:
                     assert f'background.max_tasks={cap} reached' in results[1]['output'], results
-                    send(term, '/bg ls', f'background.max_tasks={cap} · running: {cap}'.encode())
+                    running(term, cap)
                     release.touch()
                 else:
                     assert 'insufficient FD headroom: limit=64' in starts[0] and 'reserve=64' in starts[0], starts
@@ -271,7 +278,7 @@ hanu task watch --timeout-s 120 -- 'touch BAD' > staged-id'''),
         assert all('command' not in p and 'pid' not in p for p in starts)
         wait(lambda: len(list(project.glob('start-*'))) == 16, 'sixteen concurrent Bash groups')
         assert not (project / 'BAD').exists() and not list((sd / 'working').glob('task-*'))
-        send(term, '/bg ls', b'bg 16 tasks')
+        running(term, 16)
         send(term, '/bg cancel ' + ids[-1], b'cancellation requested')
         wait_ready(term, [ids[-1]])
         at = len(term.raw)
@@ -297,7 +304,7 @@ hanu task watch --timeout-s 120 -- 'touch BAD' > staged-id'''),
                 assert r['exit_code'] == 0 and r['status'] == 'exited'
             assert json.dumps(dict(kind='background_result', id=r['id']), separators=(',', ':')) + '\n' in ctx
         assert [n['kind']['user_message']['text'] for n in history if 'user_message' in n['kind']] == ['run']
-        send(term, '/bg ls', b'bg 0 tasks')
+        running(term, 0)
         send(term, '/pager ' + results[1]['id'], b'OUTPUT_SENTINEL')
         os.write(term.fd, b'q')
         settle(term)

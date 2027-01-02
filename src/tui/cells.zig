@@ -610,7 +610,9 @@ pub fn paint(b: *const Block, ctx: Ctx, w: v.Window, y: u16, j: usize) !void {
         },
         .background => {
             if (k == 0 and b.bg == null) _ = pal.write(w, y, 0, kit.glyph.task, .{ .fg = pal.muted });
-            b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links);
+            if (b.doc.mode == .lines) {
+                _ = pal.write(out, y, 0, try kit.cut(c.a, b.doc.text.items[row.start..row.end], out.width), .{ .fg = pal.subtle });
+            } else b.doc.paint(pal, out, y, row, .{ .fg = pal.subtle }, c.links);
         },
         .interruption => {
             if (k == 0) _ = kit.dim(pal, w, y, elbow_x, kit.glyph.elbow);
@@ -770,6 +772,6 @@ pub fn selectable(b: *const Block, c: Ctx, width: u16, j: usize) !?Selection.Row
     const row = j - mtr.header;
     var content = Selection.Row.fromDoc(&b.doc, row) orelse return null;
     content.x = if (b.kind == .divider) (width -| theme.width(content.text)) / 2 else indent(b);
-    content.limit = width;
+    content.limit = width - @intFromBool(b.doc.mode == .lines and theme.width(content.text) > width -| content.x);
     return if (content.x < content.limit) content else null;
 }
